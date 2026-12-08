@@ -236,9 +236,13 @@ SM8650 SoC metadata, SHA-256 and dispatch-window digests of
 `/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn`, SHA-256 and HMX
 sequencer presence in `/usr/lib/firmware/qcom/sm8650/cdsp.mbn`, `@dsp_service`
 in `/proc/net/unix`, `/dev/mem` permissions (informational unless
-`--require-hmx-mem` is set), and packaged `framenpu-cdsp` kernel hashes. If a
-newer SteamOS build changes either `.mbn` image, `probe` prints the observed
-digests and exits `2` before any CDSP connection is attempted.
+`--require-hmx-mem` is set), and packaged `framenpu-cdsp` kernel hashes. On
+stock SteamOS `0.5.11` (`7.2.0-g72c2485b7cd2`), `probe` exited `0`: both
+`cdsp_sm8650.mbn` (`4f9fd567…`, dispatch `ce08493d…`) and `cdsp.mbn`
+(`1b0d96ff…`) match the verified ABI 9 / SM8650 HMX profile byte-for-byte, and
+`@dsp_service` is listed in `/proc/net/unix`. If a newer SteamOS build changes
+either `.mbn` image, `probe` prints the observed digests and exits `2` before
+any CDSP connection is attempted.
 
 If `probe` passes on an authorized headset, verify read-only gate status and
 bounded known-answer dispatch (no CPU fallback; exits `1` with `BUSY` if
@@ -303,6 +307,7 @@ headset, run the same plan on hardware:
 
 ```sh
 sudo python3 -m scripts.quicksrnet_cdsp run --run-on-device \
+  --batch-tiles 4 --warmup 1 --repeats 5 \
   --trunk "$root/split-540p/trunk.onnx" \
   --input "$root/reference-540p/input.npy" \
   --output "$root/cdsp-device-features.npy" \
@@ -310,6 +315,39 @@ sudo python3 -m scripts.quicksrnet_cdsp run --run-on-device \
   --upscaled "$root/cdsp-device-upscaled.npy" \
   --report "$root/cdsp-device-report.json"
 ```
+
+#### Measured on stock SteamOS `0.5.11` (`7.2.0-g72c2485b7cd2`)
+
+All four gates passed on a stock Steam Frame (`dsp_service` PID unchanged
+across all runs, gate restored to `[1, 0, 1]`, `callback = 0`, live dispatch
+window restored to `ce08493d…`):
+
+1. **Transport & smoke:** Unprivileged `info` and `smoke --dispatch benchmark`
+   passed as `steamos`; `sudo` 32×32 HMX `smoke --hmx` passed on both
+   `benchmark` and `direct` dispatch.
+2. **Full `960×540 → 1920×1080` QuickSRNet-Small 2× CDSP conformance:**
+   Matched the full-graph CPU FP32 ONNX Runtime reference across all 6,220,800
+   output values with `max_abs = 0.003392041` (`0.86 / 255`) and
+   `mean_abs = 0.000353579` (`0.09 / 255`). Every batch size (`1`, `2`, `4`)
+   and clock configuration produced bit-identical outputs (`features_sha256`
+   `92ae7c21…`, `upscaled_sha256` `a3c21926…`), with `params_copied_requests =
+   0` on warm frames.
+3. **Warm timing (`45` tiles of `114×115`, `--batch-tiles 4` = `12` requests,
+   `layout_aarch64.so` NEON staging, `1` warmup + `5` measured frames):**
+
+| Operating point | Total DSP body (`45` tiles) | Max single request (budget `20 ms`) | Median warm frame wall |
+| --- | --- | --- | --- |
+| Default (`192 MHz` HMX, crystal AXI) | `69.55 ms` | `6.54 ms` | `140.29 ms` |
+| `FNPU_HMX_MHZ=499.2` | `69.34 ms` | `6.42 ms` | `138.42 ms` |
+| `FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8` | **`50.30 ms`** | **`4.53 ms`** | **`111.87 ms`** |
+
+Raising HMX alone barely moves latency while raising the Q6 AXI master saves
+`19.25 ms` (`27.7%`), showing that generic 3×3 `KIND_P3` execution is bounded
+by DDR↔VTCM window copies and 9-tap unaligned HVX gathers rather than HMX MAC
+throughput, plus Python/per-tile host staging overhead (`~61 ms`). Reaching
+sub-16 ms real-time frame rates will require lower-traffic architecture/layouts
+(e.g. `1×1`-heavy / depthwise or INT8/FP16 end-to-end resident frame buffers)
+and measuring live tracking coexistence.
 
 ### Host-only checks
 

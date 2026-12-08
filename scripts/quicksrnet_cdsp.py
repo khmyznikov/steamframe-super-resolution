@@ -580,15 +580,29 @@ def compile_trunk(trunk_path, frame, *, tile_height=None, tile_width=None, batch
 
 
 class _TileBatchStager:
-    def __init__(self, compiled, grid, patches):
+    def __init__(self, compiled, grid, patches, layout_host=None, grid_idx=None):
         self.compiled = compiled
         self.grid = grid
+        self.layout_host = layout_host
+        self.grid_idx = grid_idx
+        self.nwords = grid.nbin * 32
         self.encoded = []
         cpi_channels = 2 * compiled.layers[0].cpi
         for patch in patches:
             padded = np.zeros((cpi_channels, compiled.tile_height, compiled.tile_width), dtype=np.float16)
             padded[: patch.shape[0]] = patch.astype(np.float16)
-            self.encoded.append(grid.to_bytes(padded))
+            if layout_host is not None:
+                packed = np.empty(cpi_channels * self.nwords, dtype=np.uint16)
+                layout_host.grid_pack(
+                    np.ascontiguousarray(padded).view(np.uint16),
+                    cpi_channels,
+                    grid_idx,
+                    self.nwords,
+                    packed,
+                )
+                self.encoded.append(memoryview(packed).cast("B"))
+            else:
+                self.encoded.append(grid.to_bytes(padded))
         self.outputs = [None] * len(patches)
 
     def stage(self, mem):
@@ -599,7 +613,21 @@ class _TileBatchStager:
     def read(self, get, index):
         cpo_channels = 2 * self.compiled.layers[-1].cpo
         nbytes = self.grid.tensor_bytes(cpo_channels)
-        decoded, stray = self.grid.from_bytes(get(self.compiled.out_offsets[index], nbytes), cpo_channels)
+        raw_bytes = get(self.compiled.out_offsets[index], nbytes)
+        if self.layout_host is not None:
+            raw16 = np.frombuffer(raw_bytes, dtype=np.uint16).copy()
+            unpacked = np.empty((cpo_channels, self.compiled.tile_height, self.compiled.tile_width), dtype=np.float32)
+            stats = np.zeros(2, dtype=np.int32)
+            stray, nonfinite = self.layout_host.grid_unpack(
+                raw16, cpo_channels, self.grid_idx, self.nwords, unpacked, stats
+            )
+            if stray or nonfinite:
+                return False
+            self.outputs[index] = (unpacked[:12].astype(np.float64) / self.compiled.output_scale).astype(
+                np.float32
+            )
+            return True
+        decoded, stray = self.grid.from_bytes(raw_bytes, cpo_channels)
         if stray or not np.isfinite(decoded).all():
             return False
         self.outputs[index] = (decoded[:12] / self.compiled.output_scale).astype(np.float32)
@@ -607,10 +635,10 @@ class _TileBatchStager:
 
 
 class _PreparedRequest:
-    def __init__(self, compiled, grid, patches):
+    def __init__(self, compiled, grid, patches, layout_host=None, grid_idx=None):
         self.sl = compiled
         self.count = len(patches)
-        self.staged = _TileBatchStager(compiled, grid, patches)
+        self.staged = _TileBatchStager(compiled, grid, patches, layout_host, grid_idx)
         self.timing = None
         self.marks = {}
         self._t0 = time.monotonic_ns()
@@ -900,13 +928,30 @@ class _SimDevice:
                 self._release()
 
 
-def execute_trunk(compiled, input_tensor, *, on_device=False, use_upstream_oracle=False):
+def execute_trunk(
+    compiled,
+    input_tensor,
+    *,
+    on_device=False,
+    use_upstream_oracle=False,
+    warmup=0,
+    repeats=1,
+):
     cdsp.ensure_upstream_paths()
+    from framenpu_cdsp import _layout_native
     from framenpu_cdsp import _mercury_common as C
     from framenpu_cdsp import mercury_device as D
 
+    if warmup < 0 or repeats < 1:
+        raise ValueError("warmup must be >= 0 and repeats must be >= 1")
     qsr.require_tensor(input_tensor, compiled.frame.input_shape, "input")
     grid = C.Grid(compiled.tile_width, compiled.tile_height)
+    layout_host = _layout_native.bundled() if sys.platform == "linux" else None
+    grid_idx = (
+        np.ascontiguousarray(C._grid_index(grid.w, grid.h)[0], dtype=np.int32)
+        if layout_host is not None
+        else None
+    )
     output = np.empty((1, 12, compiled.frame.height, compiled.frame.width), dtype=qsr.FLOAT32)
     sim_holder = {}
 
@@ -934,9 +979,9 @@ def execute_trunk(compiled, input_tensor, *, on_device=False, use_upstream_oracl
             lease_factory=_DummyLease,
         )
 
-    timings = []
-    started = time.monotonic()
-    with contextlib.closing(lease):
+    def run_one_pass():
+        pass_timings = []
+        t0 = time.monotonic()
         for start in range(0, len(compiled.tiles), compiled.batch_tiles):
             chunk = compiled.tiles[start : start + compiled.batch_tiles]
             patches = [
@@ -948,13 +993,26 @@ def execute_trunk(compiled, input_tensor, *, on_device=False, use_upstream_oracl
                 ]
                 for box in chunk
             ]
-            req = _PreparedRequest(compiled, grid, patches)
+            req = _PreparedRequest(compiled, grid, patches, layout_host, grid_idx)
             lease.run_frame([req])
-            timings.append(req.timing)
+            pass_timings.append(req.timing)
             for box, tile_out in zip(chunk, req.staged.outputs):
                 output[0, :, box.out_y0 : box.out_y1, box.out_x0 : box.out_x1] = tile_out[
                     :, box.local_y0 : box.local_y1, box.local_x0 : box.local_x1
                 ]
+        return pass_timings, (time.monotonic() - t0) * 1000.0
+
+    started = time.monotonic()
+    measured_walls = []
+    measured_dsp = []
+    timings = []
+    with contextlib.closing(lease):
+        for _ in range(warmup):
+            run_one_pass()
+        for _ in range(repeats):
+            timings, pass_wall = run_one_pass()
+            measured_walls.append(pass_wall)
+            measured_dsp.append(sum(item["body_ms"] for item in timings))
         lease.idle()
     total_ms = (time.monotonic() - started) * 1000.0
 
@@ -966,8 +1024,12 @@ def execute_trunk(compiled, input_tensor, *, on_device=False, use_upstream_oracl
             raise RuntimeError("simulated CDSP arena was not restored cleanly on close")
 
     qsr.require_tensor(output, (1, 12, compiled.frame.height, compiled.frame.width), "CDSP features")
+    walls_sorted = sorted(measured_walls)
+    dsp_sorted = sorted(measured_dsp)
+    median_idx = len(walls_sorted) // 2
     summary = {
         "mode": "device" if on_device else ("simulate-oracle" if use_upstream_oracle else "simulate"),
+        "native_layout": layout_host is not None,
         "trunk_sha256": compiled.trunk_sha256,
         "image_sha256": compiled.features.sha256,
         "frame_shape": list(compiled.frame.input_shape),
@@ -977,9 +1039,12 @@ def execute_trunk(compiled, input_tensor, *, on_device=False, use_upstream_oracl
         "tiles": len(compiled.tiles),
         "batch_tiles": compiled.batch_tiles,
         "requests": len(timings),
+        "warmup": warmup,
+        "repeats": repeats,
         "params_copied_requests": sum(1 for item in timings if item.get("params_copied")),
-        "dsp_body_ms_total": round(sum(item["body_ms"] for item in timings), 3),
+        "dsp_body_ms_total": round(dsp_sorted[median_idx], 3),
         "dsp_body_ms_max_request": round(max(item["body_ms"] for item in timings), 3),
+        "frame_wall_ms_median": round(walls_sorted[median_idx], 3),
         "wall_ms": round(total_ms, 3),
     }
     return output, summary
@@ -1087,6 +1152,8 @@ def _add_exec_arguments(parser):
     parser.add_argument("--tail", type=Path, default=None, help="optional tail.onnx for host repack")
     parser.add_argument("--upscaled", type=Path, default=None, help="new upscaled .npy [1,3,2H,2W]")
     parser.add_argument("--report", type=Path, default=None, help="optional new JSON execution report")
+    parser.add_argument("--warmup", type=int, default=0, help="warm-up passes inside open lease")
+    parser.add_argument("--repeats", type=int, default=1, help="measured passes inside open lease")
     _add_compile_arguments(parser)
 
 
@@ -1150,7 +1217,13 @@ def main(argv=None):
             from framenpu_cdsp import DeviceBusy, FrameNPUError, RecoveryRequired, UnsupportedFirmware
 
             try:
-                features, report = execute_trunk(compiled, input_tensor, on_device=True)
+                features, report = execute_trunk(
+                    compiled,
+                    input_tensor,
+                    on_device=True,
+                    warmup=args.warmup,
+                    repeats=args.repeats,
+                )
             except UnsupportedFirmware as error:
                 print(f"BLOCKED CDSP firmware: {error}", file=sys.stderr)
                 return 2
@@ -1171,7 +1244,12 @@ def main(argv=None):
                 return 1
         else:
             features, report = execute_trunk(
-                compiled, input_tensor, on_device=False, use_upstream_oracle=args.oracle
+                compiled,
+                input_tensor,
+                on_device=False,
+                use_upstream_oracle=args.oracle,
+                warmup=args.warmup,
+                repeats=args.repeats,
             )
 
         upscaled = repack_features(args.tail, features, frame) if args.tail is not None else None

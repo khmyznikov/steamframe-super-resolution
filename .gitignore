@@ -1,0 +1,11 @@
+/assets/
+/captures/
+/qairt/
+__pycache__/
+*.bin
+*.dlc
+*.mbn
+*.onnx
+*.raw
+*.so
+*.so.*

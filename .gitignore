@@ -4,8 +4,12 @@
 __pycache__/
 *.bin
 *.dlc
+*.encodings
 *.mbn
+*.npy
 *.onnx
+*.pth
+*.pth.tar
 *.raw
 *.so
 *.so.*

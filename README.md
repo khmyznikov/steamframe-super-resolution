@@ -1,9 +1,10 @@
 # steamframe-generator
 
-Research port of Vela upscaling and frame generation to Valve Steam Frame. The
-first milestone is a read-only SteamOS compatibility probe and an opt-in
-standalone QNN HTP graph test. This is **not** a working Vela, Decky, stereo,
-compositor, or frame-generation port. No Steam Frame was available for this work.
+Research port of Vela upscaling and frame generation to Valve Steam Frame.
+This wrapper provides a read-only SteamOS probe, an opt-in QNN HTP smoke test,
+and an [offline 2× upscaler conformance harness](#offline-quicksrnet-2-conformance).
+It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate
+an NPU port.
 
 ## What is and isn't shared
 
@@ -84,16 +85,103 @@ captures local; report only the relevant error and stage. A QNN pass would
 justify a separate Vela daemon/checker trial with a verified context and
 dma-buf path. It would still not qualify concurrent tracking or VR integration.
 
-## Host-only checks
+## Offline QuickSRNet 2× conformance
+
+This applies framenpu's model-level approach: fix the tensor contract, make
+staging explicit, and compare a backend against a separate correctness
+reference. The model is **QuickSRNet-Small 2×**, from the same model family as
+Vela's QuickSRNet spatial path, **not** Vela's tuned QSR context. Vela does not
+publish the tuned context's export recipe. CPU ONNX Runtime is an offline
+reference only, not a deployed substitute or evidence of NPU execution.
+
+The CLI accepts a self-contained ONNX graph with exactly one input and one
+output. The default shapes are `[1,3,540,960]` and `[1,3,1080,1920]` (batch,
+RGB channels, height, width); both graph endpoints must be static `float32`
+NCHW. Override `--width` and `--height` on both commands only for a graph
+exported at another fixed size. Staging converts a deterministic synthetic
+uint8 RGB image from HWC to contiguous NCHW and divides by 255, matching
+[Qualcomm's source model contract][qsr-io]. A graph with internal 8-bit
+quantization can still have float endpoints. This harness accepts that boundary
+but does not infer or certify the internal precision; it rejects integer
+endpoints instead of guessing their scale and zero point.
+
+With Python 3.11+ and an ONNX model outside the checkout:
 
 ```sh
+python -m pip install -r requirements-quicksrnet.txt
+python scripts/quicksrnet_conformance.py reference \
+  --model "$HOME/quicksrnet/quicksrnet-small-2x-fp32.onnx" \
+  --output-dir "$HOME/quicksrnet/reference-540p"
+python scripts/quicksrnet_conformance.py compare \
+  --expected "$HOME/quicksrnet/reference-540p/expected.npy" \
+  --candidate "$HOME/quicksrnet/backend-output.npy" --atol 0.00001
+```
+
+`reference` creates a new directory with `input.npy`, `expected.npy` and
+`manifest.json` (model SHA-256, endpoint names/shapes, layout and runtime).
+Run the other backend separately with that exact graph and `input.npy`, then
+save its output as a contiguous, little-endian float32 NCHW `.npy` tensor.
+If it exposes a different layout or quantization, convert explicitly using its
+documented contract before comparing. `compare` only reads files; it does not
+load a model or invoke any execution provider. It validates both tensors and
+reports mismatch count, max and mean absolute error. By default it requires
+exact numerical equality; choose a nonzero absolute threshold deliberately.
+Exit `0` is within threshold, `1` is a numerical mismatch, and `2` is an
+invalid graph, tensor, argument or I/O failure. Keep models and outputs
+outside the checkout.
+
+### Which public artifact was verified?
+
+- **Actual 2× FP32:** Used `checkpoint_float32.pth.tar` (SHA-256
+  `d95d70f1d2366cb9c28d99f8c7aa5bb07e1ffeaf5d7e30d9c66ab0fa28c6d0f8`)
+  from the [official AIMET Small 2× release][qsr-checkpoint]. Locally exported
+  [pinned AIMET source][qsr-source] at 960×540 with CPU PyTorch `2.9.1+cpu`,
+  ONNX opset 17, and endpoints `image` and `upscaled_image`. The generated
+  ONNX SHA-256 was `09b5671e161f593571f20f4dfa95271812c9c5081237a092f6e33c3fb126fa6a`.
+  On aarch64 Linux, CPU ONNX Runtime `1.32.0` matched independent upstream
+  PyTorch CPU execution on all 6,220,800 output values (max absolute error `0`).
+- **W8A8 2× not verified:** The same AIMET release provides a QAT checkpoint
+  and encodings, not a ready-made 2× ONNX file. The separately published
+  [AI Hub v0.57.1 W8A8 ONNX][qsr-aihub] was inspected locally: its endpoints
+  are `uint8` and its shape is 128×128 → 512×512 (4×), not this contract.
+  A synthetic Q/DQ ONNX fixture tests float endpoints with internal
+  quantization; it does not qualify the real W8A8 2× graph.
+
+To reproduce the FP32 export, obtain the linked archive and pinned source in
+a local scratch directory and install CPU PyTorch `2.9.1` alongside the
+reference dependencies. Run this from the extracted release directory with
+the source's `aimet_zoo_torch/quicksrnet` directory on `PYTHONPATH`. This
+imports the network without initializing AIMET's CUDA quantization wrapper:
+
+```python
+from collections import defaultdict
+
+import torch
+from model.models import QuickSRNetBase
+
+model = QuickSRNetBase(2, 32, 2, use_ito_connection=False).eval()
+with torch.serialization.safe_globals([dict, defaultdict, torch.optim.Adam]):
+    checkpoint = torch.load("checkpoint_float32.pth.tar", map_location="cpu", weights_only=True)
+model.load_state_dict(checkpoint["state_dict"])
+torch.onnx.export(
+    model, (torch.zeros(1, 3, 540, 960),), "quicksrnet-small-2x-fp32.onnx",
+    input_names=["image"], output_names=["upscaled_image"], opset_version=17, dynamo=False,
+)
+```
+
+### Host-only checks
+
+```sh
+# HTP probe and mocked runner (no extra dependencies)
+python3 -m unittest discover -s tests -p 'test_steamframe_htp.py' -v
+# Both suites, including a synthetic ONNX graph executed by CPU ONNX Runtime
+python3 -m pip install -r requirements-quicksrnet.txt onnx
 python3 -m unittest discover -s tests -v
 ```
 
-These tests use fixture files and a mocked runner. They never load QAIRT or
-open devices. The three upstream repositories remain pinned git submodules;
-their build products, firmware, models, and Qualcomm runtime are not added to
-this wrapper.
+These tests never load QAIRT or open devices. The three upstream repositories
+remain pinned git submodules; no build products, firmware, weights, models,
+or reference captures are added to this wrapper.
 
 [vela-daemon]: https://github.com/zrprod9-cmyk/vela/blob/e1a70d9a4fce218abeb9988c2907c8424f219576/npu/src/fsr4npud.cpp
 [vela-checker]: https://github.com/zrprod9-cmyk/vela/blob/e1a70d9a4fce218abeb9988c2907c8424f219576/npu/src/fsr4npu_check.c
@@ -102,3 +190,7 @@ this wrapper.
 [framenpu-contract]: https://github.com/NatTheDyke/framenpu/blob/dbff6abf02f62ce3a95e7710b979f29163ca2cf2/docs/CONTRACTS.md
 [cdsp]: https://github.com/NatTheDyke/framenpu-cdsp/tree/252090d87090610d116139bf7064db989c6db892
 [qnn-run]: https://docs.qualcomm.com/bundle/publicresource/topics/80-70014-15B/qnn-run-model.html
+[qsr-io]: https://github.com/qualcomm/ai-hub-models/blob/64ad02d74b39c62f830cda2c5e07834601b74b91/src/qai_hub_models/models/templates/super_resolution/model.py
+[qsr-checkpoint]: https://github.com/quic/aimet-model-zoo/releases/tag/quicksrnet-checkpoint-pytorch
+[qsr-source]: https://github.com/quic/aimet-model-zoo/tree/1bd2bf5b17cdda9251437c444009b29e1a25054b/aimet_zoo_torch/quicksrnet
+[qsr-aihub]: https://huggingface.co/qualcomm/QuickSRNetSmall/commit/a370ede675621d9c00e538d95ad11bc2c2fc3d9d

@@ -1,9 +1,12 @@
 # steamframe-generator
 
 Research port of Vela upscaling and frame generation to Valve Steam Frame.
-This wrapper provides a read-only SteamOS probe, an opt-in QNN HTP smoke test,
-and [offline 2× upscaler conformance and model splitting](#offline-quicksrnet-2-conformance).
-It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate an NPU port.
+This wrapper provides read-only SteamOS FastRPC and stock-firmware CDSP probes,
+opt-in QNN HTP and CDSP dispatch smoke tests, [offline 2× upscaler conformance
+and model splitting](#offline-quicksrnet-2-conformance), and a [stock-firmware
+CDSP trunk planner, simulator and runner](#stock-firmware-cdsp-trunk-execution).
+It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate
+live coexistence with tracking.
 
 ## What is and isn't shared
 
@@ -11,7 +14,7 @@ It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate a
 | --- | --- |
 | [Vela daemon][vela-daemon] | `fsr4npud` loads the QNN HTP and System libraries and `libcdsprpc`; it serves per-graph Unix `SOCK_SEQPACKET` sockets. Clients exchange dma-buf descriptors, which the daemon registers with QNN. The daemon restores serialized contexts and executes the graphs. Its [checker][vela-checker] can also succeed against the non-NPU stub, so `RESULT OK` alone is not hardware evidence. |
 | [armadaOS deployment][vela-bundle] | The rootless bundle relies on the OS FastRPC client, CDSP root-PD listener, and unsigned-PD shell/runtime. The [system deployment][vela-service] also expects a user-facing FastRPC device and configures DMA allocation (system heap or Vulkan). These are OS/firmware requirements, not properties of the SoC. |
-| [framenpu][framenpu-contract] / [framenpu-cdsp][cdsp] | The tracker session/plugin uses model manifests and a versioned service protocol. The device backend targets Valve's firmware-specific CDSP ABI 9 via `@dsp_service` and shared descriptors on the verified SteamOS 0.5.8 profile. Neither interface is a FastRPC service or a QNN serialized-context loader. This milestone does not connect to or modify Valve's tracker service. |
+| [framenpu][framenpu-contract] / [framenpu-cdsp][cdsp] | The tracker session/plugin uses model manifests and a versioned service protocol. The device backend targets Valve's firmware-specific CDSP ABI 9 via `@dsp_service` and shared descriptors on the verified SteamOS 0.5.8 profile. Neither interface is a FastRPC service or a QNN serialized-context loader. Stock-firmware CDSP scripts reuse the pinned submodule's packaged Hexagon v75 binaries without modifying firmware files or upstream submodules. |
 
 SM8650's Hexagon v75 matches Vela's listed v75 runtime architecture. That does
 not show that a stock SteamOS build exposes `/dev/fastrpc-cdsp` to an ordinary
@@ -214,12 +217,106 @@ operators, dynamic or incompatible tensor contracts, and external weights.
 This does not qualify a particular accelerator or an NPU implementation.
 Keep generated ONNX pieces and tensors outside the checkout.
 
+### Stock-firmware CDSP probe and trunk execution
+
+On stock SteamOS `0.5.11` (`7.2.0-g72c2485b7cd2`), `steamframe_htp.py probe`
+confirmed that `/dev/fastrpc-cdsp` and `/dev/fastrpc-cdsp-secure` are absent,
+blocking unmodified QAIRT/Vela FastRPC execution. Instead, stock SteamOS
+exposes Valve's `@dsp_service` CDSP stack. Before running any CDSP workload on
+a headset, check whether the installed OS matches `framenpu-cdsp`'s verified
+CDSP ABI 9 firmware profile (`SteamOS 0.5.8` baseline) using only the Python
+3.11+ standard library:
+
+```sh
+python3 scripts/steamframe_cdsp.py probe
+```
+
+`probe` opens no device nodes or sockets: it checks native `aarch64` Linux,
+SM8650 SoC metadata, SHA-256 and dispatch-window digests of
+`/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn`, SHA-256 and HMX
+sequencer presence in `/usr/lib/firmware/qcom/sm8650/cdsp.mbn`, `@dsp_service`
+in `/proc/net/unix`, `/dev/mem` permissions (informational unless
+`--require-hmx-mem` is set), and packaged `framenpu-cdsp` kernel hashes. If a
+newer SteamOS build changes either `.mbn` image, `probe` prints the observed
+digests and exits `2` before any CDSP connection is attempted.
+
+If `probe` passes on an authorized headset, verify read-only gate status and
+bounded known-answer dispatch (no CPU fallback; exits `1` with `BUSY` if
+tracking holds the operation gate):
+
+```sh
+python3 scripts/steamframe_cdsp.py info --run-on-device
+python3 scripts/steamframe_cdsp.py smoke --run-on-device
+# Optional 32x32 HMX matrix check (requires /dev/mem access for HMX power):
+sudo python3 scripts/steamframe_cdsp.py smoke --run-on-device --dispatch direct --hmx
+```
+
+#### Stock-firmware CDSP trunk execution
+
+`scripts/quicksrnet_cdsp.py` lowers `trunk.onnx` directly onto the
+hash-verified Hexagon v75 resident operator image (`1bcbbdd8…`) already shipped
+in pinned `upstream/framenpu-cdsp`—requiring no custom Hexagon C compilation or
+submodule edits:
+
+- **Operators and precision:** Maps each 3×3 stride-1 padding-1 `Conv` +
+  `Clip(0, max)` onto `KIND_P3 = 8` (3-worker pooled HVX 3×3 gather + inline
+  HMX FP16 matrix multiply + QFloat16 bias/clip6 postprocessing) with exact
+  algebraic parameter scaling (`Clip(0, 1) ↔ Clip(0, 6)`), resident parameter
+  caching (`RS_RESIDENT` + `RS_CBIAS`) in VTCM, and `RS_REPLAY` multi-tile
+  batching.
+- **Zero-seam halo tiling:** Partitions `960×540` into a `5×9` grid of `45`
+  fixed `114×115` tiles (`23` replay requests at `--batch-tiles 2`, peak
+  `15,276 / 15,296` borrowed VTCM vectors, `1.13 MiB` of the `5.69 MiB` shared
+  DDR window). Interior boundaries carry a 4-pixel receptive-field halo while
+  outer tiles align flush with the frame border, matching unsplit single-tile
+  FP16 CDSP execution bit-for-bit (`0` seam error).
+- **Minimal target dependencies:** Uses `framenpu.onnx_graph` and optional
+  NumPy `DepthToSpace` repacking, so on-device execution needs only Python
+  3.11+ and `numpy` (no `onnx` or `onnxruntime` on the headset).
+
+Inspect the plan and run the full `MercuryLease` lifecycle offline against the
+Hexagon lane simulator, then compare against the FP32 conformance reference:
+
+```sh
+root="$HOME/quicksrnet"
+python -m scripts.quicksrnet_cdsp plan --trunk "$root/split-540p/trunk.onnx"
+python -m scripts.quicksrnet_cdsp simulate \
+  --trunk "$root/split-540p/trunk.onnx" \
+  --input "$root/reference-540p/input.npy" \
+  --output "$root/cdsp-features.npy" \
+  --tail "$root/split-540p/tail.onnx" \
+  --upscaled "$root/cdsp-upscaled.npy" \
+  --report "$root/cdsp-sim-report.json"
+python scripts/quicksrnet_conformance.py compare \
+  --expected "$root/reference-540p/expected.npy" \
+  --candidate "$root/cdsp-upscaled.npy" --atol 0.005
+```
+
+On the official AIMET QuickSRNet-Small 2× FP32 checkpoint at `960×540 →
+1920×1080`, the simulated CDSP FP16 HMX trunk + host repack matched the CPU
+FP32 reference across all 6,220,800 output values with `max_abs = 0.002488792`
+and `mean_abs = 0.000303828` (`< 0.64 / 255`), and standalone `--tail`
+repacking matched ONNX Runtime `DepthToSpace(2, CRD)` at zero tolerance.
+
+Once `steamframe_cdsp.py probe --require-hmx-mem` and `smoke --hmx` pass on the
+headset, run the same plan on hardware:
+
+```sh
+sudo python3 -m scripts.quicksrnet_cdsp run --run-on-device \
+  --trunk "$root/split-540p/trunk.onnx" \
+  --input "$root/reference-540p/input.npy" \
+  --output "$root/cdsp-device-features.npy" \
+  --tail "$root/split-540p/tail.onnx" \
+  --upscaled "$root/cdsp-device-upscaled.npy" \
+  --report "$root/cdsp-device-report.json"
+```
+
 ### Host-only checks
 
 ```sh
-# HTP probe and mocked runner (no extra dependencies)
-python3 -m unittest discover -s tests -p 'test_steamframe_htp.py' -v
-# All suites, including generated ONNX fixtures executed by CPU ONNX Runtime
+# FastRPC and stock-firmware CDSP probes/mocked runners (no extra dependencies)
+python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
+# All 28 tests, including CDSP Hexagon lane-oracle parity and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```

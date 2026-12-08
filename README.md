@@ -2,9 +2,8 @@
 
 Research port of Vela upscaling and frame generation to Valve Steam Frame.
 This wrapper provides a read-only SteamOS probe, an opt-in QNN HTP smoke test,
-and an [offline 2× upscaler conformance harness](#offline-quicksrnet-2-conformance).
-It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate
-an NPU port.
+and [offline 2× upscaler conformance and model splitting](#offline-quicksrnet-2-conformance).
+It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate an NPU port.
 
 ## What is and isn't shared
 
@@ -169,13 +168,59 @@ torch.onnx.export(
 )
 ```
 
+### Split the CNN from the spatial repack
+
+The pinned 2× FP32 export ends in `DepthToSpace(blocksize=2, mode="CRD")`.
+The split is taken at the tensor that feeds that node, not at a fixed node
+index. The trunk keeps all four convolutions and the final clip. The tail
+keeps the original `DepthToSpace` node and no weights.
+
+| Endpoint | Name in the pinned export | Float32 NCHW shape |
+| --- | --- | --- |
+| Trunk input | `image` | `[1,3,540,960]` |
+| Trunk output / tail input | `/clip_output/Clip_output_0` | `[1,12,540,960]` |
+| Tail output | `upscaled_image` | `[1,3,1080,1920]` |
+
+Generate the full-graph `reference-540p` bundle as above, then run:
+
+```sh
+root="$HOME/quicksrnet"
+python -m scripts.quicksrnet_split split \
+  --model "$root/quicksrnet-small-2x-fp32.onnx" --output-dir "$root/split-540p"
+```
+
+The new directory contains ordinary `trunk.onnx` and `tail.onnx` models and a
+manifest with their SHA-256 hashes, tensor contract and repack mode. Run
+`trunk.onnx` with the exact `reference-540p/input.npy` using a backend that
+supports its ONNX operators. Write its boundary tensor as `features.npy`
+in contiguous little-endian float32 NCHW. Then run the standalone host tail:
+
+```sh
+python -m scripts.quicksrnet_split repack \
+  --tail "$root/split-540p/tail.onnx" \
+  --features "$root/features.npy" --output "$root/repacked.npy"
+python scripts/quicksrnet_conformance.py compare \
+  --expected "$root/reference-540p/expected.npy" --candidate "$root/repacked.npy"
+```
+
+For CPU-only parity, run the trunk with ONNX Runtime `CPUExecutionProvider`
+and `SessionOptions.intra_op_num_threads = 1`, matching the reference and
+repack helpers. On aarch64 Linux, the real split matched the unsplit graph
+and upstream PyTorch output at zero tolerance across 6,220,800 values.
+The splitter accepts static, self-contained FP32 `Conv`/`Clip`/`Constant`
+trunks with a single terminal 2× `DepthToSpace`; it preserves either
+CRD or DCR, including ONNX's omitted-mode default. It rejects other
+operators, dynamic or incompatible tensor contracts, and external weights.
+This does not qualify a particular accelerator or an NPU implementation.
+Keep generated ONNX pieces and tensors outside the checkout.
+
 ### Host-only checks
 
 ```sh
 # HTP probe and mocked runner (no extra dependencies)
 python3 -m unittest discover -s tests -p 'test_steamframe_htp.py' -v
-# Both suites, including a synthetic ONNX graph executed by CPU ONNX Runtime
-python3 -m pip install -r requirements-quicksrnet.txt onnx
+# All suites, including generated ONNX fixtures executed by CPU ONNX Runtime
+python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```
 

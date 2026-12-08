@@ -12,6 +12,7 @@ import numpy as np
 
 
 FLOAT32 = np.dtype("<f4")
+CPU_INTRA_OP_THREADS = 1
 
 
 @dataclass(frozen=True)
@@ -68,12 +69,12 @@ def require_endpoint(nodes, shape, label):
     return node.name
 
 
-def run_reference(model, frame, tensor):
+def run_cpu_model(model, input_shape, output_shape, tensor):
     try:
         import onnxruntime as ort
         from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
     except ImportError as error:
-        raise ValueError("reference requires the CPU onnxruntime package") from error
+        raise ValueError("offline execution requires the CPU onnxruntime package") from error
 
     errors = (
         ort_errors.Fail,
@@ -84,26 +85,33 @@ def run_reference(model, frame, tensor):
         ort_errors.RuntimeException,
     )
     try:
-        session = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = CPU_INTRA_OP_THREADS
+        session = ort.InferenceSession(
+            model, sess_options=options, providers=["CPUExecutionProvider"]
+        )
         if session.get_providers() != ["CPUExecutionProvider"]:
-            raise ValueError("reference requires CPUExecutionProvider only")
-        input_name = require_endpoint(session.get_inputs(), frame.input_shape, "input")
-        output_name = require_endpoint(session.get_outputs(), frame.output_shape, "output")
+            raise ValueError("offline execution requires CPUExecutionProvider only")
+        input_name = require_endpoint(session.get_inputs(), input_shape, "input")
+        output_name = require_endpoint(session.get_outputs(), output_shape, "output")
         (result,) = session.run([output_name], {input_name: tensor})
     except errors as error:
         raise ValueError(f"ONNX Runtime failed: {error}") from error
-    require_tensor(result, frame.output_shape, "model output")
+    require_tensor(result, output_shape, "model output")
     return result, input_name, output_name, ort.__version__
 
 
 def write_reference(model_path, output_dir, frame):
     model = model_path.read_bytes()
     tensor = stage_rgb8(synthetic_rgb(frame), frame)
-    result, input_name, output_name, ort_version = run_reference(model, frame, tensor)
+    result, input_name, output_name, ort_version = run_cpu_model(
+        model, frame.input_shape, frame.output_shape, tensor
+    )
     manifest = {
         "model_sha256": hashlib.sha256(model).hexdigest(),
         "onnxruntime": ort_version,
         "provider": "CPUExecutionProvider",
+        "intra_op_num_threads": CPU_INTRA_OP_THREADS,
         "layout": "NCHW",
         "dtype": "<f4",
         "source": "synthetic RGB8 v1, divided by 255",
@@ -143,6 +151,11 @@ def compare(expected_path, candidate_path, frame, atol):
     return 1 if mismatches else 0
 
 
+def add_frame_arguments(parser):
+    parser.add_argument("--width", type=int, default=960, help="input width (default: 960)")
+    parser.add_argument("--height", type=int, default=540, help="input height (default: 540)")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -154,8 +167,7 @@ def main(argv=None):
     compare_command.add_argument("--candidate", type=Path, required=True)
     compare_command.add_argument("--atol", type=float, default=0.0)
     for command in (reference, compare_command):
-        command.add_argument("--width", type=int, default=960, help="input width (default: 960)")
-        command.add_argument("--height", type=int, default=540, help="input height (default: 540)")
+        add_frame_arguments(command)
     args = parser.parse_args(argv)
 
     try:

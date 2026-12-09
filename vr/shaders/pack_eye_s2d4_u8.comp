@@ -1,0 +1,77 @@
+#version 450
+// Adreno 750 Turnip zero-copy packer: low-res VR eye texture -> vr_s2d_u8 DDR uint8 layout.
+// Each thread (lane = 0..15, my = 0..mhIn-1) packs two adjacent 4x4 macro-pixels
+// (mx0 = bx*32 + 2*lane, mx1 = mx0 + 1) across all 24 channel pairs as 24 coalesced uint32 stores.
+
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLowResEye;
+layout(set = 0, binding = 1, std430) writeonly buffer CdspInBuf {
+    uint words[];
+} uDst;
+
+layout(push_constant) uniform PushConsts {
+    int roiX;   // pixel X offset in low-res eye texture (multiple of 4)
+    int roiY;   // pixel Y offset in low-res eye texture (multiple of 4, may be < 0 for top halo)
+    int mw;     // macro-width  (roiW / 4)
+    int mhIn;   // macro-height (roiH / 4 + halo)
+    int bpr;    // (mw + 31) / 32
+    int srcW;   // full low-res eye width
+    int srcH;   // full low-res eye height
+} pc;
+
+uint quant8(float v) {
+    return uint(clamp(v * 255.0 + 0.5, 0.0, 255.0));
+}
+
+uvec3 fetchPixelOrZero(int x, int y) {
+    if (x < 0 || x >= pc.srcW || y < 0 || y >= pc.srcH) {
+        return uvec3(0u);
+    }
+    vec3 c = texelFetch(uLowResEye, ivec2(x, y), 0).rgb;
+    return uvec3(quant8(c.r), quant8(c.g), quant8(c.b));
+}
+
+void loadMacro48(int mx, int my, out uint ch[48]) {
+    if (mx >= pc.mw) {
+        for (int i = 0; i < 48; i++) ch[i] = 0u;
+        return;
+    }
+    int px0 = pc.roiX + mx * 4;
+    int py0 = pc.roiY + my * 4;
+    int idx = 0;
+    for (int sy = 0; sy < 4; sy++) {
+        for (int sx = 0; sx < 4; sx++) {
+            uvec3 rgb = fetchPixelOrZero(px0 + sx, py0 + sy);
+            ch[idx + 0] = rgb.r;
+            ch[idx + 1] = rgb.g;
+            ch[idx + 2] = rgb.b;
+            idx += 3;
+        }
+    }
+}
+
+void main() {
+    int col2 = int(gl_GlobalInvocationID.x);
+    int my   = int(gl_GlobalInvocationID.y);
+    if (col2 >= pc.bpr * 16 || my >= pc.mhIn) return;
+
+    int bx   = col2 >> 4;
+    int lane = col2 & 15;
+    int mx0  = bx * 32 + 2 * lane;
+    int mx1  = mx0 + 1;
+
+    uint ch0[48];
+    uint ch1[48];
+    loadMacro48(mx0, my, ch0);
+    loadMacro48(mx1, my, ch1);
+
+    int blockBase = (my * pc.bpr + bx) * 384; // 1,536 bytes = 384 uint32 words per 32-col block
+    for (int p = 0; p < 24; p++) {
+        uint b0 = ch0[2 * p + 0];
+        uint b1 = ch0[2 * p + 1];
+        uint b2 = ch1[2 * p + 0];
+        uint b3 = ch1[2 * p + 1];
+        uDst.words[blockBase + p * 16 + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+}

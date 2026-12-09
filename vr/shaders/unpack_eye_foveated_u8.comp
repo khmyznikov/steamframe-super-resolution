@@ -1,0 +1,128 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Adreno 750 Turnip zero-copy unpacker + foveated peripheral / passthrough-BUSY fallback upscaler.
+// Reads CDSP vr_s2d_u8 uint8 output directly from imported @dsp_service udmabuf for the active ROI
+// (foveated gaze patch or full-eye strip), blends smoothly at ROI edges, and falls back to 5-tap
+// anti-ringing Catmull-Rom GPU upscaling outside the ROI or whenever npuActive == 0 (CDSP BUSY).
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLowResEye;
+layout(set = 0, binding = 1, std430) readonly buffer CdspOutBuf {
+    uint words[];
+} uNpuSrc;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D uDstEye;
+
+layout(push_constant) uniform PushConsts {
+    int inW;        // e.g. 864
+    int inH;        // e.g. 864
+    int outW;       // e.g. 1728
+    int outH;       // e.g. 1728
+    int roiOutX;    // e.g. 352 for centered 1024x1024 ROI, or 0 for full-eye strip
+    int roiOutY;    // e.g. 352 for centered 1024x1024 ROI, or 0 / 864 for strip
+    int roiOutW;    // e.g. 1024 or 1728
+    int roiOutH;    // e.g. 1024 or 864
+    int bpr;        // ((roiOutW / 8) + 31) / 32
+    int npuActive;  // 1 = NPU buffer valid, 0 = GPU-only fallback (passthrough / BUSY)
+    int featherPx;  // smooth blend border in output pixels (e.g. 32 for foveated, 0 for strip)
+    int stripOnly;  // 1 = only write pixels inside [roiOutY .. roiOutY + roiOutH)
+} pc;
+
+uint readNpuByte(int byteIdx) {
+    uint w = uNpuSrc.words[byteIdx >> 2];
+    uint sh = uint(byteIdx & 3) * 8u;
+    return (w >> sh) & 0xFFu;
+}
+
+vec3 readNpuPixel(int lx, int ly) {
+    int my = ly >> 3;
+    int mx = lx >> 3;
+    int bx = mx >> 5;
+    int colBase = (my * pc.bpr + bx) * 6144 + (mx & 31) * 2;
+    int subIdx  = ((ly & 7) << 3) | (lx & 7);
+    int halfIdx = subIdx & 1;
+    int pBase   = colBase + halfIdx;
+
+    uint r8 = readNpuByte(pBase + ((subIdx >> 1) << 6));
+    uint g8 = readNpuByte(pBase + (((64 + subIdx) >> 1) << 6));
+    uint b8 = readNpuByte(pBase + (((128 + subIdx) >> 1) << 6));
+    return vec3(float(r8), float(g8), float(b8)) * (1.0 / 255.0);
+}
+
+vec3 sampleCatmullRom5(vec2 uv) {
+    vec2 texSize = vec2(float(pc.inW), float(pc.inH));
+    vec2 invSize = 1.0 / texSize;
+    vec2 pos = uv * texSize;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0f  = f2 - 0.5 * (f3 + f);
+    vec2 w12f = 1.0 - 0.5 * f2 + 0.5 * f;
+    vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3f  = 0.5 * (f3 - f2);
+
+    vec2 tc0  = clamp((tc1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+    vec2 tc3  = clamp((tc1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+    vec2 tc12 = clamp((tc1 + w2f / max(w12f, vec2(1e-5))) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+
+    f16vec2 w0 = f16vec2(w0f), w12 = f16vec2(w12f), w3 = f16vec2(w3f);
+    float16_t s0 = w12.x * w0.y;
+    float16_t s1 = w0.x  * w12.y;
+    float16_t s2 = w12.x * w12.y;
+    float16_t s3 = w3.x  * w12.y;
+    float16_t s4 = w12.x * w3.y;
+    float16_t invSum = float16_t(1.0) / max(w12.x + w12.y - s2, float16_t(1e-3));
+
+    f16vec3 c0 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc0.y ), 0.0).rgb);
+    f16vec3 c1 = f16vec3(textureLod(uLowResEye, vec2(tc0.x,  tc12.y), 0.0).rgb);
+    f16vec3 c2 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc12.y), 0.0).rgb);
+    f16vec3 c3 = f16vec3(textureLod(uLowResEye, vec2(tc3.x,  tc12.y), 0.0).rgb);
+    f16vec3 c4 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc3.y ), 0.0).rgb);
+
+    f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
+    f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
+    return vec3(clamp((c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum, cMin, cMax));
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    if (pc.stripOnly != 0) {
+        oy += pc.roiOutY;
+        if (ox >= pc.outW || oy >= pc.roiOutY + pc.roiOutH || oy >= pc.outH) return;
+    } else {
+        if (ox >= pc.outW || oy >= pc.outH) return;
+    }
+
+    vec2 uv = (vec2(float(ox), float(oy)) + 0.5) / vec2(float(pc.outW), float(pc.outH));
+    if (pc.npuActive == 0) {
+        imageStore(uDstEye, ivec2(ox, oy), vec4(sampleCatmullRom5(uv), 1.0));
+        return;
+    }
+
+    int lx = ox - pc.roiOutX;
+    int ly = oy - pc.roiOutY;
+    bool inRoi = (lx >= 0 && lx < pc.roiOutW && ly >= 0 && ly < pc.roiOutH);
+    if (!inRoi) {
+        imageStore(uDstEye, ivec2(ox, oy), vec4(sampleCatmullRom5(uv), 1.0));
+        return;
+    }
+
+    vec3 npuCol = readNpuPixel(lx, ly);
+    if (pc.featherPx <= 0) {
+        imageStore(uDstEye, ivec2(ox, oy), vec4(npuCol, 1.0));
+        return;
+    }
+
+    int distEdge = min(min(lx, pc.roiOutW - 1 - lx), min(ly, pc.roiOutH - 1 - ly));
+    if (distEdge >= pc.featherPx) {
+        imageStore(uDstEye, ivec2(ox, oy), vec4(npuCol, 1.0));
+        return;
+    }
+
+    float wNpu = smoothstep(0.0, float(pc.featherPx), float(distEdge));
+    vec3 gpuCol = sampleCatmullRom5(uv);
+    imageStore(uDstEye, ivec2(ox, oy), vec4(mix(gpuCol, npuCol, wNpu), 1.0));
+}

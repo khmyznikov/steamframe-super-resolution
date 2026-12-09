@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Build the Steam Frame Immersive VR CDSP + OpenXR layer + benchmark bundle into OUT_DIR.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="${1:-/tmp/sf-vr-build}"
+mkdir -p "$OUT_DIR/spv"
+
+# 1. Compile Hexagon v75 cached uint8 s2d4 kernel + default weight blob
+PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel build \
+  --output "$OUT_DIR/vr_s2d_u8.bin" >/dev/null
+PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel pack-weights \
+  --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
+
+# 2. Compile Turnip GLSL compute shaders -> SPIR-V -> C uint32 headers
+glslc -fshader-stage=compute -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp" -o "$OUT_DIR/spv/pack.spv"
+glslc -fshader-stage=compute -O "$REPO_ROOT/vr/shaders/unpack_eye_foveated_u8.comp" -o "$OUT_DIR/spv/unpack.spv"
+
+python3 -B - "$OUT_DIR/spv" <<'PY'
+import struct, sys
+from pathlib import Path
+
+spv_dir = Path(sys.argv[1])
+for spv_name, hdr_name, sym in [
+    ("pack.spv", "pack_eye_s2d4_u8_spv.h", "kPackEyeSpv"),
+    ("unpack.spv", "unpack_eye_foveated_u8_spv.h", "kUnpackEyeSpv"),
+]:
+    raw = (spv_dir / spv_name).read_bytes()
+    words = struct.unpack(f"<{len(raw)//4}I", raw)
+    body = ", ".join(f"0x{w:08x}u" for w in words)
+    (spv_dir / hdr_name).write_text(f"#pragma once\n#include <stdint.h>\nstatic const uint32_t {sym}[] = {{{body}}};\n", encoding="utf-8")
+PY
+
+# 3. Compile OpenXR API layer shared library + manifest
+g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden \
+  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
+  -lvulkan -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
+cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLayer_SF_vr_upscale.json"
+
+# 4. Compile end-to-end stereo VR benchmark & conformance binary
+g++ -std=c++17 -O3 \
+  -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/tests/vr_end_to_end_bench.cpp" \
+  -lvulkan -ldl -lpthread -o "$OUT_DIR/vr_end_to_end_bench"
+
+echo "Built VR bundle in $OUT_DIR"

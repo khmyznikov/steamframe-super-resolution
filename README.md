@@ -3,10 +3,11 @@
 Research port of Vela upscaling and frame generation to Valve Steam Frame.
 This wrapper provides read-only SteamOS FastRPC and stock-firmware CDSP probes,
 opt-in QNN HTP and CDSP dispatch smoke tests, [offline 2× upscaler conformance
-and model splitting](#offline-quicksrnet-2-conformance), and a [stock-firmware
-CDSP trunk planner, simulator and runner](#stock-firmware-cdsp-trunk-execution).
-It does not deploy an upscaler, integrate with Vela or SteamVR, or demonstrate
-live coexistence with tracking.
+and model splitting](#offline-quicksrnet-2-conformance), [stock-firmware CDSP
+trunk execution](#stock-firmware-cdsp-trunk-execution), and an [end-to-end
+Immersive VR OpenXR + zero-copy CDSP prototype](#end-to-end-immersive-vr-openxr-prototype).
+It uses prototype YCbCr/bilinear-initialized weights (VR-trained neural weights
+are not included).
 
 ## What is and isn't shared
 
@@ -438,12 +439,61 @@ On SteamOS `0.5.11`, live process and compositor inspection identifies three VR/
   where `[CTrackedCamera]` depth-mesh queues run `FeatureNN`, remains a separate
   coexistence case.)
 
+### End-to-end Immersive VR OpenXR prototype
+
+`vr/` and `scripts/sf_vr_cdspd.py` implement the complete zero-copy stereo VR
+pipeline on stock SteamOS `0.5.11` (everything except VR-trained neural weights):
+
+1. **Cached Hexagon v75 `uint8` `s2d4` kernel (`vr/kernels/vr_s2d_u8.c`, `scripts/vr_cdsp_kernel.py`):**
+   `2,388`-byte freestanding HMX + HVX image linked at `0x88ff0000` (`48 → 32`
+   `1×1` HMX stem + `3×3` HVX `qf16` depthwise + `32 → 32` `1×1` HMX residual +
+   `32 → 192` `1×1` HMX head), reading and writing packed `uint8` macro-blocks
+   (`3 B`/px) directly in the shared `@dsp_service` `udmabuf` (`max_lsb = 2 / 255`,
+   `mean_lsb = 0.37 / 255` vs Python FP16 reference; never touches `FeatureNN`'s
+   `0x311e0000` blob span).
+2. **Privileged CDSP `udmabuf` daemon (`scripts/sf_vr_cdspd.py`, `vr/include/sf_vr_proto.h`):**
+   Passes `dup(fds[1])` (`32 MiB` `udmabuf`) to unprivileged VR clients over
+   `SCM_RIGHTS`, enforces a non-blocking `1.2 ms` `claim_timeout`, releases HMX
+   clocks on idle, and returns `SF_VR_STATUS_BUSY` immediately if passthrough /
+   tracking holds the gate.
+3. **OpenXR API layer + Turnip shaders (`vr/openxr_layer/sf_vr_openxr_layer.cpp`, `vr/shaders/*.comp`):**
+   `libXrApiLayer_SF_vr_upscale.so` scales `xrEnumerateViewConfigurationViews` by
+   `0.5×` (`1728×1728 → 864×864` per eye, `-75%` game pixels), enables
+   `VK_EXT_external_memory_dma_buf`, pairs `864×864` game swapchains with
+   `1728×1728` compositor swapchains, and runs **Adreno `pack_eye_s2d4_u8` →
+   `sf_vr_cdspd` → Adreno `unpack_eye_foveated_u8`** inside `xrEndFrame` with
+   `0` CPU image copies and automatic 5-tap Catmull-Rom GPU fallback on `BUSY`.
+
+Build and run the stereo OpenXR + Turnip + CDSP benchmark on an authorized
+Steam Frame (keeping build products in `/tmp` outside the checkout):
+
+```sh
+./vr/build_vr.sh /tmp/sf-vr-build
+sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
+  python3 -m scripts.sf_vr_cdspd --run-on-device \
+  --socket /tmp/sf-vr-cdsp.sock \
+  --kernel /tmp/sf-vr-build/vr_s2d_u8.bin \
+  --weights /tmp/sf-vr-build/vr_s2d_u8.weights &
+SF_VR_DAEMON_SOCK=/tmp/sf-vr-cdsp.sock SF_VR_MODE=foveated SF_VR_ROI_SIZE=512 \
+  /tmp/sf-vr-build/vr_end_to_end_bench \
+  --layer /tmp/sf-vr-build/libXrApiLayer_SF_vr_upscale.so --eye-size 1728
+```
+
+**Measured end-to-end stereo (`Left + Right` eyes combined, `864×864 → 1728×1728` per eye) `xrEndFrame` latency on Steam Frame:**
+
+| Stereo VR Profile | NPU Coverage / Eye | GPU Pack (2 eyes) | CDSP + IPC (2 eyes) | GPU Unpack + Periphery (2 eyes) | Total Stereo `xrEndFrame` Median (`p95`) | Target Rate Fit |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Foveated `120 Hz`** (`SF_VR_ROI_SIZE=384`) | `768×768` gaze ROI + `1728²` GPU periphery | `0.62 ms` | `4.12 ms` (`2.06 ms`/eye) | `2.66 ms` | **`7.51 ms`** (`8.95 ms`) | **`120 Hz` (`8.33 ms`)** |
+| **Foveated `90 Hz`** (`SF_VR_ROI_SIZE=512`) | `1024×1024` gaze ROI + `1728²` GPU periphery | `0.62 ms` | `6.45 ms` (`3.23 ms`/eye) | `2.49 ms` | **`9.59 ms`** (`10.42 ms`) | **`90 Hz` (`11.11 ms`)** |
+| **Full-Eye NPU** (`SF_VR_MODE=fulleye`) | `100%` `1728×1728` (2 strips/eye, `0` seam err) | `1.79 ms` | `16.85 ms` | `4.17 ms` | **`22.68 ms`** (`24.05 ms`) | Offline / `45→90` reproj |
+| **Passthrough `BUSY` Fallback** | `0%` NPU (`100%` GPU Catmull-Rom) | — | — | `2.52 ms` | **`3.38 ms`** (`4.43 ms`) | **`120–144 Hz` (`0` drops)** |
+
 ### Host-only checks
 
 ```sh
 # FastRPC, stock-firmware CDSP, and VR bridge probes/mocked runners (no extra dependencies)
 python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
-# All 34 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, and ONNX fixtures
+# All 37 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR daemon/ELF, and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```

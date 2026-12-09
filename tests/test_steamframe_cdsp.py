@@ -185,6 +185,30 @@ class CdspSmokeTests(unittest.TestCase):
             self.assertEqual(cdsp.run_smoke(dispatch="benchmark", hmx=False), 1)
             self.assertIn("BUSY CDSP", stderr.getvalue())
 
+    def test_coexist_interleave_yields_on_busy_without_failing(self):
+        cdsp.ensure_upstream_paths()
+        import framenpu_cdsp
+
+        _, _, _, expected = cdsp.expected_hmx_tile()
+        fake_dev = MagicMock()
+        fake_dev.__enter__.return_value = fake_dev
+        fake_dev.matmul.side_effect = [
+            framenpu_cdsp.DeviceBusy("tracking"),
+            expected,
+            expected,
+        ] + [expected] * 50
+
+        buf = io.StringIO()
+        with (
+            patch.object(framenpu_cdsp, "Device", return_value=fake_dev),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.assertEqual(cdsp.run_coexist(seconds=0.25, hz=20.0, interleave_hmx=True), 0)
+        summary = json.loads(buf.getvalue())
+        self.assertEqual(summary["mode"], "interleave-hmx")
+        self.assertGreaterEqual(summary["busy_yields"], 1)
+        self.assertGreaterEqual(summary["completed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

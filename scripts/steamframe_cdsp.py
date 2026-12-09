@@ -1,13 +1,19 @@
 """Read-only Steam Frame stock-firmware CDSP probe and opt-in dispatch smoke test."""
 
 import argparse
+import array
+import ctypes
 import hashlib
 import json
+import math
+import mmap
 import os
 import platform
+import socket
 import stat
 import struct
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -325,6 +331,175 @@ def run_smoke(*, dispatch="benchmark", hmx=False):
     return 0
 
 
+def _open_readonly_cdsp_view(profile):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(3)
+    fds = []
+    mem = None
+    try:
+        sock.connect("\0dsp_service")
+        greeting = bytearray()
+        while len(greeting) < 4:
+            part, controls, flags, _ = sock.recvmsg(4 - len(greeting), socket.CMSG_SPACE(64))
+            for level, kind, raw in controls:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    arr = array.array("i")
+                    arr.frombytes(raw[: len(raw) // arr.itemsize * arr.itemsize])
+                    fds.extend(arr)
+            if (flags & socket.MSG_CTRUNC) or not part:
+                raise RuntimeError("unexpected @dsp_service descriptor handshake")
+            greeting.extend(part)
+        if greeting != b"ADSP" or len(fds) != 2 or os.fstat(fds[1]).st_size != profile.size:
+            raise RuntimeError("unexpected @dsp_service greeting or shared arena size")
+        sock.sendall(struct.pack("<I", 4))
+        mem = mmap.mmap(
+            fds[1], profile.size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=0x80000000
+        )
+        if struct.unpack_from("<QQ", mem, 0xA90000) != (profile.magic, profile.abi):
+            raise RuntimeError("shared CDSP ABI 9 magic mismatch")
+        return sock, fds, mem
+    except BaseException:
+        if mem is not None:
+            mem.close()
+        for fd in fds:
+            os.close(fd)
+        sock.close()
+        raise
+
+
+def run_coexist(*, seconds=5.0, hz=72.0, interleave_hmx=False):
+    if not math.isfinite(seconds) or not 0.2 <= seconds <= 300.0:
+        raise ValueError("seconds must be between 0.2 and 300")
+    if not math.isfinite(hz) or not 1.0 <= hz <= 240.0:
+        raise ValueError("hz must be between 1 and 240")
+    ensure_upstream_paths()
+    from framenpu_cdsp import Device, DeviceBusy, FrameNPUError, RecoveryRequired, UnsupportedFirmware
+    from framenpu_cdsp._mercury_common import BLOB_FLAG
+    from framenpu_cdsp.profile import PROFILE
+
+    if not interleave_hmx:
+        try:
+            sock, fds, mem = _open_readonly_cdsp_view(PROFILE)
+        except OSError as error:
+            print(f"FAIL CDSP coexist handshake: {error}", file=sys.stderr)
+            return 1
+        except RuntimeError as error:
+            print(f"BLOCKED CDSP coexist: {error}", file=sys.stderr)
+            return 2
+
+        try:
+            samples = 0
+            busy_samples = 0
+            blob_set_samples = 0
+            transitions = 0
+            prev_busy = False
+            busy_started = None
+            max_busy_ms = 0.0
+            t0 = time.monotonic()
+            deadline = t0 + seconds
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                state, cmd, owner = struct.unpack_from("<3I", mem, PROFILE.control)
+                (cb,) = struct.unpack_from("<I", mem, PROFILE.callback)
+                (blob,) = struct.unpack_from("<I", mem, BLOB_FLAG)
+                busy = not (state == 1 and cmd == 0 and owner == 1 and cb == 0)
+                samples += 1
+                if blob:
+                    blob_set_samples += 1
+                if busy:
+                    busy_samples += 1
+                    if not prev_busy:
+                        transitions += 1
+                        busy_started = now
+                elif prev_busy and busy_started is not None:
+                    max_busy_ms = max(max_busy_ms, (now - busy_started) * 1000.0)
+                    busy_started = None
+                prev_busy = busy
+                time.sleep(0.0005)
+            elapsed = max(1e-6, time.monotonic() - t0)
+            if prev_busy and busy_started is not None:
+                max_busy_ms = max(max_busy_ms, (time.monotonic() - busy_started) * 1000.0)
+        finally:
+            mem.close()
+            for fd in fds:
+                os.close(fd)
+            sock.close()
+
+        summary = {
+            "mode": "passive-readonly",
+            "seconds": round(elapsed, 3),
+            "samples": samples,
+            "sample_hz": round(samples / elapsed, 1),
+            "cdsp_busy_pct": round(100.0 * busy_samples / max(1, samples), 3),
+            "cdsp_idle_pct": round(100.0 * (samples - busy_samples) / max(1, samples), 3),
+            "busy_episodes": transitions,
+            "busy_episodes_per_sec": round(transitions / elapsed, 2),
+            "max_busy_burst_ms": round(max_busy_ms, 3),
+            "featurenn_blob_flag_pct": round(100.0 * blob_set_samples / max(1, samples), 3),
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    a, b, bias, expected = expected_hmx_tile()
+    period = 1.0 / hz
+    attempts = 0
+    completed = 0
+    busy_yields = 0
+    latencies_ms = []
+    try:
+        with Device(dispatch="direct", claim_timeout=0.0015) as device:
+            t0 = time.monotonic()
+            deadline = t0 + seconds
+            next_tick = t0
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                if now < next_tick:
+                    time.sleep(min(0.001, next_tick - now))
+                    continue
+                next_tick += period
+                attempts += 1
+                call_t0 = time.monotonic()
+                try:
+                    out = device.matmul(a, b, bias=bias, activation="relu", tiles_per_job=2)
+                except DeviceBusy:
+                    busy_yields += 1
+                    continue
+                latencies_ms.append((time.monotonic() - call_t0) * 1000.0)
+                if out != expected:
+                    print("FAIL CDSP coexist: HMX output mismatch during interleave.", file=sys.stderr)
+                    return 1
+                completed += 1
+    except UnsupportedFirmware as error:
+        print(f"BLOCKED CDSP firmware: {error}", file=sys.stderr)
+        return 2
+    except (RecoveryRequired, FrameNPUError, OSError) as error:
+        print(f"FAIL CDSP coexist: {error}", file=sys.stderr)
+        return 1
+
+    latencies_ms.sort()
+    p50 = latencies_ms[len(latencies_ms) // 2] if latencies_ms else 0.0
+    p95 = latencies_ms[min(len(latencies_ms) - 1, int(0.95 * len(latencies_ms)))] if latencies_ms else 0.0
+    pmax = latencies_ms[-1] if latencies_ms else 0.0
+    summary = {
+        "mode": "interleave-hmx",
+        "target_hz": hz,
+        "seconds": round(seconds, 3),
+        "attempts": attempts,
+        "completed": completed,
+        "busy_yields": busy_yields,
+        "busy_yield_pct": round(100.0 * busy_yields / max(1, attempts), 3),
+        "latency_ms_p50": round(p50, 3),
+        "latency_ms_p95": round(p95, 3),
+        "latency_ms_max": round(pmax, 3),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -355,6 +530,18 @@ def main(argv=None):
         action="store_true",
         help="also run a 32x32 HMX matrix check (requires /dev/mem access)",
     )
+    coexist_cmd = commands.add_parser(
+        "coexist",
+        help="measure background CDSP tracking duty cycle (read-only) or non-blocking HMX interleave",
+    )
+    coexist_cmd.add_argument("--run-on-device", action="store_true", required=True)
+    coexist_cmd.add_argument("--seconds", type=float, default=5.0)
+    coexist_cmd.add_argument("--hz", type=float, default=72.0)
+    coexist_cmd.add_argument(
+        "--interleave-hmx",
+        action="store_true",
+        help="submit non-blocking 1.5 ms claim-timeout HMX jobs at --hz (requires /dev/mem)",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "probe":
@@ -362,6 +549,17 @@ def main(argv=None):
     if args.command == "info":
         status = probe(require_qcom=False, require_hmx_mem=False)
         return status if status else run_info()
+    if args.command == "coexist":
+        status = probe(require_qcom=args.interleave_hmx, require_hmx_mem=args.interleave_hmx)
+        if status:
+            return status
+        try:
+            return run_coexist(
+                seconds=args.seconds, hz=args.hz, interleave_hmx=args.interleave_hmx
+            )
+        except ValueError as error:
+            print(f"FAIL coexist setup: {error}", file=sys.stderr)
+            return 2
     status = probe(require_qcom=args.hmx, require_hmx_mem=args.hmx)
     return status if status else run_smoke(dispatch=args.dispatch, hmx=args.hmx)
 

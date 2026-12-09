@@ -344,17 +344,106 @@ window restored to `ce08493d…`):
 Raising HMX alone barely moves latency while raising the Q6 AXI master saves
 `19.25 ms` (`27.7%`), showing that generic 3×3 `KIND_P3` execution is bounded
 by DDR↔VTCM window copies and 9-tap unaligned HVX gathers rather than HMX MAC
-throughput, plus Python/per-tile host staging overhead (`~61 ms`). Reaching
-sub-16 ms real-time frame rates will require lower-traffic architecture/layouts
-(e.g. `1×1`-heavy / depthwise or INT8/FP16 end-to-end resident frame buffers)
-and measuring live tracking coexistence.
+throughput.
+
+### VR pipeline feasibility gates (Gates 1–4) on stock SteamOS `0.5.11`
+
+Three companion commands isolate the remaining requirements for real-time VR
+game integration without modifying upstream submodules or firmware:
+
+#### Gate 2 — Sub-4 ms `SpaceToDepth(4)` + `RS_TILES` CDSP upscaler (`scripts/s2d4_cdsp.py`)
+
+Following Vela's `pack_s2d4` layout (`[1,3,H,W] → SpaceToDepth(4) → 1×1 HMX +
+3×3 HVX depthwise trunk → DepthToSpace(8) → [1,3,2H,2W]`), `s2d4_cdsp.py`
+runs at `1/16` spatial grid (`240×135` for `540p → 1080p`) using `RS_TILES`
+zero-gather `1×1` HMX (`KIND = 1`) and 3-worker HVX depthwise (`KIND = 2`) on
+the same bundled `1bcbbdd8…` resident image:
+
+```sh
+python -m scripts.s2d4_cdsp export-template --output "$root/s2d4-540p.onnx"
+sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
+  python3 -m scripts.s2d4_cdsp run --run-on-device --warmup 1 --repeats 5 \
+  --model "$root/s2d4-540p.onnx" --input "$root/ref/input.npy" \
+  --output "$root/s2d4-out.npy" --report "$root/s2d4-report.json"
+```
+
+Measured on the Steam Frame (`FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8`, `0`
+elements exceeding `atol=0.006` vs CPU FP32 ONNX Runtime across all cases):
+
+| Target | Input → Output | Tiles / Requests | Total DSP body | Max request (`20 ms` cap) | NPU budget share |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Theater Full HD (`32c`) | `960×540 → 1920×1080` | `12 / 4` | **`3.24 ms`** (`15.5×` faster) | **`0.81 ms`** | `19.5%` @ 60 FPS |
+| Theater Full HD (`64c`) | `960×540 → 1920×1080` | `12 / 4` | **`3.98 ms`** | **`1.04 ms`** | `23.8%` @ 60 FPS |
+| SteamVR app eye (`32c`) | `864×864 → 1728×1728` (1 eye) | `18 / 6` | **`4.72 ms`** (`9.43 ms` stereo) | **`0.81 ms`** | `67.9%` stereo @ 72 Hz |
+| Native panel eye (`32c`) | `1080×1080 → 2160×2160` (1 eye) | `28 / 10` | **`7.31 ms`** (`14.61 ms` stereo) | **`0.80 ms`** | `105%` stereo @ 72 Hz |
+
+Note: untrained template weights verify CDSP operator/layout throughput and FP16
+numerical conformance (`mean_abs ≈ 0.00030`); visual upscaling quality requires
+training/distilling `s2d4` weights (as Vela does for its QSR/CuNNy graphs).
+
+#### Gate 3 — Zero-copy Adreno 750 Turnip Vulkan ↔ CDSP `dma-buf` bridge (`scripts/steamframe_vk_bridge.py`)
+
+`@dsp_service` `fds[1]` (`32 MiB`) is exported by Linux `udmabuf`, and Mesa
+Turnip (`Vulkan 1.4.363`, Adreno 750) exposes `VK_EXT_external_memory_dma_buf`.
+`zerocopy` imports `dup(fds[1])` directly into `VkDeviceMemory` (memory type `0`:
+`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, `64 B` alignment) and runs 50
+iterations of **Adreno compute write → Hexagon v75 HMX `1×1` → Adreno compute
+read** with `0` CPU `memcpy` bytes:
+
+```sh
+sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
+  python3 scripts/steamframe_vk_bridge.py zerocopy --run-on-device --repeats 50
+```
+
+Measured on SteamOS `0.5.11`: `PASS` (`gpu_cdsp_bit_exact_coherency = true`,
+`gpu_write = 0.50 ms`, `gpu_read = 0.84 ms`, `roundtrip_max_abs_error =
+0.003906` = 1 QFloat16 ULP).
+
+#### Gate 4 & Gate 1 — VR pipeline topology and live tracking coexistence telemetry
+
+```sh
+# Inspect Vulkan/OpenXR layers and vrcompositor display/render-target modes:
+python3 scripts/steamframe_vk_bridge.py vr-probe
+# Passive ~1.7 kHz read-only CDSP occupancy sampler (run while wearing headset):
+python3 scripts/steamframe_cdsp.py coexist --run-on-device --seconds 15
+# Optional non-blocking 72 Hz HMX interleave (1.5 ms claim timeout; yields on DeviceBusy):
+sudo python3 scripts/steamframe_cdsp.py coexist --run-on-device --seconds 15 --hz 72 --interleave-hmx
+```
+
+On SteamOS `0.5.11`, live process and compositor inspection identifies three VR/game stacks:
+1. **2D games in VR theater (`gamescope --backend openvr` + `VK_LAYER_FROG_gamescope_wsi_aarch64`):**
+   Standard `VkSwapchainKHR` → `1920×1080` overlay (`3.24 ms` single-view CDSP
+   budget).
+2. **Linux / Proton stereo 6DoF VR (`/opt/steamvr/bin/linuxarm64/vrclient.so` → `vrcompositor`):**
+   `4320×2160` @ `72–144 Hz`, default app eye target `1728×1728`, with
+   `VK_LAYER_VALVE_fdm_injection` and `eyetracking -b CDSP`.
+3. **Android / Lepton native ARM64 VR (`libopenxr_loader.so` → `/data/steamvr/runtime/bin/androidarm64/vrclient.so` + `vulkan.freedreno.so`):**
+   Containerized Android OpenXR builds submitting stereo eye buffers directly to
+   host `vrcompositor`.
+
+**Measured during live 120 Hz VR gameplay** (*Synth Riders*, AppID `885000`,
+`XRService` + `eyetracking -b CDSP` active, passthrough camera off):
+- **Passive CDSP gate occupancy:** `FeatureNN` loaded its VTCM blob (`blob_flag = 1`)
+  during passthrough setup, then dropped to **`0.0%` CDSP gate busy** across
+  both `10 s` (`17,687` samples) and `5 s` (`178,749` samples @ `35.8 kHz`) in
+  immersive VR (`nsp1 + nsp2 = 0.256 W` idle vs `gfx = 4.78–5.42 W`, `vph =
+  19.5–20.1 W`).
+- **Live coexistence & sustained `s2d4` execution:** `72 Hz` non-blocking HMX
+  interleave completed **`360 / 360`** jobs (`0` `DeviceBusy` yields). Running
+  `22` consecutive `864×864 → 1728×1728` VR-eye frames (`4.76 ms` DSP body,
+  `+0.05 ms` vs idle) and `22` Full HD frames (`3.28 ms` DSP body) produced
+  bit-identical SHA-256 outputs with **`0` VTCM blob evictions**, **`+0.05–0.08 W`**
+  incremental NPU power (`0.305 W` median / `0.339 W` peak), and zero
+  `vrcompositor` errors or service restarts. (Passthrough / mixed-reality mode,
+  where `[CTrackedCamera]` depth-mesh queues run `FeatureNN`, remains a separate
+  coexistence case.)
 
 ### Host-only checks
 
 ```sh
-# FastRPC and stock-firmware CDSP probes/mocked runners (no extra dependencies)
+# FastRPC, stock-firmware CDSP, and VR bridge probes/mocked runners (no extra dependencies)
 python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
-# All 28 tests, including CDSP Hexagon lane-oracle parity and ONNX fixtures
+# All 34 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```

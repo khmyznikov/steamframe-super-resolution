@@ -122,10 +122,19 @@ static constexpr uint32_t kMaxEndLayers   = 16;
 static constexpr uint32_t kMaxProjViews   = 4;
 
 enum DispMode : int32_t {
-    DISP_NPU     = 0,
-    DISP_SPLIT   = 1,
-    DISP_GPU     = 2,
-    DISP_NEAREST = 3,
+    DISP_NPU        = 0,
+    DISP_SPLIT      = 1,
+    DISP_GPU        = 2,
+    DISP_NEAREST    = 3,
+    DISP_BILINEAR   = 4,
+    DISP_FGPU       = 5,
+    DISP_FGPU_SPLIT = 6,
+};
+
+enum CompareMode : int32_t {
+    COMPARE_NEAREST  = 0,
+    COMPARE_CATMULL  = 1,
+    COMPARE_BILINEAR = 2,
 };
 
 struct SpinGuard {
@@ -179,11 +188,17 @@ struct PushUnpack {
     float   r10, r11, r12;
     float   r20, r21, r22;
     float   roiHalfTan;
+    float   sharpness;
 };
 
 struct InstanceData {
     bool                                    used = false;
     bool                                    active = true;
+    float                                   renderScale = 0.5f;
+    uint32_t                                origRecW = 0;
+    uint32_t                                origRecH = 0;
+    uint32_t                                scaledRecW = 0;
+    uint32_t                                scaledRecH = 0;
     XrInstance                              instance = nullptr;
     PFN_xrGetInstanceProcAddr               nextGetProcAddr = nullptr;
     PFN_xrDestroyInstance                   nextDestroyInstance = nullptr;
@@ -228,8 +243,16 @@ struct GlDispatch {
     void (*CopyImageSubData)(uint32_t srcName, uint32_t srcTarget, int32_t srcLevel, int32_t srcX, int32_t srcY, int32_t srcZ,
                              uint32_t dstName, uint32_t dstTarget, int32_t dstLevel, int32_t dstX, int32_t dstY, int32_t dstZ,
                              int32_t srcWidth, int32_t srcHeight, int32_t srcDepth) = nullptr;
+    void (*GenSemaphoresEXT)(int32_t n, uint32_t* semaphores) = nullptr;
+    void (*DeleteSemaphoresEXT)(int32_t n, const uint32_t* semaphores) = nullptr;
+    void (*ImportSemaphoreFdEXT)(uint32_t semaphore, uint32_t handleType, int32_t fd) = nullptr;
+    void (*SignalSemaphoreEXT)(uint32_t semaphore, uint32_t numBufferBarriers, const uint32_t* buffers,
+                               uint32_t numTextureBarriers, const uint32_t* textures, const uint32_t* dstLayouts) = nullptr;
+    void (*WaitSemaphoreEXT)(uint32_t semaphore, uint32_t numBufferBarriers, const uint32_t* buffers,
+                             uint32_t numTextureBarriers, const uint32_t* textures, const uint32_t* srcLayouts) = nullptr;
 };
 
+static constexpr uint32_t kFrameRing                = 2u;
 static constexpr uint32_t kGlTexture2D              = 0x0DE1u;
 static constexpr uint32_t kGlTexture2DArray         = 0x8C1Au;
 static constexpr uint32_t kGlTextureBinding2D       = 0x8069u;
@@ -241,6 +264,7 @@ static constexpr uint32_t kGlRgba8                  = 0x8058u;
 static constexpr uint32_t kGlSrgb8Alpha8            = 0x8C43u;
 static constexpr uint32_t kGlDedicatedMemObjectExt  = 0x9581u;
 static constexpr uint32_t kGlHandleTypeOpaqueFdExt  = 0x9586u;
+static constexpr uint32_t kGlLayoutGeneralExt       = 0x958Du;
 static constexpr int32_t  kEglContextClientVersion  = 0x3098;
 static constexpr int32_t  kEglNone                  = 0x3038;
 
@@ -248,6 +272,7 @@ struct SessionData {
     bool                     used = false;
     bool                     isGles = false;
     bool                     ownsVkDevice = false;
+    bool                     hasExtSemaphores = false;
     XrSession                session = nullptr;
     XrInstance               instance = nullptr;
     VkInstance               vkInstance = VK_NULL_HANDLE;
@@ -256,6 +281,7 @@ struct SessionData {
     uint32_t                 queueFamily = 0;
     VkQueue                  vkQueue = VK_NULL_HANDLE;
     PFN_vkGetMemoryFdKHR     pfnGetMemoryFd = nullptr;
+    PFN_vkGetSemaphoreFdKHR  pfnGetSemaphoreFd = nullptr;
 
     void*                    eglDisplay = nullptr;
     void*                    eglConfig = nullptr;
@@ -273,10 +299,11 @@ struct SessionData {
 
     // Live runtime configuration (polled from SF_VR_LIVE_FILE every 250 ms)
     bool                     fullEyeMode = false;
-    int32_t                  dispMode = DISP_NPU;
-    bool                     compareNearest = true;
-    bool                     hudOn = true;
-    int32_t                  foveatedRoiLowPx = 512;
+    int32_t                  dispMode = DISP_FGPU;
+    int32_t                  compareMode = COMPARE_BILINEAR;
+    bool                     hudOn = false;
+    int32_t                  foveatedRoiLowPx = 768;
+    float                    sharpness = 0.45f;
     char                     liveFilePath[256] = {};
     char                     telemetryFilePath[256] = {};
     double                   lastLivePollMs = 0.0;
@@ -304,6 +331,14 @@ struct SessionData {
     VkDescriptorPool         descPool = VK_NULL_HANDLE;
     VkCommandPool            cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer          cmdBuf = VK_NULL_HANDLE;
+    VkCommandBuffer          unpackCmdBufs[kFrameRing][kMaxArrayLayers] = {};
+    VkFence                  unpackFences[kFrameRing][kMaxArrayLayers] = {};
+    VkFence                  packFence = VK_NULL_HANDLE;
+    VkSemaphore              vkSemAppDone[kFrameRing][kMaxArrayLayers] = {};
+    VkSemaphore              vkSemUnpackDone[kFrameRing][kMaxArrayLayers] = {};
+    uint32_t                 glSemAppDone[kFrameRing][kMaxArrayLayers] = {};
+    uint32_t                 glSemUnpackDone[kFrameRing][kMaxArrayLayers] = {};
+    uint64_t                 frameRingCounter = 0;
 };
 
 struct SwapchainData {
@@ -399,6 +434,15 @@ static void parseModeString(SessionData& sd, const char* val) {
     if (strncmp(val, "fulleye", 7) == 0) {
         sd.fullEyeMode = true;
         sd.dispMode = DISP_NPU;
+    } else if (strncmp(val, "fgpu_split", 10) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_FGPU_SPLIT;
+    } else if (strncmp(val, "fgpu", 4) == 0 || strncmp(val, "foveated_gpu", 12) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_FGPU;
+    } else if (strncmp(val, "bilinear", 8) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_BILINEAR;
     } else if (strncmp(val, "split", 5) == 0) {
         sd.fullEyeMode = false;
         sd.dispMode = DISP_SPLIT;
@@ -413,6 +457,24 @@ static void parseModeString(SessionData& sd, const char* val) {
         sd.dispMode = DISP_NPU;
     }
 }
+
+static void parseCompareString(SessionData& sd, const char* val) {
+    if (strncmp(val, "bilinear", 8) == 0) {
+        sd.compareMode = COMPARE_BILINEAR;
+    } else if (strncmp(val, "catmull", 7) == 0) {
+        sd.compareMode = COMPARE_CATMULL;
+    } else {
+        sd.compareMode = COMPARE_NEAREST;
+    }
+}
+
+static const char* compareLabel(const SessionData& sd) {
+    if (sd.compareMode == COMPARE_BILINEAR) return "bilinear";
+    if (sd.compareMode == COMPARE_CATMULL)  return "catmull";
+    return "nearest";
+}
+
+static float parseFloatSimple(const char* s);
 
 static void pollLiveConfig(SessionData& sd, double now) {
     if (!sd.liveFilePath[0] || (now - sd.lastLivePollMs) < 250.0) return;
@@ -435,22 +497,116 @@ static void pollLiveConfig(SessionData& sd, double now) {
         if (strncmp(p, "mode=", 5) == 0) {
             parseModeString(sd, p + 5);
         } else if (strncmp(p, "compare=", 8) == 0) {
-            sd.compareNearest = (strncmp(p + 8, "catmull", 7) != 0);
+            parseCompareString(sd, p + 8);
         } else if (strncmp(p, "roi=", 4) == 0) {
             int r = atoi(p + 4);
-            if (r >= 128 && r <= 1024) sd.foveatedRoiLowPx = (r / 4) * 4;
+            if (r >= 128 && r <= 1536) sd.foveatedRoiLowPx = (r / 4) * 4;
         } else if (strncmp(p, "hud=", 4) == 0) {
             sd.hudOn = (atoi(p + 4) != 0);
+        } else if (strncmp(p, "sharpness=", 10) == 0) {
+            float sh = parseFloatSimple(p + 10);
+            if (sh >= 0.0f && sh <= 1.5f) sd.sharpness = sh;
         }
         p = (*lineEnd) ? (lineEnd + 1) : lineEnd;
     }
 }
 
+static float parseFloatSimple(const char* s) {
+    if (!s) return 0.0f;
+    while (*s == ' ' || *s == '\t') s++;
+    float intPart = 0.0f;
+    bool any = false;
+    while (*s >= '0' && *s <= '9') {
+        intPart = intPart * 10.0f + static_cast<float>(*s - '0');
+        s++;
+        any = true;
+    }
+    float fracPart = 0.0f;
+    float div = 1.0f;
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            fracPart = fracPart * 10.0f + static_cast<float>(*s - '0');
+            div *= 10.0f;
+            s++;
+            any = true;
+        }
+    }
+    return any ? (intPart + fracPart / div) : 0.0f;
+}
+
+static float normalizeRenderScale(float s) {
+    if (s < 0.35f) s = 0.35f;
+    if (s > 0.90f) s = 0.90f;
+    const float k5over7 = 5.0f / 7.0f; // 2160 / 3024 = 0.7142857 exact!
+    float d50 = (s > 0.50f)   ? (s - 0.50f)   : (0.50f - s);
+    float d67 = (s > 0.67f)   ? (s - 0.67f)   : (0.67f - s);
+    float d71 = (s > k5over7) ? (s - k5over7) : (k5over7 - s);
+    float d75 = (s > 0.75f)   ? (s - 0.75f)   : (0.75f - s);
+    if (d50 < 0.008f) return 0.50f;
+    if (d67 < 0.008f) return 2.0f / 3.0f;
+    if (d71 < 0.009f) return k5over7;
+    if (d75 < 0.008f) return 0.75f;
+    return s;
+}
+
+static void readConfiguredRenderTarget(float& outScale, uint32_t& outRenderPx) {
+    outScale = 5.0f / 7.0f; // Default milestone: 2160 -> 3024 (Factory Default -> Optical 1:1)
+    outRenderPx = 0u;
+    const char* envScale = getenv("SF_VR_RENDER_SCALE");
+    if (envScale && envScale[0]) {
+        float v = parseFloatSimple(envScale);
+        if (v >= 0.35f && v <= 0.90f) outScale = normalizeRenderScale(v);
+    }
+    const char* envPx = getenv("SF_VR_RENDER_PX");
+    if (envPx && envPx[0]) {
+        int px = atoi(envPx);
+        if (px >= 256 && px <= 2560) outRenderPx = static_cast<uint32_t>((px / 4) * 4);
+    }
+    const char* livePath = getenv("SF_VR_LIVE_FILE");
+    if (livePath && livePath[0]) {
+        int fd = open(livePath, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[512] = {};
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                const char* p = buf;
+                while (*p) {
+                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                    if (!*p) break;
+                    const char* lineEnd = p;
+                    while (*lineEnd && *lineEnd != '\n' && *lineEnd != '\r') lineEnd++;
+                    if (strncmp(p, "scale=", 6) == 0) {
+                        float v = parseFloatSimple(p + 6);
+                        if (v >= 0.35f && v <= 0.90f) outScale = normalizeRenderScale(v);
+                    } else if (strncmp(p, "render_px=", 10) == 0) {
+                        int px = atoi(p + 10);
+                        outRenderPx = (px >= 256 && px <= 2560) ? static_cast<uint32_t>((px / 4) * 4) : 0u;
+                    }
+                    p = (*lineEnd) ? (lineEnd + 1) : lineEnd;
+                }
+            }
+        }
+    }
+}
+
+static float readConfiguredRenderScale() {
+    float s = 5.0f / 7.0f;
+    uint32_t px = 0u;
+    readConfiguredRenderTarget(s, px);
+    return s;
+}
+
 static const char* modeLabel(const SessionData& sd) {
     if (sd.fullEyeMode) return "fulleye";
-    if (sd.dispMode == DISP_SPLIT)   return "split";
-    if (sd.dispMode == DISP_GPU)     return "gpu";
-    if (sd.dispMode == DISP_NEAREST) return "nearest";
+    if (sd.dispMode == DISP_FGPU_SPLIT) return "fgpu_split";
+    if (sd.dispMode == DISP_FGPU)       return "fgpu";
+    if (sd.dispMode == DISP_BILINEAR)   return "bilinear";
+    if (sd.dispMode == DISP_SPLIT)      return "split";
+    if (sd.dispMode == DISP_GPU)        return "gpu";
+    if (sd.dispMode == DISP_NEAREST)    return "nearest";
     return "npu";
 }
 
@@ -477,8 +633,10 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         "  \"mode\": \"%s\",\n"
         "  \"compare\": \"%s\",\n"
         "  \"roi_low_px\": %d,\n"
+        "  \"sharpness\": %.2f,\n"
         "  \"hud\": %s,\n"
         "  \"npu_connected\": %s,\n"
+        "  \"render_scale\": %.4f,\n"
         "  \"app_eye\": [%u, %u],\n"
         "  \"compositor_eye\": [%u, %u],\n"
         "  \"array_size\": %u,\n"
@@ -492,10 +650,12 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         "  \"last_endframe_ms\": %.3f\n"
         "}\n",
         modeLabel(sd),
-        sd.compareNearest ? "nearest" : "catmull",
+        compareLabel(sd),
         static_cast<int>(sd.foveatedRoiLowPx),
+        static_cast<double>(sd.sharpness),
         sd.hudOn ? "true" : "false",
         sd.npuReady ? "true" : "false",
+        (sd.lastOutW > 0) ? (static_cast<double>(sd.lastAppW) / static_cast<double>(sd.lastOutW)) : 0.5,
         sd.lastAppW, sd.lastAppH,
         sd.lastOutW, sd.lastOutH,
         sd.lastArraySize,
@@ -563,7 +723,7 @@ static bool connectDaemonAndHandshake(SessionData& sd) {
         cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
         memcpy(&recvFd, CMSG_DATA(cmsg), sizeof(int));
     }
-    if (recvFd < 0 || resp.io_bytes < 0x5A0000u) {
+    if (recvFd < 0 || resp.io_bytes < 0x580000u) {
         if (recvFd >= 0) close(recvFd);
         close(s);
         return false;
@@ -633,6 +793,11 @@ static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
     if (!g.CopyImageSubData) {
         g.CopyImageSubData     = reinterpret_cast<decltype(g.CopyImageSubData)>(loadGl("glCopyImageSubDataEXT"));
     }
+    g.GenSemaphoresEXT         = reinterpret_cast<decltype(g.GenSemaphoresEXT)>(loadGl("glGenSemaphoresEXT"));
+    g.DeleteSemaphoresEXT      = reinterpret_cast<decltype(g.DeleteSemaphoresEXT)>(loadGl("glDeleteSemaphoresEXT"));
+    g.ImportSemaphoreFdEXT     = reinterpret_cast<decltype(g.ImportSemaphoreFdEXT)>(loadGl("glImportSemaphoreFdEXT"));
+    g.SignalSemaphoreEXT       = reinterpret_cast<decltype(g.SignalSemaphoreEXT)>(loadGl("glSignalSemaphoreEXT"));
+    g.WaitSemaphoreEXT         = reinterpret_cast<decltype(g.WaitSemaphoreEXT)>(loadGl("glWaitSemaphoreEXT"));
     if (!g.Finish || !g.Flush || !g.GenTextures || !g.CreateMemoryObjectsEXT ||
         !g.ImportMemoryFdEXT || !g.TexStorageMem2DEXT || !g.TexStorageMem3DEXT || !g.CopyImageSubData) {
         SF_LOGI("GLES init missing required EXT_memory_object / CopyImageSubData entry points");
@@ -643,13 +808,14 @@ static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
     // Create private Turnip Vulkan 1.1 device for zero-copy OPAQUE_FD <-> GLES + DMA_BUF <-> CDSP
     const char* instExts[] = {
         "VK_KHR_external_memory_capabilities",
+        "VK_KHR_external_semaphore_capabilities",
         "VK_KHR_get_physical_device_properties2",
     };
     VkApplicationInfo appInfo = {
         VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "sf-vr-gles-bridge", 1, "sf", 1, VK_API_VERSION_1_1
     };
     VkInstanceCreateInfo ici = {
-        VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &appInfo, 0, nullptr, 2, instExts
+        VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &appInfo, 0, nullptr, 3, instExts
     };
     if (vkCreateInstance(&ici, nullptr, &sd.vkInstance) != VK_SUCCESS) return false;
 
@@ -676,10 +842,12 @@ static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
         "VK_KHR_external_memory",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_fd",
         "VK_KHR_image_format_list",
     };
     VkDeviceCreateInfo dci = {
-        VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 4, devExts, nullptr
+        VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 6, devExts, nullptr
     };
     if (vkCreateDevice(sd.vkPhys, &dci, nullptr, &sd.vkDevice) != VK_SUCCESS) return false;
     sd.ownsVkDevice = true;
@@ -687,6 +855,9 @@ static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
     vkGetDeviceQueue(sd.vkDevice, 0, 0, &sd.vkQueue);
     sd.pfnGetMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
         vkGetDeviceProcAddr(sd.vkDevice, "vkGetMemoryFdKHR")
+    );
+    sd.pfnGetSemaphoreFd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
+        vkGetDeviceProcAddr(sd.vkDevice, "vkGetSemaphoreFdKHR")
     );
     return sd.pfnGetMemoryFd != nullptr;
 }
@@ -789,7 +960,7 @@ static bool attachDaemonUdmabuf(SessionData& sd, bool updateExistingSc) {
     bInCi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
     VkBufferCreateInfo bOutCi = bInCi;
-    bOutCi.size = 0x470000u;
+    bOutCi.size = 0x450000u;
 
     VkBuffer newIn = VK_NULL_HANDLE, newOut = VK_NULL_HANDLE;
     VkDeviceMemory newMem = VK_NULL_HANDLE;
@@ -859,7 +1030,11 @@ static bool initVulkanPipelines(SessionData& sd) {
         parseModeString(sd, modeEnv);
     }
     if (const char* cmpEnv = getenv("SF_VR_COMPARE"); cmpEnv && cmpEnv[0]) {
-        sd.compareNearest = (strncmp(cmpEnv, "catmull", 7) != 0);
+        parseCompareString(sd, cmpEnv);
+    }
+    if (const char* shEnv = getenv("SF_VR_SHARPNESS"); shEnv && shEnv[0]) {
+        float sh = parseFloatSimple(shEnv);
+        if (sh >= 0.0f && sh <= 1.5f) sd.sharpness = sh;
     }
     if (const char* hudEnv = getenv("SF_VR_HUD"); hudEnv && hudEnv[0]) {
         sd.hudOn = (atoi(hudEnv) != 0);
@@ -959,7 +1134,62 @@ static bool initVulkanPipelines(SessionData& sd) {
     };
     if (vkAllocateCommandBuffers(sd.vkDevice, &cbAi, &sd.cmdBuf) != VK_SUCCESS) return false;
 
-    attachDaemonUdmabuf(sd, false);
+    VkFenceCreateInfo unsigFenceCi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+    VkFenceCreateInfo sigFenceCi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+    if (vkCreateFence(sd.vkDevice, &unsigFenceCi, nullptr, &sd.packFence) != VK_SUCCESS) return false;
+    for (uint32_t s = 0; s < kFrameRing; s++) {
+        for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
+            if (vkAllocateCommandBuffers(sd.vkDevice, &cbAi, &sd.unpackCmdBufs[s][l]) != VK_SUCCESS) return false;
+            if (vkCreateFence(sd.vkDevice, &sigFenceCi, nullptr, &sd.unpackFences[s][l]) != VK_SUCCESS) return false;
+        }
+    }
+
+    if (sd.isGles && sd.pfnGetSemaphoreFd && sd.gl.GenSemaphoresEXT && sd.gl.ImportSemaphoreFdEXT &&
+        sd.gl.SignalSemaphoreEXT && sd.gl.WaitSemaphoreEXT) {
+        GlesContextScope glScope(sd);
+        if (glScope.valid) {
+            VkExportSemaphoreCreateInfo esci = {
+                VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr,
+                VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+            };
+            VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &esci, 0};
+            bool allSemOk = true;
+            for (uint32_t s = 0; s < kFrameRing && allSemOk; s++) {
+                for (uint32_t l = 0; l < kMaxArrayLayers && allSemOk; l++) {
+                    if (vkCreateSemaphore(sd.vkDevice, &sci, nullptr, &sd.vkSemAppDone[s][l]) != VK_SUCCESS ||
+                        vkCreateSemaphore(sd.vkDevice, &sci, nullptr, &sd.vkSemUnpackDone[s][l]) != VK_SUCCESS) {
+                        allSemOk = false;
+                        break;
+                    }
+                    int fdApp = -1, fdUnp = -1;
+                    VkSemaphoreGetFdInfoKHR fdiApp = {
+                        VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr,
+                        sd.vkSemAppDone[s][l], VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+                    };
+                    VkSemaphoreGetFdInfoKHR fdiUnp = {
+                        VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr,
+                        sd.vkSemUnpackDone[s][l], VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+                    };
+                    if (sd.pfnGetSemaphoreFd(sd.vkDevice, &fdiApp, &fdApp) != VK_SUCCESS ||
+                        sd.pfnGetSemaphoreFd(sd.vkDevice, &fdiUnp, &fdUnp) != VK_SUCCESS) {
+                        if (fdApp >= 0) close(fdApp);
+                        if (fdUnp >= 0) close(fdUnp);
+                        allSemOk = false;
+                        break;
+                    }
+                    sd.gl.GenSemaphoresEXT(1, &sd.glSemAppDone[s][l]);
+                    sd.gl.GenSemaphoresEXT(1, &sd.glSemUnpackDone[s][l]);
+                    sd.gl.ImportSemaphoreFdEXT(sd.glSemAppDone[s][l], kGlHandleTypeOpaqueFdExt, fdApp);
+                    sd.gl.ImportSemaphoreFdEXT(sd.glSemUnpackDone[s][l], kGlHandleTypeOpaqueFdExt, fdUnp);
+                }
+            }
+            sd.hasExtSemaphores = allSemOk;
+        }
+    }
+
+    if (sd.dispMode == DISP_NPU || sd.dispMode == DISP_SPLIT) {
+        attachDaemonUdmabuf(sd, false);
+    }
 
     if (!sd.npuReady) {
         if (sd.bufIn)  { vkDestroyBuffer(sd.vkDevice, sd.bufIn, nullptr);  sd.bufIn = VK_NULL_HANDLE; }
@@ -979,13 +1209,14 @@ static bool initVulkanPipelines(SessionData& sd) {
         vkBindBufferMemory(sd.vkDevice, sd.bufOut, sd.importedMem, reqs.size);
     }
 
-    SF_LOGI("Session initialized: npuReady=%d mode=%s roi=%d", sd.npuReady ? 1 : 0, modeLabel(sd), sd.foveatedRoiLowPx);
+    SF_LOGI("Session initialized: npuReady=%d extSem=%d mode=%s roi=%d",
+            sd.npuReady ? 1 : 0, sd.hasExtSemaphores ? 1 : 0, modeLabel(sd), sd.foveatedRoiLowPx);
     return true;
 }
 
 static void recordAndSubmitPack(
     SessionData& sd, VkImage lowImg, uint32_t arrayLayer, VkDescriptorSet ds,
-    const PushPack& pc, bool transitionFromColorOpt
+    const PushPack& pc, bool transitionFromColorOpt, VkSemaphore waitSem
 ) {
     vkResetCommandBuffer(sd.cmdBuf, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -994,7 +1225,7 @@ static void recordAndSubmitPack(
     if (transitionFromColorOpt) {
         VkImageMemoryBarrier toRead = {};
         toRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        toRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         toRead.oldLayout = sd.isGles ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1019,19 +1250,36 @@ static void recordAndSubmitPack(
                          0, 1, &mb, 0, nullptr, 0, nullptr);
     vkEndCommandBuffer(sd.cmdBuf);
 
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
-    vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(sd.vkQueue);
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkSubmitInfo si = {
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+        waitSem ? 1u : 0u, waitSem ? &waitSem : nullptr, waitSem ? &waitStage : nullptr,
+        1, &sd.cmdBuf, 0, nullptr
+    };
+    if (sd.packFence != VK_NULL_HANDLE) {
+        vkQueueSubmit(sd.vkQueue, 1, &si, sd.packFence);
+        vkWaitForFences(sd.vkDevice, 1, &sd.packFence, VK_TRUE, UINT64_MAX);
+        vkResetFences(sd.vkDevice, 1, &sd.packFence);
+    } else {
+        vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(sd.vkQueue);
+    }
 }
 
 static void recordAndSubmitUnpackAndCopy(
     SessionData& sd, const SwapchainData& sc, VkImage lowImg, VkImage compImg,
     uint32_t arrayLayer, VkDescriptorSet ds, const PushUnpack& pc,
-    bool transitionLowToRead, bool copyToCompAndRestore
+    bool transitionLowToRead, bool copyToCompAndRestore,
+    bool useAsyncSem, uint32_t ringSlot, VkSemaphore waitSem
 ) {
-    vkResetCommandBuffer(sd.cmdBuf, 0);
+    VkCommandBuffer cb = useAsyncSem ? sd.unpackCmdBufs[ringSlot][arrayLayer] : sd.cmdBuf;
+    if (useAsyncSem) {
+        vkWaitForFences(sd.vkDevice, 1, &sd.unpackFences[ringSlot][arrayLayer], VK_TRUE, UINT64_MAX);
+        vkResetFences(sd.vkDevice, 1, &sd.unpackFences[ringSlot][arrayLayer]);
+    }
+    vkResetCommandBuffer(cb, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    vkBeginCommandBuffer(sd.cmdBuf, &bi);
+    vkBeginCommandBuffer(cb, &bi);
 
     if (transitionLowToRead) {
         VkImageMemoryBarrier lowToRead = {};
@@ -1044,17 +1292,17 @@ static void recordAndSubmitUnpackAndCopy(
         lowToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         lowToRead.image = lowImg;
         lowToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &lowToRead);
     }
 
-    vkCmdBindPipeline(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.pipeUnpack);
-    vkCmdBindDescriptorSets(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.plUnpack, 0, 1, &ds, 0, nullptr);
-    vkCmdPushConstants(sd.cmdBuf, sd.plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, sd.pipeUnpack);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, sd.plUnpack, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(cb, sd.plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     bool stripOnly = (pc.modeFlags & 32) != 0;
     uint32_t dispW = static_cast<uint32_t>((pc.outW + 15) / 16);
     uint32_t dispH = static_cast<uint32_t>(((stripOnly ? pc.roiOutH : pc.outH) + 7) / 8);
-    vkCmdDispatch(sd.cmdBuf, dispW, dispH, 1);
+    vkCmdDispatch(cb, dispW, dispH, 1);
 
     if (copyToCompAndRestore) {
         VkImage stgImg = sc.stagingOutImg[arrayLayer];
@@ -1080,7 +1328,7 @@ static void recordAndSubmitUnpackAndCopy(
             glesPost[1].image = lowImg;
             glesPost[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
 
-            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 0, nullptr, 0, nullptr, 2, glesPost);
         } else {
@@ -1105,14 +1353,14 @@ static void recordAndSubmitUnpackAndCopy(
             preCopy[1].image = compImg;
             preCopy[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
 
-            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 0, nullptr, 2, preCopy);
 
             VkImageCopy copyReg = {};
             copyReg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copyReg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
             copyReg.extent = {sc.outW, sc.outH, 1};
-            vkCmdCopyImage(sd.cmdBuf,
+            vkCmdCopyImage(cb,
                            stgImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            compImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &copyReg);
@@ -1148,25 +1396,49 @@ static void recordAndSubmitUnpackAndCopy(
             postCopy[2].image = lowImg;
             postCopy[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
 
-            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 0, nullptr, 0, nullptr, 3, postCopy);
         }
     }
-    vkEndCommandBuffer(sd.cmdBuf);
+    vkEndCommandBuffer(cb);
 
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
-    vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(sd.vkQueue);
+    if (useAsyncSem) {
+        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkSemaphore sigSem = sd.vkSemUnpackDone[ringSlot][arrayLayer];
+        VkSubmitInfo si = {
+            VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+            waitSem ? 1u : 0u, waitSem ? &waitSem : nullptr, waitSem ? &waitStage : nullptr,
+            1, &cb, 1, &sigSem
+        };
+        vkQueueSubmit(sd.vkQueue, 1, &si, sd.unpackFences[ringSlot][arrayLayer]);
 
-    if (copyToCompAndRestore && sd.isGles && sd.gl.ready &&
-        sc.stagingOutGlTex[arrayLayer] && sc.compGlTex[sc.activeCompIdx]) {
-        uint32_t dstTarget = (sc.arraySize > 1) ? kGlTexture2DArray : kGlTexture2D;
-        sd.gl.CopyImageSubData(
-            sc.stagingOutGlTex[arrayLayer], kGlTexture2D, 0, 0, 0, 0,
-            sc.compGlTex[sc.activeCompIdx], dstTarget, 0, 0, 0, static_cast<int32_t>(arrayLayer),
-            static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH), 1
-        );
+        if (copyToCompAndRestore && sd.gl.ready &&
+            sc.stagingOutGlTex[arrayLayer] && sc.compGlTex[sc.activeCompIdx]) {
+            uint32_t stgTex = sc.stagingOutGlTex[arrayLayer];
+            uint32_t layoutGen = kGlLayoutGeneralExt;
+            sd.gl.WaitSemaphoreEXT(sd.glSemUnpackDone[ringSlot][arrayLayer], 0, nullptr, 1, &stgTex, &layoutGen);
+            uint32_t dstTarget = (sc.arraySize > 1) ? kGlTexture2DArray : kGlTexture2D;
+            sd.gl.CopyImageSubData(
+                stgTex, kGlTexture2D, 0, 0, 0, 0,
+                sc.compGlTex[sc.activeCompIdx], dstTarget, 0, 0, 0, static_cast<int32_t>(arrayLayer),
+                static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH), 1
+            );
+        }
+    } else {
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+        vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(sd.vkQueue);
+
+        if (copyToCompAndRestore && sd.isGles && sd.gl.ready &&
+            sc.stagingOutGlTex[arrayLayer] && sc.compGlTex[sc.activeCompIdx]) {
+            uint32_t dstTarget = (sc.arraySize > 1) ? kGlTexture2DArray : kGlTexture2D;
+            sd.gl.CopyImageSubData(
+                sc.stagingOutGlTex[arrayLayer], kGlTexture2D, 0, 0, 0, 0,
+                sc.compGlTex[sc.activeCompIdx], dstTarget, 0, 0, 0, static_cast<int32_t>(arrayLayer),
+                static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH), 1
+            );
+        }
     }
 }
 
@@ -1246,7 +1518,7 @@ static void computeEyeToHeadMat(const XrQuaternionf& qHead, const XrQuaternionf&
 }
 
 static void upscaleOneEyeView(
-    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer,
+    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer, uint32_t ringSlot, bool asyncSem,
     const XrFovf& fov, const float R_eye_to_head[9],
     double& packMsAcc, double& cdspMsAcc, double& unpackMsAcc, bool& usedNpu
 ) {
@@ -1258,11 +1530,19 @@ static void upscaleOneEyeView(
     VkDescriptorSet dsPack = sc.dsPack[lowIdx][arrayLayer];
     VkDescriptorSet dsUnpack = sc.dsUnpack[lowIdx][arrayLayer];
 
-    int32_t baseFlags = (sd.dispMode & 3) |
-                        (sd.compareNearest ? 4 : 0) |
+    int32_t baseFlags = (sd.dispMode & 7) |
                         (sd.hudOn ? 8 : 0) |
-                        (sc.swapRB ? 16 : 0);
+                        (sc.swapRB ? 16 : 0) |
+                        ((sd.compareMode & 3) << 6);
     bool wantNpu = sd.npuReady && (sd.dispMode == DISP_NPU || sd.dispMode == DISP_SPLIT);
+    bool useSem = asyncSem && !sd.fullEyeMode;
+
+    if (useSem && sc.lowGlTex[lowIdx]) {
+        uint32_t lowTex = sc.lowGlTex[lowIdx];
+        uint32_t layoutGen = kGlLayoutGeneralExt;
+        sd.gl.SignalSemaphoreEXT(sd.glSemAppDone[ringSlot][arrayLayer], 0, nullptr, 1, &lowTex, &layoutGen);
+        sd.gl.Flush();
+    }
 
     float tL = tanRad(fov.angleLeft);
     float tR = tanRad(fov.angleRight);
@@ -1285,6 +1565,10 @@ static void upscaleOneEyeView(
     if (!sd.fullEyeMode) {
         int32_t roiLowW = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowW));
         int32_t roiLowH = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowH));
+        if (wantNpu) {
+            roiLowW = minI32(roiLowW, 1024);
+            roiLowH = minI32(roiLowH, 1024);
+        }
         roiLowW = (roiLowW / 4) * 4;
         roiLowH = (roiLowH / 4) * 4;
 
@@ -1302,10 +1586,11 @@ static void upscaleOneEyeView(
         int32_t bpr = (mw + 31) / 32;
 
         bool okNpu = false;
+        VkSemaphore appSem = useSem ? sd.vkSemAppDone[ringSlot][arrayLayer] : VK_NULL_HANDLE;
         if (wantNpu) {
             double t0 = nowMs();
             PushPack pPack = {roiLowX, roiLowY, mw, mh, bpr, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH)};
-            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, true);
+            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, true, appSem);
             double t1 = nowMs();
             packMsAcc += (t1 - t0);
 
@@ -1314,8 +1599,8 @@ static void upscaleOneEyeView(
         }
 
         double t2 = nowMs();
-        int32_t feather = (roiLowW * 2 < static_cast<int32_t>(sc.outW)) ? 32 : 0;
-        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW * 2) / static_cast<float>(sc.outW)) * (tR - tL);
+        int32_t feather = (roiLowW < static_cast<int32_t>(sc.lowW)) ? 32 : 0;
+        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL);
         PushUnpack pUnpack = {
             static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
             static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
@@ -1325,9 +1610,10 @@ static void upscaleOneEyeView(
             R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
             R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
             R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
-            roiHalfTan
+            roiHalfTan, sd.sharpness
         };
-        recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack, !wantNpu, true);
+        recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack,
+                                     !wantNpu, true, useSem, ringSlot, wantNpu ? VK_NULL_HANDLE : appSem);
         unpackMsAcc += (nowMs() - t2);
         usedNpu = okNpu;
     } else {
@@ -1350,7 +1636,7 @@ static void upscaleOneEyeView(
             double t0 = nowMs();
             PushPack pPack = {0, strips[s].roiY, mw, strips[s].mhIn, bpr,
                               static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH)};
-            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, s == 0);
+            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, s == 0, VK_NULL_HANDLE);
             transitionedLow = true;
             double t1 = nowMs();
             packMsAcc += (t1 - t0);
@@ -1370,9 +1656,10 @@ static void upscaleOneEyeView(
                 R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
                 R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
                 R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
-                0.0f
+                0.0f, 0.0f
             };
-            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack, false, s == 1);
+            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack,
+                                         false, s == 1, false, 0, VK_NULL_HANDLE);
             unpackMsAcc += (nowMs() - t2);
         }
 
@@ -1387,9 +1674,10 @@ static void upscaleOneEyeView(
                 R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
                 R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
                 R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
-                0.0f
+                0.0f, 0.0f
             };
-            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, fb, !transitionedLow, true);
+            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, fb,
+                                         !transitionedLow, true, false, 0, VK_NULL_HANDLE);
             unpackMsAcc += (nowMs() - t2);
         }
         usedNpu = allOk;
@@ -1437,11 +1725,39 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
     XrResult res = nextFn(instance, systemId, viewConfigurationType, viewCapacityInput, viewCountOutput, views);
     if (res == XR_SUCCESS && views != nullptr && viewCapacityInput > 0 &&
         viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) {
+        float scale = 5.0f / 7.0f;
+        uint32_t renderPx = 0u;
+        readConfiguredRenderTarget(scale, renderPx);
         uint32_t n = *viewCountOutput;
-        for (uint32_t i = 0; i < n; i++) {
-            views[i].recommendedImageRectWidth  = ((views[i].recommendedImageRectWidth  / 2) / 4) * 4;
-            views[i].recommendedImageRectHeight = ((views[i].recommendedImageRectHeight / 2) / 4) * 4;
+        uint32_t origW0 = views[0].recommendedImageRectWidth;
+        uint32_t origH0 = views[0].recommendedImageRectHeight;
+        if (renderPx > 0u && origW0 > 0u && renderPx < origW0) {
+            scale = static_cast<float>(renderPx) / static_cast<float>(origW0);
         }
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t ow = views[i].recommendedImageRectWidth;
+            uint32_t oh = views[i].recommendedImageRectHeight;
+            if (renderPx > 0u && ow > 0u && renderPx < ow) {
+                views[i].recommendedImageRectWidth  = renderPx;
+                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * (static_cast<float>(renderPx) / static_cast<float>(ow)) + 0.5f) / 4u) * 4u;
+            } else {
+                views[i].recommendedImageRectWidth  = (static_cast<uint32_t>(static_cast<float>(ow) * scale + 0.5f) / 4u) * 4u;
+                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * scale + 0.5f) / 4u) * 4u;
+            }
+        }
+        {
+            SpinGuard lk;
+            InstanceData* id = findInstance(instance);
+            if (id) {
+                id->renderScale = scale;
+                id->origRecW = origW0;
+                id->origRecH = origH0;
+                id->scaledRecW = views[0].recommendedImageRectWidth;
+                id->scaledRecH = views[0].recommendedImageRectHeight;
+            }
+        }
+        SF_LOGI("EnumerateViews: scale=%.4f renderPx=%u recommended=%ux%u -> %ux%u",
+                scale, renderPx, origW0, origH0, views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
     }
     return res;
 }
@@ -1644,11 +1960,30 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
         InstanceData* iPtr = findInstance(sd.instance);
         if (iPtr) id = *iPtr;
     }
+    if (sd.isGles && sd.hasExtSemaphores && sd.gl.DeleteSemaphoresEXT) {
+        GlesContextScope glScope(sd);
+        if (glScope.valid) {
+            for (uint32_t s = 0; s < kFrameRing; s++) {
+                for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
+                    if (sd.glSemAppDone[s][l])    sd.gl.DeleteSemaphoresEXT(1, &sd.glSemAppDone[s][l]);
+                    if (sd.glSemUnpackDone[s][l]) sd.gl.DeleteSemaphoresEXT(1, &sd.glSemUnpackDone[s][l]);
+                }
+            }
+        }
+    }
     if (sd.isGles && sd.helperEglCtx && sd.gl.eglDestroyContext) {
         sd.gl.eglDestroyContext(sd.eglDisplay, sd.helperEglCtx);
     }
     if (sd.vkDevice != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(sd.vkDevice);
+        for (uint32_t s = 0; s < kFrameRing; s++) {
+            for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
+                if (sd.vkSemAppDone[s][l])    vkDestroySemaphore(sd.vkDevice, sd.vkSemAppDone[s][l], nullptr);
+                if (sd.vkSemUnpackDone[s][l]) vkDestroySemaphore(sd.vkDevice, sd.vkSemUnpackDone[s][l], nullptr);
+                if (sd.unpackFences[s][l])    vkDestroyFence(sd.vkDevice, sd.unpackFences[s][l], nullptr);
+            }
+        }
+        if (sd.packFence)     vkDestroyFence(sd.vkDevice, sd.packFence, nullptr);
         if (sd.cmdPool)       vkDestroyCommandPool(sd.vkDevice, sd.cmdPool, nullptr);
         if (sd.descPool)      vkDestroyDescriptorPool(sd.vkDevice, sd.descPool, nullptr);
         if (sd.pipePack)      vkDestroyPipeline(sd.vkDevice, sd.pipePack, nullptr);
@@ -1742,13 +2077,14 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     bool swapRB = false, isSrgb = false;
     bool fmtOk = classifyColorFormat(sd.isGles, createInfo->format, appFmt, sampleUnormFmt, glInternalFmt, swapRB, isSrgb);
 
+    uint32_t maxLowDim = sd.fullEyeMode ? 1024u : 2560u;
     bool eligible = (sd.vkDevice != VK_NULL_HANDLE) &&
                     fmtOk &&
                     (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
                     (createInfo->arraySize >= 1 && createInfo->arraySize <= kMaxArrayLayers) &&
                     createInfo->sampleCount == 1 && createInfo->faceCount == 1 &&
                     (createInfo->width % 4 == 0) && (createInfo->height % 4 == 0) &&
-                    (createInfo->width <= 2048) && (createInfo->height <= 2048);
+                    (createInfo->width <= maxLowDim) && (createInfo->height <= maxLowDim);
 
     if (!eligible) {
         SF_LOGI("Pass-through swapchain: %ux%u fmt=%lld sample=%u array=%u",
@@ -1773,8 +2109,17 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     }
 
     XrSwapchainCreateInfo compCi = *createInfo;
-    compCi.width = createInfo->width * 2;
-    compCi.height = createInfo->height * 2;
+    if (!sd.fullEyeMode && id.scaledRecW > 0 &&
+        createInfo->width == id.scaledRecW && createInfo->height == id.scaledRecH) {
+        compCi.width = id.origRecW;
+        compCi.height = id.origRecH;
+    } else {
+        float s = (!sd.fullEyeMode && id.renderScale >= 0.35f && id.renderScale <= 0.90f)
+                      ? id.renderScale
+                      : 0.50f;
+        compCi.width  = ((static_cast<uint32_t>(static_cast<float>(createInfo->width)  / s + 0.5f) + 1u) / 2u) * 2u;
+        compCi.height = ((static_cast<uint32_t>(static_cast<float>(createInfo->height) / s + 0.5f) + 1u) / 2u) * 2u;
+    }
     if (!sd.isGles) {
         compCi.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     }
@@ -2180,11 +2525,14 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
     }
 
     pollLiveConfig(*sdPtr, tFrame0);
-    if (!sdPtr->npuReady && (tFrame0 - sdPtr->lastReconnectMs) >= 2000.0) {
+    if (!sdPtr->npuReady && (sdPtr->dispMode == DISP_NPU || sdPtr->dispMode == DISP_SPLIT) &&
+        (tFrame0 - sdPtr->lastReconnectMs) >= 2000.0) {
         sdPtr->lastReconnectMs = tFrame0;
         attachDaemonUdmabuf(*sdPtr, true);
     }
     GlesContextScope glEndScope(*sdPtr);
+    bool asyncSem = sdPtr->isGles && glEndScope.valid && sdPtr->hasExtSemaphores && !sdPtr->fullEyeMode;
+    uint32_t ringSlot = static_cast<uint32_t>(sdPtr->frameRingCounter++ & 1u);
     bool flushedGlesApp = false;
 
     const XrCompositionLayerBaseHeader* modLayers[kMaxEndLayers] = {};
@@ -2238,7 +2586,9 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                 anyUpscaled = true;
 
                 if (sdPtr->isGles && glEndScope.valid && !flushedGlesApp) {
-                    sdPtr->gl.Finish();
+                    if (!asyncSem) {
+                        sdPtr->gl.Finish();
+                    }
                     flushedGlesApp = true;
                 }
 
@@ -2260,7 +2610,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                 }
 
                 bool usedNpu = false;
-                upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
+                upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
                                   modViews[li][vi].fov, R_eye_to_head, packMs, cdspMs, unpackMs, usedNpu);
                 if (usedNpu) npuEyes++; else fbEyes++;
 
@@ -2284,7 +2634,11 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
     }
 
     if (flushedGlesApp && sdPtr->isGles && glEndScope.valid) {
-        sdPtr->gl.Finish();
+        if (asyncSem) {
+            sdPtr->gl.Flush();
+        } else {
+            sdPtr->gl.Finish();
+        }
     }
 
     for (uint32_t i = 0; i < acquiredCount; i++) {
@@ -2412,6 +2766,7 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     InstanceData id = {};
     id.used = true;
     id.active = active;
+    id.renderScale = active ? readConfiguredRenderScale() : 1.0f;
     id.instance = *instance;
     id.nextGetProcAddr = nextGipa;
     nextGipa(*instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroyInstance));

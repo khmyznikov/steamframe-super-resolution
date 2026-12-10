@@ -45,7 +45,7 @@ class _MockVrSession:
         self.weights = weights
         self.dmabuf_bytes = 0x2000000
         self.wgt_offset = 0x1A40000
-        self.io_base = 0x1A50000
+        self.io_base = 0x1A70000
         self.win_hi = 0x1FF0000
         if hasattr(os, "memfd_create"):
             self._fd = os.memfd_create("sf-vr-mock-udmabuf", 0)
@@ -217,7 +217,7 @@ class VrCdspDaemon:
 
         self.jobs_ok += 1
         self._last_job_t = time.monotonic()
-        bands = (mh_out + 35) // 36
+        bands = (mh_out + 23) // 24
         conn.sendall(
             RESP_STRUCT.pack(
                 MAGIC,

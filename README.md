@@ -439,30 +439,52 @@ On SteamOS `0.5.11`, live process and compositor inspection identifies three VR/
   where `[CTrackedCamera]` depth-mesh queues run `FeatureNN`, remains a separate
   coexistence case.)
 
-### End-to-end Immersive VR OpenXR prototype
+### End-to-end Immersive VR OpenXR prototype (`VRS2` ITO-Residual + GLES/Vulkan)
 
-`vr/` and `scripts/sf_vr_cdspd.py` implement the complete zero-copy stereo VR
-pipeline on stock SteamOS `0.5.11` (everything except VR-trained neural weights):
+`vr/`, `scripts/sf_vr_cdspd.py`, and `scripts/vr_s2d_train.py` implement the
+complete zero-copy stereo VR pipeline and QAT weight trainer on stock SteamOS
+`0.5.11`:
 
-1. **Cached Hexagon v75 `uint8` `s2d4` kernel (`vr/kernels/vr_s2d_u8.c`, `scripts/vr_cdsp_kernel.py`):**
-   `2,388`-byte freestanding HMX + HVX image linked at `0x88ff0000` (`48 → 32`
-   `1×1` HMX stem + `3×3` HVX `qf16` depthwise + `32 → 32` `1×1` HMX residual +
-   `32 → 192` `1×1` HMX head), reading and writing packed `uint8` macro-blocks
-   (`3 B`/px) directly in the shared `@dsp_service` `udmabuf` (`max_lsb = 2 / 255`,
-   `mean_lsb = 0.37 / 255` vs Python FP16 reference; never touches `FeatureNN`'s
-   `0x311e0000` blob span).
+1. **Cached Hexagon v75 `VRS2` 64-ch 2-block ITO-Residual kernel (`vr/kernels/vr_s2d_u8.c`, `scripts/vr_cdsp_kernel.py`):**
+   `2,916`-byte freestanding HMX + HVX image linked at `0x88ff0000` (`48 → 64`
+   `1×1` HMX stem + two `3×3` HVX `qf16` depthwise / `64 → 64` signed `1×1` HMX
+   residual blocks + `64 → 192` `1×1` HMX head, `25,216` weights = `155,648 B`,
+   `15,184 / 15,296` borrowed VTCM vectors; never touches `FeatureNN`'s
+   `0x311e0000` blob span). Predicts `128`-centered signed `uint8` edge residuals
+   (`0` LSB flat-color error; **`2.58 ms`/eye** at `ROI=384`, **`4.61 ms`/eye**
+   at `ROI=512` on physical Hexagon v75).
 2. **Privileged CDSP `udmabuf` daemon (`scripts/sf_vr_cdspd.py`, `vr/include/sf_vr_proto.h`):**
-   Passes `dup(fds[1])` (`32 MiB` `udmabuf`) to unprivileged VR clients over
+   Multiplexes client sockets, passes `dup(fds[1])` (`32 MiB` `udmabuf`) via
    `SCM_RIGHTS`, enforces a non-blocking `1.2 ms` `claim_timeout`, releases HMX
    clocks on idle, and returns `SF_VR_STATUS_BUSY` immediately if passthrough /
    tracking holds the gate.
-3. **OpenXR API layer + Turnip shaders (`vr/openxr_layer/sf_vr_openxr_layer.cpp`, `vr/shaders/*.comp`):**
-   `libXrApiLayer_SF_vr_upscale.so` scales `xrEnumerateViewConfigurationViews` by
-   `0.5×` (`1728×1728 → 864×864` per eye, `-75%` game pixels), enables
-   `VK_EXT_external_memory_dma_buf`, pairs `864×864` game swapchains with
-   `1728×1728` compositor swapchains, and runs **Adreno `pack_eye_s2d4_u8` →
-   `sf_vr_cdspd` → Adreno `unpack_eye_foveated_u8`** inside `xrEndFrame` with
-   `0` CPU image copies and automatic 5-tap Catmull-Rom GPU fallback on `BUSY`.
+3. **OpenXR API layer + zero-stall `GL_EXT_semaphore_fd` / Vulkan bridge (`vr/openxr_layer/sf_vr_openxr_layer.cpp`, `vr/shaders/*.comp`):**
+   Supports both `XR_KHR_vulkan_enable(2)` and `XR_KHR_opengl_es_enable` (Zink
+   `OPAQUE_FD` textures + `GL_EXT_semaphore_fd` ↔ `VK_KHR_external_semaphore_fd`
+   GPU-to-GPU sync: `3.31 ms` / `234 FPS` in GPU mode at `3120×3120×2`), 3D
+   cyclopean cant/roll stereo projection (`R_eye_to_head`), and Input-To-Output
+   residual fusion (`clamp(catmullRom5 + (npu_u8 - 128)/255, 0, 1)`).
+4. **Progressive FP16/uint8 QAT + QuickSRNet distillation trainer (`scripts/vr_s2d_train.py`):**
+   Trains DC-invariant `VRS2` residual weights across 16-phase `SpaceToDepth(4)`
+   shifts + `8×8` seam continuity + AIMET `QuickSRNet-Small` teacher distillation:
+
+```sh
+python -m scripts.vr_s2d_train train \
+  --steps 4000 --batch-size 16 --lr 0.003 \
+  --teacher-ckpt "$HOME/quicksrnet/checkpoint_float32.pth.tar" \
+  --output-weights /tmp/sf-vr-build/vr_s2d_u8.weights \
+  --report /tmp/sf-vr-build/eval_report.json
+```
+
+**Measured visual quality across held-out `512×512` VR / multi-frequency scenes (`0` LSB flat-gray error):**
+
+| Upscaler | NPU Time / Eye (`ROI=384`) | Box/Mipmap PSNR (`Edge PSNR` / `SSIM`) | VR `2×`-MSAA Raster PSNR (`Edge PSNR` / `SSIM`) |
+| --- | ---: | ---: | ---: |
+| `Nearest 2×` (`0.5×` baseline) | — | `25.76 dB` (`18.25 dB` / `0.9446`) | `25.08 dB` (`18.10 dB` / `0.9272`) |
+| `Bilinear 2×` | — | `26.28 dB` (`19.09 dB` / `0.9435`) | `26.64 dB` (`19.90 dB` / `0.9404`) |
+| `5-tap GPU Catmull-Rom` (`mode gpu`) | — | `27.11 dB` (`19.83 dB` / `0.9551`) | `26.94 dB` (`20.07 dB` / `0.9468`) |
+| **`Trained VRS2 NPU` (`64ch 2-blk ITO`)** | **`2.58 ms`** | **`27.82 dB` (`20.60 dB` / `0.9614`)** | **`27.11 dB` (`20.23 dB` / `0.9495`)** |
+| `QuickSRNet-Small 2× FP32` (teacher) | `~25–50 ms` | `29.50 dB` (`22.69 dB` / `0.9766`) | `26.14 dB` (`19.33 dB` / `0.9437`, MSAA haloing) |
 
 Build and run the stereo OpenXR + Turnip + CDSP benchmark on an authorized
 Steam Frame (keeping build products in `/tmp` outside the checkout):
@@ -508,7 +530,11 @@ sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
   --kernel /tmp/sf-vr-build/vr_s2d_u8.bin \
   --weights /tmp/sf-vr-build/vr_s2d_u8.weights
 # Switch live while wearing the headset (no game restart needed):
-python3 -m scripts.sf_vr_lepton mode split --compare nearest --roi 384 --hud 1
+# 1-pass circular foveated 5-tap Catmull-Rom + RCAS (2160x2160 -> 3024x3024 = 5:7 scale, +179 mW GPU vs 1-tap, 90 FPS):
+python3 -m scripts.sf_vr_lepton mode fgpu_split --compare bilinear --roi 768 --sharpness 0.45 --hud 1 --scale 0.7143
+python3 -m scripts.sf_vr_lepton mode fgpu --roi 768 --sharpness 0.45 --hud 0
+# Or Hexagon v75 VRS2 NPU modes:
+python3 -m scripts.sf_vr_lepton mode split --compare catmull --roi 384 --hud 1
 python3 -m scripts.sf_vr_lepton mode npu --roi 384 --hud 0
 python3 -m scripts.sf_vr_lepton status --watch
 # Clean up and restore the game's previous Launch Options when finished:
@@ -520,7 +546,7 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
 ```sh
 # FastRPC, stock-firmware CDSP, and VR bridge probes/mocked runners (no extra dependencies)
 python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
-# All 38 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR daemon/ELF/Lepton, and ONNX fixtures
+# All 39 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR VRS2/daemon/ELF/Lepton, and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```

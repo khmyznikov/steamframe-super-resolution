@@ -10,6 +10,7 @@ import numpy as np
 from scripts import sf_vr_cdspd as daemon_mod
 from scripts import sf_vr_lepton as lepton_mod
 from scripts import vr_cdsp_kernel as vk
+from scripts import vr_s2d_train as train_mod
 
 
 def make_fake_hexagon_elf(payload=b"\x00\xc0\x00\x7f" * 8, *, entry=0x88FF0000, machine=164, bss_size=0):
@@ -46,12 +47,13 @@ class VrPipelineTests(unittest.TestCase):
         blob = vk.pack_vr_weights(weights)
         self.assertEqual(len(blob), vk.VR_WGT_BYTES)
 
-        # Flat mid-gray 128 stays within <= 1 LSB in interior and <= 4 LSB at unsharp-mask border.
+        # Neutral ITO residual default weights output exact u8=128 (0.0 residual) on flat colors.
         gray = np.full((32, 32, 3), 128, dtype=np.uint8)
-        up_gray = vk.emulate_vr_s2d_u8(gray, weights)
-        self.assertEqual(up_gray.shape, (64, 64, 3))
-        self.assertLessEqual(int(np.max(np.abs(up_gray[8:-8, 8:-8].astype(np.int32) - 128))), 1)
-        self.assertLessEqual(int(np.max(np.abs(up_gray.astype(np.int32) - 128))), 4)
+        up_res = vk.emulate_vr_s2d_u8(gray, weights)
+        self.assertEqual(up_res.shape, (64, 64, 3))
+        self.assertEqual(int(np.max(np.abs(up_res.astype(np.int32) - 128))), 0)
+        ito_gray = train_mod.upscale_vrs2_ito_rgb8(gray, weights)
+        self.assertEqual(int(np.max(np.abs(ito_gray.astype(np.int32) - 128))), 0)
 
         # Mock session DDR pack -> run_strip -> DDR unpack must equal emulate_vr_s2d_u8 bit-for-bit.
         yy, xx = np.meshgrid(np.arange(32), np.arange(48), indexing="ij")
@@ -125,18 +127,45 @@ class VrPipelineTests(unittest.TestCase):
             self.assertIn("LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1", res["steam_launch_options"])
 
             live_file = Path(res["live_config_host"])
-            self.assertIn("mode=split", live_file.read_text(encoding="utf-8"))
+            self.assertIn("mode=fgpu\n", live_file.read_text(encoding="utf-8"))
 
-            lepton_mod.write_live_config(live_file, mode="npu", compare="catmull", roi_size=512, hud=0)
+            lepton_mod.write_live_config(
+                live_file, mode="fgpu_split", compare="bilinear", roi_size=768, hud=1, render_px=1920, sharpness=0.45
+            )
             txt = live_file.read_text(encoding="utf-8")
-            self.assertIn("mode=npu\n", txt)
-            self.assertIn("compare=catmull\n", txt)
-            self.assertIn("roi=512\n", txt)
-            self.assertIn("hud=0\n", txt)
+            self.assertIn("mode=fgpu_split\n", txt)
+            self.assertIn("compare=bilinear\n", txt)
+            self.assertIn("scale=0.7143\n", txt)
+            self.assertIn("render_px=1920\n", txt)
+            self.assertIn("sharpness=0.45\n", txt)
+
+            # Subsequent mode switch without --scale or --render-px preserves both.
+            lepton_mod.write_live_config(live_file, mode="fgpu", compare="bilinear", roi_size=768, hud=0)
+            txt2 = live_file.read_text(encoding="utf-8")
+            self.assertIn("scale=0.7143\n", txt2)
+            self.assertIn("render_px=1920\n", txt2)
+            self.assertIn("sharpness=0.45\n", txt2)
+            self.assertIn("roi=768\n", txt2)
+            self.assertIn("hud=0\n", txt2)
 
             rem = lepton_mod.uninstall_lepton_layer(steam_root)
             self.assertEqual(len(rem["removed"]), 2)
             self.assertFalse((steam_root / "androidarm64" / lepton_mod.LAYER_SO_NAME).exists())
+
+    def test_vrs2_scene_generator_metrics_and_json_roundtrip(self):
+        lr_img, hr_img = train_mod.generate_vr_scene_pair(32, 32, seed=7, degradation="box")
+        self.assertEqual(lr_img.shape, (32, 32, 3))
+        self.assertEqual(hr_img.shape, (64, 64, 3))
+
+        near = train_mod.upscale_nearest_2x_rgb8(lr_img)
+        cat = train_mod.upscale_catmull_rom5_rgb8(lr_img)
+        m_near = train_mod.compute_metrics(near, hr_img, border=4)
+        m_cat = train_mod.compute_metrics(cat, hr_img, border=4)
+        self.assertGreater(m_cat["psnr_db"], m_near["psnr_db"])
+
+        w0 = vk.make_default_weights()
+        w1 = train_mod.weights_from_dict(train_mod.weights_to_dict(w0))
+        self.assertEqual(vk.pack_vr_weights(w0), vk.pack_vr_weights(w1))
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
-/* Cached Hexagon v75 HMX + HVX uint8 s2d4 2x VR super-resolution kernel.
+/* Cached Hexagon v75 HMX + HVX uint8 s2d4 2x VR super-resolution kernel (VRS2).
  *
  * Entered via packaged teacher_link_loader.fjob (opcode 110, params[0] = 1) at
  * cached I-cache VA 0x88ff0000 while sealed at 0xf1ff4f80.
  *
- * Architecture per 4x4 input macro-pixel (48 RGB uint8 -> 192 RGB uint8 = 8x8):
- *   1. Stem:  uint8 -> FP16 + HMX 1x1 (48 -> 32) + Bias + Clip(0, 6) -> A_plane
- *   2. DW3x3: HVX qf16 3x3 depthwise (32 ch, pad 1) + Bias + Clip(0, 6) -> D_plane
- *   3. PW2:   HMX 1x1 (32 -> 32) + Bias + Clip(0, 6) + Residual(A_plane)
- *   4. Head:  HMX 1x1 (32 -> 192) + Bias + Clamp(0, 255/128) -> uint8 -> DDR
+ * Architecture per 4x4 input macro-pixel (48 RGB uint8 -> 64 ch, 2 blocks -> 192 RGB uint8 = 8x8):
+ *   1. Stem:   uint8 -> FP16 + HMX 1x1 (48 -> 64) + Bias + Clip(0, 6) -> A_plane
+ *   2. Block1: HVX qf16 3x3 DW (64 ch) + Bias + Clip(0, 6) -> HMX 1x1 signed (64 -> 64) + Bias + Res(A) + Clip(0, 6)
+ *   3. Block2: HVX qf16 3x3 DW (64 ch) + Bias + Clip(0, 6) -> HMX 1x1 signed (64 -> 64) + Bias + Res(A1) + Clip(0, 6)
+ *   4. Head:   HMX 1x1 (64 -> 192) + Bias + Clamp(0, 255/128) -> uint8 -> DDR
  *
  * DDR layout (per 32-macro-pixel horizontal block):
  *   - Input block  (1,536 B = 12 HVX vectors): vector q (0..11) holds pair 2*q in
@@ -19,7 +19,7 @@
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
 
-#define VR_MAGIC   0x56525331u /* "VRS1" */
+#define VR_MAGIC   0x56525332u /* "VRS2" */
 #define VR_OPCODE  110u
 #define VR_DDR     0xf0000000u
 #define VR_WIN_LO  0x01a40000u
@@ -27,39 +27,43 @@
 
 #define VR_MAX_MW  256u
 #define VR_MAX_MH  256u
-#define VR_MAX_BPR 8u   /* ceil(256 / 32) */
-#define VR_BH      36u  /* output macro-rows per VTCM band */
-#define VR_WGT_VEC 432u /* 55,296 bytes of pre-expanded weights/biases */
+#define VR_MAX_BPR 8u    /* ceil(256 / 32) */
+#define VR_BH      24u   /* output macro-rows per VTCM band (exact 2-row halo per side) */
+#define VR_WGT_VEC 1216u /* 155,648 bytes of pre-expanded FP16 weights/biases */
 
 #define LV(i) ((volatile HVX_Vector *)(0x31000000u + 128u * (i)))
 #define FR(i) ((volatile HVX_Vector *)(0x31002000u + 128u * (i)))
 
-/* VTCM allocation inside borrowed span FR(4 .. 15295):
- *   FR(16  .. 447):  432 vectors — W_stem(32), B_stem(16), W_dw(144), B_dw(16),
- *                                  W_pw(16),   B_pw(16),   W_head(96), B_head(96)
- *   FR(448 .. 479):   32 vectors — bt_stem (2 x 32x32 FP16 tiles, 2 KiB aligned)
- *   FR(480 .. 495):   16 vectors — bt_pw   (1 x 32x32 FP16 tile,  2 KiB aligned)
- *   FR(496 .. 591):   96 vectors — ot_buf  (6 x 32x32 FP16 tiles, 2 KiB aligned)
- *   FR(608 .. 5599): 4992 vectors — A_plane [16][38][8]
- *   FR(5600..10207): 4608 vectors — D_plane [16][36][8]
+/* VTCM allocation inside borrowed span FR(4 .. 15295), all HMX tiles 16-vec (2 KiB) aligned:
+ *   FR(16   .. 1231): 1216 vecs — W_stem(64), B_stem(32),
+ *                                 W_dw1(288), B_dw1(32), W_pw1(64), B_pw1(32),
+ *                                 W_dw2(288), B_dw2(32), W_pw2(64), B_pw2(32),
+ *                                 W_head(192), B_head(96)
+ *   FR(1232 .. 1263):   32 vecs — bt_in  (2 x 32x32 FP16 input tiles,  2 KiB aligned)
+ *   FR(1264 .. 1359):   96 vecs — ot_buf (6 x 32x32 FP16 output tiles, 2 KiB aligned)
+ *   FR(1360 .. 8527): 7168 vecs — A_plane [32][28][8]
+ *   FR(8528 ..15183): 6656 vecs — D_plane [32][26][8]
  */
 #define V_W_STEM 16u
-#define V_B_STEM 48u
-#define V_W_DW   64u
-#define V_B_DW   208u
-#define V_W_PW   224u
-#define V_B_PW   240u
-#define V_W_HEAD 256u
-#define V_B_HEAD 352u
+#define V_B_STEM 80u
+#define V_W_DW1  112u
+#define V_B_DW1  400u
+#define V_W_PW1  432u
+#define V_B_PW1  496u
+#define V_W_DW2  528u
+#define V_B_DW2  816u
+#define V_W_PW2  848u
+#define V_B_PW2  912u
+#define V_W_HEAD 944u
+#define V_B_HEAD 1136u
 
-#define V_BT_STEM 448u
-#define V_BT_PW   480u
-#define V_OT_BUF  496u
-#define V_A_PLANE 608u
-#define V_D_PLANE 5600u
+#define V_BT_IN   1232u
+#define V_OT_BUF  1264u
+#define V_A_PLANE 1360u
+#define V_D_PLANE 8528u
 
-#define A_VEC(p, ry, bx) FR(V_A_PLANE + ((p) * (VR_BH + 2u) + (ry)) * VR_MAX_BPR + (bx))
-#define D_VEC(p, oy, bx) FR(V_D_PLANE + ((p) * VR_BH + (oy)) * VR_MAX_BPR + (bx))
+#define A_VEC(p, ry, bx) FR(V_A_PLANE + ((p) * (VR_BH + 4u) + (ry)) * VR_MAX_BPR + (bx))
+#define D_VEC(p, oy, bx) FR(V_D_PLANE + ((p) * (VR_BH + 2u) + (oy)) * VR_MAX_BPR + (bx))
 
 static inline __attribute__((always_inline)) fnpu_u32 vr_ticks(void) {
     unsigned long long t;
@@ -108,7 +112,7 @@ static inline __attribute__((always_inline)) HVX_Vector vr_tail_mask(HVX_Vector 
 static __attribute__((noinline)) void vr_unpack_stem(const volatile HVX_Vector *src) {
     const HVX_Vector v_two     = Q6_V_vsplat_R(0x40004000u); /* +2.0 in binary16 */
     const HVX_Vector v_neg_two = Q6_V_vsplat_R(0xc000c000u); /* -2.0 in binary16 */
-    volatile HVX_Vector *bt = FR(V_BT_STEM);
+    volatile HVX_Vector *bt = FR(V_BT_IN);
 #pragma clang loop unroll(disable)
     for (fnpu_u32 q = 0; q < 12u; q++) {
         const HVX_Vector raw = src[q];
@@ -120,6 +124,7 @@ static __attribute__((noinline)) void vr_unpack_stem(const volatile HVX_Vector *
         bt[2u * q]      = lo;
         bt[2u * q + 1u] = hi;
     }
+    vr_zero(bt + 24u, 8u);
 }
 
 /* Convert 96 FP16 head vectors -> 48 uint8 vectors in DDR with bias + clamp + round-to-nearest. */
@@ -149,57 +154,20 @@ static __attribute__((noinline)) void vr_pack_head(volatile HVX_Vector *dst, fnp
     }
 }
 
-static __attribute__((noinline)) void vr_run_band(
-    fnpu_u32 mw, fnpu_u32 mh_in, fnpu_u32 y_keep0, fnpu_u32 y0, fnpu_u32 bh, fnpu_u32 bpr,
-    fnpu_u32 d_in, fnpu_u32 d_out
+/* 3x3 HVX qf16 Depthwise (64 ch = 32 pairs) over rows 0..out_rows-1 of A_plane -> D_plane */
+static __attribute__((noinline)) void vr_dw3x3_64(
+    fnpu_u32 out_rows, fnpu_u32 mw, fnpu_u32 bpr, fnpu_u32 v_w_dw, fnpu_u32 v_b_dw
 ) {
     const HVX_Vector v_zero = Q6_V_vzero();
     const HVX_Vector v_six  = Q6_V_vsplat_R(0x46004600u);
     const HVX_Vector v_zqf  = Q6_Vqf16_vadd_VhfVhf(v_zero, v_zero);
-    const void *scale_one   = (const void *)LV(56);
 
-    vr_zero(FR(V_BT_STEM + 24u), 8u); /* channels 48..63 of stem B-tile stay 0 */
-
-    /* Stage 1: Stem (uint8 -> FP16 + HMX 48->32 + Bias + Clip6) -> A_plane */
 #pragma clang loop unroll(disable)
-    for (fnpu_u32 ry = 0; ry < bh + 2u; ry++) {
-        const int iy = (int)(y_keep0 + y0) - 1 + (int)ry;
-        if (iy < 0 || (fnpu_u32)iy >= mh_in) {
+    for (fnpu_u32 p = 0; p < 32u; p++) {
+        const HVX_Vector *wt = (const HVX_Vector *)FR(v_w_dw + p * 9u);
+        const HVX_Vector bias = FR(v_b_dw)[p];
 #pragma clang loop unroll(disable)
-            for (fnpu_u32 p = 0; p < 16u; p++) {
-#pragma clang loop unroll(disable)
-                for (fnpu_u32 bx = 0; bx < bpr; bx++) *A_VEC(p, ry, bx) = v_zero;
-            }
-            continue;
-        }
-        const volatile HVX_Vector *row_in =
-            (const volatile HVX_Vector *)(VR_DDR + d_in + ((fnpu_u32)iy * bpr) * 1536u);
-#pragma clang loop unroll(disable)
-        for (fnpu_u32 bx = 0; bx < bpr; bx++) {
-            const fnpu_u32 valid_cols = (mw - bx * 32u) < 32u ? (mw - bx * 32u) : 32u;
-            vr_unpack_stem(row_in + bx * 12u);
-            __asm__ volatile("barrier" ::: "memory");
-            vr_hmx_clear();
-            vr_hmx_load((const fnpu_u16 *)FR(V_W_STEM),       (const fnpu_u16 *)FR(V_BT_STEM));
-            vr_hmx_load((const fnpu_u16 *)FR(V_W_STEM + 16u), (const fnpu_u16 *)FR(V_BT_STEM + 16u));
-            vr_hmx_store((fnpu_u16 *)FR(V_OT_BUF), scale_one);
-#pragma clang loop unroll(disable)
-            for (fnpu_u32 p = 0; p < 16u; p++) {
-                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(FR(V_OT_BUF)[p], FR(V_B_STEM)[p]));
-                __asm__ volatile("" : "+v"(v));
-                v = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(v, v_zero), v_six);
-                *A_VEC(p, ry, bx) = vr_tail_mask(v, valid_cols);
-            }
-        }
-    }
-
-    /* Stage 2: 3x3 HVX qf16 Depthwise (32 ch) + Bias + Clip6 -> D_plane */
-#pragma clang loop unroll(disable)
-    for (fnpu_u32 p = 0; p < 16u; p++) {
-        const HVX_Vector *wt = (const HVX_Vector *)FR(V_W_DW + p * 9u);
-        const HVX_Vector bias = FR(V_B_DW)[p];
-#pragma clang loop unroll(disable)
-        for (fnpu_u32 oy = 0; oy < bh; oy++) {
+        for (fnpu_u32 oy = 0; oy < out_rows; oy++) {
 #pragma clang loop unroll(disable)
             for (fnpu_u32 bx = 0; bx < bpr; bx++) {
                 const fnpu_u32 valid_cols = (mw - bx * 32u) < 32u ? (mw - bx * 32u) : 32u;
@@ -224,8 +192,82 @@ static __attribute__((noinline)) void vr_run_band(
             }
         }
     }
+}
 
-    /* Stages 3 & 4: PW2 (HMX 32->32 + Residual) -> Head (HMX 32->192 -> uint8) */
+/* 64->64 HMX 1x1 signed projection on FR(V_BT_IN)[0..31] -> FR(V_OT_BUF)[0..31] */
+static inline __attribute__((always_inline)) void vr_pw64_hmx(fnpu_u32 v_w_pw, const void *scale_one) {
+#pragma clang loop unroll(disable)
+    for (fnpu_u32 og = 0; og < 2u; og++) {
+        vr_hmx_clear();
+        vr_hmx_load((const fnpu_u16 *)FR(v_w_pw + og * 32u),       (const fnpu_u16 *)FR(V_BT_IN));
+        vr_hmx_load((const fnpu_u16 *)FR(v_w_pw + og * 32u + 16u), (const fnpu_u16 *)FR(V_BT_IN + 16u));
+        vr_hmx_store((fnpu_u16 *)FR(V_OT_BUF + og * 16u), scale_one);
+    }
+}
+
+static __attribute__((noinline)) void vr_run_band(
+    fnpu_u32 mw, fnpu_u32 mh_in, fnpu_u32 y_keep0, fnpu_u32 y0, fnpu_u32 bh, fnpu_u32 bpr,
+    fnpu_u32 d_in, fnpu_u32 d_out
+) {
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_six  = Q6_V_vsplat_R(0x46004600u);
+    const void *scale_one   = (const void *)LV(56);
+
+    /* Stage 1: Stem (uint8 -> FP16 + HMX 48->64 + Bias + Clip6) -> A_plane[0 .. bh+3] */
+#pragma clang loop unroll(disable)
+    for (fnpu_u32 ry = 0; ry < bh + 4u; ry++) {
+        const int iy = (int)(y_keep0 + y0) - 2 + (int)ry;
+        if (iy < 0 || (fnpu_u32)iy >= mh_in) {
+#pragma clang loop unroll(disable)
+            for (fnpu_u32 p = 0; p < 32u; p++) {
+#pragma clang loop unroll(disable)
+                for (fnpu_u32 bx = 0; bx < bpr; bx++) *A_VEC(p, ry, bx) = v_zero;
+            }
+            continue;
+        }
+        const volatile HVX_Vector *row_in =
+            (const volatile HVX_Vector *)(VR_DDR + d_in + ((fnpu_u32)iy * bpr) * 1536u);
+#pragma clang loop unroll(disable)
+        for (fnpu_u32 bx = 0; bx < bpr; bx++) {
+            const fnpu_u32 valid_cols = (mw - bx * 32u) < 32u ? (mw - bx * 32u) : 32u;
+            vr_unpack_stem(row_in + bx * 12u);
+            __asm__ volatile("barrier" ::: "memory");
+            vr_pw64_hmx(V_W_STEM, scale_one);
+#pragma clang loop unroll(disable)
+            for (fnpu_u32 p = 0; p < 32u; p++) {
+                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(FR(V_OT_BUF)[p], FR(V_B_STEM)[p]));
+                __asm__ volatile("" : "+v"(v));
+                v = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(v, v_zero), v_six);
+                *A_VEC(p, ry, bx) = vr_tail_mask(v, valid_cols);
+            }
+        }
+    }
+
+    /* Stage 2: Block 1 — 3x3 DW1 (bh+2 rows) + signed PW1 + Residual(A[r1+1]) + Clip6 -> A_plane[0 .. bh+1] */
+    vr_dw3x3_64(bh + 2u, mw, bpr, V_W_DW1, V_B_DW1);
+#pragma clang loop unroll(disable)
+    for (fnpu_u32 r1 = 0; r1 < bh + 2u; r1++) {
+#pragma clang loop unroll(disable)
+        for (fnpu_u32 bx = 0; bx < bpr; bx++) {
+            const fnpu_u32 valid_cols = (mw - bx * 32u) < 32u ? (mw - bx * 32u) : 32u;
+#pragma clang loop unroll(disable)
+            for (fnpu_u32 p = 0; p < 32u; p++) FR(V_BT_IN)[p] = *D_VEC(p, r1, bx);
+            __asm__ volatile("barrier" ::: "memory");
+            vr_pw64_hmx(V_W_PW1, scale_one);
+#pragma clang loop unroll(disable)
+            for (fnpu_u32 p = 0; p < 32u; p++) {
+                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(FR(V_OT_BUF)[p], FR(V_B_PW1)[p]));
+                __asm__ volatile("" : "+v"(v));
+                v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v, *A_VEC(p, r1 + 1u, bx)));
+                __asm__ volatile("" : "+v"(v));
+                v = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(v, v_zero), v_six);
+                *A_VEC(p, r1, bx) = vr_tail_mask(v, valid_cols);
+            }
+        }
+    }
+
+    /* Stage 3 & 4: Block 2 — 3x3 DW2 (bh rows) + signed PW2 + Residual(A1[oy+1]) + Clip6 -> Head (64->192) -> DDR */
+    vr_dw3x3_64(bh, mw, bpr, V_W_DW2, V_B_DW2);
 #pragma clang loop unroll(disable)
     for (fnpu_u32 oy = 0; oy < bh; oy++) {
         volatile HVX_Vector *row_out =
@@ -234,28 +276,26 @@ static __attribute__((noinline)) void vr_run_band(
         for (fnpu_u32 bx = 0; bx < bpr; bx++) {
             const fnpu_u32 valid_cols = (mw - bx * 32u) < 32u ? (mw - bx * 32u) : 32u;
 #pragma clang loop unroll(disable)
-            for (fnpu_u32 p = 0; p < 16u; p++) FR(V_BT_PW)[p] = *D_VEC(p, oy, bx);
+            for (fnpu_u32 p = 0; p < 32u; p++) FR(V_BT_IN)[p] = *D_VEC(p, oy, bx);
             __asm__ volatile("barrier" ::: "memory");
-
-            vr_hmx_clear();
-            vr_hmx_load((const fnpu_u16 *)FR(V_W_PW), (const fnpu_u16 *)FR(V_BT_PW));
-            vr_hmx_store((fnpu_u16 *)FR(V_OT_BUF), scale_one);
+            vr_pw64_hmx(V_W_PW2, scale_one);
 
 #pragma clang loop unroll(disable)
-            for (fnpu_u32 p = 0; p < 16u; p++) {
-                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(FR(V_OT_BUF)[p], FR(V_B_PW)[p]));
+            for (fnpu_u32 p = 0; p < 32u; p++) {
+                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(FR(V_OT_BUF)[p], FR(V_B_PW2)[p]));
                 __asm__ volatile("" : "+v"(v));
-                v = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(v, v_zero), v_six);
                 v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v, *A_VEC(p, oy + 1u, bx)));
                 __asm__ volatile("" : "+v"(v));
-                FR(V_BT_PW)[p] = vr_tail_mask(v, valid_cols);
+                v = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(v, v_zero), v_six);
+                FR(V_BT_IN)[p] = vr_tail_mask(v, valid_cols);
             }
             __asm__ volatile("barrier" ::: "memory");
 
 #pragma clang loop unroll(disable)
             for (fnpu_u32 o = 0; o < 6u; o++) {
                 vr_hmx_clear();
-                vr_hmx_load((const fnpu_u16 *)FR(V_W_HEAD + o * 16u), (const fnpu_u16 *)FR(V_BT_PW));
+                vr_hmx_load((const fnpu_u16 *)FR(V_W_HEAD + o * 32u),       (const fnpu_u16 *)FR(V_BT_IN));
+                vr_hmx_load((const fnpu_u16 *)FR(V_W_HEAD + o * 32u + 16u), (const fnpu_u16 *)FR(V_BT_IN + 16u));
                 vr_hmx_store((fnpu_u16 *)FR(V_OT_BUF + o * 16u), scale_one);
             }
             vr_pack_head(row_out + bx * 48u, valid_cols);

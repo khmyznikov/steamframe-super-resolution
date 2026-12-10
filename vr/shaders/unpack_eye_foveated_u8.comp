@@ -25,7 +25,7 @@ layout(push_constant) uniform PushConsts {
     int bpr;        // ((roiOutW / 8) + 31) / 32
     int npuActive;  // 1 = NPU buffer valid, 0 = GPU-only fallback (passthrough / BUSY)
     int featherPx;  // smooth blend border in output pixels (e.g. 32 for foveated, 0 for strip)
-    int modeFlags;  // bits 0..1: 0=npu,1=split,2=gpu,3=nearest | bit 2: compareNearest | bit 3: hud | bit 4: swapRB | bit 5: stripOnly
+    int modeFlags;  // bits 0..2: 0=npu,1=split,2=gpu,3=nearest,4=bilinear,5=fgpu,6=fgpu_split | bit 3: hud | bit 4: swapRB | bit 5: stripOnly | bits 6..7: compare (0=nearest,1=catmull,2=bilinear)
     float tanL;
     float tanR;
     float tanY0;
@@ -34,6 +34,7 @@ layout(push_constant) uniform PushConsts {
     float r10; float r11; float r12;
     float r20; float r21; float r22;
     float roiHalfTan;
+    float sharpness;
 } pc;
 
 uint readNpuByte(int byteIdx) {
@@ -42,7 +43,7 @@ uint readNpuByte(int byteIdx) {
     return (w >> sh) & 0xFFu;
 }
 
-vec3 readNpuPixel(int lx, int ly) {
+vec3 readNpuResidual(int lx, int ly) {
     int my = ly >> 3;
     int mx = lx >> 3;
     int bx = mx >> 5;
@@ -54,10 +55,27 @@ vec3 readNpuPixel(int lx, int ly) {
     uint r8 = readNpuByte(pBase + ((subIdx >> 1) << 6));
     uint g8 = readNpuByte(pBase + (((64 + subIdx) >> 1) << 6));
     uint b8 = readNpuByte(pBase + (((128 + subIdx) >> 1) << 6));
-    return vec3(float(r8), float(g8), float(b8)) * (1.0 / 255.0);
+    return (vec3(float(r8), float(g8), float(b8)) - 128.0) * (1.0 / 255.0);
 }
 
-vec3 sampleCatmullRom5(vec2 uv) {
+vec3 sampleNpuResidual(vec2 npuPos, int npuW, int npuH) {
+    vec2 p0 = floor(npuPos);
+    vec2 f = npuPos - p0;
+    int x0 = clamp(int(p0.x), 0, npuW - 1);
+    int y0 = clamp(int(p0.y), 0, npuH - 1);
+    if (f.x < 1e-4 && f.y < 1e-4) {
+        return readNpuResidual(x0, y0);
+    }
+    int x1 = min(x0 + 1, npuW - 1);
+    int y1 = min(y0 + 1, npuH - 1);
+    vec3 r00 = readNpuResidual(x0, y0);
+    vec3 r10 = readNpuResidual(x1, y0);
+    vec3 r01 = readNpuResidual(x0, y1);
+    vec3 r11 = readNpuResidual(x1, y1);
+    return mix(mix(r00, r10, f.x), mix(r01, r11, f.x), f.y);
+}
+
+vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt) {
     vec2 texSize = vec2(float(pc.inW), float(pc.inH));
     vec2 invSize = 1.0 / texSize;
     vec2 pos = uv * texSize;
@@ -91,13 +109,38 @@ vec3 sampleCatmullRom5(vec2 uv) {
 
     f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
-    return vec3(clamp((c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum, cMin, cMax));
+    f16vec3 bicubic = clamp((c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum, cMin, cMax);
+    if (sharpAmt > 1e-3) {
+        // Zero-extra-fetch FP16 RCAS using the 5-tap cross already in registers
+        f16vec3 neigh = float16_t(0.25) * (c0 + c1 + c3 + c4);
+        f16vec3 headroom = clamp(float16_t(4.0) * min(cMin, f16vec3(1.0) - cMax), f16vec3(0.0), f16vec3(1.0));
+        f16vec3 wSharp = f16vec3(float16_t(sharpAmt)) * headroom;
+        f16vec3 span = cMax - cMin;
+        f16vec3 loLim = max(cMin - float16_t(0.05) * float16_t(sharpAmt) * span, f16vec3(0.0));
+        f16vec3 hiLim = min(cMax + float16_t(0.05) * float16_t(sharpAmt) * span, f16vec3(1.0));
+        bicubic = clamp(bicubic + (bicubic - neigh) * wSharp, loLim, hiLim);
+    }
+    return vec3(bicubic);
+}
+
+vec3 sampleCatmullRom5(vec2 uv) {
+    return sampleCatmullRom5Rcas(uv, 0.0);
+}
+
+vec3 sampleBilinear(vec2 uv) {
+    return textureLod(uLowResEye, uv, 0.0).rgb;
 }
 
 vec3 sampleNearest(int ox, int oy) {
     int sx = clamp((ox * pc.inW) / max(pc.outW, 1), 0, pc.inW - 1);
     int sy = clamp((oy * pc.inH) / max(pc.outH, 1), 0, pc.inH - 1);
     return texelFetch(uLowResEye, ivec2(sx, sy), 0).rgb;
+}
+
+vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 uv) {
+    if (compareMode == 2) return sampleBilinear(uv);
+    if (compareMode == 1) return sampleCatmullRom5(uv);
+    return sampleNearest(ox, oy);
 }
 
 void writeOut(ivec2 pos, vec3 col) {
@@ -110,10 +153,10 @@ void writeOut(ivec2 pos, vec3 col) {
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
     int oy = int(gl_GlobalInvocationID.y);
-    bool stripOnly      = (pc.modeFlags & 32) != 0;
-    int  dispMode       = pc.modeFlags & 3;
-    bool compareNearest = (pc.modeFlags & 4) != 0;
-    bool hudOn          = (pc.modeFlags & 8) != 0;
+    bool stripOnly   = (pc.modeFlags & 32) != 0;
+    int  dispMode    = pc.modeFlags & 7;
+    int  compareMode = (pc.modeFlags >> 6) & 3;
+    bool hudOn       = (pc.modeFlags & 8) != 0;
 
     if (stripOnly) {
         oy += pc.roiOutY;
@@ -138,8 +181,45 @@ void main() {
         return;
     }
 
+    if (dispMode == 4) {
+        writeOut(ivec2(ox, oy), sampleBilinear(uv));
+        return;
+    }
+
     if (dispMode == 2) {
-        writeOut(ivec2(ox, oy), sampleCatmullRom5(uv));
+        writeOut(ivec2(ox, oy), sampleCatmullRom5Rcas(uv, pc.sharpness));
+        return;
+    }
+
+    // 1-Pass Circular Foveated 5-Tap Catmull-Rom + RCAS (center) + Wave-Coherent 1-Tap Hardware Bilinear (periphery)
+    if (dispMode == 5 || dispMode == 6) {
+        float r = length(headTan);
+        float rOuter = pc.roiHalfTan * 1.18;
+        if (dispMode == 6 && hudOn && abs(headTan.x) <= 0.0020) {
+            writeOut(ivec2(ox, oy), vec3(0.15, 0.95, 0.55));
+            return;
+        }
+        if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0020) {
+            writeOut(ivec2(ox, oy), vec3(0.15, 0.85, 1.00));
+            return;
+        }
+        if (dispMode == 6 && headTan.x < 0.0) {
+            writeOut(ivec2(ox, oy), sampleCompareBaseline(compareMode, ox, oy, uv));
+            return;
+        }
+        // Wave-coherent fast exit: peripheral 16x8 tiles execute a single hardware TMU bilinear fetch
+        if (r >= rOuter) {
+            writeOut(ivec2(ox, oy), sampleBilinear(uv));
+            return;
+        }
+        vec3 fovCol = sampleCatmullRom5Rcas(uv, pc.sharpness);
+        float rInner = rOuter * 0.80;
+        if (r <= rInner) {
+            writeOut(ivec2(ox, oy), fovCol);
+            return;
+        }
+        vec3 linCol = sampleBilinear(uv);
+        writeOut(ivec2(ox, oy), mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));
         return;
     }
 
@@ -157,8 +237,7 @@ void main() {
             }
         }
         if (headTan.x < 0.0) {
-            vec3 leftCol = compareNearest ? sampleNearest(ox, oy) : sampleCatmullRom5(uv);
-            writeOut(ivec2(ox, oy), leftCol);
+            writeOut(ivec2(ox, oy), sampleCompareBaseline(compareMode, ox, oy, uv));
             return;
         }
     }
@@ -168,27 +247,23 @@ void main() {
         return;
     }
 
-    int lx = ox - pc.roiOutX;
-    int ly = oy - pc.roiOutY;
-    bool inRoi = (lx >= 0 && lx < pc.roiOutW && ly >= 0 && ly < pc.roiOutH);
-    if (!inRoi) {
-        writeOut(ivec2(ox, oy), sampleCatmullRom5(uv));
-        return;
-    }
-
-    vec3 npuCol = readNpuPixel(lx, ly);
-    if (pc.featherPx <= 0) {
-        writeOut(ivec2(ox, oy), npuCol);
-        return;
-    }
-
-    int distEdge = min(min(lx, pc.roiOutW - 1 - lx), min(ly, pc.roiOutH - 1 - ly));
-    if (distEdge >= pc.featherPx) {
-        writeOut(ivec2(ox, oy), npuCol);
-        return;
-    }
-
-    float wNpu = smoothstep(0.0, float(pc.featherPx), float(distEdge));
     vec3 gpuCol = sampleCatmullRom5(uv);
-    writeOut(ivec2(ox, oy), mix(gpuCol, npuCol, wNpu));
+    vec2 npuCoord = uv * vec2(float(pc.inW * 2), float(pc.inH * 2)) - vec2(float(pc.roiOutX), float(pc.roiOutY));
+    bool inRoi = (npuCoord.x >= 0.0 && npuCoord.x < float(pc.roiOutW) &&
+                  npuCoord.y >= 0.0 && npuCoord.y < float(pc.roiOutH));
+    if (!inRoi) {
+        writeOut(ivec2(ox, oy), gpuCol);
+        return;
+    }
+
+    vec3 res = sampleNpuResidual(npuCoord - 0.5, pc.roiOutW, pc.roiOutH);
+    if (pc.featherPx <= 0) {
+        writeOut(ivec2(ox, oy), clamp(gpuCol + res, 0.0, 1.0));
+        return;
+    }
+
+    float distEdge = min(min(npuCoord.x, float(pc.roiOutW) - npuCoord.x),
+                         min(npuCoord.y, float(pc.roiOutH) - npuCoord.y));
+    float wNpu = (distEdge >= float(pc.featherPx)) ? 1.0 : smoothstep(0.0, float(pc.featherPx), distEdge);
+    writeOut(ivec2(ox, oy), clamp(gpuCol + wNpu * res, 0.0, 1.0));
 }

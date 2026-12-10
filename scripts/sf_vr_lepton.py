@@ -17,8 +17,8 @@ DEFAULT_STEAM_ROOT = Path("/home/steamos/.local/share/Steam")
 LAYER_SO_NAME = "libXrApiLayer_SF_vr_upscale.so"
 MANIFEST_NAME = "XrApiLayer_SF_vr_upscale.json"
 
-MODES = ("split", "npu", "gpu", "nearest")
-COMPARES = ("nearest", "catmull")
+MODES = ("fgpu", "fgpu_split", "gpu", "bilinear", "nearest", "split", "npu")
+COMPARES = ("bilinear", "nearest", "catmull")
 
 
 def paths_for_steam(steam_root: Path):
@@ -166,20 +166,136 @@ def set_steam_app_launch_options(
     return steam_cdp_eval(js, cdp_http=cdp_http)
 
 
+def set_steamvr_app_video(
+    appid: int,
+    *,
+    resolution_override: int | None = None,
+    refresh_rate: int | None = None,
+    steamvr_root: Path = Path("/opt/steamvr"),
+) -> dict:
+    """Update live SteamVR IVRSettings (resolutionOverride / preferredRefreshRate) for appid."""
+    import ctypes
+
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() == "vrcompositor":
+                    for kv in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                        if b"=" in kv:
+                            k, v = kv.split(b"=", 1)
+                            ks = k.decode("utf-8", "ignore")
+                            if ks in ("VR_OVERRIDE", "OPENVR_CONFIG_PATH", "XDG_RUNTIME_DIR", "STEAM_RUNTIME", "LD_LIBRARY_PATH", "PATH", "HOME"):
+                                os.environ[ks] = v.decode("utf-8", "ignore")
+                    break
+            except OSError:
+                pass
+
+    api_json = steamvr_root / "tools" / "hellovr_vulkan_linux" / "src" / "openvr" / "headers" / "openvr_api.json"
+    so_path = steamvr_root / "bin" / "linuxarm64" / "libopenvr_api.so"
+    api = json.loads(api_json.read_text(encoding="utf-8"))
+    iface_ver = next(td["constval"] for td in api["consts"] if td["constname"] == "IVRSettings_Version")
+    methods = [m["methodname"] for m in api["methods"] if m["classname"] == "vr::IVRSettings"]
+
+    lib = ctypes.CDLL(str(so_path))
+    lib.VR_InitInternal.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.VR_InitInternal.restype = ctypes.c_uint32
+    lib.VR_GetGenericInterface.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    lib.VR_GetGenericInterface.restype = ctypes.c_void_p
+    lib.VR_ShutdownInternal.argtypes = []
+    lib.VR_ShutdownInternal.restype = None
+
+    err = ctypes.c_int(0)
+    lib.VR_InitInternal(ctypes.byref(err), 3)  # VRApplication_Background
+    if err.value != 0:
+        raise ValueError(f"VR_InitInternal failed with EVRInitError={err.value}")
+    try:
+        tbl = lib.VR_GetGenericInterface(f"FnTable:{iface_ver}".encode("ascii"), ctypes.byref(err))
+        if not tbl or err.value != 0:
+            raise ValueError(f"VR_GetGenericInterface({iface_ver}) failed: {err.value}")
+        ptrs = (ctypes.c_void_p * len(methods)).from_address(tbl)
+        SetInt32 = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_int))(
+            ptrs[methods.index("SetInt32")]
+        )
+        GetInt32 = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int))(
+            ptrs[methods.index("GetInt32")]
+        )
+        sec = f"steam.app.{int(appid)}".encode("ascii")
+        serr = ctypes.c_int(0)
+        if resolution_override is not None:
+            SetInt32(sec, b"resolutionOverride", int(resolution_override), ctypes.byref(serr))
+        if refresh_rate is not None:
+            SetInt32(sec, b"preferredRefreshRate", int(refresh_rate), ctypes.byref(serr))
+        return {
+            "appid": int(appid),
+            "resolutionOverride": int(GetInt32(sec, b"resolutionOverride", ctypes.byref(serr))),
+            "preferredRefreshRate": int(GetInt32(sec, b"preferredRefreshRate", ctypes.byref(serr))),
+        }
+    finally:
+        lib.VR_ShutdownInternal()
+
+
+def _read_existing_kv(live_path: Path) -> dict:
+    out = {}
+    if live_path.is_file():
+        for line in live_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
 def write_live_config(
     live_path: Path,
     *,
-    mode: str = "split",
-    compare: str = "nearest",
-    roi_size: int = 384,
-    hud: int = 1,
+    mode: str = "fgpu",
+    compare: str = "bilinear",
+    roi_size: int = 768,
+    hud: int = 0,
+    scale: float | None = None,
+    render_px: int | None = None,
+    sharpness: float | None = None,
 ):
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if compare not in COMPARES:
         raise ValueError(f"compare must be one of {COMPARES}")
-    if roi_size < 128 or roi_size > 1024 or (roi_size % 4) != 0:
-        raise ValueError("roi_size must be a multiple of 4 in 128..1024")
+    if roi_size < 128 or roi_size > 1536 or (roi_size % 4) != 0:
+        raise ValueError("roi_size must be a multiple of 4 in 128..1536")
+    existing = _read_existing_kv(live_path)
+    explicit_scale = scale is not None
+    if scale is None:
+        try:
+            scale = float(existing.get("scale", 5.0 / 7.0))
+        except ValueError:
+            scale = 5.0 / 7.0
+    eff_scale = float(scale)
+    if not (0.35 <= eff_scale <= 0.90):
+        raise ValueError("scale must be in 0.35..0.90 (e.g. 0.50=Perf, 0.67=Quality, 0.7143=Factory2160->3024)")
+
+    if render_px is None:
+        if explicit_scale:
+            eff_px = 0
+        else:
+            try:
+                eff_px = int(existing.get("render_px", 0))
+            except ValueError:
+                eff_px = 0
+    else:
+        eff_px = int(render_px)
+    if eff_px != 0 and (eff_px < 256 or eff_px > 2560 or (eff_px % 4) != 0):
+        raise ValueError("render_px must be 0 or a multiple of 4 in 256..2560")
+
+    if sharpness is None:
+        default_sh = 0.45 if mode in ("fgpu", "fgpu_split") else 0.0
+        try:
+            sharpness = float(existing["sharpness"]) if "sharpness" in existing else default_sh
+        except ValueError:
+            sharpness = default_sh
+    eff_sharp = float(sharpness)
+    if not (0.0 <= eff_sharp <= 1.5):
+        raise ValueError("sharpness must be in 0.0..1.5")
+
     live_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = live_path.with_suffix(".ini.tmp")
     content = (
@@ -187,6 +303,9 @@ def write_live_config(
         f"compare={compare}\n"
         f"roi={roi_size}\n"
         f"hud={1 if hud else 0}\n"
+        f"scale={eff_scale:.4f}\n"
+        f"render_px={eff_px}\n"
+        f"sharpness={eff_sharp:.2f}\n"
     )
     tmp.write_text(content, encoding="utf-8")
     os.chmod(tmp, 0o644)
@@ -242,7 +361,15 @@ def install_lepton_layer(
         os.chmod(layout["implicit_manifest_host"], 0o644)
 
     if not layout["live_host"].exists():
-        write_live_config(layout["live_host"], mode="split", compare="nearest", roi_size=roi_size, hud=1)
+        write_live_config(
+            layout["live_host"],
+            mode="fgpu",
+            compare="bilinear",
+            roi_size=roi_size,
+            hud=0,
+            scale=5.0 / 7.0,
+            sharpness=0.45,
+        )
 
     launch_options = (
         f"VK_INSTANCE_LAYERS=none "
@@ -322,18 +449,28 @@ def main(argv=None):
 
     inst = sub.add_parser("install", help="stage Android Bionic OpenXR layer and print/apply Steam Launch Options")
     inst.add_argument("--build-dir", type=Path, default=Path("/tmp/sf-vr-build"))
-    inst.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=384)
+    inst.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=768)
+    inst.add_argument("--scale", type=float, default=None, help="optional render scale (default 0.7143 = 2160->3024)")
+    inst.add_argument("--render-px", type=int, default=None, help="exact game render eye width (e.g. 1920 or 2160; 0=use scale)")
+    inst.add_argument("--target-px", type=int, default=None, help="optional SteamVR resolutionOverride (e.g. 3024 or 3408; requires --appid)")
+    inst.add_argument("--hz", type=int, default=None, help="optional SteamVR preferredRefreshRate (e.g. 90 or 120; requires --appid)")
     inst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 885000) to configure live via Steam CEF")
 
     uninst = sub.add_parser("uninstall", help="remove staged Android Bionic OpenXR layer and shared config")
     uninst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 885000) whose Launch Options should be restored")
 
-    mode_cmd = sub.add_parser("mode", help="switch live VR upscaling mode on the fly (no game restart)")
-    mode_cmd.add_argument("mode", choices=MODES, help="split (left=baseline, right=NPU), npu, gpu, or nearest")
-    mode_cmd.add_argument("--compare", choices=COMPARES, default="nearest", help="left-side baseline in split mode")
-    mode_cmd.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=384, help="foveated low-res ROI size (384=120Hz, 512=90Hz)")
-    mode_cmd.add_argument("--hud", type=int, choices=(0, 1), default=1, help="1=show split/ROI indicator, 0=hide")
+    mode_cmd = sub.add_parser("mode", help="switch live VR upscaling mode on the fly (scale/render-px/target-px apply on next game launch)")
+    mode_cmd.add_argument("mode", choices=MODES, help="fgpu (default), fgpu_split, gpu, bilinear, nearest, split (NPU), or npu")
+    mode_cmd.add_argument("--compare", choices=COMPARES, default="bilinear", help="left-side baseline in split / fgpu_split mode")
+    mode_cmd.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=768, help="foveated low-res diameter/ROI (e.g. 768 for fgpu, 384/512 for npu)")
+    mode_cmd.add_argument("--hud", type=int, choices=(0, 1), default=0, help="1=show split/ROI indicator, 0=hide (default 0)")
     mode_cmd.add_argument("--no-hud", action="store_true", help="hide split divider / ROI indicator ring")
+    mode_cmd.add_argument("--scale", type=float, default=None, help="render scale for next launch (e.g. 0.7143 for 2160->3024, 0.67, 0.50)")
+    mode_cmd.add_argument("--render-px", type=int, default=None, help="exact game render eye width for next launch (e.g. 1920 or 2160; 0=use scale)")
+    mode_cmd.add_argument("--target-px", type=int, default=None, help="optional SteamVR resolutionOverride (e.g. 3024 or 3408; requires --appid)")
+    mode_cmd.add_argument("--hz", type=int, default=None, help="optional SteamVR preferredRefreshRate (e.g. 90 or 120; requires --appid)")
+    mode_cmd.add_argument("--appid", type=int, default=None, help="Steam AppID when setting --target-px / --hz")
+    mode_cmd.add_argument("--sharpness", type=float, default=None, help="foveal RCAS micro-contrast sharpness 0.0..1.5 (default 0.45 for fgpu)")
 
     stat_cmd = sub.add_parser("status", help="read live telemetry emitted by the OpenXR layer inside the game")
     stat_cmd.add_argument("--watch", nargs="?", const=1.0, type=float, default=0.0, help="poll interval in seconds (default 1.0s when passed)")
@@ -343,6 +480,20 @@ def main(argv=None):
         layout = paths_for_steam(args.steam_root)
         if args.command == "install":
             info = install_lepton_layer(args.build_dir, args.steam_root, roi_size=args.roi_size, appid=args.appid)
+            if args.scale is not None or args.render_px is not None:
+                write_live_config(
+                    layout["live_host"],
+                    mode="fgpu",
+                    compare="bilinear",
+                    roi_size=args.roi_size,
+                    hud=0,
+                    scale=args.scale,
+                    render_px=args.render_px,
+                )
+            if args.appid is not None and (args.target_px is not None or args.hz is not None):
+                info["steamvr_video"] = set_steamvr_app_video(
+                    args.appid, resolution_override=args.target_px, refresh_rate=args.hz
+                )
             print(json.dumps(info, indent=2))
             return 0
         if args.command == "uninstall":
@@ -356,7 +507,13 @@ def main(argv=None):
                 compare=args.compare,
                 roi_size=args.roi_size,
                 hud=hud_val,
+                scale=args.scale,
+                render_px=args.render_px,
+                sharpness=args.sharpness,
             )
+            if args.appid is not None and (args.target_px is not None or args.hz is not None):
+                vr_vid = set_steamvr_app_video(args.appid, resolution_override=args.target_px, refresh_rate=args.hz)
+                print(json.dumps(vr_vid))
             print(layout["live_host"].read_text(encoding="utf-8").strip())
             return 0
 

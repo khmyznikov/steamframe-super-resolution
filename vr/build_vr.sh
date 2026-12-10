@@ -6,11 +6,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-/tmp/sf-vr-build}"
 mkdir -p "$OUT_DIR/spv"
 
-# 1. Compile Hexagon v75 cached uint8 s2d4 kernel + default weight blob
+# 1. Compile Hexagon v75 cached uint8 s2d4 kernel + default weight blob (preserving trained VRS2 weights if present)
 PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel build \
   --output "$OUT_DIR/vr_s2d_u8.bin" >/dev/null
-PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel pack-weights \
-  --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
+if [ ! -f "$OUT_DIR/vr_s2d_u8.weights" ] || [ "$(wc -c < "$OUT_DIR/vr_s2d_u8.weights")" -ne 155648 ] || [ "${SF_RESET_DEFAULT_WEIGHTS:-0}" = "1" ]; then
+  PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel pack-weights \
+    --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
+fi
 
 # 2. Compile Turnip GLSL compute shaders -> SPIR-V -> C uint32 headers
 glslc -fshader-stage=compute -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp" -o "$OUT_DIR/spv/pack.spv"

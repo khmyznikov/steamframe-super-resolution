@@ -18,14 +18,22 @@ layout(push_constant) uniform PushConsts {
     int inH;        // e.g. 864
     int outW;       // e.g. 1728
     int outH;       // e.g. 1728
-    int roiOutX;    // e.g. 352 for centered 1024x1024 ROI, or 0 for full-eye strip
-    int roiOutY;    // e.g. 352 for centered 1024x1024 ROI, or 0 / 864 for strip
-    int roiOutW;    // e.g. 1024 or 1728
-    int roiOutH;    // e.g. 1024 or 864
+    int roiOutX;    // e.g. 480 for centered 768x768 ROI, or 0 for full-eye strip
+    int roiOutY;    // e.g. 480 for centered 768x768 ROI, or 0 / 864 for strip
+    int roiOutW;    // e.g. 768 / 1024 / 1728
+    int roiOutH;    // e.g. 768 / 1024 / 864
     int bpr;        // ((roiOutW / 8) + 31) / 32
     int npuActive;  // 1 = NPU buffer valid, 0 = GPU-only fallback (passthrough / BUSY)
     int featherPx;  // smooth blend border in output pixels (e.g. 32 for foveated, 0 for strip)
-    int stripOnly;  // 1 = only write pixels inside [roiOutY .. roiOutY + roiOutH)
+    int modeFlags;  // bits 0..1: 0=npu,1=split,2=gpu,3=nearest | bit 2: compareNearest | bit 3: hud | bit 4: swapRB | bit 5: stripOnly
+    float tanL;
+    float tanR;
+    float tanY0;
+    float tanY1;
+    float r00; float r01; float r02;
+    float r10; float r11; float r12;
+    float r20; float r21; float r22;
+    float roiHalfTan;
 } pc;
 
 uint readNpuByte(int byteIdx) {
@@ -86,10 +94,28 @@ vec3 sampleCatmullRom5(vec2 uv) {
     return vec3(clamp((c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum, cMin, cMax));
 }
 
+vec3 sampleNearest(int ox, int oy) {
+    int sx = clamp((ox * pc.inW) / max(pc.outW, 1), 0, pc.inW - 1);
+    int sy = clamp((oy * pc.inH) / max(pc.outH, 1), 0, pc.inH - 1);
+    return texelFetch(uLowResEye, ivec2(sx, sy), 0).rgb;
+}
+
+void writeOut(ivec2 pos, vec3 col) {
+    if ((pc.modeFlags & 16) != 0) {
+        col = col.bgr;
+    }
+    imageStore(uDstEye, pos, vec4(col, 1.0));
+}
+
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
     int oy = int(gl_GlobalInvocationID.y);
-    if (pc.stripOnly != 0) {
+    bool stripOnly      = (pc.modeFlags & 32) != 0;
+    int  dispMode       = pc.modeFlags & 3;
+    bool compareNearest = (pc.modeFlags & 4) != 0;
+    bool hudOn          = (pc.modeFlags & 8) != 0;
+
+    if (stripOnly) {
         oy += pc.roiOutY;
         if (ox >= pc.outW || oy >= pc.roiOutY + pc.roiOutH || oy >= pc.outH) return;
     } else {
@@ -97,8 +123,48 @@ void main() {
     }
 
     vec2 uv = (vec2(float(ox), float(oy)) + 0.5) / vec2(float(pc.outW), float(pc.outH));
+
+    // Transform pixel view ray into Cyclopean Head space so stereo eyes fuse with zero cant/roll offset
+    vec3 dEye = vec3(mix(pc.tanL, pc.tanR, uv.x), mix(pc.tanY0, pc.tanY1, uv.y), -1.0);
+    vec3 dHead = vec3(
+        dot(vec3(pc.r00, pc.r01, pc.r02), dEye),
+        dot(vec3(pc.r10, pc.r11, pc.r12), dEye),
+        dot(vec3(pc.r20, pc.r21, pc.r22), dEye)
+    );
+    vec2 headTan = dHead.xy / max(-dHead.z, 1e-4);
+
+    if (dispMode == 3) {
+        writeOut(ivec2(ox, oy), sampleNearest(ox, oy));
+        return;
+    }
+
+    if (dispMode == 2) {
+        writeOut(ivec2(ox, oy), sampleCatmullRom5(uv));
+        return;
+    }
+
+    if (dispMode == 1) {
+        if (hudOn && abs(headTan.x) <= 0.0022) {
+            vec3 lineCol = (pc.npuActive != 0) ? vec3(0.10, 0.95, 0.35) : vec3(1.00, 0.65, 0.10);
+            writeOut(ivec2(ox, oy), lineCol);
+            return;
+        }
+        if (hudOn && pc.roiHalfTan > 0.0) {
+            float boxDist = max(abs(headTan.x), abs(headTan.y));
+            if (abs(boxDist - pc.roiHalfTan) <= 0.0020) {
+                writeOut(ivec2(ox, oy), vec3(0.15, 0.85, 1.00));
+                return;
+            }
+        }
+        if (headTan.x < 0.0) {
+            vec3 leftCol = compareNearest ? sampleNearest(ox, oy) : sampleCatmullRom5(uv);
+            writeOut(ivec2(ox, oy), leftCol);
+            return;
+        }
+    }
+
     if (pc.npuActive == 0) {
-        imageStore(uDstEye, ivec2(ox, oy), vec4(sampleCatmullRom5(uv), 1.0));
+        writeOut(ivec2(ox, oy), sampleCatmullRom5(uv));
         return;
     }
 
@@ -106,23 +172,23 @@ void main() {
     int ly = oy - pc.roiOutY;
     bool inRoi = (lx >= 0 && lx < pc.roiOutW && ly >= 0 && ly < pc.roiOutH);
     if (!inRoi) {
-        imageStore(uDstEye, ivec2(ox, oy), vec4(sampleCatmullRom5(uv), 1.0));
+        writeOut(ivec2(ox, oy), sampleCatmullRom5(uv));
         return;
     }
 
     vec3 npuCol = readNpuPixel(lx, ly);
     if (pc.featherPx <= 0) {
-        imageStore(uDstEye, ivec2(ox, oy), vec4(npuCol, 1.0));
+        writeOut(ivec2(ox, oy), npuCol);
         return;
     }
 
     int distEdge = min(min(lx, pc.roiOutW - 1 - lx), min(ly, pc.roiOutH - 1 - ly));
     if (distEdge >= pc.featherPx) {
-        imageStore(uDstEye, ivec2(ox, oy), vec4(npuCol, 1.0));
+        writeOut(ivec2(ox, oy), npuCol);
         return;
     }
 
     float wNpu = smoothstep(0.0, float(pc.featherPx), float(distEdge));
     vec3 gpuCol = sampleCatmullRom5(uv);
-    imageStore(uDstEye, ivec2(ox, oy), vec4(mix(gpuCol, npuCol, wNpu), 1.0));
+    writeOut(ivec2(ox, oy), mix(gpuCol, npuCol, wNpu));
 }

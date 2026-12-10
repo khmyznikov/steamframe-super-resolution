@@ -46,6 +46,7 @@ static uint32_t findMemType(VkPhysicalDevice phys, uint32_t bits, VkMemoryProper
 struct MockRuntimeSwapchain {
     uint32_t                    width = 0;
     uint32_t                    height = 0;
+    uint32_t                    arraySize = 1;
     VkFormat                    format = VK_FORMAT_R8G8B8A8_UNORM;
     VkDevice                    dev = VK_NULL_HANDLE;
     std::vector<VkImage>        images;
@@ -124,6 +125,7 @@ static XrResult XRAPI_CALL rt_xrCreateSwapchain(
     MockRuntimeSwapchain msc;
     msc.width = ci->width;
     msc.height = ci->height;
+    msc.arraySize = ci->arraySize;
     msc.format = static_cast<VkFormat>(ci->format);
     msc.dev = gRt.dev;
 
@@ -134,11 +136,11 @@ static XrResult XRAPI_CALL rt_xrCreateSwapchain(
         ici.format = msc.format;
         ici.extent = {msc.width, msc.height, 1};
         ici.mipLevels = 1;
-        ici.arrayLayers = 1;
+        ici.arrayLayers = msc.arraySize;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImage img = VK_NULL_HANDLE;
         if (vkCreateImage(gRt.dev, &ici, nullptr, &img) != VK_SUCCESS) return XR_ERROR_RUNTIME_FAILURE;
@@ -234,7 +236,8 @@ static XrResult XRAPI_CALL rt_CreateApiLayerInstance(
 }
 
 static void uploadTestPattern(
-    VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qf, VkImage dstImg, uint32_t w, uint32_t h, int eye
+    VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qf,
+    VkImage dstImg, uint32_t w, uint32_t h, uint32_t arrayLayer, int eye
 ) {
     VkDeviceSize sz = static_cast<VkDeviceSize>(w) * h * 4;
     VkBuffer stageBuf = VK_NULL_HANDLE;
@@ -273,24 +276,24 @@ static void uploadTestPattern(
     VkImageMemoryBarrier pre = {};
     pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    pre.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    pre.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     pre.image = dstImg;
-    pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &pre);
 
     VkBufferImageCopy reg = {};
-    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
     reg.imageExtent = {w, h, 1};
     vkCmdCopyBufferToImage(cb, stageBuf, dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
     VkImageMemoryBarrier post = pre;
     post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    post.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
     post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    post.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    post.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &post);
     vkEndCommandBuffer(cb);
 
@@ -304,7 +307,8 @@ static void uploadTestPattern(
 }
 
 static void downloadImageRgba(
-    VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qf, VkImage srcImg, uint32_t w, uint32_t h, const char* dumpPath
+    VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qf,
+    VkImage srcImg, uint32_t w, uint32_t h, uint32_t arrayLayer, const char* dumpPath
 ) {
     VkDeviceSize sz = static_cast<VkDeviceSize>(w) * h * 4;
     VkBuffer stageBuf = VK_NULL_HANDLE;
@@ -327,10 +331,22 @@ static void downloadImageRgba(
 
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     vkBeginCommandBuffer(cb, &bi);
+    VkImageMemoryBarrier pre = {};
+    pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pre.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.image = srcImg;
+    pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &pre);
+
     VkBufferImageCopy reg = {};
-    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
     reg.imageExtent = {w, h, 1};
-    vkCmdCopyImageToBuffer(cb, srcImg, VK_IMAGE_LAYOUT_GENERAL, stageBuf, 1, &reg);
+    vkCmdCopyImageToBuffer(cb, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stageBuf, 1, &reg);
     vkEndCommandBuffer(cb);
 
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
@@ -356,12 +372,16 @@ static void downloadImageRgba(
 int main(int argc, char** argv) {
     const char* layerSo = nullptr;
     const char* dumpRgba = nullptr;
+    const char* dumpRightRgba = nullptr;
+    bool multiview = false;
     int warmup = 2;
     int repeats = 15;
 
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--layer") == 0 && i + 1 < argc) layerSo = argv[++i];
         else if (std::strcmp(argv[i], "--dump-rgba") == 0 && i + 1 < argc) dumpRgba = argv[++i];
+        else if (std::strcmp(argv[i], "--dump-right-rgba") == 0 && i + 1 < argc) dumpRightRgba = argv[++i];
+        else if (std::strcmp(argv[i], "--multiview") == 0) multiview = true;
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) repeats = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--eye-size") == 0 && i + 1 < argc) {
@@ -479,19 +499,37 @@ int main(int argc, char** argv) {
     pfnCreateSession(xrInst, &sci, &xrSess);
 
     XrSwapchain eyeSc[2] = {nullptr, nullptr};
-    for (int e = 0; e < 2; e++) {
+    if (multiview) {
         XrSwapchainCreateInfo swci = {
             XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
             XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT,
-            VK_FORMAT_R8G8B8A8_UNORM, 1, appW, appH, 1, 1, 1
+            VK_FORMAT_R8G8B8A8_SRGB, 1, appW, appH, 1, 2, 1
         };
-        pfnCreateSc(xrSess, &swci, &eyeSc[e]);
+        pfnCreateSc(xrSess, &swci, &eyeSc[0]);
+        eyeSc[1] = eyeSc[0];
         uint32_t ic = 0;
-        pfnEnumScImgs(eyeSc[e], 0, &ic, nullptr);
+        pfnEnumScImgs(eyeSc[0], 0, &ic, nullptr);
         std::vector<XrSwapchainImageVulkanKHR> imgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
-        pfnEnumScImgs(eyeSc[e], ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
+        pfnEnumScImgs(eyeSc[0], ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
         for (uint32_t k = 0; k < ic; k++) {
-            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, e);
+            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 0, 0);
+            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 1, 1);
+        }
+    } else {
+        for (int e = 0; e < 2; e++) {
+            XrSwapchainCreateInfo swci = {
+                XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT,
+                VK_FORMAT_R8G8B8A8_UNORM, 1, appW, appH, 1, 1, 1
+            };
+            pfnCreateSc(xrSess, &swci, &eyeSc[e]);
+            uint32_t ic = 0;
+            pfnEnumScImgs(eyeSc[e], 0, &ic, nullptr);
+            std::vector<XrSwapchainImageVulkanKHR> imgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
+            pfnEnumScImgs(eyeSc[e], ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
+            for (uint32_t k = 0; k < ic; k++) {
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 0, e);
+            }
         }
     }
 
@@ -501,7 +539,8 @@ int main(int argc, char** argv) {
     for (int f = 0; f < warmup + repeats; f++) {
         if (f == warmup) getStats(&dummyStats, 1);
 
-        for (int e = 0; e < 2; e++) {
+        int numSc = multiview ? 1 : 2;
+        for (int e = 0; e < numSc; e++) {
             uint32_t idx = 0;
             XrSwapchainImageAcquireInfo acq = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
             XrSwapchainImageWaitInfo wt = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
@@ -514,7 +553,11 @@ int main(int argc, char** argv) {
         XrCompositionLayerProjectionView pViews[2] = {};
         for (int e = 0; e < 2; e++) {
             pViews[e].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            pViews[e].subImage = {eyeSc[e], {{0, 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}}, 0};
+            pViews[e].subImage = {
+                eyeSc[e],
+                {{0, 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}},
+                multiview ? static_cast<uint32_t>(e) : 0u
+            };
         }
         XrCompositionLayerProjection projLayer = {
             XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, nullptr, 2, pViews
@@ -544,7 +587,12 @@ int main(int argc, char** argv) {
     if (dumpRgba && gRt.lastSubmittedSc[0]) {
         auto& msc = gRt.swapchains[reinterpret_cast<uint64_t>(gRt.lastSubmittedSc[0])];
         uint32_t lastCompIdx = (msc.acqIdx + static_cast<uint32_t>(msc.images.size()) - 1) % static_cast<uint32_t>(msc.images.size());
-        downloadImageRgba(vkPhys, vkDev, vkQ, 0, msc.images[lastCompIdx], msc.width, msc.height, dumpRgba);
+        downloadImageRgba(vkPhys, vkDev, vkQ, 0, msc.images[lastCompIdx], msc.width, msc.height, 0, dumpRgba);
+    }
+    if (dumpRightRgba && gRt.lastSubmittedSc[1]) {
+        auto& msc = gRt.swapchains[reinterpret_cast<uint64_t>(gRt.lastSubmittedSc[1])];
+        uint32_t lastCompIdx = (msc.acqIdx + static_cast<uint32_t>(msc.images.size()) - 1) % static_cast<uint32_t>(msc.images.size());
+        downloadImageRgba(vkPhys, vkDev, vkQ, 0, msc.images[lastCompIdx], msc.width, msc.height, multiview ? 1u : 0u, dumpRightRgba);
     }
 
     auto med = [](std::vector<double> v) {
@@ -579,7 +627,11 @@ int main(int argc, char** argv) {
         med(packMs), med(cdspMs), med(unpackMs), med(stereoEndMs), p95(stereoEndMs)
     );
 
-    for (int e = 0; e < 2; e++) pfnDestroySc(eyeSc[e]);
+    if (multiview) {
+        pfnDestroySc(eyeSc[0]);
+    } else {
+        for (int e = 0; e < 2; e++) pfnDestroySc(eyeSc[e]);
+    }
     pfnDestroySession(xrSess);
     pfnDestroyInst(xrInst);
     vkDestroyDevice(vkDev, nullptr);

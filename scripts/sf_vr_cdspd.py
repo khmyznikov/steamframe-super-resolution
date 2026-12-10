@@ -244,34 +244,39 @@ class VrCdspDaemon:
             print(f"sf_vr_cdspd READY on {self.socket_path}", flush=True)
 
             served = 0
-            while self.running:
-                readable, _, _ = select.select([srv], [], [], 0.1)
-                if not readable:
-                    if time.monotonic() - self._last_job_t >= self.idle_timeout_s:
-                        self.session.idle()
-                    continue
-                conn, _ = srv.accept()
-                conn.settimeout(2.0)
-                try:
-                    while self.running:
-                        rlist, _, _ = select.select([conn], [], [], 0.1)
-                        if not rlist:
-                            if time.monotonic() - self._last_job_t >= self.idle_timeout_s:
-                                self.session.idle()
+            clients: list[socket.socket] = []
+            try:
+                while self.running:
+                    readable, _, _ = select.select([srv, *clients], [], [], 0.1)
+                    if not readable:
+                        if time.monotonic() - self._last_job_t >= self.idle_timeout_s:
+                            self.session.idle()
+                        continue
+                    for sock_ready in readable:
+                        if sock_ready is srv:
+                            conn, _ = srv.accept()
+                            conn.settimeout(2.0)
+                            clients.append(conn)
                             continue
-                        raw = recv_exact(conn, REQ_STRUCT.size)
-                        if raw is None:
-                            break
-                        if not self.handle_request(conn, raw):
-                            break
-                except (ConnectionError, OSError):
-                    pass
-                finally:
-                    conn.close()
-                    self.session.idle()
-                served += 1
-                if max_clients > 0 and served >= max_clients:
-                    break
+                        drop = False
+                        try:
+                            raw = recv_exact(sock_ready, REQ_STRUCT.size)
+                            if raw is None or not self.handle_request(sock_ready, raw):
+                                drop = True
+                        except (ConnectionError, OSError):
+                            drop = True
+                        if drop:
+                            clients.remove(sock_ready)
+                            sock_ready.close()
+                            served += 1
+                            if not clients:
+                                self.session.idle()
+                    if max_clients > 0 and served >= max_clients and not clients:
+                        break
+            finally:
+                for c in clients:
+                    c.close()
+                self.session.idle()
         finally:
             srv.close()
             if self.socket_path.exists():

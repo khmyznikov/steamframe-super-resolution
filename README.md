@@ -488,12 +488,39 @@ SF_VR_DAEMON_SOCK=/tmp/sf-vr-cdsp.sock SF_VR_MODE=foveated SF_VR_ROI_SIZE=512 \
 | **Full-Eye NPU** (`SF_VR_MODE=fulleye`) | `100%` `1728×1728` (2 strips/eye, `0` seam err) | `1.79 ms` | `16.85 ms` | `4.17 ms` | **`22.68 ms`** (`24.05 ms`) | Offline / `45→90` reproj |
 | **Passthrough `BUSY` Fallback** | `0%` NPU (`100%` GPU Catmull-Rom) | — | — | `2.52 ms` | **`3.38 ms`** (`4.43 ms`) | **`120–144 Hz` (`0` drops)** |
 
+#### Live side-by-side testing in Lepton Android VR games (`scripts/sf_vr_lepton.py`)
+
+`vr/build_vr.sh` also builds an Android Bionic (`aarch64-linux-android29`) OpenXR
+API layer (`android/libXrApiLayer_SF_vr_upscale.so`, `NEEDED`: `libc.so`,
+`libdl.so`, `liblog.so`, `libvulkan.so`) supporting `VK_KHR_multiview`
+(`arraySize = 2`), `SRGB`/`UNORM`/`RGBA8`/`BGRA8` swapchains (`8.27 ms` stereo
+`xrEndFrame` median on hardware), and live synchronized stereo split-screen
+comparison (`left = nearest | catmull`, `right = Hexagon v75 NPU`, emerald-green
+HUD divider when NPU is active, amber when fallback is active):
+
+```sh
+./vr/build_vr.sh /tmp/sf-vr-build
+# Stages the Bionic layer and applies Launch Options live in Steam via SharedJSContext:
+python3 -m scripts.sf_vr_lepton install --build-dir /tmp/sf-vr-build --roi 384 --appid 885000
+sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
+  python3 -m scripts.sf_vr_cdspd --run-on-device \
+  --socket "$HOME/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock" \
+  --kernel /tmp/sf-vr-build/vr_s2d_u8.bin \
+  --weights /tmp/sf-vr-build/vr_s2d_u8.weights
+# Switch live while wearing the headset (no game restart needed):
+python3 -m scripts.sf_vr_lepton mode split --compare nearest --roi 384 --hud 1
+python3 -m scripts.sf_vr_lepton mode npu --roi 384 --hud 0
+python3 -m scripts.sf_vr_lepton status --watch
+# Clean up and restore the game's previous Launch Options when finished:
+python3 -m scripts.sf_vr_lepton uninstall --appid 885000
+```
+
 ### Host-only checks
 
 ```sh
 # FastRPC, stock-firmware CDSP, and VR bridge probes/mocked runners (no extra dependencies)
 python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
-# All 37 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR daemon/ELF, and ONNX fixtures
+# All 38 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR daemon/ELF/Lepton, and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
 ```

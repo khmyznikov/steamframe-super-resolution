@@ -70,7 +70,10 @@ typedef struct XrSwapchain_T* XrSwapchain;
 #define XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO      57
 #define XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR       1000025000
 #define XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR        1000025001
+#define XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR   1000090000
 #define XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR     1000090001
+#define XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR 1000024001
+#define XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR          1000024004
 
 #define XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO 2
 
@@ -141,6 +144,16 @@ typedef struct XrGraphicsBindingVulkanKHR {
     uint32_t         queueIndex;
 } XrGraphicsBindingVulkanKHR;
 
+typedef struct XrVulkanInstanceCreateInfoKHR {
+    XrStructureType              type;
+    const void*                  next;
+    XrSystemId                   systemId;
+    XrFlags64                    createFlags;
+    PFN_vkGetInstanceProcAddr    pfnGetInstanceProcAddr;
+    const VkInstanceCreateInfo*  vulkanCreateInfo;
+    const VkAllocationCallbacks* vulkanAllocator;
+} XrVulkanInstanceCreateInfoKHR;
+
 typedef struct XrVulkanDeviceCreateInfoKHR {
     XrStructureType              type;
     const void*                  next;
@@ -176,6 +189,20 @@ typedef struct XrSwapchainImageVulkanKHR {
     void*           next;
     VkImage         image;
 } XrSwapchainImageVulkanKHR;
+
+typedef struct XrGraphicsBindingOpenGLESAndroidKHR {
+    XrStructureType type;
+    const void*     next;
+    void*           display;
+    void*           config;
+    void*           context;
+} XrGraphicsBindingOpenGLESAndroidKHR;
+
+typedef struct XrSwapchainImageOpenGLESKHR {
+    XrStructureType type;
+    void*           next;
+    uint32_t        image;
+} XrSwapchainImageOpenGLESKHR;
 
 typedef struct XrSwapchainImageAcquireInfo {
     XrStructureType type;
@@ -247,6 +274,10 @@ typedef XrResult (XRAPI_PTR *PFN_xrDestroyInstance)(XrInstance instance);
 typedef XrResult (XRAPI_PTR *PFN_xrEnumerateViewConfigurationViews)(
     XrInstance instance, XrSystemId systemId, XrViewConfigurationType viewConfigurationType,
     uint32_t viewCapacityInput, uint32_t* viewCountOutput, XrViewConfigurationView* views);
+typedef XrResult (XRAPI_PTR *PFN_xrGetVulkanInstanceExtensionsKHR)(
+    XrInstance instance, XrSystemId systemId, uint32_t bufferCapacityInput, uint32_t* bufferCountOutput, char* buffer);
+typedef XrResult (XRAPI_PTR *PFN_xrCreateVulkanInstanceKHR)(
+    XrInstance instance, const XrVulkanInstanceCreateInfoKHR* createInfo, VkInstance* vulkanInstance, VkResult* vulkanResult);
 typedef XrResult (XRAPI_PTR *PFN_xrGetVulkanDeviceExtensionsKHR)(
     XrInstance instance, XrSystemId systemId, uint32_t bufferCapacityInput, uint32_t* bufferCountOutput, char* buffer);
 typedef XrResult (XRAPI_PTR *PFN_xrCreateVulkanDeviceKHR)(

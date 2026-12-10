@@ -1,12 +1,13 @@
-/* Steam Frame Zero-Copy Hexagon v75 CDSP OpenXR Upscaling API Layer.
+/* Steam Frame Zero-Copy Hexagon v75 CDSP OpenXR Upscaling API Layer
+ * (Host SteamOS glibc + Lepton Android Bionic arm64-v8a, zero C++ stdlib).
  *
- * Intercepts OpenXR stereo projection views:
- *   1. xrEnumerateViewConfigurationViews: scales recommended eye size by 0.5x (e.g. 1728 -> 864)
- *   2. xrGetVulkanDeviceExtensionsKHR / xrCreateVulkanDeviceKHR: enables external_memory_dma_buf
+ * Intercepts OpenXR stereo & multiview (arraySize = 1 | 2) projection views:
+ *   1. xrEnumerateViewConfigurationViews: scales recommended eye size by 0.5x (1728 -> 864)
+ *   2. xrGetVulkan{Instance,Device}ExtensionsKHR / xrCreateVulkan{Instance,Device}KHR
  *   3. xrCreateSession: imports @dsp_service 32 MiB udmabuf from sf_vr_cdspd (0 CPU copy)
- *   4. xrCreateSwapchain: pairs game 864x864 VkImages with compositor 1728x1728 XrSwapchain
- *   5. xrEndFrame: runs Adreno pack_eye_s2d4_u8 -> CDSP vr_s2d_u8 -> Adreno unpack_eye_foveated_u8
- *      with automatic 0-drop GPU Catmull-Rom fallback on CDSP BUSY (passthrough coexistence).
+ *   4. xrCreateSwapchain: pairs game 864x864x{1,2} VkImages with 1728x1728x{1,2} XrSwapchain
+ *   5. xrEndFrame: live hot-reloads SF_VR_LIVE_FILE (split | npu | gpu | nearest) and runs
+ *      Adreno pack_eye_s2d4_u8 -> CDSP vr_s2d_u8 -> Adreno unpack_eye_foveated_u8 -> CopyImage.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -17,27 +18,134 @@
 #include "pack_eye_s2d4_u8_spv.h"
 #include "unpack_eye_foveated_u8_spv.h"
 
-#include <algorithm>
-#include <cstring>
+#ifdef SF_ANDROID_BIONIC
+typedef long ssize_t;
+struct timespec { long tv_sec; long tv_nsec; };
+struct timeval  { long tv_sec; long tv_usec; };
+struct sockaddr { uint16_t sa_family; char sa_data[14]; };
+struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
+struct iovec    { void* iov_base; size_t iov_len; };
+struct msghdr {
+    void*         msg_name;
+    int           msg_namelen;
+    int           _pad0;
+    struct iovec* msg_iov;
+    size_t        msg_iovlen;
+    void*         msg_control;
+    size_t        msg_controllen;
+    int           msg_flags;
+    int           _pad1;
+};
+struct cmsghdr {
+    size_t cmsg_len;
+    int    cmsg_level;
+    int    cmsg_type;
+};
+#define SF_ALIGN(n) (((n) + sizeof(size_t) - 1u) & ~(sizeof(size_t) - 1u))
+#define CMSG_SPACE(l) (SF_ALIGN(sizeof(struct cmsghdr)) + SF_ALIGN(l))
+#define CMSG_LEN(l)   (SF_ALIGN(sizeof(struct cmsghdr)) + (l))
+#define CMSG_DATA(cmsg) (reinterpret_cast<unsigned char*>(cmsg) + SF_ALIGN(sizeof(struct cmsghdr)))
+#define CMSG_FIRSTHDR(mhdr) ((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? reinterpret_cast<struct cmsghdr*>((mhdr)->msg_control) : nullptr)
+
+#define AF_UNIX          1
+#define SOCK_STREAM      1
+#define SOCK_CLOEXEC     0x80000
+#define SOL_SOCKET       1
+#define SCM_RIGHTS       1
+#define SO_RCVTIMEO      20
+#define SO_SNDTIMEO      21
+#define MSG_NOSIGNAL     0x4000
+#define MSG_CMSG_CLOEXEC 0x40000000
+#define O_RDONLY         0
+#define O_WRONLY         1
+#define O_CREAT          0x40
+#define O_TRUNC          0x200
+#define O_CLOEXEC        0x80000
+#define CLOCK_MONOTONIC  1
+#define ANDROID_LOG_INFO 4
+
+extern "C" {
+char*   getenv(const char* name);
+int     atoi(const char* s);
+int     strcmp(const char* a, const char* b);
+int     strncmp(const char* a, const char* b, size_t n);
+const char* strstr(const char* haystack, const char* needle);
+size_t  strlen(const char* s);
+char*   strncpy(char* dst, const char* src, size_t n);
+void*   memcpy(void* dst, const void* src, size_t n);
+void*   memset(void* dst, int c, size_t n);
+int     snprintf(char* str, size_t size, const char* fmt, ...);
+int     open(const char* path, int flags, ...);
+ssize_t read(int fd, void* buf, size_t count);
+ssize_t write(int fd, const void* buf, size_t count);
+int     close(int fd);
+int     dup(int oldfd);
+int     unlink(const char* path);
+int     rename(const char* oldp, const char* newp);
+int     socket(int domain, int type, int protocol);
+int     connect(int sockfd, const struct sockaddr* addr, uint32_t addrlen);
+int     setsockopt(int sockfd, int level, int optname, const void* optval, uint32_t optlen);
+ssize_t send(int sockfd, const void* buf, size_t len, int flags);
+ssize_t recv(int sockfd, void* buf, size_t len, int flags);
+ssize_t recvmsg(int sockfd, struct msghdr* msg, int flags);
+int     clock_gettime(int clk_id, struct timespec* tp);
+void*   dlopen(const char* filename, int flags);
+void*   dlsym(void* handle, const char* symbol);
+int     __android_log_print(int prio, const char* tag, const char* fmt, ...);
+}
+#define SF_RTLD_NOW   2
+#define SF_RTLD_LOCAL 0
+#define SF_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SF_VR_UPSCALE", __VA_ARGS__)
+#else
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
+#include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#define SF_RTLD_NOW   RTLD_NOW
+#define SF_RTLD_LOCAL RTLD_LOCAL
+#define SF_LOGI(...) do { } while (0)
+#endif
 
 namespace {
 
+static constexpr uint32_t kMaxInstances   = 4;
+static constexpr uint32_t kMaxSessions    = 4;
+static constexpr uint32_t kMaxSwapchains  = 32;
+static constexpr uint32_t kMaxScImages    = 8;
+static constexpr uint32_t kMaxArrayLayers = 2;
+static constexpr uint32_t kMaxEndLayers   = 16;
+static constexpr uint32_t kMaxProjViews   = 4;
+
+enum DispMode : int32_t {
+    DISP_NPU     = 0,
+    DISP_SPLIT   = 1,
+    DISP_GPU     = 2,
+    DISP_NEAREST = 3,
+};
+
+struct SpinGuard {
+    static volatile char sFlag;
+    SpinGuard() {
+        while (__atomic_test_and_set(&sFlag, __ATOMIC_ACQUIRE)) { }
+    }
+    ~SpinGuard() {
+        __atomic_clear(&sFlag, __ATOMIC_RELEASE);
+    }
+};
+volatile char SpinGuard::sFlag = 0;
+
+static int32_t minI32(int32_t a, int32_t b) { return a < b ? a : b; }
+static int32_t maxI32(int32_t a, int32_t b) { return a > b ? a : b; }
+
 static double nowMs() {
-    struct timespec ts;
+    struct timespec ts = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+    return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) * 1e-6;
 }
 
 struct PushPack {
@@ -62,14 +170,26 @@ struct PushUnpack {
     int32_t bpr;
     int32_t npuActive;
     int32_t featherPx;
-    int32_t stripOnly;
+    int32_t modeFlags; // bits 0..1: dispMode | bit 2: compareNearest | bit 3: hud | bit 4: swapRB | bit 5: stripOnly
+    float   tanL;
+    float   tanR;
+    float   tanY0;
+    float   tanY1;
+    float   r00, r01, r02;
+    float   r10, r11, r12;
+    float   r20, r21, r22;
+    float   roiHalfTan;
 };
 
 struct InstanceData {
+    bool                                    used = false;
+    bool                                    active = true;
     XrInstance                              instance = nullptr;
     PFN_xrGetInstanceProcAddr               nextGetProcAddr = nullptr;
     PFN_xrDestroyInstance                   nextDestroyInstance = nullptr;
     PFN_xrEnumerateViewConfigurationViews   nextEnumViews = nullptr;
+    PFN_xrGetVulkanInstanceExtensionsKHR    nextGetVkInstExts = nullptr;
+    PFN_xrCreateVulkanInstanceKHR           nextCreateVkInst = nullptr;
     PFN_xrGetVulkanDeviceExtensionsKHR      nextGetVkDevExts = nullptr;
     PFN_xrCreateVulkanDeviceKHR             nextCreateVkDev = nullptr;
     PFN_xrCreateSession                     nextCreateSession = nullptr;
@@ -83,7 +203,51 @@ struct InstanceData {
     PFN_xrEndFrame                          nextEndFrame = nullptr;
 };
 
+struct GlDispatch {
+    bool ready = false;
+    void* (*eglGetProcAddress)(const char*) = nullptr;
+    void* (*eglGetCurrentContext)(void) = nullptr;
+    void* (*eglCreateContext)(void* dpy, void* cfg, void* share, const int32_t* attribs) = nullptr;
+    uint32_t (*eglDestroyContext)(void* dpy, void* ctx) = nullptr;
+    uint32_t (*eglMakeCurrent)(void* dpy, void* draw, void* read, void* ctx) = nullptr;
+
+    uint32_t (*GetError)(void) = nullptr;
+    void (*Flush)(void) = nullptr;
+    void (*Finish)(void) = nullptr;
+    void (*GetIntegerv)(uint32_t pname, int32_t* data) = nullptr;
+    void (*GenTextures)(int32_t n, uint32_t* textures) = nullptr;
+    void (*DeleteTextures)(int32_t n, const uint32_t* textures) = nullptr;
+    void (*BindTexture)(uint32_t target, uint32_t texture) = nullptr;
+    void (*TexParameteri)(uint32_t target, uint32_t pname, int32_t param) = nullptr;
+    void (*CreateMemoryObjectsEXT)(int32_t n, uint32_t* memoryObjects) = nullptr;
+    void (*DeleteMemoryObjectsEXT)(int32_t n, const uint32_t* memoryObjects) = nullptr;
+    void (*MemoryObjectParameterivEXT)(uint32_t memoryObject, uint32_t pname, const int32_t* params) = nullptr;
+    void (*ImportMemoryFdEXT)(uint32_t memory, uint64_t size, uint32_t handleType, int32_t fd) = nullptr;
+    void (*TexStorageMem2DEXT)(uint32_t target, int32_t levels, uint32_t internalFormat, int32_t width, int32_t height, uint32_t memory, uint64_t offset) = nullptr;
+    void (*TexStorageMem3DEXT)(uint32_t target, int32_t levels, uint32_t internalFormat, int32_t width, int32_t height, int32_t depth, uint32_t memory, uint64_t offset) = nullptr;
+    void (*CopyImageSubData)(uint32_t srcName, uint32_t srcTarget, int32_t srcLevel, int32_t srcX, int32_t srcY, int32_t srcZ,
+                             uint32_t dstName, uint32_t dstTarget, int32_t dstLevel, int32_t dstX, int32_t dstY, int32_t dstZ,
+                             int32_t srcWidth, int32_t srcHeight, int32_t srcDepth) = nullptr;
+};
+
+static constexpr uint32_t kGlTexture2D              = 0x0DE1u;
+static constexpr uint32_t kGlTexture2DArray         = 0x8C1Au;
+static constexpr uint32_t kGlTextureBinding2D       = 0x8069u;
+static constexpr uint32_t kGlTextureBinding2DArray  = 0x8C1Du;
+static constexpr uint32_t kGlTextureMagFilter       = 0x2800u;
+static constexpr uint32_t kGlTextureMinFilter       = 0x2801u;
+static constexpr uint32_t kGlLinear                 = 0x2601u;
+static constexpr uint32_t kGlRgba8                  = 0x8058u;
+static constexpr uint32_t kGlSrgb8Alpha8            = 0x8C43u;
+static constexpr uint32_t kGlDedicatedMemObjectExt  = 0x9581u;
+static constexpr uint32_t kGlHandleTypeOpaqueFdExt  = 0x9586u;
+static constexpr int32_t  kEglContextClientVersion  = 0x3098;
+static constexpr int32_t  kEglNone                  = 0x3038;
+
 struct SessionData {
+    bool                     used = false;
+    bool                     isGles = false;
+    bool                     ownsVkDevice = false;
     XrSession                session = nullptr;
     XrInstance               instance = nullptr;
     VkInstance               vkInstance = VK_NULL_HANDLE;
@@ -91,8 +255,14 @@ struct SessionData {
     VkDevice                 vkDevice = VK_NULL_HANDLE;
     uint32_t                 queueFamily = 0;
     VkQueue                  vkQueue = VK_NULL_HANDLE;
+    PFN_vkGetMemoryFdKHR     pfnGetMemoryFd = nullptr;
 
-    // Daemon IPC + imported @dsp_service 32 MiB udmabuf
+    void*                    eglDisplay = nullptr;
+    void*                    eglConfig = nullptr;
+    void*                    eglContext = nullptr;
+    void*                    helperEglCtx = nullptr;
+    GlDispatch               gl = {};
+
     int                      daemonSock = -1;
     int                      dmabufFd = -1;
     uint32_t                 ioBase = 0;
@@ -100,8 +270,24 @@ struct SessionData {
     uint32_t                 inOffset = 0;
     uint32_t                 outOffset = 0;
     bool                     npuReady = false;
+
+    // Live runtime configuration (polled from SF_VR_LIVE_FILE every 250 ms)
     bool                     fullEyeMode = false;
+    int32_t                  dispMode = DISP_NPU;
+    bool                     compareNearest = true;
+    bool                     hudOn = true;
     int32_t                  foveatedRoiLowPx = 512;
+    char                     liveFilePath[256] = {};
+    char                     telemetryFilePath[256] = {};
+    double                   lastLivePollMs = 0.0;
+    double                   lastReconnectMs = 0.0;
+    double                   lastTelemetryMs = 0.0;
+    uint64_t                 lastTelemFrames = 0;
+    uint32_t                 lastAppW = 0;
+    uint32_t                 lastAppH = 0;
+    uint32_t                 lastOutW = 0;
+    uint32_t                 lastOutH = 0;
+    uint32_t                 lastArraySize = 1;
 
     VkDeviceMemory           importedMem = VK_NULL_HANDLE;
     VkBuffer                 bufIn = VK_NULL_HANDLE;
@@ -121,6 +307,7 @@ struct SessionData {
 };
 
 struct SwapchainData {
+    bool                     used = false;
     XrSwapchain              appHandle = nullptr;
     XrSwapchain              compSwapchain = nullptr;
     XrSession                session = nullptr;
@@ -129,27 +316,61 @@ struct SwapchainData {
     uint32_t                 lowH = 0;
     uint32_t                 outW = 0;
     uint32_t                 outH = 0;
-    VkFormat                 vkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    uint32_t                 arraySize = 1;
+    uint32_t                 imgCount = 0;
+    VkFormat                 appFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat                 sampleUnormFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    bool                     swapRB = false;
+    uint32_t                 nextAcqIdx = 0;
+    uint32_t                 acqQueue[kMaxScImages] = {};
+    uint32_t                 acqHead = 0;
+    uint32_t                 acqTail = 0;
     uint32_t                 lastReleasedIdx = 0;
+    bool                     frameAcquired = false;
+    uint32_t                 activeCompIdx = 0;
 
-    std::vector<VkImage>         lowImages;
-    std::vector<VkDeviceMemory>  lowMems;
-    std::vector<VkImageView>     lowViews;
-    std::vector<VkImage>         compImages;
-    std::vector<VkImageView>     compViews;
-    std::vector<VkDescriptorSet> dsPack;   // per lowImage
-    std::vector<VkDescriptorSet> dsUnpack; // [lowIdx * compCount + compIdx]
+    VkImage                  stagingOutImg[kMaxArrayLayers] = {};
+    VkDeviceMemory           stagingOutMem[kMaxArrayLayers] = {};
+    VkImageView              stagingOutView[kMaxArrayLayers] = {};
+    uint32_t                 stagingOutGlTex[kMaxArrayLayers] = {};
+    uint32_t                 stagingOutGlMem[kMaxArrayLayers] = {};
+
+    VkImage                  lowImages[kMaxScImages] = {};
+    VkDeviceMemory           lowMems[kMaxScImages] = {};
+    VkImageView              lowViews[kMaxScImages][kMaxArrayLayers] = {};
+    VkImage                  compImages[kMaxScImages] = {};
+    uint32_t                 lowGlTex[kMaxScImages] = {};
+    uint32_t                 lowGlMem[kMaxScImages] = {};
+    uint32_t                 compGlTex[kMaxScImages] = {};
+    VkDescriptorSet          dsPack[kMaxScImages][kMaxArrayLayers] = {};
+    VkDescriptorSet          dsUnpack[kMaxScImages][kMaxArrayLayers] = {};
 };
 
-static std::mutex gMutex;
-static std::unordered_map<uint64_t, InstanceData>  gInstances;
-static std::unordered_map<uint64_t, SessionData>   gSessions;
-static std::unordered_map<uint64_t, SwapchainData> gSwapchains;
-static uint64_t gNextSwapchainId = 0x5346535700000001ULL;
+static InstanceData   gInstances[kMaxInstances];
+static SessionData    gSessions[kMaxSessions];
+static SwapchainData  gSwapchains[kMaxSwapchains];
+static uint64_t       gNextSwapchainId = 0x5346535700000001ULL;
 static SfVrLayerStats gStats = {};
 
-static uint64_t hKey(const void* h) {
-    return reinterpret_cast<uint64_t>(h);
+static InstanceData* findInstance(XrInstance inst) {
+    for (uint32_t i = 0; i < kMaxInstances; i++) {
+        if (gInstances[i].used && gInstances[i].instance == inst) return &gInstances[i];
+    }
+    return nullptr;
+}
+
+static SessionData* findSession(XrSession sess) {
+    for (uint32_t i = 0; i < kMaxSessions; i++) {
+        if (gSessions[i].used && gSessions[i].session == sess) return &gSessions[i];
+    }
+    return nullptr;
+}
+
+static SwapchainData* findSwapchain(XrSwapchain sc) {
+    for (uint32_t i = 0; i < kMaxSwapchains; i++) {
+        if (gSwapchains[i].used && gSwapchains[i].appHandle == sc) return &gSwapchains[i];
+    }
+    return nullptr;
 }
 
 static bool recvExact(int fd, void* dst, size_t n) {
@@ -174,6 +395,125 @@ static bool sendExact(int fd, const void* src, size_t n) {
     return true;
 }
 
+static void parseModeString(SessionData& sd, const char* val) {
+    if (strncmp(val, "fulleye", 7) == 0) {
+        sd.fullEyeMode = true;
+        sd.dispMode = DISP_NPU;
+    } else if (strncmp(val, "split", 5) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_SPLIT;
+    } else if (strncmp(val, "gpu", 3) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_GPU;
+    } else if (strncmp(val, "nearest", 7) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_NEAREST;
+    } else if (strncmp(val, "npu", 3) == 0 || strncmp(val, "foveated", 8) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_NPU;
+    }
+}
+
+static void pollLiveConfig(SessionData& sd, double now) {
+    if (!sd.liveFilePath[0] || (now - sd.lastLivePollMs) < 250.0) return;
+    sd.lastLivePollMs = now;
+    int fd = open(sd.liveFilePath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[512] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    const char* p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char* lineEnd = p;
+        while (*lineEnd && *lineEnd != '\n' && *lineEnd != '\r') lineEnd++;
+
+        if (strncmp(p, "mode=", 5) == 0) {
+            parseModeString(sd, p + 5);
+        } else if (strncmp(p, "compare=", 8) == 0) {
+            sd.compareNearest = (strncmp(p + 8, "catmull", 7) != 0);
+        } else if (strncmp(p, "roi=", 4) == 0) {
+            int r = atoi(p + 4);
+            if (r >= 128 && r <= 1024) sd.foveatedRoiLowPx = (r / 4) * 4;
+        } else if (strncmp(p, "hud=", 4) == 0) {
+            sd.hudOn = (atoi(p + 4) != 0);
+        }
+        p = (*lineEnd) ? (lineEnd + 1) : lineEnd;
+    }
+}
+
+static const char* modeLabel(const SessionData& sd) {
+    if (sd.fullEyeMode) return "fulleye";
+    if (sd.dispMode == DISP_SPLIT)   return "split";
+    if (sd.dispMode == DISP_GPU)     return "gpu";
+    if (sd.dispMode == DISP_NEAREST) return "nearest";
+    return "npu";
+}
+
+static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st) {
+    if ((now - sd.lastTelemetryMs) < 1000.0) return;
+    double dtSec = (sd.lastTelemetryMs > 0.0) ? ((now - sd.lastTelemetryMs) * 1e-3) : 1.0;
+    double fps = static_cast<double>(st.frames - sd.lastTelemFrames) / (dtSec > 1e-3 ? dtSec : 1.0);
+    sd.lastTelemetryMs = now;
+    sd.lastTelemFrames = st.frames;
+
+    SF_LOGI("mode=%s fps=%.1f eye=%ux%u->%ux%u arr=%u npu=%llu fb=%llu end=%.2fms (cdsp=%.2fms)",
+            modeLabel(sd), fps, sd.lastAppW, sd.lastAppH, sd.lastOutW, sd.lastOutH, sd.lastArraySize,
+            static_cast<unsigned long long>(st.npu_eyes),
+            static_cast<unsigned long long>(st.fallback_eyes),
+            st.last_endframe_ms, st.last_cdsp_ms);
+
+    if (!sd.telemetryFilePath[0]) return;
+    char tmpPath[280] = {};
+    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", sd.telemetryFilePath);
+    char out[768] = {};
+    int len = snprintf(
+        out, sizeof(out),
+        "{\n"
+        "  \"mode\": \"%s\",\n"
+        "  \"compare\": \"%s\",\n"
+        "  \"roi_low_px\": %d,\n"
+        "  \"hud\": %s,\n"
+        "  \"npu_connected\": %s,\n"
+        "  \"app_eye\": [%u, %u],\n"
+        "  \"compositor_eye\": [%u, %u],\n"
+        "  \"array_size\": %u,\n"
+        "  \"fps\": %.2f,\n"
+        "  \"frames\": %llu,\n"
+        "  \"npu_eyes\": %llu,\n"
+        "  \"fallback_eyes\": %llu,\n"
+        "  \"last_pack_ms\": %.3f,\n"
+        "  \"last_cdsp_ms\": %.3f,\n"
+        "  \"last_unpack_ms\": %.3f,\n"
+        "  \"last_endframe_ms\": %.3f\n"
+        "}\n",
+        modeLabel(sd),
+        sd.compareNearest ? "nearest" : "catmull",
+        static_cast<int>(sd.foveatedRoiLowPx),
+        sd.hudOn ? "true" : "false",
+        sd.npuReady ? "true" : "false",
+        sd.lastAppW, sd.lastAppH,
+        sd.lastOutW, sd.lastOutH,
+        sd.lastArraySize,
+        fps,
+        static_cast<unsigned long long>(st.frames),
+        static_cast<unsigned long long>(st.npu_eyes),
+        static_cast<unsigned long long>(st.fallback_eyes),
+        st.last_pack_ms, st.last_cdsp_ms, st.last_unpack_ms, st.last_endframe_ms
+    );
+    if (len <= 0) return;
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, out, static_cast<size_t>(len));
+        close(fd);
+        rename(tmpPath, sd.telemetryFilePath);
+    }
+}
+
 static bool connectDaemonAndHandshake(SessionData& sd) {
     const char* sockEnv = getenv("SF_VR_DAEMON_SOCK");
     const char* sockPath = (sockEnv && sockEnv[0]) ? sockEnv : SF_VR_DEFAULT_SOCK;
@@ -187,7 +527,7 @@ static bool connectDaemonAndHandshake(SessionData& sd) {
 
     struct sockaddr_un addr = {};
     addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
+    strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
     if (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         close(s);
         return false;
@@ -218,12 +558,10 @@ static bool connectDaemonAndHandshake(SessionData& sd) {
     }
 
     int recvFd = -1;
-    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            std::memcpy(&recvFd, CMSG_DATA(cmsg), sizeof(int));
-            break;
-        }
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+        cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        memcpy(&recvFd, CMSG_DATA(cmsg), sizeof(int));
     }
     if (recvFd < 0 || resp.io_bytes < 0x5A0000u) {
         if (recvFd >= 0) close(recvFd);
@@ -254,14 +592,289 @@ static uint32_t findMemoryType(VkPhysicalDevice phys, uint32_t typeBits, VkMemor
     return UINT32_MAX;
 }
 
-static bool initVulkanPipelines(SessionData& sd) {
-    const char* modeEnv = getenv("SF_VR_MODE");
-    sd.fullEyeMode = (modeEnv && std::strcmp(modeEnv, "fulleye") == 0);
-    if (const char* roiEnv = getenv("SF_VR_ROI_SIZE"); roiEnv && std::atoi(roiEnv) >= 128) {
-        sd.foveatedRoiLowPx = (std::atoi(roiEnv) / 4) * 4;
+static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
+    void* libEgl = dlopen("libEGL.so", SF_RTLD_NOW | SF_RTLD_LOCAL);
+    if (!libEgl) libEgl = dlopen("libEGL.so.1", SF_RTLD_NOW | SF_RTLD_LOCAL);
+    void* libGles = dlopen("libGLESv2.so", SF_RTLD_NOW | SF_RTLD_LOCAL);
+    if (!libGles) libGles = dlopen("libGLESv2.so.2", SF_RTLD_NOW | SF_RTLD_LOCAL);
+    if (!libEgl || !libGles) {
+        SF_LOGI("GLES init failed: libEGL=%p libGLESv2=%p", libEgl, libGles);
+        return false;
     }
 
-    // 1. Sampler + Shader modules + Compute pipelines (created even if daemon is offline for GPU fallback!)
+    auto& g = sd.gl;
+    g.eglGetProcAddress    = reinterpret_cast<decltype(g.eglGetProcAddress)>(dlsym(libEgl, "eglGetProcAddress"));
+    g.eglGetCurrentContext = reinterpret_cast<decltype(g.eglGetCurrentContext)>(dlsym(libEgl, "eglGetCurrentContext"));
+    g.eglCreateContext     = reinterpret_cast<decltype(g.eglCreateContext)>(dlsym(libEgl, "eglCreateContext"));
+    g.eglDestroyContext    = reinterpret_cast<decltype(g.eglDestroyContext)>(dlsym(libEgl, "eglDestroyContext"));
+    g.eglMakeCurrent       = reinterpret_cast<decltype(g.eglMakeCurrent)>(dlsym(libEgl, "eglMakeCurrent"));
+    if (!g.eglGetProcAddress || !g.eglGetCurrentContext || !g.eglCreateContext || !g.eglMakeCurrent) return false;
+
+    auto loadGl = [&](const char* name) -> void* {
+        void* p = g.eglGetProcAddress(name);
+        if (!p) p = dlsym(libGles, name);
+        return p;
+    };
+    g.GetError                 = reinterpret_cast<decltype(g.GetError)>(loadGl("glGetError"));
+    g.Flush                    = reinterpret_cast<decltype(g.Flush)>(loadGl("glFlush"));
+    g.Finish                   = reinterpret_cast<decltype(g.Finish)>(loadGl("glFinish"));
+    g.GetIntegerv              = reinterpret_cast<decltype(g.GetIntegerv)>(loadGl("glGetIntegerv"));
+    g.GenTextures              = reinterpret_cast<decltype(g.GenTextures)>(loadGl("glGenTextures"));
+    g.DeleteTextures           = reinterpret_cast<decltype(g.DeleteTextures)>(loadGl("glDeleteTextures"));
+    g.BindTexture              = reinterpret_cast<decltype(g.BindTexture)>(loadGl("glBindTexture"));
+    g.TexParameteri            = reinterpret_cast<decltype(g.TexParameteri)>(loadGl("glTexParameteri"));
+    g.CreateMemoryObjectsEXT   = reinterpret_cast<decltype(g.CreateMemoryObjectsEXT)>(loadGl("glCreateMemoryObjectsEXT"));
+    g.DeleteMemoryObjectsEXT   = reinterpret_cast<decltype(g.DeleteMemoryObjectsEXT)>(loadGl("glDeleteMemoryObjectsEXT"));
+    g.MemoryObjectParameterivEXT = reinterpret_cast<decltype(g.MemoryObjectParameterivEXT)>(loadGl("glMemoryObjectParameterivEXT"));
+    g.ImportMemoryFdEXT        = reinterpret_cast<decltype(g.ImportMemoryFdEXT)>(loadGl("glImportMemoryFdEXT"));
+    g.TexStorageMem2DEXT       = reinterpret_cast<decltype(g.TexStorageMem2DEXT)>(loadGl("glTexStorageMem2DEXT"));
+    g.TexStorageMem3DEXT       = reinterpret_cast<decltype(g.TexStorageMem3DEXT)>(loadGl("glTexStorageMem3DEXT"));
+    g.CopyImageSubData         = reinterpret_cast<decltype(g.CopyImageSubData)>(loadGl("glCopyImageSubData"));
+    if (!g.CopyImageSubData) {
+        g.CopyImageSubData     = reinterpret_cast<decltype(g.CopyImageSubData)>(loadGl("glCopyImageSubDataEXT"));
+    }
+    if (!g.Finish || !g.Flush || !g.GenTextures || !g.CreateMemoryObjectsEXT ||
+        !g.ImportMemoryFdEXT || !g.TexStorageMem2DEXT || !g.TexStorageMem3DEXT || !g.CopyImageSubData) {
+        SF_LOGI("GLES init missing required EXT_memory_object / CopyImageSubData entry points");
+        return false;
+    }
+    g.ready = true;
+
+    // Create private Turnip Vulkan 1.1 device for zero-copy OPAQUE_FD <-> GLES + DMA_BUF <-> CDSP
+    const char* instExts[] = {
+        "VK_KHR_external_memory_capabilities",
+        "VK_KHR_get_physical_device_properties2",
+    };
+    VkApplicationInfo appInfo = {
+        VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "sf-vr-gles-bridge", 1, "sf", 1, VK_API_VERSION_1_1
+    };
+    VkInstanceCreateInfo ici = {
+        VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &appInfo, 0, nullptr, 2, instExts
+    };
+    if (vkCreateInstance(&ici, nullptr, &sd.vkInstance) != VK_SUCCESS) return false;
+
+    uint32_t gpuCount = 0;
+    vkEnumeratePhysicalDevices(sd.vkInstance, &gpuCount, nullptr);
+    if (gpuCount == 0) return false;
+    VkPhysicalDevice gpus[8] = {};
+    if (gpuCount > 8) gpuCount = 8;
+    vkEnumeratePhysicalDevices(sd.vkInstance, &gpuCount, gpus);
+    sd.vkPhys = gpus[0];
+    for (uint32_t i = 0; i < gpuCount; i++) {
+        VkPhysicalDeviceProperties props = {};
+        vkGetPhysicalDeviceProperties(gpus[i], &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+            props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            sd.vkPhys = gpus[i];
+            break;
+        }
+    }
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};
+    const char* devExts[] = {
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_EXT_external_memory_dma_buf",
+        "VK_KHR_image_format_list",
+    };
+    VkDeviceCreateInfo dci = {
+        VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 4, devExts, nullptr
+    };
+    if (vkCreateDevice(sd.vkPhys, &dci, nullptr, &sd.vkDevice) != VK_SUCCESS) return false;
+    sd.ownsVkDevice = true;
+    sd.queueFamily = 0;
+    vkGetDeviceQueue(sd.vkDevice, 0, 0, &sd.vkQueue);
+    sd.pfnGetMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+        vkGetDeviceProcAddr(sd.vkDevice, "vkGetMemoryFdKHR")
+    );
+    return sd.pfnGetMemoryFd != nullptr;
+}
+
+struct GlesContextScope {
+    SessionData& sd;
+    bool switched = false;
+    bool valid = false;
+
+    explicit GlesContextScope(SessionData& s) : sd(s) {
+        if (!sd.isGles || !sd.gl.ready) return;
+        if (sd.gl.eglGetCurrentContext() != nullptr) {
+            valid = true;
+            return;
+        }
+        if (!sd.helperEglCtx && sd.eglDisplay && sd.eglContext) {
+            const int32_t att[] = {kEglContextClientVersion, 3, kEglNone};
+            sd.helperEglCtx = sd.gl.eglCreateContext(sd.eglDisplay, sd.eglConfig, sd.eglContext, att);
+            if (!sd.helperEglCtx) {
+                sd.helperEglCtx = sd.gl.eglCreateContext(sd.eglDisplay, nullptr, sd.eglContext, att);
+            }
+        }
+        if (sd.helperEglCtx && sd.gl.eglMakeCurrent(sd.eglDisplay, nullptr, nullptr, sd.helperEglCtx)) {
+            switched = true;
+            valid = true;
+        }
+    }
+    ~GlesContextScope() {
+        if (switched) {
+            sd.gl.eglMakeCurrent(sd.eglDisplay, nullptr, nullptr, nullptr);
+        }
+    }
+};
+
+static bool importVkMemToGlesTexture(
+    SessionData& sd, VkDeviceMemory vkMem, VkDeviceSize memBytes,
+    uint32_t glInternalFmt, uint32_t w, uint32_t h, uint32_t arraySize,
+    uint32_t& outGlTex, uint32_t& outGlMem
+) {
+    if (!sd.pfnGetMemoryFd) return false;
+    VkMemoryGetFdInfoKHR fdi = {
+        VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr,
+        vkMem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    int fd = -1;
+    if (sd.pfnGetMemoryFd(sd.vkDevice, &fdi, &fd) != VK_SUCCESS || fd < 0) return false;
+
+    uint32_t memObj = 0;
+    sd.gl.CreateMemoryObjectsEXT(1, &memObj);
+    int32_t ded = 1;
+    sd.gl.MemoryObjectParameterivEXT(memObj, kGlDedicatedMemObjectExt, &ded);
+    sd.gl.ImportMemoryFdEXT(memObj, memBytes, kGlHandleTypeOpaqueFdExt, fd);
+
+    uint32_t target = (arraySize > 1) ? kGlTexture2DArray : kGlTexture2D;
+    uint32_t bindEnum = (arraySize > 1) ? kGlTextureBinding2DArray : kGlTextureBinding2D;
+    int32_t prevTex = 0;
+    sd.gl.GetIntegerv(bindEnum, &prevTex);
+
+    uint32_t tex = 0;
+    sd.gl.GenTextures(1, &tex);
+    sd.gl.BindTexture(target, tex);
+    if (arraySize > 1) {
+        sd.gl.TexStorageMem3DEXT(target, 1, glInternalFmt, static_cast<int32_t>(w), static_cast<int32_t>(h),
+                                 static_cast<int32_t>(arraySize), memObj, 0);
+    } else {
+        sd.gl.TexStorageMem2DEXT(target, 1, glInternalFmt, static_cast<int32_t>(w), static_cast<int32_t>(h),
+                                 memObj, 0);
+    }
+    sd.gl.TexParameteri(target, kGlTextureMinFilter, static_cast<int32_t>(kGlLinear));
+    sd.gl.TexParameteri(target, kGlTextureMagFilter, static_cast<int32_t>(kGlLinear));
+    sd.gl.BindTexture(target, static_cast<uint32_t>(prevTex));
+
+    outGlTex = tex;
+    outGlMem = memObj;
+    return true;
+}
+
+static bool attachDaemonUdmabuf(SessionData& sd, bool updateExistingSc) {
+    if (sd.npuReady || sd.vkDevice == VK_NULL_HANDLE) return sd.npuReady;
+    if (sd.daemonSock >= 0) { close(sd.daemonSock); sd.daemonSock = -1; }
+    if (sd.dmabufFd >= 0)   { close(sd.dmabufFd);   sd.dmabufFd = -1; }
+    if (!connectDaemonAndHandshake(sd)) return false;
+
+    auto pfnGetFdProps = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+        vkGetDeviceProcAddr(sd.vkDevice, "vkGetMemoryFdPropertiesKHR"));
+    if (!pfnGetFdProps) return false;
+
+    VkMemoryFdPropertiesKHR fdProps = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, nullptr, 0};
+    if (pfnGetFdProps(sd.vkDevice, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, sd.dmabufFd, &fdProps) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkExternalMemoryBufferCreateInfo extBuf = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+    };
+    VkBufferCreateInfo bInCi = {};
+    bInCi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bInCi.pNext = &extBuf;
+    bInCi.size = 0x130000u;
+    bInCi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+    VkBufferCreateInfo bOutCi = bInCi;
+    bOutCi.size = 0x470000u;
+
+    VkBuffer newIn = VK_NULL_HANDLE, newOut = VK_NULL_HANDLE;
+    VkDeviceMemory newMem = VK_NULL_HANDLE;
+    if (vkCreateBuffer(sd.vkDevice, &bInCi, nullptr, &newIn) == VK_SUCCESS &&
+        vkCreateBuffer(sd.vkDevice, &bOutCi, nullptr, &newOut) == VK_SUCCESS) {
+        VkMemoryRequirements reqs = {};
+        vkGetBufferMemoryRequirements(sd.vkDevice, newIn, &reqs);
+        uint32_t memType = findMemoryType(
+            sd.vkPhys, fdProps.memoryTypeBits & reqs.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        int dupFd = dup(sd.dmabufFd);
+        if (dupFd >= 0 && memType != UINT32_MAX) {
+            VkImportMemoryFdInfoKHR imp = {
+                VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dupFd
+            };
+            VkMemoryAllocateInfo mai = {
+                VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, 0x2000000u, memType
+            };
+            if (vkAllocateMemory(sd.vkDevice, &mai, nullptr, &newMem) == VK_SUCCESS) {
+                if (vkBindBufferMemory(sd.vkDevice, newIn, newMem, sd.inOffset) == VK_SUCCESS &&
+                    vkBindBufferMemory(sd.vkDevice, newOut, newMem, sd.outOffset) == VK_SUCCESS) {
+                    vkDeviceWaitIdle(sd.vkDevice);
+                    if (sd.bufIn)       vkDestroyBuffer(sd.vkDevice, sd.bufIn, nullptr);
+                    if (sd.bufOut)      vkDestroyBuffer(sd.vkDevice, sd.bufOut, nullptr);
+                    if (sd.importedMem) vkFreeMemory(sd.vkDevice, sd.importedMem, nullptr);
+                    sd.bufIn = newIn;
+                    sd.bufOut = newOut;
+                    sd.importedMem = newMem;
+                    sd.npuReady = true;
+
+                    if (updateExistingSc) {
+                        VkDescriptorBufferInfo dbIn = {sd.bufIn, 0, VK_WHOLE_SIZE};
+                        VkDescriptorBufferInfo dbOut = {sd.bufOut, 0, VK_WHOLE_SIZE};
+                        SpinGuard lk;
+                        for (uint32_t s = 0; s < kMaxSwapchains; s++) {
+                            if (!gSwapchains[s].used || !gSwapchains[s].upscaled || gSwapchains[s].session != sd.session) continue;
+                            for (uint32_t i = 0; i < gSwapchains[s].imgCount; i++) {
+                                for (uint32_t l = 0; l < gSwapchains[s].arraySize; l++) {
+                                    VkWriteDescriptorSet w[2] = {
+                                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSwapchains[s].dsPack[i][l], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbIn, nullptr},
+                                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSwapchains[s].dsUnpack[i][l], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr},
+                                    };
+                                    vkUpdateDescriptorSets(sd.vkDevice, 2, w, 0, nullptr);
+                                }
+                            }
+                        }
+                        SF_LOGI("Live-reconnected to sf_vr_cdspd daemon! NPU active.");
+                    }
+                    return true;
+                }
+            } else {
+                close(dupFd);
+            }
+        } else if (dupFd >= 0) {
+            close(dupFd);
+        }
+    }
+    if (newIn)  vkDestroyBuffer(sd.vkDevice, newIn, nullptr);
+    if (newOut) vkDestroyBuffer(sd.vkDevice, newOut, nullptr);
+    if (newMem) vkFreeMemory(sd.vkDevice, newMem, nullptr);
+    return false;
+}
+
+static bool initVulkanPipelines(SessionData& sd) {
+    if (const char* modeEnv = getenv("SF_VR_MODE"); modeEnv && modeEnv[0]) {
+        parseModeString(sd, modeEnv);
+    }
+    if (const char* cmpEnv = getenv("SF_VR_COMPARE"); cmpEnv && cmpEnv[0]) {
+        sd.compareNearest = (strncmp(cmpEnv, "catmull", 7) != 0);
+    }
+    if (const char* hudEnv = getenv("SF_VR_HUD"); hudEnv && hudEnv[0]) {
+        sd.hudOn = (atoi(hudEnv) != 0);
+    }
+    if (const char* roiEnv = getenv("SF_VR_ROI_SIZE"); roiEnv && atoi(roiEnv) >= 128) {
+        sd.foveatedRoiLowPx = (atoi(roiEnv) / 4) * 4;
+    }
+    if (const char* lfEnv = getenv("SF_VR_LIVE_FILE"); lfEnv && lfEnv[0]) {
+        strncpy(sd.liveFilePath, lfEnv, sizeof(sd.liveFilePath) - 1);
+    }
+    if (const char* tfEnv = getenv("SF_VR_TELEMETRY_FILE"); tfEnv && tfEnv[0]) {
+        strncpy(sd.telemetryFilePath, tfEnv, sizeof(sd.telemetryFilePath) - 1);
+    }
+    pollLiveConfig(sd, nowMs());
+
     VkSamplerCreateInfo sampCi = {};
     sampCi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sampCi.magFilter = VK_FILTER_LINEAR;
@@ -283,143 +896,71 @@ static bool initVulkanPipelines(SessionData& sd) {
     smUnpack.pCode = kUnpackEyeSpv;
     if (vkCreateShaderModule(sd.vkDevice, &smUnpack, nullptr, &sd.modUnpack) != VK_SUCCESS) return false;
 
-    VkDescriptorSetLayoutBinding packBindings[2] = {};
-    packBindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    packBindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dslPackCi = {};
-    dslPackCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslPackCi.bindingCount = 2;
-    dslPackCi.pBindings = packBindings;
+    VkDescriptorSetLayoutBinding packBindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslPackCi = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, packBindings
+    };
     if (vkCreateDescriptorSetLayout(sd.vkDevice, &dslPackCi, nullptr, &sd.dslPack) != VK_SUCCESS) return false;
 
-    VkDescriptorSetLayoutBinding unpackBindings[3] = {};
-    unpackBindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpackBindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpackBindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dslUnpackCi = {};
-    dslUnpackCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslUnpackCi.bindingCount = 3;
-    dslUnpackCi.pBindings = unpackBindings;
+    VkDescriptorSetLayoutBinding unpackBindings[3] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslUnpackCi = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, unpackBindings
+    };
     if (vkCreateDescriptorSetLayout(sd.vkDevice, &dslUnpackCi, nullptr, &sd.dslUnpack) != VK_SUCCESS) return false;
 
     VkPushConstantRange pcrPack = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushPack)};
-    VkPipelineLayoutCreateInfo plPackCi = {};
-    plPackCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plPackCi.setLayoutCount = 1;
-    plPackCi.pSetLayouts = &sd.dslPack;
-    plPackCi.pushConstantRangeCount = 1;
-    plPackCi.pPushConstantRanges = &pcrPack;
+    VkPipelineLayoutCreateInfo plPackCi = {
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &sd.dslPack, 1, &pcrPack
+    };
     if (vkCreatePipelineLayout(sd.vkDevice, &plPackCi, nullptr, &sd.plPack) != VK_SUCCESS) return false;
 
     VkPushConstantRange pcrUnpack = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushUnpack)};
-    VkPipelineLayoutCreateInfo plUnpackCi = {};
-    plUnpackCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plUnpackCi.setLayoutCount = 1;
-    plUnpackCi.pSetLayouts = &sd.dslUnpack;
-    plUnpackCi.pushConstantRangeCount = 1;
-    plUnpackCi.pPushConstantRanges = &pcrUnpack;
+    VkPipelineLayoutCreateInfo plUnpackCi = {
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &sd.dslUnpack, 1, &pcrUnpack
+    };
     if (vkCreatePipelineLayout(sd.vkDevice, &plUnpackCi, nullptr, &sd.plUnpack) != VK_SUCCESS) return false;
 
     VkComputePipelineCreateInfo cpPack = {};
     cpPack.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpPack.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpPack.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpPack.stage.module = sd.modPack;
-    cpPack.stage.pName = "main";
+    cpPack.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sd.modPack, "main", nullptr};
     cpPack.layout = sd.plPack;
     if (vkCreateComputePipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &cpPack, nullptr, &sd.pipePack) != VK_SUCCESS) return false;
 
     VkComputePipelineCreateInfo cpUnpack = {};
     cpUnpack.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpUnpack.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpUnpack.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpUnpack.stage.module = sd.modUnpack;
-    cpUnpack.stage.pName = "main";
+    cpUnpack.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sd.modUnpack, "main", nullptr};
     cpUnpack.layout = sd.plUnpack;
     if (vkCreateComputePipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &cpUnpack, nullptr, &sd.pipeUnpack) != VK_SUCCESS) return false;
 
     VkDescriptorPoolSize poolSizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
     };
-    VkDescriptorPoolCreateInfo dpCi = {};
-    dpCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpCi.maxSets = 128;
-    dpCi.poolSizeCount = 3;
-    dpCi.pPoolSizes = poolSizes;
+    VkDescriptorPoolCreateInfo dpCi = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 3, poolSizes
+    };
     if (vkCreateDescriptorPool(sd.vkDevice, &dpCi, nullptr, &sd.descPool) != VK_SUCCESS) return false;
 
-    VkCommandPoolCreateInfo cmdPoolCi = {};
-    cmdPoolCi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cmdPoolCi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cmdPoolCi.queueFamilyIndex = sd.queueFamily;
+    VkCommandPoolCreateInfo cmdPoolCi = {
+        VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, sd.queueFamily
+    };
     if (vkCreateCommandPool(sd.vkDevice, &cmdPoolCi, nullptr, &sd.cmdPool) != VK_SUCCESS) return false;
 
-    VkCommandBufferAllocateInfo cbAi = {};
-    cbAi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbAi.commandPool = sd.cmdPool;
-    cbAi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAi.commandBufferCount = 1;
+    VkCommandBufferAllocateInfo cbAi = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, sd.cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+    };
     if (vkAllocateCommandBuffers(sd.vkDevice, &cbAi, &sd.cmdBuf) != VK_SUCCESS) return false;
 
-    // 2. Connect to sf_vr_cdspd & import @dsp_service 32 MiB udmabuf zero-copy (or allocate dummy fallback buffers)
-    if (connectDaemonAndHandshake(sd)) {
-        auto pfnGetFdProps = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
-            vkGetDeviceProcAddr(sd.vkDevice, "vkGetMemoryFdPropertiesKHR"));
-        if (pfnGetFdProps) {
-            VkMemoryFdPropertiesKHR fdProps = {};
-            fdProps.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
-            if (pfnGetFdProps(sd.vkDevice, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, sd.dmabufFd, &fdProps) == VK_SUCCESS) {
-                VkExternalMemoryBufferCreateInfo extBuf = {};
-                extBuf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-                extBuf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    attachDaemonUdmabuf(sd, false);
 
-                VkBufferCreateInfo bInCi = {};
-                bInCi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-                bInCi.pNext = &extBuf;
-                bInCi.size = 0x130000u;
-                bInCi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-
-                VkBufferCreateInfo bOutCi = bInCi;
-                bOutCi.size = 0x470000u;
-
-                if (vkCreateBuffer(sd.vkDevice, &bInCi, nullptr, &sd.bufIn) == VK_SUCCESS &&
-                    vkCreateBuffer(sd.vkDevice, &bOutCi, nullptr, &sd.bufOut) == VK_SUCCESS) {
-                    VkMemoryRequirements reqs = {};
-                    vkGetBufferMemoryRequirements(sd.vkDevice, sd.bufIn, &reqs);
-                    uint32_t memType = findMemoryType(
-                        sd.vkPhys, fdProps.memoryTypeBits & reqs.memoryTypeBits,
-                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-                    int dupFd = dup(sd.dmabufFd);
-                    if (dupFd >= 0 && memType != UINT32_MAX) {
-                        VkImportMemoryFdInfoKHR imp = {};
-                        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-                        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                        imp.fd = dupFd;
-
-                        VkMemoryAllocateInfo mai = {};
-                        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-                        mai.pNext = &imp;
-                        mai.allocationSize = 0x2000000u;
-                        mai.memoryTypeIndex = memType;
-                        if (vkAllocateMemory(sd.vkDevice, &mai, nullptr, &sd.importedMem) == VK_SUCCESS) {
-                            if (vkBindBufferMemory(sd.vkDevice, sd.bufIn, sd.importedMem, sd.inOffset) == VK_SUCCESS &&
-                                vkBindBufferMemory(sd.vkDevice, sd.bufOut, sd.importedMem, sd.outOffset) == VK_SUCCESS) {
-                                sd.npuReady = true;
-                            }
-                        } else {
-                            close(dupFd);
-                        }
-                    } else if (dupFd >= 0) {
-                        close(dupFd);
-                    }
-                }
-            }
-        }
-    }
-
-    // If daemon was offline, allocate tiny dummy buffers so descriptor bindings stay valid during GPU fallback.
     if (!sd.npuReady) {
         if (sd.bufIn)  { vkDestroyBuffer(sd.vkDevice, sd.bufIn, nullptr);  sd.bufIn = VK_NULL_HANDLE; }
         if (sd.bufOut) { vkDestroyBuffer(sd.vkDevice, sd.bufOut, nullptr); sd.bufOut = VK_NULL_HANDLE; }
@@ -437,33 +978,38 @@ static bool initVulkanPipelines(SessionData& sd) {
         vkBindBufferMemory(sd.vkDevice, sd.bufIn, sd.importedMem, 0);
         vkBindBufferMemory(sd.vkDevice, sd.bufOut, sd.importedMem, reqs.size);
     }
+
+    SF_LOGI("Session initialized: npuReady=%d mode=%s roi=%d", sd.npuReady ? 1 : 0, modeLabel(sd), sd.foveatedRoiLowPx);
     return true;
 }
 
-static void recordAndSubmitPack(SessionData& sd, VkImage lowImg, VkDescriptorSet ds, const PushPack& pc) {
+static void recordAndSubmitPack(
+    SessionData& sd, VkImage lowImg, uint32_t arrayLayer, VkDescriptorSet ds,
+    const PushPack& pc, bool transitionFromColorOpt
+) {
     vkResetCommandBuffer(sd.cmdBuf, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     vkBeginCommandBuffer(sd.cmdBuf, &bi);
 
-    VkImageMemoryBarrier toRead = {};
-    toRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    toRead.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    toRead.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toRead.image = lowImg;
-    toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &toRead);
+    if (transitionFromColorOpt) {
+        VkImageMemoryBarrier toRead = {};
+        toRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toRead.oldLayout = sd.isGles ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.image = lowImg;
+        toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toRead);
+    }
 
     vkCmdBindPipeline(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.pipePack);
     vkCmdBindDescriptorSets(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.plPack, 0, 1, &ds, 0, nullptr);
     vkCmdPushConstants(sd.cmdBuf, sd.plPack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    uint32_t gx = static_cast<uint32_t>(pc.bpr);
-    uint32_t gy = static_cast<uint32_t>((pc.mhIn + 3) / 4);
-    vkCmdDispatch(sd.cmdBuf, gx, gy, 1);
+    vkCmdDispatch(sd.cmdBuf, static_cast<uint32_t>(pc.bpr), static_cast<uint32_t>((pc.mhIn + 3) / 4), 1);
 
     VkMemoryBarrier mb = {};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -473,48 +1019,31 @@ static void recordAndSubmitPack(SessionData& sd, VkImage lowImg, VkDescriptorSet
                          0, 1, &mb, 0, nullptr, 0, nullptr);
     vkEndCommandBuffer(sd.cmdBuf);
 
-    VkSubmitInfo si = {};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &sd.cmdBuf;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
     vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
     vkQueueWaitIdle(sd.vkQueue);
 }
 
-static void recordAndSubmitUnpack(
-    SessionData& sd, VkImage lowImg, VkImage compImg, VkDescriptorSet ds,
-    const PushUnpack& pc, bool transitionCompToGeneral, bool restoreLayouts
+static void recordAndSubmitUnpackAndCopy(
+    SessionData& sd, const SwapchainData& sc, VkImage lowImg, VkImage compImg,
+    uint32_t arrayLayer, VkDescriptorSet ds, const PushUnpack& pc,
+    bool transitionLowToRead, bool copyToCompAndRestore
 ) {
     vkResetCommandBuffer(sd.cmdBuf, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     vkBeginCommandBuffer(sd.cmdBuf, &bi);
 
-    if (transitionCompToGeneral) {
-        VkImageMemoryBarrier toGen = {};
-        toGen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        toGen.srcAccessMask = 0;
-        toGen.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        toGen.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        toGen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        toGen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toGen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toGen.image = compImg;
-        toGen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &toGen);
-    }
-
-    if (!pc.npuActive) {
+    if (transitionLowToRead) {
         VkImageMemoryBarrier lowToRead = {};
         lowToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        lowToRead.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        lowToRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         lowToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        lowToRead.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        lowToRead.oldLayout = sd.isGles ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         lowToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         lowToRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         lowToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         lowToRead.image = lowImg;
-        lowToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        lowToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
         vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &lowToRead);
     }
@@ -522,43 +1051,123 @@ static void recordAndSubmitUnpack(
     vkCmdBindPipeline(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.pipeUnpack);
     vkCmdBindDescriptorSets(sd.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, sd.plUnpack, 0, 1, &ds, 0, nullptr);
     vkCmdPushConstants(sd.cmdBuf, sd.plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    bool stripOnly = (pc.modeFlags & 32) != 0;
     uint32_t dispW = static_cast<uint32_t>((pc.outW + 15) / 16);
-    uint32_t dispH = static_cast<uint32_t>(((pc.stripOnly ? pc.roiOutH : pc.outH) + 7) / 8);
+    uint32_t dispH = static_cast<uint32_t>(((stripOnly ? pc.roiOutH : pc.outH) + 7) / 8);
     vkCmdDispatch(sd.cmdBuf, dispW, dispH, 1);
 
-    if (restoreLayouts) {
-        VkImageMemoryBarrier post[2] = {};
-        post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        post[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        post[0].dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        post[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        post[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        post[0].image = lowImg;
-        post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (copyToCompAndRestore) {
+        VkImage stgImg = sc.stagingOutImg[arrayLayer];
+        if (sd.isGles) {
+            VkImageMemoryBarrier glesPost[2] = {};
+            glesPost[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            glesPost[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            glesPost[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            glesPost[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            glesPost[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            glesPost[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            glesPost[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            glesPost[0].image = stgImg;
+            glesPost[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-        post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        post[1].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        post[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-        post[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        post[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        post[1].image = compImg;
-        post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            glesPost[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            glesPost[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            glesPost[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            glesPost[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            glesPost[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            glesPost[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            glesPost[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            glesPost[1].image = lowImg;
+            glesPost[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
 
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, 2, post);
+            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, glesPost);
+        } else {
+            VkImageMemoryBarrier preCopy[2] = {};
+            preCopy[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            preCopy[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            preCopy[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            preCopy[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            preCopy[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            preCopy[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preCopy[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preCopy[0].image = stgImg;
+            preCopy[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            preCopy[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            preCopy[1].srcAccessMask = 0;
+            preCopy[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            preCopy[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            preCopy[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            preCopy[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preCopy[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preCopy[1].image = compImg;
+            preCopy[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+
+            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, preCopy);
+
+            VkImageCopy copyReg = {};
+            copyReg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copyReg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
+            copyReg.extent = {sc.outW, sc.outH, 1};
+            vkCmdCopyImage(sd.cmdBuf,
+                           stgImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           compImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &copyReg);
+
+            VkImageMemoryBarrier postCopy[3] = {};
+            postCopy[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            postCopy[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            postCopy[0].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            postCopy[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            postCopy[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            postCopy[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[0].image = stgImg;
+            postCopy[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            postCopy[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            postCopy[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            postCopy[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            postCopy[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            postCopy[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            postCopy[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[1].image = compImg;
+            postCopy[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+
+            postCopy[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            postCopy[2].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            postCopy[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            postCopy[2].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            postCopy[2].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            postCopy[2].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[2].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postCopy[2].image = lowImg;
+            postCopy[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+
+            vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 3, postCopy);
+        }
     }
     vkEndCommandBuffer(sd.cmdBuf);
 
-    VkSubmitInfo si = {};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &sd.cmdBuf;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
     vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
     vkQueueWaitIdle(sd.vkQueue);
+
+    if (copyToCompAndRestore && sd.isGles && sd.gl.ready &&
+        sc.stagingOutGlTex[arrayLayer] && sc.compGlTex[sc.activeCompIdx]) {
+        uint32_t dstTarget = (sc.arraySize > 1) ? kGlTexture2DArray : kGlTexture2D;
+        sd.gl.CopyImageSubData(
+            sc.stagingOutGlTex[arrayLayer], kGlTexture2D, 0, 0, 0, 0,
+            sc.compGlTex[sc.activeCompIdx], dstTarget, 0, 0, 0, static_cast<int32_t>(arrayLayer),
+            static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH), 1
+        );
+    }
 }
 
 static bool runDaemonStrip(SessionData& sd, uint32_t mw, uint32_t mhIn, uint32_t yKeep0, uint32_t mhOut) {
@@ -575,39 +1184,128 @@ static bool runDaemonStrip(SessionData& sd, uint32_t mw, uint32_t mhIn, uint32_t
     return resp.magic == SF_VR_PROTO_MAGIC && resp.status == SF_VR_STATUS_OK;
 }
 
-static void upscaleOneEye(
-    const InstanceData& id, SessionData& sd, SwapchainData& sc,
+static float tanRad(float x) {
+    // 5-term Taylor sin(x)/cos(x) for |x| <= 1.45 rad (~83 deg half-FOV), error < 2e-7
+    if (x < -1.45f) x = -1.45f;
+    if (x >  1.45f) x =  1.45f;
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float x6 = x4 * x2;
+    float x8 = x4 * x4;
+    float s = x * (1.0f - x2 * (1.0f / 6.0f) + x4 * (1.0f / 120.0f) - x6 * (1.0f / 5040.0f) + x8 * (1.0f / 362880.0f));
+    float c = 1.0f - x2 * 0.5f + x4 * (1.0f / 24.0f) - x6 * (1.0f / 720.0f) + x8 * (1.0f / 40320.0f);
+    return (c > 1e-4f) ? (s / c) : 0.0f;
+}
+
+static float invSqrtApprox(float x) {
+    if (x <= 1e-12f) return 1.0f;
+    union { float f; uint32_t u; } v = {x};
+    v.u = 0x5f3759dfu - (v.u >> 1);
+    float y = v.f;
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    return y;
+}
+
+static XrQuaternionf computeCyclopeanQuat(const XrQuaternionf& q0, const XrQuaternionf& q1) {
+    float dot = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+    float s = (dot < 0.0f) ? -1.0f : 1.0f;
+    XrQuaternionf q = {q0.x + s * q1.x, q0.y + s * q1.y, q0.z + s * q1.z, q0.w + s * q1.w};
+    float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (n2 < 1e-8f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    float inv = invSqrtApprox(n2);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+static void computeEyeToHeadMat(const XrQuaternionf& qHead, const XrQuaternionf& qEye, float R[9]) {
+    // qRel = conj(qHead) * qEye rotates from Eye space to Cyclopean Head space
+    XrQuaternionf a = {-qHead.x, -qHead.y, -qHead.z, qHead.w};
+    float n2 = qEye.x * qEye.x + qEye.y * qEye.y + qEye.z * qEye.z + qEye.w * qEye.w;
+    if (n2 < 1e-8f) {
+        R[0] = 1; R[1] = 0; R[2] = 0;
+        R[3] = 0; R[4] = 1; R[5] = 0;
+        R[6] = 0; R[7] = 0; R[8] = 1;
+        return;
+    }
+    XrQuaternionf q = {
+        a.w * qEye.x + a.x * qEye.w + a.y * qEye.z - a.z * qEye.y,
+        a.w * qEye.y - a.x * qEye.z + a.y * qEye.w + a.z * qEye.x,
+        a.w * qEye.z + a.x * qEye.y - a.y * qEye.x + a.z * qEye.w,
+        a.w * qEye.w - a.x * qEye.x - a.y * qEye.y - a.z * qEye.z,
+    };
+    float qn2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    float inv = invSqrtApprox(qn2);
+    q.x *= inv; q.y *= inv; q.z *= inv; q.w *= inv;
+
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    R[0] = 1.0f - 2.0f * (yy + zz); R[1] = 2.0f * (xy - wz);        R[2] = 2.0f * (xz + wy);
+    R[3] = 2.0f * (xy + wz);        R[4] = 1.0f - 2.0f * (xx + zz); R[5] = 2.0f * (yz - wx);
+    R[6] = 2.0f * (xz - wy);        R[7] = 2.0f * (yz + wx);        R[8] = 1.0f - 2.0f * (xx + yy);
+}
+
+static void upscaleOneEyeView(
+    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer,
+    const XrFovf& fov, const float R_eye_to_head[9],
     double& packMsAcc, double& cdspMsAcc, double& unpackMsAcc, bool& usedNpu
 ) {
-    uint32_t compIdx = 0;
-    XrSwapchainImageAcquireInfo acqInfo = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
-    XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
-    XrSwapchainImageReleaseInfo relInfo = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
-    id.nextAcquireSwapchainImage(sc.compSwapchain, &acqInfo, &compIdx);
-    id.nextWaitSwapchainImage(sc.compSwapchain, &waitInfo);
-
+    if (arrayLayer >= sc.arraySize) arrayLayer = 0;
     uint32_t lowIdx = sc.lastReleasedIdx;
+    uint32_t compIdx = sc.activeCompIdx;
     VkImage lowImg = sc.lowImages[lowIdx];
     VkImage compImg = sc.compImages[compIdx];
-    VkDescriptorSet dsPack = sc.dsPack[lowIdx];
-    VkDescriptorSet dsUnpack = sc.dsUnpack[lowIdx * sc.compImages.size() + compIdx];
+    VkDescriptorSet dsPack = sc.dsPack[lowIdx][arrayLayer];
+    VkDescriptorSet dsUnpack = sc.dsUnpack[lowIdx][arrayLayer];
+
+    int32_t baseFlags = (sd.dispMode & 3) |
+                        (sd.compareNearest ? 4 : 0) |
+                        (sd.hudOn ? 8 : 0) |
+                        (sc.swapRB ? 16 : 0);
+    bool wantNpu = sd.npuReady && (sd.dispMode == DISP_NPU || sd.dispMode == DISP_SPLIT);
+
+    float tL = tanRad(fov.angleLeft);
+    float tR = tanRad(fov.angleRight);
+    float tD = tanRad(fov.angleDown);
+    float tU = tanRad(fov.angleUp);
+    if (tR - tL < 1e-3f) { tL = -1.0f; tR = 1.0f; }
+    if (tU - tD < 1e-3f) { tD = -1.0f; tU = 1.0f; }
+    float tanY0 = sd.isGles ? tD : tU;
+    float tanY1 = sd.isGles ? tU : tD;
+
+    // Project Cyclopean Head forward (0, 0, -1) into this eye's UV: d_eye = R^T * (0, 0, -1) = (-R20, -R21, -R22)
+    float r22 = (R_eye_to_head[8] > 1e-3f) ? R_eye_to_head[8] : 1.0f;
+    float txCenter = -R_eye_to_head[6] / r22;
+    float tyCenter = -R_eye_to_head[7] / r22;
+    float u0 = (txCenter - tL) / (tR - tL);
+    float v0 = (tyCenter - tanY0) / (tanY1 - tanY0);
+    if (u0 < 0.10f || u0 > 0.90f) u0 = 0.5f;
+    if (v0 < 0.10f || v0 > 0.90f) v0 = 0.5f;
 
     if (!sd.fullEyeMode) {
-        int32_t roiLowW = std::min<int32_t>(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowW));
-        int32_t roiLowH = std::min<int32_t>(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowH));
+        int32_t roiLowW = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowW));
+        int32_t roiLowH = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowH));
         roiLowW = (roiLowW / 4) * 4;
         roiLowH = (roiLowH / 4) * 4;
-        int32_t roiLowX = ((static_cast<int32_t>(sc.lowW) - roiLowW) / 8) * 4;
-        int32_t roiLowY = ((static_cast<int32_t>(sc.lowH) - roiLowH) / 8) * 4;
+
+        int32_t cxLow = static_cast<int32_t>(u0 * static_cast<float>(sc.lowW) + 0.5f);
+        int32_t cyLow = static_cast<int32_t>(v0 * static_cast<float>(sc.lowH) + 0.5f);
+        int32_t roiLowX = ((cxLow - roiLowW / 2) / 4) * 4;
+        int32_t roiLowY = ((cyLow - roiLowH / 2) / 4) * 4;
+        if (roiLowX < 0) roiLowX = 0;
+        if (roiLowY < 0) roiLowY = 0;
+        if (roiLowX + roiLowW > static_cast<int32_t>(sc.lowW)) roiLowX = ((static_cast<int32_t>(sc.lowW) - roiLowW) / 4) * 4;
+        if (roiLowY + roiLowH > static_cast<int32_t>(sc.lowH)) roiLowY = ((static_cast<int32_t>(sc.lowH) - roiLowH) / 4) * 4;
+
         int32_t mw = roiLowW / 4;
         int32_t mh = roiLowH / 4;
         int32_t bpr = (mw + 31) / 32;
 
         bool okNpu = false;
-        if (sd.npuReady) {
+        if (wantNpu) {
             double t0 = nowMs();
             PushPack pPack = {roiLowX, roiLowY, mw, mh, bpr, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH)};
-            recordAndSubmitPack(sd, lowImg, dsPack, pPack);
+            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, true);
             double t1 = nowMs();
             packMsAcc += (t1 - t0);
 
@@ -617,36 +1315,43 @@ static void upscaleOneEye(
 
         double t2 = nowMs();
         int32_t feather = (roiLowW * 2 < static_cast<int32_t>(sc.outW)) ? 32 : 0;
+        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW * 2) / static_cast<float>(sc.outW)) * (tR - tL);
         PushUnpack pUnpack = {
             static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
             static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
             roiLowX * 2, roiLowY * 2, roiLowW * 2, roiLowH * 2,
-            bpr, okNpu ? 1 : 0, feather, 0
+            bpr, okNpu ? 1 : 0, feather, baseFlags,
+            tL, tR, tanY0, tanY1,
+            R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
+            R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
+            R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
+            roiHalfTan
         };
-        recordAndSubmitUnpack(sd, lowImg, compImg, dsUnpack, pUnpack, true, true);
+        recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack, !wantNpu, true);
         unpackMsAcc += (nowMs() - t2);
         usedNpu = okNpu;
     } else {
-        // Full-eye 2-strip mode with 4-macro-row (16 low-res px) halo overlap across horizontal seam
         int32_t mw = static_cast<int32_t>(sc.lowW) / 4;
         int32_t mhTotal = static_cast<int32_t>(sc.lowH) / 4;
         int32_t mhTop = mhTotal / 2;
         int32_t mhBot = mhTotal - mhTop;
         int32_t bpr = (mw + 31) / 32;
+        int32_t halo = minI32(4, mhBot);
 
         struct StripSpec { int32_t roiY; int32_t mhIn; int32_t yKeep0; int32_t mhOut; int32_t outY; };
-        int32_t halo = std::min<int32_t>(4, mhBot);
         StripSpec strips[2] = {
-            {0,                       mhTop + halo, 0,    mhTop, 0},
-            {(mhTop - halo) * 4,      mhBot + halo, halo, mhBot, mhTop * 8},
+            {0,                  mhTop + halo, 0,    mhTop, 0},
+            {(mhTop - halo) * 4, mhBot + halo, halo, mhBot, mhTop * 8},
         };
 
-        bool allOk = sd.npuReady;
+        bool allOk = wantNpu;
+        bool transitionedLow = false;
         for (int s = 0; s < 2 && allOk; s++) {
             double t0 = nowMs();
             PushPack pPack = {0, strips[s].roiY, mw, strips[s].mhIn, bpr,
                               static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH)};
-            recordAndSubmitPack(sd, lowImg, dsPack, pPack);
+            recordAndSubmitPack(sd, lowImg, arrayLayer, dsPack, pPack, s == 0);
+            transitionedLow = true;
             double t1 = nowMs();
             packMsAcc += (t1 - t0);
 
@@ -660,9 +1365,14 @@ static void upscaleOneEye(
                 static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
                 static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
                 0, strips[s].outY, static_cast<int32_t>(sc.outW), strips[s].mhOut * 8,
-                bpr, 1, 0, 1
+                bpr, 1, 0, baseFlags | 32,
+                tL, tR, tanY0, tanY1,
+                R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
+                R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
+                R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
+                0.0f
             };
-            recordAndSubmitUnpack(sd, lowImg, compImg, dsUnpack, pUnpack, s == 0, s == 1);
+            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, pUnpack, false, s == 1);
             unpackMsAcc += (nowMs() - t2);
         }
 
@@ -672,15 +1382,43 @@ static void upscaleOneEye(
                 static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
                 static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
                 0, 0, static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
-                bpr, 0, 0, 0
+                bpr, 0, 0, baseFlags,
+                tL, tR, tanY0, tanY1,
+                R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
+                R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
+                R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
+                0.0f
             };
-            recordAndSubmitUnpack(sd, lowImg, compImg, dsUnpack, fb, true, true);
+            recordAndSubmitUnpackAndCopy(sd, sc, lowImg, compImg, arrayLayer, dsUnpack, fb, !transitionedLow, true);
             unpackMsAcc += (nowMs() - t2);
         }
         usedNpu = allOk;
     }
+}
 
-    id.nextReleaseSwapchainImage(sc.compSwapchain, &relInfo);
+static XrResult appendExtensionString(
+    uint32_t baseLen, char* tmpBuf, uint32_t tmpCap,
+    const char* const* reqExts, uint32_t reqCount,
+    uint32_t bufferCapacityInput, uint32_t* bufferCountOutput, char* buffer
+) {
+    size_t curLen = (baseLen > 0 && tmpBuf[0]) ? strlen(tmpBuf) : 0;
+    for (uint32_t i = 0; i < reqCount; i++) {
+        if (!strstr(tmpBuf, reqExts[i])) {
+            size_t addLen = strlen(reqExts[i]);
+            if (curLen + 1 + addLen + 1 < tmpCap) {
+                if (curLen > 0) tmpBuf[curLen++] = ' ';
+                memcpy(tmpBuf + curLen, reqExts[i], addLen);
+                curLen += addLen;
+                tmpBuf[curLen] = '\0';
+            }
+        }
+    }
+    uint32_t total = static_cast<uint32_t>(curLen + 1);
+    *bufferCountOutput = total;
+    if (bufferCapacityInput == 0) return XR_SUCCESS;
+    if (bufferCapacityInput < total) return XR_ERROR_SIZE_INSUFFICIENT;
+    memcpy(buffer, tmpBuf, total);
+    return XR_SUCCESS;
 }
 
 // --- Intercepted OpenXR Entry Points ---
@@ -691,17 +1429,16 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
 ) {
     PFN_xrEnumerateViewConfigurationViews nextFn = nullptr;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it == gInstances.end() || !it->second.nextEnumViews) return XR_ERROR_HANDLE_INVALID;
-        nextFn = it->second.nextEnumViews;
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id || !id->nextEnumViews) return XR_ERROR_HANDLE_INVALID;
+        nextFn = id->nextEnumViews;
     }
     XrResult res = nextFn(instance, systemId, viewConfigurationType, viewCapacityInput, viewCountOutput, views);
     if (res == XR_SUCCESS && views != nullptr && viewCapacityInput > 0 &&
         viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) {
         uint32_t n = *viewCountOutput;
         for (uint32_t i = 0; i < n; i++) {
-            // Advertise 0.5x per-eye render size (aligned to 4 px for s2d4) so the game shades 4x fewer pixels!
             views[i].recommendedImageRectWidth  = ((views[i].recommendedImageRectWidth  / 2) / 4) * 4;
             views[i].recommendedImageRectHeight = ((views[i].recommendedImageRectHeight / 2) / 4) * 4;
         }
@@ -709,43 +1446,93 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
     return res;
 }
 
+static XrResult XRAPI_CALL layer_xrGetVulkanInstanceExtensionsKHR(
+    XrInstance instance, XrSystemId systemId, uint32_t bufferCapacityInput, uint32_t* bufferCountOutput, char* buffer
+) {
+    PFN_xrGetVulkanInstanceExtensionsKHR nextFn = nullptr;
+    {
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id || !id->nextGetVkInstExts) return XR_ERROR_FUNCTION_UNSUPPORTED;
+        nextFn = id->nextGetVkInstExts;
+    }
+    uint32_t baseLen = 0;
+    XrResult r = nextFn(instance, systemId, 0, &baseLen, nullptr);
+    if (r != XR_SUCCESS) return r;
+    char tmp[4096] = {};
+    if (baseLen > 0 && baseLen < sizeof(tmp)) {
+        r = nextFn(instance, systemId, baseLen, &baseLen, tmp);
+        if (r != XR_SUCCESS) return r;
+    }
+    const char* needed[] = {
+        "VK_KHR_external_memory_capabilities",
+        "VK_KHR_get_physical_device_properties2",
+    };
+    return appendExtensionString(baseLen, tmp, sizeof(tmp), needed, 2, bufferCapacityInput, bufferCountOutput, buffer);
+}
+
+static XrResult XRAPI_CALL layer_xrCreateVulkanInstanceKHR(
+    XrInstance instance, const XrVulkanInstanceCreateInfoKHR* createInfo, VkInstance* vulkanInstance, VkResult* vulkanResult
+) {
+    PFN_xrCreateVulkanInstanceKHR nextFn = nullptr;
+    {
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id || !id->nextCreateVkInst) return XR_ERROR_FUNCTION_UNSUPPORTED;
+        nextFn = id->nextCreateVkInst;
+    }
+    const char* exts[64] = {};
+    uint32_t count = 0;
+    if (createInfo->vulkanCreateInfo) {
+        for (uint32_t i = 0; i < createInfo->vulkanCreateInfo->enabledExtensionCount && count < 60; i++) {
+            exts[count++] = createInfo->vulkanCreateInfo->ppEnabledExtensionNames[i];
+        }
+    }
+    const char* needed[] = {
+        "VK_KHR_external_memory_capabilities",
+        "VK_KHR_get_physical_device_properties2",
+    };
+    for (uint32_t k = 0; k < 2; k++) {
+        bool found = false;
+        for (uint32_t i = 0; i < count; i++) {
+            if (strcmp(exts[i], needed[k]) == 0) { found = true; break; }
+        }
+        if (!found) exts[count++] = needed[k];
+    }
+    VkInstanceCreateInfo modVk = *createInfo->vulkanCreateInfo;
+    modVk.enabledExtensionCount = count;
+    modVk.ppEnabledExtensionNames = exts;
+
+    XrVulkanInstanceCreateInfoKHR modXr = *createInfo;
+    modXr.vulkanCreateInfo = &modVk;
+    return nextFn(instance, &modXr, vulkanInstance, vulkanResult);
+}
+
 static XrResult XRAPI_CALL layer_xrGetVulkanDeviceExtensionsKHR(
     XrInstance instance, XrSystemId systemId, uint32_t bufferCapacityInput, uint32_t* bufferCountOutput, char* buffer
 ) {
     PFN_xrGetVulkanDeviceExtensionsKHR nextFn = nullptr;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it == gInstances.end() || !it->second.nextGetVkDevExts) return XR_ERROR_FUNCTION_UNSUPPORTED;
-        nextFn = it->second.nextGetVkDevExts;
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id || !id->nextGetVkDevExts) return XR_ERROR_FUNCTION_UNSUPPORTED;
+        nextFn = id->nextGetVkDevExts;
     }
     uint32_t baseLen = 0;
     XrResult r = nextFn(instance, systemId, 0, &baseLen, nullptr);
     if (r != XR_SUCCESS) return r;
-
-    std::string exts(baseLen ? baseLen - 1 : 0, '\0');
-    if (baseLen > 0) {
-        r = nextFn(instance, systemId, baseLen, &baseLen, exts.data());
+    char tmp[4096] = {};
+    if (baseLen > 0 && baseLen < sizeof(tmp)) {
+        r = nextFn(instance, systemId, baseLen, &baseLen, tmp);
         if (r != XR_SUCCESS) return r;
-        if (!exts.empty() && exts.back() == '\0') exts.pop_back();
     }
     const char* needed[] = {
         "VK_KHR_external_memory",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
+        "VK_KHR_image_format_list",
     };
-    for (const char* ext : needed) {
-        if (exts.find(ext) == std::string::npos) {
-            if (!exts.empty()) exts += ' ';
-            exts += ext;
-        }
-    }
-    uint32_t total = static_cast<uint32_t>(exts.size() + 1);
-    *bufferCountOutput = total;
-    if (bufferCapacityInput == 0) return XR_SUCCESS;
-    if (bufferCapacityInput < total) return XR_ERROR_SIZE_INSUFFICIENT;
-    std::memcpy(buffer, exts.c_str(), total);
-    return XR_SUCCESS;
+    return appendExtensionString(baseLen, tmp, sizeof(tmp), needed, 4, bufferCapacityInput, bufferCountOutput, buffer);
 }
 
 static XrResult XRAPI_CALL layer_xrCreateVulkanDeviceKHR(
@@ -753,32 +1540,34 @@ static XrResult XRAPI_CALL layer_xrCreateVulkanDeviceKHR(
 ) {
     PFN_xrCreateVulkanDeviceKHR nextFn = nullptr;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it == gInstances.end() || !it->second.nextCreateVkDev) return XR_ERROR_FUNCTION_UNSUPPORTED;
-        nextFn = it->second.nextCreateVkDev;
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id || !id->nextCreateVkDev) return XR_ERROR_FUNCTION_UNSUPPORTED;
+        nextFn = id->nextCreateVkDev;
     }
-    std::vector<const char*> exts;
+    const char* exts[128] = {};
+    uint32_t count = 0;
     if (createInfo->vulkanCreateInfo) {
-        for (uint32_t i = 0; i < createInfo->vulkanCreateInfo->enabledExtensionCount; i++) {
-            exts.push_back(createInfo->vulkanCreateInfo->ppEnabledExtensionNames[i]);
+        for (uint32_t i = 0; i < createInfo->vulkanCreateInfo->enabledExtensionCount && count < 120; i++) {
+            exts[count++] = createInfo->vulkanCreateInfo->ppEnabledExtensionNames[i];
         }
     }
     const char* needed[] = {
         "VK_KHR_external_memory",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
+        "VK_KHR_image_format_list",
     };
-    for (const char* req : needed) {
+    for (uint32_t k = 0; k < 4; k++) {
         bool found = false;
-        for (const char* cur : exts) {
-            if (std::strcmp(cur, req) == 0) { found = true; break; }
+        for (uint32_t i = 0; i < count; i++) {
+            if (strcmp(exts[i], needed[k]) == 0) { found = true; break; }
         }
-        if (!found) exts.push_back(req);
+        if (!found) exts[count++] = needed[k];
     }
     VkDeviceCreateInfo modVk = *createInfo->vulkanCreateInfo;
-    modVk.enabledExtensionCount = static_cast<uint32_t>(exts.size());
-    modVk.ppEnabledExtensionNames = exts.data();
+    modVk.enabledExtensionCount = count;
+    modVk.ppEnabledExtensionNames = exts;
 
     XrVulkanDeviceCreateInfoKHR modXr = *createInfo;
     modXr.vulkanCreateInfo = &modVk;
@@ -790,49 +1579,73 @@ static XrResult XRAPI_CALL layer_xrCreateSession(
 ) {
     InstanceData id;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it == gInstances.end()) return XR_ERROR_HANDLE_INVALID;
-        id = it->second;
+        SpinGuard lk;
+        InstanceData* ptr = findInstance(instance);
+        if (!ptr) return XR_ERROR_HANDLE_INVALID;
+        id = *ptr;
     }
     XrResult res = id.nextCreateSession(instance, createInfo, session);
     if (res != XR_SUCCESS) return res;
 
     const XrGraphicsBindingVulkanKHR* vkBind = nullptr;
+    const XrGraphicsBindingOpenGLESAndroidKHR* glesBind = nullptr;
     for (const auto* p = reinterpret_cast<const XrBaseInStructure*>(createInfo->next); p != nullptr; p = p->next) {
         if (p->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
             vkBind = reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(p);
             break;
         }
+        if (p->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR) {
+            glesBind = reinterpret_cast<const XrGraphicsBindingOpenGLESAndroidKHR*>(p);
+            break;
+        }
     }
 
-    SessionData sd;
+    SessionData sd = {};
+    sd.used = true;
     sd.session = *session;
     sd.instance = instance;
     if (vkBind && vkBind->device != VK_NULL_HANDLE) {
+        sd.isGles = false;
         sd.vkInstance = vkBind->instance;
         sd.vkPhys = vkBind->physicalDevice;
         sd.vkDevice = vkBind->device;
         sd.queueFamily = vkBind->queueFamilyIndex;
         vkGetDeviceQueue(sd.vkDevice, vkBind->queueFamilyIndex, vkBind->queueIndex, &sd.vkQueue);
         initVulkanPipelines(sd);
+    } else if (glesBind && glesBind->display != nullptr && glesBind->context != nullptr) {
+        sd.isGles = true;
+        sd.eglDisplay = glesBind->display;
+        sd.eglConfig = glesBind->config;
+        sd.eglContext = glesBind->context;
+        if (initGlesDispatchAndStandaloneVulkan(sd)) {
+            initVulkanPipelines(sd);
+        }
     }
 
-    std::lock_guard<std::mutex> lk(gMutex);
-    gSessions[hKey(*session)] = sd;
+    SpinGuard lk;
+    for (uint32_t i = 0; i < kMaxSessions; i++) {
+        if (!gSessions[i].used) {
+            gSessions[i] = sd;
+            break;
+        }
+    }
     return XR_SUCCESS;
 }
 
 static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
-    SessionData sd;
-    InstanceData id;
+    SessionData sd = {};
+    InstanceData id = {};
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gSessions.find(hKey(session));
-        if (it == gSessions.end()) return XR_ERROR_HANDLE_INVALID;
-        sd = it->second;
-        gSessions.erase(it);
-        id = gInstances[hKey(sd.instance)];
+        SpinGuard lk;
+        SessionData* sPtr = findSession(session);
+        if (!sPtr) return XR_ERROR_HANDLE_INVALID;
+        sd = *sPtr;
+        *sPtr = SessionData{};
+        InstanceData* iPtr = findInstance(sd.instance);
+        if (iPtr) id = *iPtr;
+    }
+    if (sd.isGles && sd.helperEglCtx && sd.gl.eglDestroyContext) {
+        sd.gl.eglDestroyContext(sd.eglDisplay, sd.helperEglCtx);
     }
     if (sd.vkDevice != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(sd.vkDevice);
@@ -850,6 +1663,10 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
         if (sd.bufIn)         vkDestroyBuffer(sd.vkDevice, sd.bufIn, nullptr);
         if (sd.bufOut)        vkDestroyBuffer(sd.vkDevice, sd.bufOut, nullptr);
         if (sd.importedMem)   vkFreeMemory(sd.vkDevice, sd.importedMem, nullptr);
+        if (sd.ownsVkDevice) {
+            vkDestroyDevice(sd.vkDevice, nullptr);
+            if (sd.vkInstance != VK_NULL_HANDLE) vkDestroyInstance(sd.vkInstance, nullptr);
+        }
     }
     if (sd.daemonSock >= 0) {
         SfVrReq idleReq = {SF_VR_PROTO_MAGIC, SF_VR_OP_IDLE, 0, 0, 0, 0, 0, 0};
@@ -859,37 +1676,98 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
         close(sd.daemonSock);
     }
     if (sd.dmabufFd >= 0) close(sd.dmabufFd);
-    return id.nextDestroySession(session);
+    return id.nextDestroySession ? id.nextDestroySession(session) : XR_SUCCESS;
+}
+
+static bool classifyColorFormat(
+    bool isGles, int64_t rawFmt, VkFormat& vkAppFmt, VkFormat& sampleUnormFmt,
+    uint32_t& glInternalFmt, bool& swapRB, bool& isSrgb
+) {
+    if (isGles) {
+        switch (static_cast<uint32_t>(rawFmt)) {
+            case kGlSrgb8Alpha8:
+                vkAppFmt = VK_FORMAT_R8G8B8A8_SRGB;
+                sampleUnormFmt = VK_FORMAT_R8G8B8A8_UNORM;
+                glInternalFmt = kGlSrgb8Alpha8;
+                swapRB = false;
+                isSrgb = true;
+                return true;
+            case kGlRgba8:
+                vkAppFmt = VK_FORMAT_R8G8B8A8_UNORM;
+                sampleUnormFmt = VK_FORMAT_R8G8B8A8_UNORM;
+                glInternalFmt = kGlRgba8;
+                swapRB = false;
+                isSrgb = false;
+                return true;
+            default:
+                return false;
+        }
+    }
+    VkFormat fmt = static_cast<VkFormat>(rawFmt);
+    vkAppFmt = fmt;
+    glInternalFmt = 0;
+    switch (fmt) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            sampleUnormFmt = VK_FORMAT_R8G8B8A8_UNORM; swapRB = false; isSrgb = false; return true;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            sampleUnormFmt = VK_FORMAT_R8G8B8A8_UNORM; swapRB = false; isSrgb = true;  return true;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            sampleUnormFmt = VK_FORMAT_B8G8R8A8_UNORM; swapRB = true;  isSrgb = false; return true;
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            sampleUnormFmt = VK_FORMAT_B8G8R8A8_UNORM; swapRB = true;  isSrgb = true;  return true;
+        default:
+            return false;
+    }
 }
 
 static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     XrSession session, const XrSwapchainCreateInfo* createInfo, XrSwapchain* swapchain
 ) {
-    SessionData sd;
-    InstanceData id;
+    SessionData* sPtrOrig = nullptr;
+    SessionData sd = {};
+    InstanceData id = {};
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gSessions.find(hKey(session));
-        if (it == gSessions.end()) return XR_ERROR_HANDLE_INVALID;
-        sd = it->second;
-        id = gInstances[hKey(sd.instance)];
+        SpinGuard lk;
+        sPtrOrig = findSession(session);
+        if (!sPtrOrig) return XR_ERROR_HANDLE_INVALID;
+        sd = *sPtrOrig;
+        InstanceData* iPtr = findInstance(sd.instance);
+        if (!iPtr) return XR_ERROR_HANDLE_INVALID;
+        id = *iPtr;
     }
 
+    VkFormat appFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat sampleUnormFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    uint32_t glInternalFmt = 0;
+    bool swapRB = false, isSrgb = false;
+    bool fmtOk = classifyColorFormat(sd.isGles, createInfo->format, appFmt, sampleUnormFmt, glInternalFmt, swapRB, isSrgb);
+
     bool eligible = (sd.vkDevice != VK_NULL_HANDLE) &&
+                    fmtOk &&
                     (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
-                    createInfo->arraySize == 1 && createInfo->sampleCount == 1 &&
-                    (createInfo->width % 4 == 0) && (createInfo->height % 4 == 0);
+                    (createInfo->arraySize >= 1 && createInfo->arraySize <= kMaxArrayLayers) &&
+                    createInfo->sampleCount == 1 && createInfo->faceCount == 1 &&
+                    (createInfo->width % 4 == 0) && (createInfo->height % 4 == 0) &&
+                    (createInfo->width <= 2048) && (createInfo->height <= 2048);
 
     if (!eligible) {
+        SF_LOGI("Pass-through swapchain: %ux%u fmt=%lld sample=%u array=%u",
+                createInfo->width, createInfo->height, static_cast<long long>(createInfo->format),
+                createInfo->sampleCount, createInfo->arraySize);
         XrResult r = id.nextCreateSwapchain(session, createInfo, swapchain);
         if (r == XR_SUCCESS) {
-            SwapchainData passthru;
-            passthru.appHandle = *swapchain;
-            passthru.compSwapchain = *swapchain;
-            passthru.session = session;
-            passthru.upscaled = false;
-            std::lock_guard<std::mutex> lk(gMutex);
-            gSwapchains[hKey(*swapchain)] = passthru;
+            SpinGuard lk;
+            for (uint32_t i = 0; i < kMaxSwapchains; i++) {
+                if (!gSwapchains[i].used) {
+                    gSwapchains[i] = SwapchainData{};
+                    gSwapchains[i].used = true;
+                    gSwapchains[i].appHandle = *swapchain;
+                    gSwapchains[i].compSwapchain = *swapchain;
+                    gSwapchains[i].session = session;
+                    gSwapchains[i].upscaled = false;
+                    break;
+                }
+            }
         }
         return r;
     }
@@ -897,9 +1775,9 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     XrSwapchainCreateInfo compCi = *createInfo;
     compCi.width = createInfo->width * 2;
     compCi.height = createInfo->height * 2;
-    compCi.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-    // Storage image requires UNORM view compatibility:
-    if (compCi.format == VK_FORMAT_R8G8B8A8_SRGB) compCi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!sd.isGles) {
+        compCi.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    }
 
     XrSwapchain compSc = nullptr;
     XrResult r = id.nextCreateSwapchain(session, &compCi, &compSc);
@@ -907,13 +1785,27 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
 
     uint32_t imgCount = 0;
     id.nextEnumSwapchainImages(compSc, 0, &imgCount, nullptr);
-    std::vector<XrSwapchainImageVulkanKHR> compVkImgs(imgCount);
-    for (uint32_t i = 0; i < imgCount; i++) {
-        compVkImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE};
+    if (imgCount == 0 || imgCount > kMaxScImages) {
+        id.nextDestroySwapchain(compSc);
+        return XR_ERROR_RUNTIME_FAILURE;
     }
-    id.nextEnumSwapchainImages(compSc, imgCount, &imgCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(compVkImgs.data()));
 
-    SwapchainData sc;
+    XrSwapchainImageVulkanKHR compVkImgs[kMaxScImages] = {};
+    XrSwapchainImageOpenGLESKHR compGlImgs[kMaxScImages] = {};
+    if (sd.isGles) {
+        for (uint32_t i = 0; i < imgCount; i++) {
+            compGlImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR, nullptr, 0};
+        }
+        id.nextEnumSwapchainImages(compSc, imgCount, &imgCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(compGlImgs));
+    } else {
+        for (uint32_t i = 0; i < imgCount; i++) {
+            compVkImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE};
+        }
+        id.nextEnumSwapchainImages(compSc, imgCount, &imgCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(compVkImgs));
+    }
+
+    SwapchainData sc = {};
+    sc.used = true;
     sc.session = session;
     sc.compSwapchain = compSc;
     sc.upscaled = true;
@@ -921,159 +1813,304 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     sc.lowH = createInfo->height;
     sc.outW = compCi.width;
     sc.outH = compCi.height;
-    sc.vkFormat = static_cast<VkFormat>(compCi.format);
+    sc.arraySize = createInfo->arraySize;
+    sc.imgCount = imgCount;
+    sc.appFormat = appFmt;
+    sc.sampleUnormFormat = sampleUnormFmt;
+    sc.swapRB = swapRB;
+
+    GlesContextScope glScope(sd);
+    if (sd.isGles && sPtrOrig && sd.helperEglCtx) {
+        SpinGuard lk;
+        sPtrOrig->helperEglCtx = sd.helperEglCtx;
+    }
+
+    // 1. Allocate per-eye-layer intermediate UNORM storage images (outW x outH) so Eye 1 never overwrites Eye 0 before GLES copy!
+    VkExternalMemoryImageCreateInfo extImgInfo = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    for (uint32_t layer = 0; layer < sc.arraySize; layer++) {
+        VkImageCreateInfo stgCi = {};
+        stgCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        stgCi.pNext = sd.isGles ? &extImgInfo : nullptr;
+        stgCi.imageType = VK_IMAGE_TYPE_2D;
+        stgCi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        stgCi.extent = {sc.outW, sc.outH, 1};
+        stgCi.mipLevels = 1;
+        stgCi.arrayLayers = 1;
+        stgCi.samples = VK_SAMPLE_COUNT_1_BIT;
+        stgCi.tiling = VK_IMAGE_TILING_OPTIMAL;
+        stgCi.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        stgCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vkCreateImage(sd.vkDevice, &stgCi, nullptr, &sc.stagingOutImg[layer]);
+
+        VkMemoryRequirements stgReq = {};
+        vkGetImageMemoryRequirements(sd.vkDevice, sc.stagingOutImg[layer], &stgReq);
+        uint32_t stgMt = findMemoryType(sd.vkPhys, stgReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkMemoryDedicatedAllocateInfo stgDed = {
+            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, sc.stagingOutImg[layer], VK_NULL_HANDLE
+        };
+        VkExportMemoryAllocateInfo stgExp = {
+            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &stgDed,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkMemoryAllocateInfo stgMai = {
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, sd.isGles ? static_cast<const void*>(&stgExp) : nullptr,
+            stgReq.size, stgMt
+        };
+        vkAllocateMemory(sd.vkDevice, &stgMai, nullptr, &sc.stagingOutMem[layer]);
+        vkBindImageMemory(sd.vkDevice, sc.stagingOutImg[layer], sc.stagingOutMem[layer], 0);
+
+        if (sd.isGles && glScope.valid) {
+            importVkMemToGlesTexture(sd, sc.stagingOutMem[layer], stgReq.size, kGlRgba8,
+                                     sc.outW, sc.outH, 1, sc.stagingOutGlTex[layer], sc.stagingOutGlMem[layer]);
+        }
+
+        VkImageViewCreateInfo stgViewCi = {};
+        stgViewCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        stgViewCi.image = sc.stagingOutImg[layer];
+        stgViewCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        stgViewCi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        stgViewCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(sd.vkDevice, &stgViewCi, nullptr, &sc.stagingOutView[layer]);
+    }
+
+    // 2. Allocate low-res app VkImages (supporting arraySize = 1 or 2 + SRGB mutable UNORM view + GLES OPAQUE_FD)
+    VkFormat viewFormats[2] = {appFmt, sampleUnormFmt};
+    VkExternalMemoryImageCreateInfo lowExtInfo = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkImageFormatListCreateInfo fmtList = {
+        VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, sd.isGles ? &lowExtInfo : nullptr, 2, viewFormats
+    };
 
     for (uint32_t i = 0; i < imgCount; i++) {
-        sc.compImages.push_back(compVkImgs[i].image);
-
-        VkImageViewCreateInfo cvCi = {};
-        cvCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        cvCi.image = compVkImgs[i].image;
-        cvCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        cvCi.format = sc.vkFormat;
-        cvCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageView cView = VK_NULL_HANDLE;
-        vkCreateImageView(sd.vkDevice, &cvCi, nullptr, &cView);
-        sc.compViews.push_back(cView);
+        if (sd.isGles) {
+            sc.compGlTex[i] = compGlImgs[i].image;
+        } else {
+            sc.compImages[i] = compVkImgs[i].image;
+        }
 
         VkImageCreateInfo liCi = {};
         liCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        liCi.pNext = isSrgb ? static_cast<const void*>(&fmtList)
+                            : (sd.isGles ? static_cast<const void*>(&lowExtInfo) : nullptr);
+        liCi.flags = isSrgb ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
         liCi.imageType = VK_IMAGE_TYPE_2D;
-        liCi.format = sc.vkFormat;
+        liCi.format = appFmt;
         liCi.extent = {sc.lowW, sc.lowH, 1};
         liCi.mipLevels = 1;
-        liCi.arrayLayers = 1;
+        liCi.arrayLayers = sc.arraySize;
         liCi.samples = VK_SAMPLE_COUNT_1_BIT;
         liCi.tiling = VK_IMAGE_TILING_OPTIMAL;
         liCi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         liCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VkImage lImg = VK_NULL_HANDLE;
-        vkCreateImage(sd.vkDevice, &liCi, nullptr, &lImg);
+        vkCreateImage(sd.vkDevice, &liCi, nullptr, &sc.lowImages[i]);
 
         VkMemoryRequirements mreq = {};
-        vkGetImageMemoryRequirements(sd.vkDevice, lImg, &mreq);
+        vkGetImageMemoryRequirements(sd.vkDevice, sc.lowImages[i], &mreq);
         uint32_t mt = findMemoryType(sd.vkPhys, mreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size, mt};
-        VkDeviceMemory lMem = VK_NULL_HANDLE;
-        vkAllocateMemory(sd.vkDevice, &mai, nullptr, &lMem);
-        vkBindImageMemory(sd.vkDevice, lImg, lMem, 0);
+        VkMemoryDedicatedAllocateInfo lowDed = {
+            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, sc.lowImages[i], VK_NULL_HANDLE
+        };
+        VkExportMemoryAllocateInfo lowExp = {
+            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &lowDed,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkMemoryAllocateInfo mai = {
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, sd.isGles ? static_cast<const void*>(&lowExp) : nullptr,
+            mreq.size, mt
+        };
+        vkAllocateMemory(sd.vkDevice, &mai, nullptr, &sc.lowMems[i]);
+        vkBindImageMemory(sd.vkDevice, sc.lowImages[i], sc.lowMems[i], 0);
 
-        VkImageView lView = VK_NULL_HANDLE;
-        cvCi.image = lImg;
-        vkCreateImageView(sd.vkDevice, &cvCi, nullptr, &lView);
+        if (sd.isGles && glScope.valid) {
+            importVkMemToGlesTexture(sd, sc.lowMems[i], mreq.size, glInternalFmt,
+                                     sc.lowW, sc.lowH, sc.arraySize, sc.lowGlTex[i], sc.lowGlMem[i]);
+        }
 
-        sc.lowImages.push_back(lImg);
-        sc.lowMems.push_back(lMem);
-        sc.lowViews.push_back(lView);
+        for (uint32_t layer = 0; layer < sc.arraySize; layer++) {
+            VkImageViewCreateInfo lvCi = {};
+            lvCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            lvCi.image = sc.lowImages[i];
+            lvCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            lvCi.format = sampleUnormFmt;
+            lvCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
+            vkCreateImageView(sd.vkDevice, &lvCi, nullptr, &sc.lowViews[i][layer]);
 
-        // Allocate & write pack descriptor set for lowImages[i]
-        VkDescriptorSet dsP = VK_NULL_HANDLE;
-        VkDescriptorSetAllocateInfo dsAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, sd.descPool, 1, &sd.dslPack};
-        vkAllocateDescriptorSets(sd.vkDevice, &dsAi, &dsP);
+            VkDescriptorSetAllocateInfo dsAiP = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, sd.descPool, 1, &sd.dslPack};
+            vkAllocateDescriptorSets(sd.vkDevice, &dsAiP, &sc.dsPack[i][layer]);
 
-        VkDescriptorImageInfo diLow = {sd.linearSampler, lView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorBufferInfo dbIn = {sd.bufIn, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet wP[2] = {};
-        wP[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLow, nullptr, nullptr};
-        wP[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbIn, nullptr};
-        vkUpdateDescriptorSets(sd.vkDevice, 2, wP, 0, nullptr);
-        sc.dsPack.push_back(dsP);
-    }
+            VkDescriptorImageInfo diLow = {sd.linearSampler, sc.lowViews[i][layer], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo dbIn = {sd.bufIn, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet wP[2] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsPack[i][layer], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLow, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsPack[i][layer], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbIn, nullptr},
+            };
+            vkUpdateDescriptorSets(sd.vkDevice, 2, wP, 0, nullptr);
 
-    // Allocate & write unpack descriptor sets for every (lowIdx, compIdx) pair
-    for (uint32_t li = 0; li < imgCount; li++) {
-        for (uint32_t ci = 0; ci < imgCount; ci++) {
-            VkDescriptorSet dsU = VK_NULL_HANDLE;
-            VkDescriptorSetAllocateInfo dsAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, sd.descPool, 1, &sd.dslUnpack};
-            vkAllocateDescriptorSets(sd.vkDevice, &dsAi, &dsU);
+            VkDescriptorSetAllocateInfo dsAiU = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, sd.descPool, 1, &sd.dslUnpack};
+            vkAllocateDescriptorSets(sd.vkDevice, &dsAiU, &sc.dsUnpack[i][layer]);
 
-            VkDescriptorImageInfo diLow = {sd.linearSampler, sc.lowViews[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorBufferInfo dbOut = {sd.bufOut, 0, VK_WHOLE_SIZE};
-            VkDescriptorImageInfo diComp = {VK_NULL_HANDLE, sc.compViews[ci], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wU[3] = {};
-            wU[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsU, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLow, nullptr, nullptr};
-            wU[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsU, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr};
-            wU[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsU, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diComp, nullptr, nullptr};
+            VkDescriptorImageInfo diStg = {VK_NULL_HANDLE, sc.stagingOutView[layer], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wU[3] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsUnpack[i][layer], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLow, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsUnpack[i][layer], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsUnpack[i][layer], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diStg, nullptr, nullptr},
+            };
             vkUpdateDescriptorSets(sd.vkDevice, 3, wU, 0, nullptr);
-            sc.dsUnpack.push_back(dsU);
         }
     }
 
-    // Transition lowImages to GENERAL initially
+    // 3. Initialize stagingOutImg[layer] -> GENERAL and lowImages -> GENERAL (GLES) or COLOR_ATTACHMENT_OPTIMAL (Vk)
     vkResetCommandBuffer(sd.cmdBuf, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     vkBeginCommandBuffer(sd.cmdBuf, &bi);
-    for (VkImage img : sc.lowImages) {
-        VkImageMemoryBarrier b = {};
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &b);
+
+    VkImageMemoryBarrier initBarriers[kMaxScImages + kMaxArrayLayers] = {};
+    uint32_t nb = 0;
+    for (uint32_t layer = 0; layer < sc.arraySize; layer++) {
+        initBarriers[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        initBarriers[nb].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        initBarriers[nb].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        initBarriers[nb].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        initBarriers[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        initBarriers[nb].image = sc.stagingOutImg[layer];
+        initBarriers[nb].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        nb++;
     }
+
+    for (uint32_t i = 0; i < imgCount; i++) {
+        initBarriers[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        initBarriers[nb].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        initBarriers[nb].newLayout = sd.isGles ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        initBarriers[nb].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        initBarriers[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        initBarriers[nb].image = sc.lowImages[i];
+        initBarriers[nb].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, sc.arraySize};
+        nb++;
+    }
+    vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, nullptr, 0, nullptr, nb, initBarriers);
     vkEndCommandBuffer(sd.cmdBuf);
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
     vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
     vkQueueWaitIdle(sd.vkQueue);
+    if (sd.isGles && glScope.valid && sd.gl.Finish) {
+        sd.gl.Finish();
+    }
 
-    std::lock_guard<std::mutex> lk(gMutex);
+    SpinGuard lk;
+    SessionData* sLive = findSession(session);
+    if (sLive) {
+        sLive->lastAppW = sc.lowW;
+        sLive->lastAppH = sc.lowH;
+        sLive->lastOutW = sc.outW;
+        sLive->lastOutH = sc.outH;
+        sLive->lastArraySize = sc.arraySize;
+    }
     XrSwapchain synth = reinterpret_cast<XrSwapchain>(gNextSwapchainId++);
     sc.appHandle = synth;
     *swapchain = synth;
-    gSwapchains[hKey(synth)] = std::move(sc);
+    for (uint32_t i = 0; i < kMaxSwapchains; i++) {
+        if (!gSwapchains[i].used) {
+            gSwapchains[i] = sc;
+            break;
+        }
+    }
+    SF_LOGI("Created upscaled swapchain (gles=%d): %ux%u (array=%u) -> %ux%u lowGl0=%u stgGl0=%u stgGl1=%u compGl0=%u",
+            sd.isGles ? 1 : 0, sc.lowW, sc.lowH, sc.arraySize, sc.outW, sc.outH,
+            sc.lowGlTex[0], sc.stagingOutGlTex[0], sc.stagingOutGlTex[1], sc.compGlTex[0]);
     return XR_SUCCESS;
 }
 
 static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
-    SwapchainData sc;
-    SessionData sd;
-    InstanceData id;
+    SwapchainData sc = {};
+    SessionData sd = {};
+    InstanceData id = {};
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gSwapchains.find(hKey(swapchain));
-        if (it == gSwapchains.end()) return XR_ERROR_HANDLE_INVALID;
-        sc = std::move(it->second);
-        gSwapchains.erase(it);
-        sd = gSessions[hKey(sc.session)];
-        id = gInstances[hKey(sd.instance)];
+        SpinGuard lk;
+        SwapchainData* scPtr = findSwapchain(swapchain);
+        if (!scPtr) return XR_ERROR_HANDLE_INVALID;
+        sc = *scPtr;
+        *scPtr = SwapchainData{};
+        SessionData* sPtr = findSession(sc.session);
+        if (sPtr) {
+            sd = *sPtr;
+            InstanceData* iPtr = findInstance(sd.instance);
+            if (iPtr) id = *iPtr;
+        }
     }
     if (sc.upscaled && sd.vkDevice != VK_NULL_HANDLE) {
+        if (sd.isGles) {
+            GlesContextScope glScope(sd);
+            if (glScope.valid) {
+                sd.gl.Finish();
+                for (uint32_t l = 0; l < sc.arraySize; l++) {
+                    if (sc.stagingOutGlTex[l]) sd.gl.DeleteTextures(1, &sc.stagingOutGlTex[l]);
+                    if (sc.stagingOutGlMem[l]) sd.gl.DeleteMemoryObjectsEXT(1, &sc.stagingOutGlMem[l]);
+                }
+                for (uint32_t i = 0; i < sc.imgCount; i++) {
+                    if (sc.lowGlTex[i]) sd.gl.DeleteTextures(1, &sc.lowGlTex[i]);
+                    if (sc.lowGlMem[i]) sd.gl.DeleteMemoryObjectsEXT(1, &sc.lowGlMem[i]);
+                }
+            }
+        }
         vkDeviceWaitIdle(sd.vkDevice);
-        for (VkImageView v : sc.compViews) vkDestroyImageView(sd.vkDevice, v, nullptr);
-        for (VkImageView v : sc.lowViews)  vkDestroyImageView(sd.vkDevice, v, nullptr);
-        for (VkImage img : sc.lowImages)   vkDestroyImage(sd.vkDevice, img, nullptr);
-        for (VkDeviceMemory m : sc.lowMems) vkFreeMemory(sd.vkDevice, m, nullptr);
+        for (uint32_t l = 0; l < sc.arraySize; l++) {
+            if (sc.stagingOutView[l]) vkDestroyImageView(sd.vkDevice, sc.stagingOutView[l], nullptr);
+            if (sc.stagingOutImg[l])  vkDestroyImage(sd.vkDevice, sc.stagingOutImg[l], nullptr);
+            if (sc.stagingOutMem[l])  vkFreeMemory(sd.vkDevice, sc.stagingOutMem[l], nullptr);
+        }
+        for (uint32_t i = 0; i < sc.imgCount; i++) {
+            for (uint32_t l = 0; l < sc.arraySize; l++) {
+                if (sc.lowViews[i][l]) vkDestroyImageView(sd.vkDevice, sc.lowViews[i][l], nullptr);
+            }
+            if (sc.lowImages[i]) vkDestroyImage(sd.vkDevice, sc.lowImages[i], nullptr);
+            if (sc.lowMems[i])   vkFreeMemory(sd.vkDevice, sc.lowMems[i], nullptr);
+        }
     }
-    return id.nextDestroySwapchain(sc.compSwapchain);
+    return id.nextDestroySwapchain ? id.nextDestroySwapchain(sc.compSwapchain) : XR_SUCCESS;
 }
 
 static XrResult XRAPI_CALL layer_xrEnumerateSwapchainImages(
     XrSwapchain swapchain, uint32_t imageCapacityInput, uint32_t* imageCountOutput, XrSwapchainImageBaseHeader* images
 ) {
-    SwapchainData sc;
-    InstanceData id;
+    SwapchainData sc = {};
+    SessionData sd = {};
+    InstanceData id = {};
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gSwapchains.find(hKey(swapchain));
-        if (it == gSwapchains.end()) return XR_ERROR_HANDLE_INVALID;
-        sc = it->second;
-        id = gInstances[hKey(gSessions[hKey(sc.session)].instance)];
+        SpinGuard lk;
+        SwapchainData* scPtr = findSwapchain(swapchain);
+        if (!scPtr) return XR_ERROR_HANDLE_INVALID;
+        sc = *scPtr;
+        SessionData* sPtr = findSession(sc.session);
+        if (sPtr) {
+            sd = *sPtr;
+            InstanceData* iPtr = findInstance(sPtr->instance);
+            if (iPtr) id = *iPtr;
+        }
     }
     if (!sc.upscaled) {
         return id.nextEnumSwapchainImages(sc.compSwapchain, imageCapacityInput, imageCountOutput, images);
     }
-    uint32_t count = static_cast<uint32_t>(sc.lowImages.size());
-    *imageCountOutput = count;
+    *imageCountOutput = sc.imgCount;
     if (imageCapacityInput == 0) return XR_SUCCESS;
-    if (imageCapacityInput < count) return XR_ERROR_SIZE_INSUFFICIENT;
-    auto* vkImgs = reinterpret_cast<XrSwapchainImageVulkanKHR*>(images);
-    for (uint32_t i = 0; i < count; i++) {
-        vkImgs[i].image = sc.lowImages[i];
+    if (imageCapacityInput < sc.imgCount) return XR_ERROR_SIZE_INSUFFICIENT;
+    if (sd.isGles) {
+        auto* glImgs = reinterpret_cast<XrSwapchainImageOpenGLESKHR*>(images);
+        for (uint32_t i = 0; i < sc.imgCount; i++) {
+            glImgs[i].image = sc.lowGlTex[i];
+        }
+    } else {
+        auto* vkImgs = reinterpret_cast<XrSwapchainImageVulkanKHR*>(images);
+        for (uint32_t i = 0; i < sc.imgCount; i++) {
+            vkImgs[i].image = sc.lowImages[i];
+        }
     }
     return XR_SUCCESS;
 }
@@ -1081,27 +2118,32 @@ static XrResult XRAPI_CALL layer_xrEnumerateSwapchainImages(
 static XrResult XRAPI_CALL layer_xrAcquireSwapchainImage(
     XrSwapchain swapchain, const XrSwapchainImageAcquireInfo* acquireInfo, uint32_t* index
 ) {
-    std::lock_guard<std::mutex> lk(gMutex);
-    auto it = gSwapchains.find(hKey(swapchain));
-    if (it == gSwapchains.end()) return XR_ERROR_HANDLE_INVALID;
-    if (!it->second.upscaled) {
-        auto& id = gInstances[hKey(gSessions[hKey(it->second.session)].instance)];
-        return id.nextAcquireSwapchainImage(it->second.compSwapchain, acquireInfo, index);
+    SpinGuard lk;
+    SwapchainData* scPtr = findSwapchain(swapchain);
+    if (!scPtr) return XR_ERROR_HANDLE_INVALID;
+    if (!scPtr->upscaled) {
+        SessionData* sPtr = findSession(scPtr->session);
+        InstanceData* iPtr = sPtr ? findInstance(sPtr->instance) : nullptr;
+        return iPtr ? iPtr->nextAcquireSwapchainImage(scPtr->compSwapchain, acquireInfo, index) : XR_ERROR_HANDLE_INVALID;
     }
-    *index = (it->second.lastReleasedIdx + 1) % static_cast<uint32_t>(it->second.lowImages.size());
-    it->second.lastReleasedIdx = *index;
+    uint32_t idx = scPtr->nextAcqIdx;
+    scPtr->nextAcqIdx = (idx + 1) % scPtr->imgCount;
+    scPtr->acqQueue[scPtr->acqTail % kMaxScImages] = idx;
+    scPtr->acqTail++;
+    *index = idx;
     return XR_SUCCESS;
 }
 
 static XrResult XRAPI_CALL layer_xrWaitSwapchainImage(
     XrSwapchain swapchain, const XrSwapchainImageWaitInfo* waitInfo
 ) {
-    std::lock_guard<std::mutex> lk(gMutex);
-    auto it = gSwapchains.find(hKey(swapchain));
-    if (it == gSwapchains.end()) return XR_ERROR_HANDLE_INVALID;
-    if (!it->second.upscaled) {
-        auto& id = gInstances[hKey(gSessions[hKey(it->second.session)].instance)];
-        return id.nextWaitSwapchainImage(it->second.compSwapchain, waitInfo);
+    SpinGuard lk;
+    SwapchainData* scPtr = findSwapchain(swapchain);
+    if (!scPtr) return XR_ERROR_HANDLE_INVALID;
+    if (!scPtr->upscaled) {
+        SessionData* sPtr = findSession(scPtr->session);
+        InstanceData* iPtr = sPtr ? findInstance(sPtr->instance) : nullptr;
+        return iPtr ? iPtr->nextWaitSwapchainImage(scPtr->compSwapchain, waitInfo) : XR_ERROR_HANDLE_INVALID;
     }
     return XR_SUCCESS;
 }
@@ -1109,94 +2151,160 @@ static XrResult XRAPI_CALL layer_xrWaitSwapchainImage(
 static XrResult XRAPI_CALL layer_xrReleaseSwapchainImage(
     XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* releaseInfo
 ) {
-    std::lock_guard<std::mutex> lk(gMutex);
-    auto it = gSwapchains.find(hKey(swapchain));
-    if (it == gSwapchains.end()) return XR_ERROR_HANDLE_INVALID;
-    if (!it->second.upscaled) {
-        auto& id = gInstances[hKey(gSessions[hKey(it->second.session)].instance)];
-        return id.nextReleaseSwapchainImage(it->second.compSwapchain, releaseInfo);
+    SpinGuard lk;
+    SwapchainData* scPtr = findSwapchain(swapchain);
+    if (!scPtr) return XR_ERROR_HANDLE_INVALID;
+    if (!scPtr->upscaled) {
+        SessionData* sPtr = findSession(scPtr->session);
+        InstanceData* iPtr = sPtr ? findInstance(sPtr->instance) : nullptr;
+        return iPtr ? iPtr->nextReleaseSwapchainImage(scPtr->compSwapchain, releaseInfo) : XR_ERROR_HANDLE_INVALID;
+    }
+    if (scPtr->acqHead != scPtr->acqTail) {
+        scPtr->lastReleasedIdx = scPtr->acqQueue[scPtr->acqHead % kMaxScImages];
+        scPtr->acqHead++;
     }
     return XR_SUCCESS;
 }
 
 static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
     double tFrame0 = nowMs();
-    InstanceData id;
+    InstanceData id = {};
     SessionData* sdPtr = nullptr;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gSessions.find(hKey(session));
-        if (it == gSessions.end()) return XR_ERROR_HANDLE_INVALID;
-        sdPtr = &it->second;
-        id = gInstances[hKey(sdPtr->instance)];
+        SpinGuard lk;
+        sdPtr = findSession(session);
+        if (!sdPtr) return XR_ERROR_HANDLE_INVALID;
+        InstanceData* iPtr = findInstance(sdPtr->instance);
+        if (!iPtr) return XR_ERROR_HANDLE_INVALID;
+        id = *iPtr;
     }
 
-    std::vector<const XrCompositionLayerBaseHeader*> modLayers;
-    std::vector<XrCompositionLayerProjection> modProjections;
-    std::vector<std::vector<XrCompositionLayerProjectionView>> modViewsStorage;
+    pollLiveConfig(*sdPtr, tFrame0);
+    if (!sdPtr->npuReady && (tFrame0 - sdPtr->lastReconnectMs) >= 2000.0) {
+        sdPtr->lastReconnectMs = tFrame0;
+        attachDaemonUdmabuf(*sdPtr, true);
+    }
+    GlesContextScope glEndScope(*sdPtr);
+    bool flushedGlesApp = false;
+
+    const XrCompositionLayerBaseHeader* modLayers[kMaxEndLayers] = {};
+    XrCompositionLayerProjection modProjections[kMaxEndLayers] = {};
+    XrCompositionLayerProjectionView modViews[kMaxEndLayers][kMaxProjViews] = {};
+    SwapchainData* acquiredSc[kMaxSwapchains] = {};
+    uint32_t acquiredCount = 0;
 
     double packMs = 0.0, cdspMs = 0.0, unpackMs = 0.0;
     uint64_t npuEyes = 0, fbEyes = 0;
+    uint32_t layerCount = frameEndInfo ? minI32(static_cast<int32_t>(frameEndInfo->layerCount), kMaxEndLayers) : 0;
 
-    if (frameEndInfo && frameEndInfo->layerCount > 0 && frameEndInfo->layers) {
-        modLayers.reserve(frameEndInfo->layerCount);
-        modProjections.reserve(frameEndInfo->layerCount);
-        modViewsStorage.reserve(frameEndInfo->layerCount);
-
-        for (uint32_t li = 0; li < frameEndInfo->layerCount; li++) {
+    if (frameEndInfo && layerCount > 0 && frameEndInfo->layers) {
+        for (uint32_t li = 0; li < layerCount; li++) {
             const XrCompositionLayerBaseHeader* hdr = frameEndInfo->layers[li];
             if (!hdr || hdr->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-                modLayers.push_back(hdr);
+                modLayers[li] = hdr;
                 continue;
             }
             const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(hdr);
-            std::vector<XrCompositionLayerProjectionView> viewsCopy(proj->views, proj->views + proj->viewCount);
+            uint32_t vCount = static_cast<uint32_t>(minI32(static_cast<int32_t>(proj->viewCount), kMaxProjViews));
             bool anyUpscaled = false;
 
-            for (uint32_t vi = 0; vi < proj->viewCount; vi++) {
+            XrQuaternionf qHead = (vCount >= 2)
+                ? computeCyclopeanQuat(proj->views[0].pose.orientation, proj->views[1].pose.orientation)
+                : XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+
+            static bool sLoggedViews = false;
+            if (!sLoggedViews && vCount >= 2) {
+                sLoggedViews = true;
+                for (uint32_t vi = 0; vi < 2; vi++) {
+                    const auto& v = proj->views[vi];
+                    SF_LOGI("View[%u] arr=%u rect=(%d,%d %dx%d) fov=(%.3f,%.3f,%.3f,%.3f) q=(%.3f,%.3f,%.3f,%.3f)",
+                            vi, v.subImage.imageArrayIndex,
+                            v.subImage.imageRect.offset.x, v.subImage.imageRect.offset.y,
+                            v.subImage.imageRect.extent.width, v.subImage.imageRect.extent.height,
+                            v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown,
+                            v.pose.orientation.x, v.pose.orientation.y, v.pose.orientation.z, v.pose.orientation.w);
+                }
+            }
+
+            for (uint32_t vi = 0; vi < vCount; vi++) {
+                modViews[li][vi] = proj->views[vi];
                 SwapchainData* scPtr = nullptr;
                 {
-                    std::lock_guard<std::mutex> lk(gMutex);
-                    auto sit = gSwapchains.find(hKey(viewsCopy[vi].subImage.swapchain));
-                    if (sit != gSwapchains.end() && sit->second.upscaled) {
-                        scPtr = &sit->second;
-                    }
+                    SpinGuard lk;
+                    scPtr = findSwapchain(modViews[li][vi].subImage.swapchain);
+                    if (scPtr && !scPtr->upscaled) scPtr = nullptr;
                 }
                 if (!scPtr) continue;
                 anyUpscaled = true;
+
+                if (sdPtr->isGles && glEndScope.valid && !flushedGlesApp) {
+                    sdPtr->gl.Finish();
+                    flushedGlesApp = true;
+                }
+
+                // Acquire/wait each unique compSwapchain ONCE per xrEndFrame (supports arraySize=2 multiview!)
+                if (!scPtr->frameAcquired) {
+                    XrSwapchainImageAcquireInfo acqInfo = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
+                    XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+                    uint32_t compIdx = 0;
+                    id.nextAcquireSwapchainImage(scPtr->compSwapchain, &acqInfo, &compIdx);
+                    id.nextWaitSwapchainImage(scPtr->compSwapchain, &waitInfo);
+                    scPtr->activeCompIdx = compIdx;
+                    scPtr->frameAcquired = true;
+                    acquiredSc[acquiredCount++] = scPtr;
+                }
+
+                float R_eye_to_head[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                if (vCount >= 2) {
+                    computeEyeToHeadMat(qHead, modViews[li][vi].pose.orientation, R_eye_to_head);
+                }
+
                 bool usedNpu = false;
-                upscaleOneEye(id, *sdPtr, *scPtr, packMs, cdspMs, unpackMs, usedNpu);
+                upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
+                                  modViews[li][vi].fov, R_eye_to_head, packMs, cdspMs, unpackMs, usedNpu);
                 if (usedNpu) npuEyes++; else fbEyes++;
 
-                viewsCopy[vi].subImage.swapchain = scPtr->compSwapchain;
-                viewsCopy[vi].subImage.imageRect.offset = {0, 0};
-                viewsCopy[vi].subImage.imageRect.extent = {
+                modViews[li][vi].subImage.swapchain = scPtr->compSwapchain;
+                modViews[li][vi].subImage.imageRect.offset = {0, 0};
+                modViews[li][vi].subImage.imageRect.extent = {
                     static_cast<int32_t>(scPtr->outW),
                     static_cast<int32_t>(scPtr->outH),
                 };
             }
 
             if (anyUpscaled) {
-                modViewsStorage.push_back(std::move(viewsCopy));
-                XrCompositionLayerProjection newProj = *proj;
-                newProj.views = modViewsStorage.back().data();
-                modProjections.push_back(newProj);
-                modLayers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&modProjections.back()));
+                modProjections[li] = *proj;
+                modProjections[li].viewCount = vCount;
+                modProjections[li].views = modViews[li];
+                modLayers[li] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&modProjections[li]);
             } else {
-                modLayers.push_back(hdr);
+                modLayers[li] = hdr;
             }
         }
     }
 
+    if (flushedGlesApp && sdPtr->isGles && glEndScope.valid) {
+        sdPtr->gl.Finish();
+    }
+
+    for (uint32_t i = 0; i < acquiredCount; i++) {
+        XrSwapchainImageReleaseInfo relInfo = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+        id.nextReleaseSwapchainImage(acquiredSc[i]->compSwapchain, &relInfo);
+        acquiredSc[i]->frameAcquired = false;
+    }
+
     XrFrameEndInfo modEnd = *frameEndInfo;
-    if (!modLayers.empty()) {
-        modEnd.layers = modLayers.data();
+    if (layerCount > 0) {
+        modEnd.layerCount = layerCount;
+        modEnd.layers = modLayers;
     }
     XrResult res = id.nextEndFrame(session, &modEnd);
-    double totalMs = nowMs() - tFrame0;
+    double tNow = nowMs();
+    double totalMs = tNow - tFrame0;
 
+    SfVrLayerStats snap = {};
     {
-        std::lock_guard<std::mutex> lk(gMutex);
+        SpinGuard lk;
         gStats.frames++;
         gStats.npu_eyes += npuEyes;
         gStats.fallback_eyes += fbEyes;
@@ -1204,18 +2312,20 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         gStats.last_cdsp_ms = cdspMs;
         gStats.last_unpack_ms = unpackMs;
         gStats.last_endframe_ms = totalMs;
+        snap = gStats;
     }
+    flushTelemetry(*sdPtr, tNow, snap);
     return res;
 }
 
 static XrResult XRAPI_CALL layer_xrDestroyInstance(XrInstance instance) {
     PFN_xrDestroyInstance nextFn = nullptr;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it == gInstances.end()) return XR_ERROR_HANDLE_INVALID;
-        nextFn = it->second.nextDestroyInstance;
-        gInstances.erase(it);
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (!id) return XR_ERROR_HANDLE_INVALID;
+        nextFn = id->nextDestroyInstance;
+        *id = InstanceData{};
     }
     return nextFn ? nextFn(instance) : XR_SUCCESS;
 }
@@ -1224,69 +2334,53 @@ static XrResult XRAPI_CALL layer_xrGetInstanceProcAddr(
     XrInstance instance, const char* name, PFN_xrVoidFunction* function
 ) {
     if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
-    if (std::strcmp(name, "xrGetInstanceProcAddr") == 0) {
+    *function = nullptr;
+
+    if (strcmp(name, "xrGetInstanceProcAddr") == 0) {
         *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrGetInstanceProcAddr);
         return XR_SUCCESS;
     }
-    if (std::strcmp(name, "xrDestroyInstance") == 0) {
+    if (strcmp(name, "xrDestroyInstance") == 0) {
         *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrDestroyInstance);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrEnumerateViewConfigurationViews") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrEnumerateViewConfigurationViews);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrGetVulkanDeviceExtensionsKHR") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrGetVulkanDeviceExtensionsKHR);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrCreateVulkanDeviceKHR") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrCreateVulkanDeviceKHR);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrCreateSession") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrCreateSession);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrDestroySession") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrDestroySession);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrCreateSwapchain") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrCreateSwapchain);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrDestroySwapchain") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrDestroySwapchain);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrEnumerateSwapchainImages") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrEnumerateSwapchainImages);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrAcquireSwapchainImage") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrAcquireSwapchainImage);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrWaitSwapchainImage") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrWaitSwapchainImage);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrReleaseSwapchainImage") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrReleaseSwapchainImage);
-        return XR_SUCCESS;
-    }
-    if (std::strcmp(name, "xrEndFrame") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(layer_xrEndFrame);
         return XR_SUCCESS;
     }
 
     PFN_xrGetInstanceProcAddr nextGipa = nullptr;
+    bool isActive = false;
     {
-        std::lock_guard<std::mutex> lk(gMutex);
-        auto it = gInstances.find(hKey(instance));
-        if (it != gInstances.end()) nextGipa = it->second.nextGetProcAddr;
+        SpinGuard lk;
+        InstanceData* id = findInstance(instance);
+        if (id) {
+            nextGipa = id->nextGetProcAddr;
+            isActive = id->active;
+        }
     }
+    if (!isActive) {
+        return nextGipa ? nextGipa(instance, name, function) : XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+
+    #define HANDLE_HOOK(fnName) \
+        if (strcmp(name, #fnName) == 0) { \
+            *function = reinterpret_cast<PFN_xrVoidFunction>(layer_##fnName); \
+            return XR_SUCCESS; \
+        }
+
+    HANDLE_HOOK(xrEnumerateViewConfigurationViews)
+    HANDLE_HOOK(xrGetVulkanInstanceExtensionsKHR)
+    HANDLE_HOOK(xrCreateVulkanInstanceKHR)
+    HANDLE_HOOK(xrGetVulkanDeviceExtensionsKHR)
+    HANDLE_HOOK(xrCreateVulkanDeviceKHR)
+    HANDLE_HOOK(xrCreateSession)
+    HANDLE_HOOK(xrDestroySession)
+    HANDLE_HOOK(xrCreateSwapchain)
+    HANDLE_HOOK(xrDestroySwapchain)
+    HANDLE_HOOK(xrEnumerateSwapchainImages)
+    HANDLE_HOOK(xrAcquireSwapchainImage)
+    HANDLE_HOOK(xrWaitSwapchainImage)
+    HANDLE_HOOK(xrReleaseSwapchainImage)
+    HANDLE_HOOK(xrEndFrame)
+    #undef HANDLE_HOOK
+
     return nextGipa ? nextGipa(instance, name, function) : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
@@ -1306,25 +2400,47 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     XrResult res = nextCreate(info, &nextLayerInfo, instance);
     if (res != XR_SUCCESS) return res;
 
-    InstanceData id;
+    const char* disEnv = getenv("DISABLE_SF_VR_UPSCALE");
+    const char* enEnv = getenv("ENABLE_SF_VR_UPSCALE");
+#ifdef SF_ANDROID_BIONIC
+    bool active = (!disEnv || strcmp(disEnv, "1") != 0) && (enEnv && strcmp(enEnv, "1") == 0);
+#else
+    bool active = (!disEnv || strcmp(disEnv, "1") != 0);
+    (void)enEnv;
+#endif
+
+    InstanceData id = {};
+    id.used = true;
+    id.active = active;
     id.instance = *instance;
     id.nextGetProcAddr = nextGipa;
     nextGipa(*instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroyInstance));
-    nextGipa(*instance, "xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEnumViews));
-    nextGipa(*instance, "xrGetVulkanDeviceExtensionsKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextGetVkDevExts));
-    nextGipa(*instance, "xrCreateVulkanDeviceKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateVkDev));
-    nextGipa(*instance, "xrCreateSession", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateSession));
-    nextGipa(*instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroySession));
-    nextGipa(*instance, "xrCreateSwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateSwapchain));
-    nextGipa(*instance, "xrDestroySwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroySwapchain));
-    nextGipa(*instance, "xrEnumerateSwapchainImages", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEnumSwapchainImages));
-    nextGipa(*instance, "xrAcquireSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextAcquireSwapchainImage));
-    nextGipa(*instance, "xrWaitSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextWaitSwapchainImage));
-    nextGipa(*instance, "xrReleaseSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextReleaseSwapchainImage));
-    nextGipa(*instance, "xrEndFrame", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEndFrame));
+    if (active) {
+        nextGipa(*instance, "xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEnumViews));
+        nextGipa(*instance, "xrGetVulkanInstanceExtensionsKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextGetVkInstExts));
+        nextGipa(*instance, "xrCreateVulkanInstanceKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateVkInst));
+        nextGipa(*instance, "xrGetVulkanDeviceExtensionsKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextGetVkDevExts));
+        nextGipa(*instance, "xrCreateVulkanDeviceKHR", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateVkDev));
+        nextGipa(*instance, "xrCreateSession", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateSession));
+        nextGipa(*instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroySession));
+        nextGipa(*instance, "xrCreateSwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextCreateSwapchain));
+        nextGipa(*instance, "xrDestroySwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroySwapchain));
+        nextGipa(*instance, "xrEnumerateSwapchainImages", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEnumSwapchainImages));
+        nextGipa(*instance, "xrAcquireSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextAcquireSwapchainImage));
+        nextGipa(*instance, "xrWaitSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextWaitSwapchainImage));
+        nextGipa(*instance, "xrReleaseSwapchainImage", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextReleaseSwapchainImage));
+        nextGipa(*instance, "xrEndFrame", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextEndFrame));
+    }
 
-    std::lock_guard<std::mutex> lk(gMutex);
-    gInstances[hKey(*instance)] = id;
+    SpinGuard lk;
+    for (uint32_t i = 0; i < kMaxInstances; i++) {
+        if (!gInstances[i].used) {
+            gInstances[i] = id;
+            break;
+        }
+    }
+    SF_LOGI("OpenXR API layer attached to instance %p (active=%d, app=%s)",
+            *instance, active ? 1 : 0, info->applicationInfo.applicationName);
     return XR_SUCCESS;
 }
 
@@ -1345,8 +2461,11 @@ XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
         loaderInfo->maxInterfaceVersion < XR_CURRENT_LOADER_API_LAYER_VERSION) {
         return XR_ERROR_API_VERSION_UNSUPPORTED;
     }
+    XrVersion targetVer = XR_MAKE_VERSION(1, 1, 0);
+    if (targetVer > loaderInfo->maxApiVersion) targetVer = loaderInfo->maxApiVersion;
+    if (targetVer < loaderInfo->minApiVersion) targetVer = loaderInfo->minApiVersion;
     apiLayerRequest->layerInterfaceVersion = XR_CURRENT_LOADER_API_LAYER_VERSION;
-    apiLayerRequest->layerApiVersion = XR_CURRENT_API_VERSION;
+    apiLayerRequest->layerApiVersion = targetVer;
     apiLayerRequest->getInstanceProcAddr = layer_xrGetInstanceProcAddr;
     apiLayerRequest->createApiLayerInstance = layer_xrCreateApiLayerInstance;
     return XR_SUCCESS;
@@ -1354,7 +2473,7 @@ XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
 
 __attribute__((visibility("default")))
 void sf_vr_layer_get_stats(SfVrLayerStats* outStats, int reset) {
-    std::lock_guard<std::mutex> lk(gMutex);
+    SpinGuard lk;
     if (outStats) *outStats = gStats;
     if (reset) gStats = {};
 }

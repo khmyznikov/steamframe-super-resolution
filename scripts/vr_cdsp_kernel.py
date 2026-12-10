@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -11,8 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-
-import numpy as np
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -51,17 +51,17 @@ HEXAGON_FLAGS = (
 
 @dataclass(frozen=True)
 class VrS2DWeights:
-    w_stem: np.ndarray  # [32, 48] float32 (acts on [0, 1] RGB)
-    b_stem: np.ndarray  # [32] float32
+    w_stem: Any  # [32][48] floats (acts on [0, 1] RGB)
+    b_stem: Any  # [32] floats
     c_stem: float       # clip max (> 0)
-    w_dw: np.ndarray    # [32, 9] float32
-    b_dw: np.ndarray    # [32] float32
+    w_dw: Any    # [32][9] floats
+    b_dw: Any    # [32] floats
     c_dw: float
-    w_pw: np.ndarray    # [32, 32] float32
-    b_pw: np.ndarray    # [32] float32
+    w_pw: Any    # [32][32] floats
+    b_pw: Any    # [32] floats
     c_pw: float
-    w_head: np.ndarray  # [192, 32] float32 -> [0, 1] RGB CRD (3 x 8 x 8)
-    b_head: np.ndarray  # [192] float32
+    w_head: Any  # [192][32] floats -> [0, 1] RGB CRD (3 x 8 x 8)
+    b_head: Any  # [192] floats
 
 
 def extract_elf32_section(elf_bytes, section_name=".payload", expected_entry=0x88FF0000):
@@ -128,9 +128,35 @@ def compile_vr_kernel(output_bin=None, *, source=KERNEL_SRC, ldscript=KERNEL_LD)
     return payload
 
 
+def _f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(x)))[0]
+
+
+def _pack_tile_32x32(rows_32x32) -> bytes:
+    out = bytearray()
+    for p in range(16):
+        r0 = rows_32x32[2 * p]
+        r1 = rows_32x32[2 * p + 1]
+        for col in range(32):
+            out += struct.pack("<ee", float(r0[col]), float(r1[col]))
+    return bytes(out)
+
+
+def _splat_pairs_f16(vals, pairs: int) -> bytes:
+    padded = [0.0] * (2 * pairs)
+    for i, v in enumerate(vals[: 2 * pairs]):
+        padded[i] = _f32(float(v))
+    out = bytearray()
+    for p in range(pairs):
+        word = struct.pack("<ee", padded[2 * p], padded[2 * p + 1])
+        out += word * 32
+    return bytes(out)
+
+
 def make_default_weights():
     """Construct YCbCr-preserving 2x bilinear + cross-block sharpening prototype weights.
 
+    Stdlib-only (no numpy required on target SteamOS) so the VR daemon starts out-of-the-box.
     Channel map in 32-ch bottleneck:
       - ch 0..15:  4x4 Luma Y in [0, 1]
       - ch 16..23: 2x4 (0.5 + 0.5 * Cb) in [0, 1]
@@ -138,16 +164,16 @@ def make_default_weights():
     Input macro-pixel has 48 DCR channels: ((sy * 4 + sx) * 3 + c).
     Output macro-pixel has 192 CRD channels: (c * 64 + oy * 8 + ox).
     """
-    w_stem = np.zeros((32, 48), dtype=np.float32)
-    b_stem = np.zeros(32, dtype=np.float32)
+    w_stem = [[0.0] * 48 for _ in range(32)]
+    b_stem = [0.0] * 32
 
     for sy in range(4):
         for sx in range(4):
             base = (sy * 4 + sx) * 3
             y_ch = sy * 4 + sx
-            w_stem[y_ch, base + 0] = 0.299
-            w_stem[y_ch, base + 1] = 0.587
-            w_stem[y_ch, base + 2] = 0.114
+            w_stem[y_ch][base + 0] = _f32(0.299)
+            w_stem[y_ch][base + 1] = _f32(0.587)
+            w_stem[y_ch][base + 2] = _f32(0.114)
 
     for cy in range(2):
         for sx in range(4):
@@ -155,43 +181,43 @@ def make_default_weights():
             cr_ch = 24 + cy * 4 + sx
             for dy in range(2):
                 base = ((2 * cy + dy) * 4 + sx) * 3
-                # Cb = -0.168736 R - 0.331264 G + 0.5 B; stored as 0.5 + 0.5 * Cb in [0.25, 0.75]
-                w_stem[cb_ch, base + 0] += 0.5 * 0.5 * (-0.168736)
-                w_stem[cb_ch, base + 1] += 0.5 * 0.5 * (-0.331264)
-                w_stem[cb_ch, base + 2] += 0.5 * 0.5 * 0.500000
-                # Cr = 0.5 R - 0.418688 G - 0.081312 B; stored as 0.5 + 0.5 * Cr
-                w_stem[cr_ch, base + 0] += 0.5 * 0.5 * 0.500000
-                w_stem[cr_ch, base + 1] += 0.5 * 0.5 * (-0.418688)
-                w_stem[cr_ch, base + 2] += 0.5 * 0.5 * (-0.081312)
-            b_stem[cb_ch] = 0.5
-            b_stem[cr_ch] = 0.5
+                w_stem[cb_ch][base + 0] = _f32(w_stem[cb_ch][base + 0] + 0.5 * 0.5 * (-0.168736))
+                w_stem[cb_ch][base + 1] = _f32(w_stem[cb_ch][base + 1] + 0.5 * 0.5 * (-0.331264))
+                w_stem[cb_ch][base + 2] = _f32(w_stem[cb_ch][base + 2] + 0.5 * 0.5 * 0.500000)
+                w_stem[cr_ch][base + 0] = _f32(w_stem[cr_ch][base + 0] + 0.5 * 0.5 * 0.500000)
+                w_stem[cr_ch][base + 1] = _f32(w_stem[cr_ch][base + 1] + 0.5 * 0.5 * (-0.418688))
+                w_stem[cr_ch][base + 2] = _f32(w_stem[cr_ch][base + 2] + 0.5 * 0.5 * (-0.081312))
+            b_stem[cb_ch] = _f32(0.5)
+            b_stem[cr_ch] = _f32(0.5)
 
-    # Gentle cross-macro-block smoothing/residual branch kept small so residual + A stays cleanly in [0, 6].
-    w_dw = np.zeros((32, 9), dtype=np.float32)
-    w_dw[:16, 4] = 0.25
-    w_dw[:16, [1, 3, 5, 7]] = -0.0625  # subtle unsharp high-pass on luma across macro-tiles
-    b_dw = np.full(32, 0.10, dtype=np.float32)
+    w_dw = [[0.0] * 9 for _ in range(32)]
+    for ch in range(16):
+        w_dw[ch][4] = _f32(0.25)
+        for tap in (1, 3, 5, 7):
+            w_dw[ch][tap] = _f32(-0.0625)
+    b_dw = [_f32(0.10)] * 32
 
-    w_pw = np.zeros((32, 32), dtype=np.float32)
+    w_pw = [[0.0] * 32 for _ in range(32)]
     for idx in range(16):
-        w_pw[idx, idx] = 0.20
-    b_pw = np.zeros(32, dtype=np.float32)
+        w_pw[idx][idx] = _f32(0.20)
+    b_pw = [0.0] * 32
 
-    # Head: reconstruct 8x8 RGB (CRD: c * 64 + oy * 8 + ox) from 4x4 Y + 2x4 Cb/Cr via bilinear intra-block weights.
-    w_head = np.zeros((192, 32), dtype=np.float32)
-    b_head = np.zeros(192, dtype=np.float32)
+    w_head = [[0.0] * 32 for _ in range(192)]
+    b_head = [0.0] * 192
     for oy in range(8):
         fy = (oy + 0.5) * 0.5 - 0.5
-        y0 = max(0, min(3, int(np.floor(fy))))
+        fl_y = math.floor(fy)
+        y0 = max(0, min(3, fl_y))
         y1 = max(0, min(3, y0 + 1))
-        wy1 = float(np.clip(fy - np.floor(fy), 0.0, 1.0)) if int(np.floor(fy)) >= 0 and int(np.floor(fy)) < 3 else 0.0
+        wy1 = max(0.0, min(1.0, fy - fl_y)) if 0 <= fl_y < 3 else 0.0
         wy0 = 1.0 - wy1
         cy = min(1, oy // 4)
         for ox in range(8):
             fx = (ox + 0.5) * 0.5 - 0.5
-            x0 = max(0, min(3, int(np.floor(fx))))
+            fl_x = math.floor(fx)
+            x0 = max(0, min(3, fl_x))
             x1 = max(0, min(3, x0 + 1))
-            wx1 = float(np.clip(fx - np.floor(fx), 0.0, 1.0)) if int(np.floor(fx)) >= 0 and int(np.floor(fx)) < 3 else 0.0
+            wx1 = max(0.0, min(1.0, fx - fl_x)) if 0 <= fl_x < 3 else 0.0
             wx0 = 1.0 - wx1
 
             taps = [
@@ -207,24 +233,22 @@ def make_default_weights():
             g_out = 1 * 64 + oy * 8 + ox
             b_out = 2 * 64 + oy * 8 + ox
             for ch_y, wt in taps:
-                w_head[r_out, ch_y] += wt
-                w_head[g_out, ch_y] += wt
-                w_head[b_out, ch_y] += wt
-            # Cb = 2 * (ch_cb - 0.5), Cr = 2 * (ch_cr - 0.5)
-            # R = Y + 1.402 Cr; G = Y - 0.344136 Cb - 0.714136 Cr; B = Y + 1.772 Cb
+                w_head[r_out][ch_y] = _f32(w_head[r_out][ch_y] + wt)
+                w_head[g_out][ch_y] = _f32(w_head[g_out][ch_y] + wt)
+                w_head[b_out][ch_y] = _f32(w_head[b_out][ch_y] + wt)
             for ch_cr, wt in cr_taps:
-                w_head[r_out, ch_cr] += 2.0 * 1.402 * wt
-                w_head[g_out, ch_cr] += 2.0 * (-0.714136) * wt
-            b_head[r_out] += -1.402
-            b_head[g_out] += 0.344136 + 0.714136
-            b_head[b_out] += -1.772
+                w_head[r_out][ch_cr] = _f32(w_head[r_out][ch_cr] + 2.0 * 1.402 * wt)
+                w_head[g_out][ch_cr] = _f32(w_head[g_out][ch_cr] + 2.0 * (-0.714136) * wt)
+            b_head[r_out] = _f32(b_head[r_out] - 1.402)
+            b_head[g_out] = _f32(b_head[g_out] + 0.344136 + 0.714136)
+            b_head[b_out] = _f32(b_head[b_out] - 1.772)
             for ch_cb, wt in cb_taps:
-                w_head[g_out, ch_cb] += 2.0 * (-0.344136) * wt
-                w_head[b_out, ch_cb] += 2.0 * 1.772 * wt
+                w_head[g_out][ch_cb] = _f32(w_head[g_out][ch_cb] + 2.0 * (-0.344136) * wt)
+                w_head[b_out][ch_cb] = _f32(w_head[b_out][ch_cb] + 2.0 * 1.772 * wt)
 
-    # Cancel PW2's +0.02 constant offset on luma (0.20 * 0.10) in head bias so flat grays stay exact.
     for c in range(3):
-        b_head[c * 64 : (c + 1) * 64] -= 0.02
+        for i in range(c * 64, (c + 1) * 64):
+            b_head[i] = _f32(b_head[i] - 0.02)
     return VrS2DWeights(
         w_stem=w_stem,
         b_stem=b_stem,
@@ -242,46 +266,47 @@ def make_default_weights():
 
 def pack_vr_weights(weights: VrS2DWeights) -> bytes:
     """Pack VrS2DWeights into the exact 432-vector (55,296 B) VTCM layout expected by vr_s2d_u8.c."""
-    cdsp.ensure_upstream_paths()
-    from framenpu_cdsp import _mercury_common as C
-
-    # Stem input arrives scaled as u / 128.0 instead of u / 255.0 -> multiply by (128 / 255) and map clip to 6.0.
     s_in = 255.0 / 128.0
     s1 = 6.0 / weights.c_stem
     s2 = 6.0 / weights.c_dw
-    # PW2 adds directly into A_plane (which is at scale s1), so PW2 output scale must equal s1!
     s3 = s1
-    # Head output maps [0, 1] -> [0, 255 / 128].
     s_out = 255.0 / 128.0
 
-    w_stem_s = np.zeros((32, 64), dtype=np.float16)
-    w_stem_s[:, :48] = (weights.w_stem.astype(np.float64) * (s1 / s_in)).astype(np.float16)
-    b_stem_s = (weights.b_stem.astype(np.float64) * s1).astype(np.float32)
+    w_stem_0 = [[float(weights.w_stem[r][c]) * (s1 / s_in) for c in range(32)] for r in range(32)]
+    w_stem_1 = [
+        [(float(weights.w_stem[r][32 + c]) * (s1 / s_in) if 32 + c < 48 else 0.0) for c in range(32)]
+        for r in range(32)
+    ]
+    b_stem_s = [float(v) * s1 for v in weights.b_stem]
 
-    w_dw_s = (weights.w_dw.astype(np.float64) * (s2 / s1)).astype(np.float16)
-    b_dw_s = (weights.b_dw.astype(np.float64) * s2).astype(np.float32)
+    dw_bytes = bytearray()
+    for p in range(16):
+        r0 = weights.w_dw[2 * p]
+        r1 = weights.w_dw[2 * p + 1]
+        for tap in range(9):
+            word = struct.pack("<ee", float(r0[tap]) * (s2 / s1), float(r1[tap]) * (s2 / s1))
+            dw_bytes += word * 32
+    b_dw_s = [float(v) * s2 for v in weights.b_dw]
 
-    w_pw_s = (weights.w_pw.astype(np.float64) * (s3 / s2)).astype(np.float16)
-    b_pw_s = (weights.b_pw.astype(np.float64) * s3).astype(np.float32)
-
-    w_head_s = (weights.w_head.astype(np.float64) * (s_out / s1)).astype(np.float16)
-    b_head_s = (weights.b_head.astype(np.float64) * s_out).astype(np.float32)
+    w_pw_s = [[float(weights.w_pw[r][c]) * (s3 / s2) for c in range(32)] for r in range(32)]
+    b_pw_s = [float(v) * s3 for v in weights.b_pw]
 
     parts = [
-        C.pack(w_stem_s[:, 0:32]).tobytes(),
-        C.pack(w_stem_s[:, 32:64]).tobytes(),
-        C._splat_pairs(b_stem_s, 16),
+        _pack_tile_32x32(w_stem_0),
+        _pack_tile_32x32(w_stem_1),
+        _splat_pairs_f16(b_stem_s, 16),
+        bytes(dw_bytes),
+        _splat_pairs_f16(b_dw_s, 16),
+        _pack_tile_32x32(w_pw_s),
+        _splat_pairs_f16(b_pw_s, 16),
     ]
-    # W_dw: 16 pairs x 9 taps, each tap splatted across all 32 words of an HVX_Vector.
-    dw_u16 = w_dw_s.view("<u2").astype("<u4")  # [32, 9]
-    dw_pair_words = dw_u16[0::2] | (dw_u16[1::2] << 16)  # [16, 9]
-    parts.append(np.repeat(dw_pair_words.reshape(-1, 1), 32, axis=1).astype("<u4").tobytes())
-    parts.append(C._splat_pairs(b_dw_s, 16))
-    parts.append(C.pack(w_pw_s).tobytes())
-    parts.append(C._splat_pairs(b_pw_s, 16))
     for o in range(6):
-        parts.append(C.pack(w_head_s[32 * o : 32 * o + 32, :]).tobytes())
-    parts.append(C._splat_pairs(b_head_s, 96))
+        tile = [
+            [float(weights.w_head[32 * o + r][c]) * (s_out / s1) for c in range(32)]
+            for r in range(32)
+        ]
+        parts.append(_pack_tile_32x32(tile))
+    parts.append(_splat_pairs_f16([float(v) * s_out for v in weights.b_head], 96))
 
     blob = b"".join(parts)
     if len(blob) != VR_WGT_BYTES:
@@ -289,8 +314,9 @@ def pack_vr_weights(weights: VrS2DWeights) -> bytes:
     return blob
 
 
-def pack_rgb8_to_s2d4_u8(rgb_hwc: np.ndarray) -> tuple[bytes, int, int]:
+def pack_rgb8_to_s2d4_u8(rgb_hwc) -> tuple[bytes, int, int]:
     """Pack [H, W, 3] uint8 RGB image (H, W % 4 == 0) into vr_s2d_u8 DDR input layout."""
+    import numpy as np
     if rgb_hwc.ndim != 3 or rgb_hwc.shape[2] != 3 or rgb_hwc.dtype != np.uint8:
         raise ValueError("expected H x W x 3 uint8 RGB array")
     h, w, _ = rgb_hwc.shape
@@ -311,8 +337,10 @@ def pack_rgb8_to_s2d4_u8(rgb_hwc: np.ndarray) -> tuple[bytes, int, int]:
     return blocks.tobytes(), mh, mw
 
 
-def unpack_s2d4_u8_to_rgb8(raw: bytes, mh_out: int, mw: int) -> np.ndarray:
+def unpack_s2d4_u8_to_rgb8(raw: bytes, mh_out: int, mw: int):
     """Unpack vr_s2d_u8 DDR output bytes into [8 * mh_out, 8 * mw, 3] uint8 RGB image."""
+    import numpy as np
+
     bpr = (mw + 31) // 32
     expected_bytes = mh_out * bpr * 6144
     if len(raw) != expected_bytes:
@@ -329,9 +357,11 @@ def unpack_s2d4_u8_to_rgb8(raw: bytes, mh_out: int, mw: int) -> np.ndarray:
 
 
 def emulate_vr_s2d_u8(
-    rgb_hwc: np.ndarray, weights: VrS2DWeights, *, y_keep0: int = 0, mh_out: int | None = None
-) -> np.ndarray:
+    rgb_hwc, weights: VrS2DWeights, *, y_keep0: int = 0, mh_out: int | None = None
+):
     """Reference FP16/uint8 model of vr_s2d_u8.c for conformance verification."""
+    import numpy as np
+
     h, w, _ = rgb_hwc.shape
     mh, mw = h // 4, w // 4
     if mh_out is None:
@@ -345,14 +375,14 @@ def emulate_vr_s2d_u8(
     macro_u8 = rgb_hwc.reshape(mh, 4, mw, 4, 3).transpose(0, 2, 1, 3, 4).reshape(mh, mw, 48)
     x_fp16 = (macro_u8.astype(np.float32) / 128.0).astype(np.float16)
 
-    w1 = (weights.w_stem.astype(np.float64) * (s1 / s_in)).astype(np.float16)
-    b1 = (weights.b_stem.astype(np.float64) * s1).astype(np.float16)
+    w1 = (np.asarray(weights.w_stem, dtype=np.float64) * (s1 / s_in)).astype(np.float16)
+    b1 = (np.asarray(weights.b_stem, dtype=np.float64) * s1).astype(np.float16)
     a = np.einsum("hwk,ok->hwo", x_fp16.astype(np.float64), w1.astype(np.float64)).astype(np.float16)
     a = np.clip((a.astype(np.float64) + b1.astype(np.float64)).astype(np.float16), 0.0, 6.0)
 
     # Pad A with 1 zero macro-row/col on all sides (per 36-row band boundaries match whole-image when y_keep0..mh_out uses iy in [0, mh)).
-    w_dw = (weights.w_dw.astype(np.float64) * (s2 / s1)).astype(np.float16)
-    b_dw = (weights.b_dw.astype(np.float64) * s2).astype(np.float16)
+    w_dw = (np.asarray(weights.w_dw, dtype=np.float64) * (s2 / s1)).astype(np.float16)
+    b_dw = (np.asarray(weights.b_dw, dtype=np.float64) * s2).astype(np.float16)
     a_pad = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode="constant")
     d = np.zeros((mh_out, mw, 32), dtype=np.float32)
     for dy in range(3):
@@ -365,14 +395,14 @@ def emulate_vr_s2d_u8(
         6.0,
     )
 
-    w_pw = (weights.w_pw.astype(np.float64) * (s1 / s2)).astype(np.float16)
-    b_pw = (weights.b_pw.astype(np.float64) * s1).astype(np.float16)
+    w_pw = (np.asarray(weights.w_pw, dtype=np.float64) * (s1 / s2)).astype(np.float16)
+    b_pw = (np.asarray(weights.b_pw, dtype=np.float64) * s1).astype(np.float16)
     p = np.einsum("hwk,ok->hwo", d16.astype(np.float64), w_pw.astype(np.float64)).astype(np.float16)
     p = np.clip((p.astype(np.float64) + b_pw.astype(np.float64)).astype(np.float16), 0.0, 6.0)
     p = (p.astype(np.float64) + a[y_keep0 : y_keep0 + mh_out].astype(np.float64)).astype(np.float16)
 
-    w_h = (weights.w_head.astype(np.float64) * (s_out / s1)).astype(np.float16)
-    b_h = (weights.b_head.astype(np.float64) * s_out).astype(np.float16)
+    w_h = (np.asarray(weights.w_head, dtype=np.float64) * (s_out / s1)).astype(np.float16)
+    b_h = (np.asarray(weights.b_head, dtype=np.float64) * s_out).astype(np.float16)
     out16 = np.einsum("hwk,ok->hwo", p.astype(np.float64), w_h.astype(np.float64)).astype(np.float16)
     out16 = np.clip(
         (out16.astype(np.float64) + b_h.astype(np.float64)).astype(np.float16),
@@ -490,14 +520,17 @@ class VrCdspSession:
             raise RuntimeError("session is closed")
         if self.device is not None:
             return
+        import importlib.util
         from framenpu_cdsp import Device
         from framenpu_cdsp.errors import RecoveryRequired
+        from framenpu_cdsp.power import HmxPower
         from framenpu_cdsp.resident import arena_lease
 
         C, D = self._C, self._D
         self.arena = arena_lease()
+        pf = HmxPower if importlib.util.find_spec("numpy") is not None else (lambda: HmxPower(native=False))
         try:
-            self.device = Device(dispatch="direct", claim_timeout=self.claim_timeout)
+            self.device = Device(dispatch="direct", claim_timeout=2.0, _power_factory=pf)
             self.device.__enter__()
 
             def install(mem):
@@ -533,7 +566,12 @@ class VrCdspSession:
 
     def ensure_power(self):
         if self.power is None:
-            self.power = self.device._hold_power()
+            prev = self.device.claim_timeout
+            self.device.claim_timeout = self.claim_timeout
+            try:
+                self.power = self.device._hold_power()
+            finally:
+                self.device.claim_timeout = prev
 
     def idle(self):
         if self.power is not None:
@@ -541,7 +579,12 @@ class VrCdspSession:
             if self.device._transport.poisoned:
                 power.abandon()
             else:
-                self.device._release_power(power)
+                prev = self.device.claim_timeout
+                self.device.claim_timeout = 2.0
+                try:
+                    self.device._release_power(power)
+                finally:
+                    self.device.claim_timeout = prev
 
     def run_strip(self, mw: int, mh_in: int, y_keep0: int, mh_out: int, d_in: int, d_out: int) -> float:
         from framenpu_cdsp.errors import RecoveryRequired
@@ -568,17 +611,22 @@ class VrCdspSession:
         desc = struct.pack(
             "<8I", VR_MAGIC, mw, mh_in, y_keep0, mh_out, self.wgt_offset, d_in, d_out
         ).ljust(128, b"\0")
-        self.device._submit(
-            self.loader,
-            desc,
-            opcode=VR_OPCODE,
-            params=(1,),
-            output_size=256,
-            use_direct=True,
-            _prepare=lambda _t: self._check_reservation(True),
-            _completion_validator=D._completion_guard(validate),
-            _held_power=self.power,
-        )
+        prev = self.device.claim_timeout
+        self.device.claim_timeout = self.claim_timeout
+        try:
+            self.device._submit(
+                self.loader,
+                desc,
+                opcode=VR_OPCODE,
+                params=(1,),
+                output_size=256,
+                use_direct=True,
+                _prepare=lambda _t: self._check_reservation(True),
+                _completion_validator=D._completion_guard(validate),
+                _held_power=self.power,
+            )
+        finally:
+            self.device.claim_timeout = prev
         return ticks_holder[0] / 19200.0
 
     def close(self):

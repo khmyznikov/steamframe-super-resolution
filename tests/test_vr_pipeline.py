@@ -1,10 +1,14 @@
+import json
+from pathlib import Path
 import socket
 import struct
+import tempfile
 import unittest
 
 import numpy as np
 
 from scripts import sf_vr_cdspd as daemon_mod
+from scripts import sf_vr_lepton as lepton_mod
 from scripts import vr_cdsp_kernel as vk
 
 
@@ -105,6 +109,34 @@ class VrPipelineTests(unittest.TestCase):
                 c_server.close()
         finally:
             sess.close()
+
+    def test_lepton_installer_stages_bionic_layer_switches_modes_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            (build_dir / "android").mkdir(parents=True)
+            (build_dir / "android" / lepton_mod.LAYER_SO_NAME).write_bytes(b"\x7fELF-bionic")
+
+            steam_root = root / "Steam"
+            (steam_root / "androidarm64").mkdir(parents=True)
+
+            res = lepton_mod.install_lepton_layer(build_dir, steam_root, roi_size=384)
+            self.assertTrue((steam_root / "androidarm64" / lepton_mod.LAYER_SO_NAME).is_file())
+            self.assertIn("LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1", res["steam_launch_options"])
+
+            live_file = Path(res["live_config_host"])
+            self.assertIn("mode=split", live_file.read_text(encoding="utf-8"))
+
+            lepton_mod.write_live_config(live_file, mode="npu", compare="catmull", roi_size=512, hud=0)
+            txt = live_file.read_text(encoding="utf-8")
+            self.assertIn("mode=npu\n", txt)
+            self.assertIn("compare=catmull\n", txt)
+            self.assertIn("roi=512\n", txt)
+            self.assertIn("hud=0\n", txt)
+
+            rem = lepton_mod.uninstall_lepton_layer(steam_root)
+            self.assertEqual(len(rem["removed"]), 2)
+            self.assertFalse((steam_root / "androidarm64" / lepton_mod.LAYER_SO_NAME).exists())
 
 
 if __name__ == "__main__":

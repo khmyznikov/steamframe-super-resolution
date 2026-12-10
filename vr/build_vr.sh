@@ -31,14 +31,36 @@ for spv_name, hdr_name, sym in [
     (spv_dir / hdr_name).write_text(f"#pragma once\n#include <stdint.h>\nstatic const uint32_t {sym}[] = {{{body}}};\n", encoding="utf-8")
 PY
 
-# 3. Compile OpenXR API layer shared library + manifest
-g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden \
+# 3. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
+g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti \
   -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
   -lvulkan -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
 cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLayer_SF_vr_upscale.json"
 
-# 4. Compile end-to-end stereo VR benchmark & conformance binary
+# 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer when Lepton rootfs is present
+LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton/images/rootfs}"
+LEPTON_BIONIC_LIB="$LEPTON_ROOTFS/system/apex/com.android.runtime/lib64/bionic"
+LEPTON_SYS_LIB="$LEPTON_ROOTFS/system/lib64"
+if [ -f "$LEPTON_BIONIC_LIB/libc.so" ] && command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+  mkdir -p "$OUT_DIR/android"
+  CLANG_RES_INC="$(clang++ -print-resource-dir)/include"
+  clang++ --target=aarch64-linux-android29 -march=armv8.2-a -mno-outline-atomics -std=c++17 -O3 -fPIC -fvisibility=hidden \
+    -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 \
+    -nostdinc -isystem "$CLANG_RES_INC" -I/usr/include -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" \
+    -c "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
+    -o "$OUT_DIR/android/sf_vr_openxr_layer.o"
+  ld.lld -shared --no-undefined -soname libXrApiLayer_SF_vr_upscale.so \
+    "$OUT_DIR/android/sf_vr_openxr_layer.o" \
+    "$LEPTON_BIONIC_LIB/libc.so" \
+    "$LEPTON_BIONIC_LIB/libdl.so" \
+    "$LEPTON_SYS_LIB/liblog.so" \
+    "$LEPTON_SYS_LIB/libvulkan.so" \
+    -o "$OUT_DIR/android/libXrApiLayer_SF_vr_upscale.so"
+  rm -f "$OUT_DIR/android/sf_vr_openxr_layer.o"
+fi
+
+# 5. Compile end-to-end stereo VR benchmark & conformance binary
 g++ -std=c++17 -O3 \
   -I"$REPO_ROOT/vr/include" \
   "$REPO_ROOT/vr/tests/vr_end_to_end_bench.cpp" \

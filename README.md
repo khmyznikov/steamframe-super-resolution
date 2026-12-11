@@ -510,36 +510,48 @@ SF_VR_DAEMON_SOCK=/tmp/sf-vr-cdsp.sock SF_VR_MODE=foveated SF_VR_ROI_SIZE=512 \
 | **Full-Eye NPU** (`SF_VR_MODE=fulleye`) | `100%` `1728×1728` (2 strips/eye, `0` seam err) | `1.79 ms` | `16.85 ms` | `4.17 ms` | **`22.68 ms`** (`24.05 ms`) | Offline / `45→90` reproj |
 | **Passthrough `BUSY` Fallback** | `0%` NPU (`100%` GPU Catmull-Rom) | — | — | `2.52 ms` | **`3.38 ms`** (`4.43 ms`) | **`120–144 Hz` (`0` drops)** |
 
-#### Live side-by-side testing in Lepton Android VR games (`scripts/sf_vr_lepton.py`)
+#### Live Lepton Android VR upscaling & verified `90 Hz` / `120 Hz` profiles (`scripts/sf_vr_lepton.py`)
 
-`vr/build_vr.sh` also builds an Android Bionic (`aarch64-linux-android29`) OpenXR
-API layer (`android/libXrApiLayer_SF_vr_upscale.so`, `NEEDED`: `libc.so`,
-`libdl.so`, `liblog.so`, `libvulkan.so`) supporting `VK_KHR_multiview`
-(`arraySize = 2`), `SRGB`/`UNORM`/`RGBA8`/`BGRA8` swapchains (`8.27 ms` stereo
-`xrEndFrame` median on hardware), and live synchronized stereo split-screen
-comparison (`left = nearest | catmull`, `right = Hexagon v75 NPU`, emerald-green
-HUD divider when NPU is active, amber when fallback is active):
+`vr/build_vr.sh` builds an Android Bionic (`aarch64-linux-android29`) OpenXR API
+layer (`android/libXrApiLayer_SF_vr_upscale.so`) with both a **Direct GLES 3.2
+Zero-Copy FBO fast-path** (`fgpu` default: 1-pass circular foveated 5-tap
+Catmull-Rom + zero-fetch FP16 RCAS inside the central foveal cone + wave-coherent
+1-tap hardware bilinear periphery, `0` staging copies, `2 µs` CPU draw overhead)
+and the **Vulkan ↔ Hexagon v75 CDSP `VRS2` NPU path**:
 
 ```sh
 ./vr/build_vr.sh /tmp/sf-vr-build
-# Stages the Bionic layer and applies Launch Options live in Steam via SharedJSContext:
-python3 -m scripts.sf_vr_lepton install --build-dir /tmp/sf-vr-build --roi 384 --appid 885000
-sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 \
-  python3 -m scripts.sf_vr_cdspd --run-on-device \
-  --socket "$HOME/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock" \
-  --kernel /tmp/sf-vr-build/vr_s2d_u8.bin \
-  --weights /tmp/sf-vr-build/vr_s2d_u8.weights
-# Switch live while wearing the headset (no game restart needed):
-# 1-pass circular foveated 5-tap Catmull-Rom + RCAS (2160x2160 -> 3024x3024 = 5:7 scale, +179 mW GPU vs 1-tap, 90 FPS):
-python3 -m scripts.sf_vr_lepton mode fgpu_split --compare bilinear --roi 768 --sharpness 0.45 --hud 1 --scale 0.7143
-python3 -m scripts.sf_vr_lepton mode fgpu --roi 768 --sharpness 0.45 --hud 0
-# Or Hexagon v75 VRS2 NPU modes:
-python3 -m scripts.sf_vr_lepton mode split --compare catmull --roi 384 --hud 1
-python3 -m scripts.sf_vr_lepton mode npu --roi 384 --hud 0
+python3 -m scripts.sf_vr_lepton install --build-dir /tmp/sf-vr-build --appid 885000
+
+# Verified 120 Hz Optical-1:1 profile (1920² -> 3024² @ 120 Hz, 0/14,963 song drops, -1.14 W vs factory):
+python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+  --render-px 1920 --target-px 3024 --hz 120 --appid 885000
+
+# Verified 90 Hz profiles (battery headroom 3024², max-clarity 3408², or 100% factory-input 2160² -> 3024²):
+python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+  --render-px 1920 --target-px 3024 --hz 90 --appid 885000
+python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+  --render-px 1920 --target-px 3408 --hz 90 --appid 885000
+python3 -m scripts.sf_vr_lepton mode fgpu --roi 768 --sharpness 0.45 --hud 0 \
+  --render-px 2160 --target-px 3024 --hz 90 --appid 885000
+
+# Live side-by-side stereo split comparison (no game restart needed for mode/roi/sharpness/hud):
+python3 -m scripts.sf_vr_lepton mode fgpu_split --compare bilinear --roi 684 --sharpness 0.45 --hud 1
 python3 -m scripts.sf_vr_lepton status --watch
-# Clean up and restore the game's previous Launch Options when finished:
+# Clean up and restore previous Launch Options when finished:
 python3 -m scripts.sf_vr_lepton uninstall --appid 885000
 ```
+
+**Measured live in *Synth Riders* (`885000`, onboard `MAX34417` power rails + `IVRCompositor` counters):**
+
+| Profile | Game Render $\to$ Compositor | Target Hz | **Real App FPS** (Drops) | Adreno `gfx` | **Total Headset `VPH`** | $\Delta$ Power vs Factory |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Factory Default (Stock + Valve FDM)** | `2160²` $\to$ `2160²` (`4.67 MP`) | `120 Hz` | `119.9 FPS` (`0`) | `5.20 W` | **`18.73 W`** | *baseline* |
+| **Stock Optical-1:1 (Stock + Valve FDM)** | `3024²` $\to$ `3024²` (`9.14 MP`) | `90 Hz` | `48.2 FPS` (`47%` reproj) | `5.05 W` | `17.28 W` | `-1.45 W` *(fails 90 Hz)* |
+| **Direct GLES `fgpu` (`120 Hz` Optical-1:1)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`120 Hz`** | **`119.9 FPS` (`0 / 14,963`)** | **`4.97 W`** | **`17.59 W`** | **`-1.14 W` (`100%` song 120 Hz)** |
+| **`fgpu` (`90 Hz` Battery / Headroom)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`90.1 FPS` (`0`)** | **`4.45 W`** | **`16.19 W`** | **`-2.54 W` (`-14%`)** |
+| **`fgpu` (`90 Hz` Max Clarity `3408²`)** | **`1920²` $\to$ `3408²` (`11.61 MP`)** | **`90 Hz`** | **`89.7 FPS` (`0`)** | **`4.92 W`** | **`17.07 W`** | **`-1.66 W` (`-9%`)** |
+| **`fgpu` (`90 Hz` Zero-Input-Loss)** | **`2160²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`88.8 FPS` (`0`)** | `5.05 W` | **`17.28 W`** | **`-1.45 W` (`-8%`)** |
 
 ### Host-only checks
 

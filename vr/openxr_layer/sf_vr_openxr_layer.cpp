@@ -250,16 +250,92 @@ struct GlDispatch {
                                uint32_t numTextureBarriers, const uint32_t* textures, const uint32_t* dstLayouts) = nullptr;
     void (*WaitSemaphoreEXT)(uint32_t semaphore, uint32_t numBufferBarriers, const uint32_t* buffers,
                              uint32_t numTextureBarriers, const uint32_t* textures, const uint32_t* srcLayouts) = nullptr;
+
+    // Direct GLES 3.2 zero-copy FBO upscaler entry points
+    uint32_t (*CreateShader)(uint32_t type) = nullptr;
+    void (*ShaderSource)(uint32_t shader, int32_t count, const char* const* string, const int32_t* length) = nullptr;
+    void (*CompileShader)(uint32_t shader) = nullptr;
+    void (*GetShaderiv)(uint32_t shader, uint32_t pname, int32_t* params) = nullptr;
+    void (*GetShaderInfoLog)(uint32_t shader, int32_t bufSize, int32_t* length, char* infoLog) = nullptr;
+    void (*DeleteShader)(uint32_t shader) = nullptr;
+    uint32_t (*CreateProgram)(void) = nullptr;
+    void (*AttachShader)(uint32_t program, uint32_t shader) = nullptr;
+    void (*LinkProgram)(uint32_t program) = nullptr;
+    void (*GetProgramiv)(uint32_t program, uint32_t pname, int32_t* params) = nullptr;
+    void (*GetProgramInfoLog)(uint32_t program, int32_t bufSize, int32_t* length, char* infoLog) = nullptr;
+    void (*DeleteProgram)(uint32_t program) = nullptr;
+    void (*UseProgram)(uint32_t program) = nullptr;
+    int32_t (*GetUniformLocation)(uint32_t program, const char* name) = nullptr;
+    void (*Uniform1i)(int32_t location, int32_t v0) = nullptr;
+    void (*Uniform3f)(int32_t location, float v0, float v1, float v2) = nullptr;
+    void (*Uniform4f)(int32_t location, float v0, float v1, float v2, float v3) = nullptr;
+    void (*Uniform4i)(int32_t location, int32_t v0, int32_t v1, int32_t v2, int32_t v3) = nullptr;
+    void (*GenFramebuffers)(int32_t n, uint32_t* framebuffers) = nullptr;
+    void (*DeleteFramebuffers)(int32_t n, const uint32_t* framebuffers) = nullptr;
+    void (*BindFramebuffer)(uint32_t target, uint32_t framebuffer) = nullptr;
+    void (*FramebufferTexture2D)(uint32_t target, uint32_t attachment, uint32_t textarget, uint32_t texture, int32_t level) = nullptr;
+    void (*FramebufferTextureLayer)(uint32_t target, uint32_t attachment, uint32_t texture, int32_t level, int32_t layer) = nullptr;
+    void (*GenVertexArrays)(int32_t n, uint32_t* arrays) = nullptr;
+    void (*DeleteVertexArrays)(int32_t n, const uint32_t* arrays) = nullptr;
+    void (*BindVertexArray)(uint32_t array) = nullptr;
+    void (*GenSamplers)(int32_t count, uint32_t* samplers) = nullptr;
+    void (*DeleteSamplers)(int32_t count, const uint32_t* samplers) = nullptr;
+    void (*BindSampler)(uint32_t unit, uint32_t sampler) = nullptr;
+    void (*SamplerParameteri)(uint32_t sampler, uint32_t pname, int32_t param) = nullptr;
+    void (*Viewport)(int32_t x, int32_t y, int32_t width, int32_t height) = nullptr;
+    void (*ActiveTexture)(uint32_t texture) = nullptr;
+    void (*DrawArrays)(uint32_t mode, int32_t first, int32_t count) = nullptr;
+    void (*Enable)(uint32_t cap) = nullptr;
+    void (*Disable)(uint32_t cap) = nullptr;
+    uint8_t (*IsEnabled)(uint32_t cap) = nullptr;
+    void (*GetBooleanv)(uint32_t pname, uint8_t* data) = nullptr;
+    void (*ColorMask)(uint8_t r, uint8_t g, uint8_t b, uint8_t a) = nullptr;
+};
+
+struct GlProgUniforms {
+    uint32_t prog    = 0;
+    int32_t  uLowEye = -1;
+    int32_t  uDims   = -1;
+    int32_t  uFlags  = -1;
+    int32_t  uFov    = -1;
+    int32_t  uParams = -1;
+    int32_t  uRow0   = -1;
+    int32_t  uRow1   = -1;
+    int32_t  uRow2   = -1;
 };
 
 static constexpr uint32_t kFrameRing                = 2u;
+static constexpr uint32_t kGlTriangles              = 0x0004u;
+static constexpr uint32_t kGlCullFace               = 0x0B44u;
+static constexpr uint32_t kGlDepthTest              = 0x0B71u;
+static constexpr uint32_t kGlStencilTest            = 0x0B90u;
+static constexpr uint32_t kGlViewport               = 0x0BA2u;
+static constexpr uint32_t kGlBlend                  = 0x0BE2u;
+static constexpr uint32_t kGlScissorTest            = 0x0C11u;
+static constexpr uint32_t kGlColorWritemask         = 0x0C23u;
 static constexpr uint32_t kGlTexture2D              = 0x0DE1u;
 static constexpr uint32_t kGlTexture2DArray         = 0x8C1Au;
 static constexpr uint32_t kGlTextureBinding2D       = 0x8069u;
 static constexpr uint32_t kGlTextureBinding2DArray  = 0x8C1Du;
 static constexpr uint32_t kGlTextureMagFilter       = 0x2800u;
 static constexpr uint32_t kGlTextureMinFilter       = 0x2801u;
+static constexpr uint32_t kGlTextureWrapS           = 0x2802u;
+static constexpr uint32_t kGlTextureWrapT           = 0x2803u;
 static constexpr uint32_t kGlLinear                 = 0x2601u;
+static constexpr uint32_t kGlClampToEdge            = 0x812Fu;
+static constexpr uint32_t kGlTexture0               = 0x84C0u;
+static constexpr uint32_t kGlActiveTexture          = 0x84E0u;
+static constexpr uint32_t kGlVertexArrayBinding     = 0x85B5u;
+static constexpr uint32_t kGlSamplerBinding         = 0x8919u;
+static constexpr uint32_t kGlFragmentShader         = 0x8B30u;
+static constexpr uint32_t kGlVertexShader           = 0x8B31u;
+static constexpr uint32_t kGlCompileStatus          = 0x8B81u;
+static constexpr uint32_t kGlLinkStatus             = 0x8B82u;
+static constexpr uint32_t kGlCurrentProgram         = 0x8B8Du;
+static constexpr uint32_t kGlRasterizerDiscard      = 0x8C89u;
+static constexpr uint32_t kGlDrawFramebufferBinding = 0x8CA6u;
+static constexpr uint32_t kGlDrawFramebuffer        = 0x8CA9u;
+static constexpr uint32_t kGlColorAttachment0       = 0x8CE0u;
 static constexpr uint32_t kGlRgba8                  = 0x8058u;
 static constexpr uint32_t kGlSrgb8Alpha8            = 0x8C43u;
 static constexpr uint32_t kGlDedicatedMemObjectExt  = 0x9581u;
@@ -288,6 +364,14 @@ struct SessionData {
     void*                    eglContext = nullptr;
     void*                    helperEglCtx = nullptr;
     GlDispatch               gl = {};
+    bool                     glDirectReady = false;
+    bool                     lastUsedGlDirect = false;
+    GlProgUniforms           glProg2D = {};
+    GlProgUniforms           glProgArr = {};
+    uint32_t                 glLinearSampler = 0;
+    void*                    glDirectCtx = nullptr;
+    uint32_t                 glDirectFbo = 0;
+    uint32_t                 glDirectVao = 0;
 
     int                      daemonSock = -1;
     int                      dmabufFd = -1;
@@ -356,6 +440,7 @@ struct SwapchainData {
     VkFormat                 appFormat = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat                 sampleUnormFormat = VK_FORMAT_R8G8B8A8_UNORM;
     bool                     swapRB = false;
+    bool                     isSrgb = false;
     uint32_t                 nextAcqIdx = 0;
     uint32_t                 acqQueue[kMaxScImages] = {};
     uint32_t                 acqHead = 0;
@@ -636,6 +721,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         "  \"sharpness\": %.2f,\n"
         "  \"hud\": %s,\n"
         "  \"npu_connected\": %s,\n"
+        "  \"gles_direct\": %s,\n"
         "  \"render_scale\": %.4f,\n"
         "  \"app_eye\": [%u, %u],\n"
         "  \"compositor_eye\": [%u, %u],\n"
@@ -655,6 +741,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         static_cast<double>(sd.sharpness),
         sd.hudOn ? "true" : "false",
         sd.npuReady ? "true" : "false",
+        sd.lastUsedGlDirect ? "true" : "false",
         (sd.lastOutW > 0) ? (static_cast<double>(sd.lastAppW) / static_cast<double>(sd.lastOutW)) : 0.5,
         sd.lastAppW, sd.lastAppH,
         sd.lastOutW, sd.lastOutH,
@@ -798,6 +885,45 @@ static bool initGlesDispatchAndStandaloneVulkan(SessionData& sd) {
     g.ImportSemaphoreFdEXT     = reinterpret_cast<decltype(g.ImportSemaphoreFdEXT)>(loadGl("glImportSemaphoreFdEXT"));
     g.SignalSemaphoreEXT       = reinterpret_cast<decltype(g.SignalSemaphoreEXT)>(loadGl("glSignalSemaphoreEXT"));
     g.WaitSemaphoreEXT         = reinterpret_cast<decltype(g.WaitSemaphoreEXT)>(loadGl("glWaitSemaphoreEXT"));
+
+    g.CreateShader             = reinterpret_cast<decltype(g.CreateShader)>(loadGl("glCreateShader"));
+    g.ShaderSource             = reinterpret_cast<decltype(g.ShaderSource)>(loadGl("glShaderSource"));
+    g.CompileShader            = reinterpret_cast<decltype(g.CompileShader)>(loadGl("glCompileShader"));
+    g.GetShaderiv              = reinterpret_cast<decltype(g.GetShaderiv)>(loadGl("glGetShaderiv"));
+    g.GetShaderInfoLog         = reinterpret_cast<decltype(g.GetShaderInfoLog)>(loadGl("glGetShaderInfoLog"));
+    g.DeleteShader             = reinterpret_cast<decltype(g.DeleteShader)>(loadGl("glDeleteShader"));
+    g.CreateProgram            = reinterpret_cast<decltype(g.CreateProgram)>(loadGl("glCreateProgram"));
+    g.AttachShader             = reinterpret_cast<decltype(g.AttachShader)>(loadGl("glAttachShader"));
+    g.LinkProgram              = reinterpret_cast<decltype(g.LinkProgram)>(loadGl("glLinkProgram"));
+    g.GetProgramiv             = reinterpret_cast<decltype(g.GetProgramiv)>(loadGl("glGetProgramiv"));
+    g.GetProgramInfoLog        = reinterpret_cast<decltype(g.GetProgramInfoLog)>(loadGl("glGetProgramInfoLog"));
+    g.DeleteProgram            = reinterpret_cast<decltype(g.DeleteProgram)>(loadGl("glDeleteProgram"));
+    g.UseProgram               = reinterpret_cast<decltype(g.UseProgram)>(loadGl("glUseProgram"));
+    g.GetUniformLocation       = reinterpret_cast<decltype(g.GetUniformLocation)>(loadGl("glGetUniformLocation"));
+    g.Uniform1i                = reinterpret_cast<decltype(g.Uniform1i)>(loadGl("glUniform1i"));
+    g.Uniform3f                = reinterpret_cast<decltype(g.Uniform3f)>(loadGl("glUniform3f"));
+    g.Uniform4f                = reinterpret_cast<decltype(g.Uniform4f)>(loadGl("glUniform4f"));
+    g.Uniform4i                = reinterpret_cast<decltype(g.Uniform4i)>(loadGl("glUniform4i"));
+    g.GenFramebuffers          = reinterpret_cast<decltype(g.GenFramebuffers)>(loadGl("glGenFramebuffers"));
+    g.DeleteFramebuffers       = reinterpret_cast<decltype(g.DeleteFramebuffers)>(loadGl("glDeleteFramebuffers"));
+    g.BindFramebuffer          = reinterpret_cast<decltype(g.BindFramebuffer)>(loadGl("glBindFramebuffer"));
+    g.FramebufferTexture2D     = reinterpret_cast<decltype(g.FramebufferTexture2D)>(loadGl("glFramebufferTexture2D"));
+    g.FramebufferTextureLayer  = reinterpret_cast<decltype(g.FramebufferTextureLayer)>(loadGl("glFramebufferTextureLayer"));
+    g.GenVertexArrays          = reinterpret_cast<decltype(g.GenVertexArrays)>(loadGl("glGenVertexArrays"));
+    g.DeleteVertexArrays       = reinterpret_cast<decltype(g.DeleteVertexArrays)>(loadGl("glDeleteVertexArrays"));
+    g.BindVertexArray          = reinterpret_cast<decltype(g.BindVertexArray)>(loadGl("glBindVertexArray"));
+    g.GenSamplers              = reinterpret_cast<decltype(g.GenSamplers)>(loadGl("glGenSamplers"));
+    g.DeleteSamplers           = reinterpret_cast<decltype(g.DeleteSamplers)>(loadGl("glDeleteSamplers"));
+    g.BindSampler              = reinterpret_cast<decltype(g.BindSampler)>(loadGl("glBindSampler"));
+    g.SamplerParameteri        = reinterpret_cast<decltype(g.SamplerParameteri)>(loadGl("glSamplerParameteri"));
+    g.Viewport                 = reinterpret_cast<decltype(g.Viewport)>(loadGl("glViewport"));
+    g.ActiveTexture            = reinterpret_cast<decltype(g.ActiveTexture)>(loadGl("glActiveTexture"));
+    g.DrawArrays               = reinterpret_cast<decltype(g.DrawArrays)>(loadGl("glDrawArrays"));
+    g.Enable                   = reinterpret_cast<decltype(g.Enable)>(loadGl("glEnable"));
+    g.Disable                  = reinterpret_cast<decltype(g.Disable)>(loadGl("glDisable"));
+    g.IsEnabled                = reinterpret_cast<decltype(g.IsEnabled)>(loadGl("glIsEnabled"));
+    g.GetBooleanv              = reinterpret_cast<decltype(g.GetBooleanv)>(loadGl("glGetBooleanv"));
+    g.ColorMask                = reinterpret_cast<decltype(g.ColorMask)>(loadGl("glColorMask"));
     if (!g.Finish || !g.Flush || !g.GenTextures || !g.CreateMemoryObjectsEXT ||
         !g.ImportMemoryFdEXT || !g.TexStorageMem2DEXT || !g.TexStorageMem3DEXT || !g.CopyImageSubData) {
         SF_LOGI("GLES init missing required EXT_memory_object / CopyImageSubData entry points");
@@ -933,6 +1059,242 @@ static bool importVkMemToGlesTexture(
     outGlTex = tex;
     outGlMem = memObj;
     return true;
+}
+
+static const char* kGlesVertSrc =
+    "#version 320 es\n"
+    "void main() {\n"
+    "    float x = (gl_VertexID == 1) ? 3.0 : -1.0;\n"
+    "    float y = (gl_VertexID == 2) ? 3.0 : -1.0;\n"
+    "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
+    "}\n";
+
+static const char* kGlesFragBody =
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "#ifdef USE_TEX_ARRAY\n"
+    "precision highp sampler2DArray;\n"
+    "uniform sampler2DArray uLowEye;\n"
+    "#else\n"
+    "precision highp sampler2D;\n"
+    "uniform sampler2D uLowEye;\n"
+    "#endif\n"
+    "uniform ivec4 uDims;\n"   // inW, inH, outW, outH
+    "uniform ivec4 uFlags;\n"  // modeFlags, arrayLayer, isSrgb, 0
+    "uniform vec4  uFov;\n"    // tanL, tanR, tanY0, tanY1
+    "uniform vec4  uParams;\n" // roiHalfTan, sharpness, 0, 0
+    "uniform vec3  uRow0;\n"
+    "uniform vec3  uRow1;\n"
+    "uniform vec3  uRow2;\n"
+    "layout(location = 0) out mediump vec4 fragColor;\n"
+    "\n"
+    "mediump vec3 sampleBilinear(highp vec2 uv) {\n"
+    "#ifdef USE_TEX_ARRAY\n"
+    "    return textureLod(uLowEye, vec3(uv, float(uFlags.y)), 0.0).rgb;\n"
+    "#else\n"
+    "    return textureLod(uLowEye, uv, 0.0).rgb;\n"
+    "#endif\n"
+    "}\n"
+    "\n"
+    "mediump vec3 sampleNearest(int ox, int oy) {\n"
+    "    int sx = clamp((ox * uDims.x) / max(uDims.z, 1), 0, uDims.x - 1);\n"
+    "    int sy = clamp((oy * uDims.y) / max(uDims.w, 1), 0, uDims.y - 1);\n"
+    "#ifdef USE_TEX_ARRAY\n"
+    "    return texelFetch(uLowEye, ivec3(sx, sy, uFlags.y), 0).rgb;\n"
+    "#else\n"
+    "    return texelFetch(uLowEye, ivec2(sx, sy), 0).rgb;\n"
+    "#endif\n"
+    "}\n"
+    "\n"
+    "mediump vec3 toPercep(mediump vec3 c) {\n"
+    "    return (uFlags.z != 0) ? sqrt(max(c, vec3(0.0))) : c;\n"
+    "}\n"
+    "mediump vec3 fromPercep(mediump vec3 c) {\n"
+    "    return (uFlags.z != 0) ? (c * c) : c;\n"
+    "}\n"
+    "mediump vec3 hudColor(mediump vec3 srgbCol) {\n"
+    "    return (uFlags.z != 0) ? (srgbCol * srgbCol) : srgbCol;\n"
+    "}\n"
+    "\n"
+    "mediump vec3 sampleCatmullRom5Rcas(highp vec2 uv, mediump float sharpAmt) {\n"
+    "    highp vec2 texSize = vec2(float(uDims.x), float(uDims.y));\n"
+    "    highp vec2 invSize = 1.0 / texSize;\n"
+    "    highp vec2 pos = uv * texSize;\n"
+    "    highp vec2 tc1 = floor(pos - 0.5) + 0.5;\n"
+    "    highp vec2 f = pos - tc1;\n"
+    "    highp vec2 f2 = f * f;\n"
+    "    highp vec2 f3 = f2 * f;\n"
+    "    highp vec2 w0f  = f2 - 0.5 * (f3 + f);\n"
+    "    highp vec2 w12f = 1.0 - 0.5 * f2 + 0.5 * f;\n"
+    "    highp vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;\n"
+    "    highp vec2 w3f  = 0.5 * (f3 - f2);\n"
+    "    highp vec2 tc0  = clamp((tc1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);\n"
+    "    highp vec2 tc3  = clamp((tc1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);\n"
+    "    highp vec2 tc12 = clamp((tc1 + w2f / max(w12f, vec2(1e-5))) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);\n"
+    "    mediump vec2 w0 = w0f, w12 = w12f, w3 = w3f;\n"
+    "    mediump float s0 = w12.x * w0.y;\n"
+    "    mediump float s1 = w0.x  * w12.y;\n"
+    "    mediump float s2 = w12.x * w12.y;\n"
+    "    mediump float s3 = w3.x  * w12.y;\n"
+    "    mediump float s4 = w12.x * w3.y;\n"
+    "    mediump float invSum = 1.0 / max(w12.x + w12.y - s2, 1e-3);\n"
+    "    mediump vec3 c0 = toPercep(sampleBilinear(vec2(tc12.x, tc0.y)));\n"
+    "    mediump vec3 c1 = toPercep(sampleBilinear(vec2(tc0.x,  tc12.y)));\n"
+    "    mediump vec3 c2 = toPercep(sampleBilinear(vec2(tc12.x, tc12.y)));\n"
+    "    mediump vec3 c3 = toPercep(sampleBilinear(vec2(tc3.x,  tc12.y)));\n"
+    "    mediump vec3 c4 = toPercep(sampleBilinear(vec2(tc12.x, tc3.y)));\n"
+    "    mediump vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);\n"
+    "    mediump vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);\n"
+    "    mediump vec3 bic = clamp((c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum, cMin, cMax);\n"
+    "    if (sharpAmt > 1e-3) {\n"
+    "        mediump vec3 neigh = 0.25 * (c0 + c1 + c3 + c4);\n"
+    "        mediump vec3 headroom = clamp(4.0 * min(cMin, vec3(1.0) - cMax), vec3(0.0), vec3(1.0));\n"
+    "        mediump vec3 wSharp = sharpAmt * headroom;\n"
+    "        mediump vec3 span = cMax - cMin;\n"
+    "        mediump vec3 loLim = max(cMin - 0.05 * sharpAmt * span, vec3(0.0));\n"
+    "        mediump vec3 hiLim = min(cMax + 0.05 * sharpAmt * span, vec3(1.0));\n"
+    "        bic = clamp(bic + (bic - neigh) * wSharp, loLim, hiLim);\n"
+    "    }\n"
+    "    return fromPercep(bic);\n"
+    "}\n"
+    "\n"
+    "mediump vec3 sampleCompare(int cmpMode, int ox, int oy, highp vec2 uv) {\n"
+    "    if (cmpMode == 2) return sampleBilinear(uv);\n"
+    "    if (cmpMode == 1) return sampleCatmullRom5Rcas(uv, 0.0);\n"
+    "    return sampleNearest(ox, oy);\n"
+    "}\n"
+    "\n"
+    "void writeOut(mediump vec3 col) {\n"
+    "    if ((uFlags.x & 16) != 0) col = col.bgr;\n"
+    "    fragColor = vec4(col, 1.0);\n"
+    "}\n"
+    "\n"
+    "void main() {\n"
+    "    int ox = int(gl_FragCoord.x);\n"
+    "    int oy = int(gl_FragCoord.y);\n"
+    "    highp vec2 uv = gl_FragCoord.xy / vec2(float(uDims.z), float(uDims.w));\n"
+    "    int dispMode = uFlags.x & 7;\n"
+    "    int cmpMode  = (uFlags.x >> 6) & 3;\n"
+    "    bool hudOn   = (uFlags.x & 8) != 0;\n"
+    "    if (dispMode == 3) { writeOut(sampleNearest(ox, oy)); return; }\n"
+    "    if (dispMode == 4) { writeOut(sampleBilinear(uv)); return; }\n"
+    "    if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(uv, uParams.y)); return; }\n"
+    "    highp vec3 dEye = vec3(mix(uFov.x, uFov.y, uv.x), mix(uFov.z, uFov.w, uv.y), -1.0);\n"
+    "    highp vec3 dHead = vec3(dot(uRow0, dEye), dot(uRow1, dEye), dot(uRow2, dEye));\n"
+    "    highp vec2 headTan = dHead.xy / max(-dHead.z, 1e-4);\n"
+    "    highp float r = length(headTan);\n"
+    "    highp float rOuter = uParams.x * 1.18;\n"
+    "    if (dispMode == 6 && hudOn && abs(headTan.x) <= 0.0020) {\n"
+    "        writeOut(hudColor(vec3(0.15, 0.95, 0.55))); return;\n"
+    "    }\n"
+    "    if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0020) {\n"
+    "        writeOut(hudColor(vec3(0.15, 0.85, 1.00))); return;\n"
+    "    }\n"
+    "    if (dispMode == 6 && headTan.x < 0.0) {\n"
+    "        writeOut(sampleCompare(cmpMode, ox, oy, uv)); return;\n"
+    "    }\n"
+    "    if (r >= rOuter) {\n"
+    "        writeOut(sampleBilinear(uv)); return;\n"
+    "    }\n"
+    "    mediump vec3 fovCol = sampleCatmullRom5Rcas(uv, uParams.y);\n"
+    "    highp float rInner = rOuter * 0.80;\n"
+    "    if (r <= rInner) {\n"
+    "        writeOut(fovCol); return;\n"
+    "    }\n"
+    "    mediump vec3 linCol = sampleBilinear(uv);\n"
+    "    writeOut(mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));\n"
+    "}\n";
+
+static bool compileGlUpscaleProg(SessionData& sd, bool useArray, GlProgUniforms& out) {
+    auto& g = sd.gl;
+    uint32_t vs = g.CreateShader(kGlVertexShader);
+    g.ShaderSource(vs, 1, &kGlesVertSrc, nullptr);
+    g.CompileShader(vs);
+    int32_t ok = 0;
+    g.GetShaderiv(vs, kGlCompileStatus, &ok);
+    if (!ok) {
+        char log[512] = {};
+        if (g.GetShaderInfoLog) g.GetShaderInfoLog(vs, sizeof(log) - 1, nullptr, log);
+        SF_LOGI("GLES VS compile failed: %s", log);
+        g.DeleteShader(vs);
+        return false;
+    }
+
+    const char* fsParts[2] = {
+        useArray ? "#version 320 es\n#define USE_TEX_ARRAY 1\n" : "#version 320 es\n",
+        kGlesFragBody,
+    };
+    uint32_t fs = g.CreateShader(kGlFragmentShader);
+    g.ShaderSource(fs, 2, fsParts, nullptr);
+    g.CompileShader(fs);
+    ok = 0;
+    g.GetShaderiv(fs, kGlCompileStatus, &ok);
+    if (!ok) {
+        char log[512] = {};
+        if (g.GetShaderInfoLog) g.GetShaderInfoLog(fs, sizeof(log) - 1, nullptr, log);
+        SF_LOGI("GLES FS (arr=%d) compile failed: %s", useArray ? 1 : 0, log);
+        g.DeleteShader(vs);
+        g.DeleteShader(fs);
+        return false;
+    }
+
+    uint32_t prog = g.CreateProgram();
+    g.AttachShader(prog, vs);
+    g.AttachShader(prog, fs);
+    g.LinkProgram(prog);
+    g.DeleteShader(vs);
+    g.DeleteShader(fs);
+    ok = 0;
+    g.GetProgramiv(prog, kGlLinkStatus, &ok);
+    if (!ok) {
+        char log[512] = {};
+        if (g.GetProgramInfoLog) g.GetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+        SF_LOGI("GLES prog link failed: %s", log);
+        g.DeleteProgram(prog);
+        return false;
+    }
+
+    out.prog    = prog;
+    out.uLowEye = g.GetUniformLocation(prog, "uLowEye");
+    out.uDims   = g.GetUniformLocation(prog, "uDims");
+    out.uFlags  = g.GetUniformLocation(prog, "uFlags");
+    out.uFov    = g.GetUniformLocation(prog, "uFov");
+    out.uParams = g.GetUniformLocation(prog, "uParams");
+    out.uRow0   = g.GetUniformLocation(prog, "uRow0");
+    out.uRow1   = g.GetUniformLocation(prog, "uRow1");
+    out.uRow2   = g.GetUniformLocation(prog, "uRow2");
+    return true;
+}
+
+static void initGlesDirectPipeline(SessionData& sd) {
+    auto& g = sd.gl;
+    if (!sd.isGles || !g.CreateShader || !g.CreateProgram || !g.GenFramebuffers ||
+        !g.FramebufferTextureLayer || !g.GenVertexArrays || !g.GenSamplers || !g.DrawArrays) {
+        return;
+    }
+    GlesContextScope glScope(sd);
+    if (!glScope.valid) return;
+
+    int32_t prevProg = 0;
+    g.GetIntegerv(kGlCurrentProgram, &prevProg);
+
+    if (compileGlUpscaleProg(sd, false, sd.glProg2D) &&
+        compileGlUpscaleProg(sd, true, sd.glProgArr)) {
+        g.UseProgram(sd.glProg2D.prog);
+        g.Uniform1i(sd.glProg2D.uLowEye, 0);
+        g.UseProgram(sd.glProgArr.prog);
+        g.Uniform1i(sd.glProgArr.uLowEye, 0);
+        g.GenSamplers(1, &sd.glLinearSampler);
+        if (sd.glLinearSampler) {
+            g.SamplerParameteri(sd.glLinearSampler, kGlTextureMinFilter, static_cast<int32_t>(kGlLinear));
+            g.SamplerParameteri(sd.glLinearSampler, kGlTextureMagFilter, static_cast<int32_t>(kGlLinear));
+            g.SamplerParameteri(sd.glLinearSampler, kGlTextureWrapS, static_cast<int32_t>(kGlClampToEdge));
+            g.SamplerParameteri(sd.glLinearSampler, kGlTextureWrapT, static_cast<int32_t>(kGlClampToEdge));
+            sd.glDirectReady = true;
+        }
+    }
+    g.UseProgram(static_cast<uint32_t>(prevProg));
+    SF_LOGI("Direct GLES 3.2 zero-copy FBO upscaler ready=%d", sd.glDirectReady ? 1 : 0);
 }
 
 static bool attachDaemonUdmabuf(SessionData& sd, bool updateExistingSc) {
@@ -1189,6 +1551,9 @@ static bool initVulkanPipelines(SessionData& sd) {
 
     if (sd.dispMode == DISP_NPU || sd.dispMode == DISP_SPLIT) {
         attachDaemonUdmabuf(sd, false);
+    }
+    if (sd.isGles) {
+        initGlesDirectPipeline(sd);
     }
 
     if (!sd.npuReady) {
@@ -1515,6 +1880,148 @@ static void computeEyeToHeadMat(const XrQuaternionf& qHead, const XrQuaternionf&
     R[0] = 1.0f - 2.0f * (yy + zz); R[1] = 2.0f * (xy - wz);        R[2] = 2.0f * (xz + wy);
     R[3] = 2.0f * (xy + wz);        R[4] = 1.0f - 2.0f * (xx + zz); R[5] = 2.0f * (yz - wx);
     R[6] = 2.0f * (xz - wy);        R[7] = 2.0f * (yz + wx);        R[8] = 1.0f - 2.0f * (xx + yy);
+}
+
+struct GlesDirectStateGuard {
+    SessionData& sd;
+    bool active = false;
+    int32_t prevDrawFbo = 0;
+    int32_t prevProg = 0;
+    int32_t prevVao = 0;
+    int32_t prevVp[4] = {};
+    int32_t prevActTex = 0;
+    int32_t prevTex2D = 0;
+    int32_t prevTexArr = 0;
+    int32_t prevSampler0 = 0;
+    uint8_t wasBlend = 0;
+    uint8_t wasDepth = 0;
+    uint8_t wasStencil = 0;
+    uint8_t wasScissor = 0;
+    uint8_t wasCull = 0;
+    uint8_t wasRastDiscard = 0;
+    uint8_t colMask[4] = {1, 1, 1, 1};
+
+    explicit GlesDirectStateGuard(SessionData& s) : sd(s) {}
+
+    void begin() {
+        if (active) return;
+        auto& g = sd.gl;
+        void* curCtx = g.eglGetCurrentContext();
+        if (sd.glDirectCtx != curCtx || !sd.glDirectFbo || !sd.glDirectVao) {
+            sd.glDirectCtx = curCtx;
+            sd.glDirectFbo = 0;
+            sd.glDirectVao = 0;
+            g.GenFramebuffers(1, &sd.glDirectFbo);
+            g.GenVertexArrays(1, &sd.glDirectVao);
+        }
+
+        g.GetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
+        g.GetIntegerv(kGlCurrentProgram, &prevProg);
+        g.GetIntegerv(kGlVertexArrayBinding, &prevVao);
+        g.GetIntegerv(kGlViewport, prevVp);
+        g.GetIntegerv(kGlActiveTexture, &prevActTex);
+        g.ActiveTexture(kGlTexture0);
+        g.GetIntegerv(kGlTextureBinding2D, &prevTex2D);
+        g.GetIntegerv(kGlTextureBinding2DArray, &prevTexArr);
+        g.GetIntegerv(kGlSamplerBinding, &prevSampler0);
+
+        wasBlend       = g.IsEnabled(kGlBlend);
+        wasDepth       = g.IsEnabled(kGlDepthTest);
+        wasStencil     = g.IsEnabled(kGlStencilTest);
+        wasScissor     = g.IsEnabled(kGlScissorTest);
+        wasCull        = g.IsEnabled(kGlCullFace);
+        wasRastDiscard = g.IsEnabled(kGlRasterizerDiscard);
+        g.GetBooleanv(kGlColorWritemask, colMask);
+
+        if (wasBlend)       g.Disable(kGlBlend);
+        if (wasDepth)       g.Disable(kGlDepthTest);
+        if (wasStencil)     g.Disable(kGlStencilTest);
+        if (wasScissor)     g.Disable(kGlScissorTest);
+        if (wasCull)        g.Disable(kGlCullFace);
+        if (wasRastDiscard) g.Disable(kGlRasterizerDiscard);
+        g.ColorMask(1, 1, 1, 1);
+
+        g.BindFramebuffer(kGlDrawFramebuffer, sd.glDirectFbo);
+        g.BindVertexArray(sd.glDirectVao);
+        g.BindSampler(0, sd.glLinearSampler);
+        active = true;
+    }
+
+    void end() {
+        if (!active) return;
+        active = false;
+        auto& g = sd.gl;
+        g.BindSampler(0, static_cast<uint32_t>(prevSampler0));
+        g.BindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2D));
+        g.BindTexture(kGlTexture2DArray, static_cast<uint32_t>(prevTexArr));
+        g.ActiveTexture(static_cast<uint32_t>(prevActTex));
+        g.BindVertexArray(static_cast<uint32_t>(prevVao));
+        g.UseProgram(static_cast<uint32_t>(prevProg));
+        g.BindFramebuffer(kGlDrawFramebuffer, static_cast<uint32_t>(prevDrawFbo));
+        g.Viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        g.ColorMask(colMask[0], colMask[1], colMask[2], colMask[3]);
+        if (wasBlend)       g.Enable(kGlBlend);
+        if (wasDepth)       g.Enable(kGlDepthTest);
+        if (wasStencil)     g.Enable(kGlStencilTest);
+        if (wasScissor)     g.Enable(kGlScissorTest);
+        if (wasCull)        g.Enable(kGlCullFace);
+        if (wasRastDiscard) g.Enable(kGlRasterizerDiscard);
+    }
+
+    ~GlesDirectStateGuard() {
+        end();
+    }
+};
+
+static void upscaleOneEyeGlesDirect(
+    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer,
+    const XrFovf& fov, const float R_eye_to_head[9], double& unpackMsAcc
+) {
+    double t0 = nowMs();
+    if (arrayLayer >= sc.arraySize) arrayLayer = 0;
+    uint32_t lowIdx = sc.lastReleasedIdx;
+    uint32_t compIdx = sc.activeCompIdx;
+    auto& g = sd.gl;
+
+    if (sc.arraySize > 1) {
+        g.FramebufferTextureLayer(kGlDrawFramebuffer, kGlColorAttachment0, sc.compGlTex[compIdx], 0, static_cast<int32_t>(arrayLayer));
+        g.BindTexture(kGlTexture2DArray, sc.lowGlTex[lowIdx]);
+    } else {
+        g.FramebufferTexture2D(kGlDrawFramebuffer, kGlColorAttachment0, kGlTexture2D, sc.compGlTex[compIdx], 0);
+        g.BindTexture(kGlTexture2D, sc.lowGlTex[lowIdx]);
+    }
+
+    const GlProgUniforms& pu = (sc.arraySize > 1) ? sd.glProgArr : sd.glProg2D;
+    g.UseProgram(pu.prog);
+    g.Viewport(0, 0, static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH));
+
+    float tL = tanRad(fov.angleLeft);
+    float tR = tanRad(fov.angleRight);
+    float tD = tanRad(fov.angleDown);
+    float tU = tanRad(fov.angleUp);
+    if (tR - tL < 1e-3f) { tL = -1.0f; tR = 1.0f; }
+    if (tU - tD < 1e-3f) { tD = -1.0f; tU = 1.0f; }
+
+    int32_t roiLowW = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowW));
+    roiLowW = (roiLowW / 4) * 4;
+    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL);
+
+    int32_t baseFlags = (sd.dispMode & 7) |
+                        (sd.hudOn ? 8 : 0) |
+                        (sc.swapRB ? 16 : 0) |
+                        ((sd.compareMode & 3) << 6);
+
+    g.Uniform4i(pu.uDims, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
+                          static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH));
+    g.Uniform4i(pu.uFlags, baseFlags, static_cast<int32_t>(arrayLayer), sc.isSrgb ? 1 : 0, 0);
+    g.Uniform4f(pu.uFov, tL, tR, tD, tU);
+    g.Uniform4f(pu.uParams, roiHalfTan, sd.sharpness, 0.0f, 0.0f);
+    g.Uniform3f(pu.uRow0, R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2]);
+    g.Uniform3f(pu.uRow1, R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5]);
+    g.Uniform3f(pu.uRow2, R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8]);
+
+    g.DrawArrays(kGlTriangles, 0, 3);
+    unpackMsAcc += (nowMs() - t0);
 }
 
 static void upscaleOneEyeView(
@@ -1960,15 +2467,26 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
         InstanceData* iPtr = findInstance(sd.instance);
         if (iPtr) id = *iPtr;
     }
-    if (sd.isGles && sd.hasExtSemaphores && sd.gl.DeleteSemaphoresEXT) {
+    if (sd.isGles && sd.gl.ready) {
         GlesContextScope glScope(sd);
         if (glScope.valid) {
-            for (uint32_t s = 0; s < kFrameRing; s++) {
-                for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
-                    if (sd.glSemAppDone[s][l])    sd.gl.DeleteSemaphoresEXT(1, &sd.glSemAppDone[s][l]);
-                    if (sd.glSemUnpackDone[s][l]) sd.gl.DeleteSemaphoresEXT(1, &sd.glSemUnpackDone[s][l]);
+            if (sd.hasExtSemaphores && sd.gl.DeleteSemaphoresEXT) {
+                for (uint32_t s = 0; s < kFrameRing; s++) {
+                    for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
+                        if (sd.glSemAppDone[s][l])    sd.gl.DeleteSemaphoresEXT(1, &sd.glSemAppDone[s][l]);
+                        if (sd.glSemUnpackDone[s][l]) sd.gl.DeleteSemaphoresEXT(1, &sd.glSemUnpackDone[s][l]);
+                    }
                 }
             }
+            if (sd.glDirectFbo && sd.gl.eglGetCurrentContext() == sd.glDirectCtx && sd.gl.DeleteFramebuffers) {
+                sd.gl.DeleteFramebuffers(1, &sd.glDirectFbo);
+            }
+            if (sd.glDirectVao && sd.gl.eglGetCurrentContext() == sd.glDirectCtx && sd.gl.DeleteVertexArrays) {
+                sd.gl.DeleteVertexArrays(1, &sd.glDirectVao);
+            }
+            if (sd.glLinearSampler && sd.gl.DeleteSamplers) sd.gl.DeleteSamplers(1, &sd.glLinearSampler);
+            if (sd.glProg2D.prog && sd.gl.DeleteProgram)   sd.gl.DeleteProgram(sd.glProg2D.prog);
+            if (sd.glProgArr.prog && sd.gl.DeleteProgram)  sd.gl.DeleteProgram(sd.glProgArr.prog);
         }
     }
     if (sd.isGles && sd.helperEglCtx && sd.gl.eglDestroyContext) {
@@ -2163,6 +2681,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     sc.appFormat = appFmt;
     sc.sampleUnormFormat = sampleUnormFmt;
     sc.swapRB = swapRB;
+    sc.isSrgb = isSrgb;
 
     GlesContextScope glScope(sd);
     if (sd.isGles && sPtrOrig && sd.helperEglCtx) {
@@ -2531,9 +3050,14 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         attachDaemonUdmabuf(*sdPtr, true);
     }
     GlesContextScope glEndScope(*sdPtr);
-    bool asyncSem = sdPtr->isGles && glEndScope.valid && sdPtr->hasExtSemaphores && !sdPtr->fullEyeMode;
+    bool useDirectGles = sdPtr->isGles && glEndScope.valid && sdPtr->glDirectReady &&
+                         !sdPtr->fullEyeMode &&
+                         sdPtr->dispMode != DISP_NPU && sdPtr->dispMode != DISP_SPLIT;
+    sdPtr->lastUsedGlDirect = useDirectGles;
+    bool asyncSem = !useDirectGles && sdPtr->isGles && glEndScope.valid && sdPtr->hasExtSemaphores && !sdPtr->fullEyeMode;
     uint32_t ringSlot = static_cast<uint32_t>(sdPtr->frameRingCounter++ & 1u);
     bool flushedGlesApp = false;
+    GlesDirectStateGuard glDirectGuard(*sdPtr);
 
     const XrCompositionLayerBaseHeader* modLayers[kMaxEndLayers] = {};
     XrCompositionLayerProjection modProjections[kMaxEndLayers] = {};
@@ -2585,7 +3109,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                 if (!scPtr) continue;
                 anyUpscaled = true;
 
-                if (sdPtr->isGles && glEndScope.valid && !flushedGlesApp) {
+                if (!useDirectGles && sdPtr->isGles && glEndScope.valid && !flushedGlesApp) {
                     if (!asyncSem) {
                         sdPtr->gl.Finish();
                     }
@@ -2610,8 +3134,14 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                 }
 
                 bool usedNpu = false;
-                upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
-                                  modViews[li][vi].fov, R_eye_to_head, packMs, cdspMs, unpackMs, usedNpu);
+                if (useDirectGles) {
+                    glDirectGuard.begin();
+                    upscaleOneEyeGlesDirect(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
+                                            modViews[li][vi].fov, R_eye_to_head, unpackMs);
+                } else {
+                    upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
+                                      modViews[li][vi].fov, R_eye_to_head, packMs, cdspMs, unpackMs, usedNpu);
+                }
                 if (usedNpu) npuEyes++; else fbEyes++;
 
                 modViews[li][vi].subImage.swapchain = scPtr->compSwapchain;
@@ -2633,7 +3163,12 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         }
     }
 
-    if (flushedGlesApp && sdPtr->isGles && glEndScope.valid) {
+    if (useDirectGles) {
+        glDirectGuard.end();
+        if (glEndScope.switched) {
+            sdPtr->gl.Flush();
+        }
+    } else if (flushedGlesApp && sdPtr->isGles && glEndScope.valid) {
         if (asyncSem) {
             sdPtr->gl.Flush();
         } else {

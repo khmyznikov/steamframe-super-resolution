@@ -122,19 +122,22 @@ static constexpr uint32_t kMaxEndLayers   = 16;
 static constexpr uint32_t kMaxProjViews   = 4;
 
 enum DispMode : int32_t {
-    DISP_NPU        = 0,
-    DISP_SPLIT      = 1,
-    DISP_GPU        = 2,
-    DISP_NEAREST    = 3,
-    DISP_BILINEAR   = 4,
-    DISP_FGPU       = 5,
-    DISP_FGPU_SPLIT = 6,
+    DISP_NPU         = 0,
+    DISP_SPLIT       = 1,
+    DISP_GPU         = 2,
+    DISP_NEAREST     = 3,
+    DISP_BILINEAR    = 4,
+    DISP_FGPU        = 5,
+    DISP_FGPU_SPLIT  = 6,
+    DISP_SGSR1       = 7,
+    DISP_SGSR1_SPLIT = 8,
 };
 
 enum CompareMode : int32_t {
     COMPARE_NEAREST  = 0,
     COMPARE_CATMULL  = 1,
     COMPARE_BILINEAR = 2,
+    COMPARE_FGPU     = 3,
 };
 
 struct SpinGuard {
@@ -383,7 +386,7 @@ struct SessionData {
 
     // Live runtime configuration (polled from SF_VR_LIVE_FILE every 250 ms)
     bool                     fullEyeMode = false;
-    int32_t                  dispMode = DISP_FGPU;
+    int32_t                  dispMode = DISP_SGSR1;
     int32_t                  compareMode = COMPARE_BILINEAR;
     bool                     hudOn = false;
     int32_t                  foveatedRoiLowPx = 768;
@@ -519,6 +522,12 @@ static void parseModeString(SessionData& sd, const char* val) {
     if (strncmp(val, "fulleye", 7) == 0) {
         sd.fullEyeMode = true;
         sd.dispMode = DISP_NPU;
+    } else if (strncmp(val, "sgsr1_split", 11) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_SGSR1_SPLIT;
+    } else if (strncmp(val, "sgsr1", 5) == 0) {
+        sd.fullEyeMode = false;
+        sd.dispMode = DISP_SGSR1;
     } else if (strncmp(val, "fgpu_split", 10) == 0) {
         sd.fullEyeMode = false;
         sd.dispMode = DISP_FGPU_SPLIT;
@@ -544,7 +553,9 @@ static void parseModeString(SessionData& sd, const char* val) {
 }
 
 static void parseCompareString(SessionData& sd, const char* val) {
-    if (strncmp(val, "bilinear", 8) == 0) {
+    if (strncmp(val, "fgpu", 4) == 0) {
+        sd.compareMode = COMPARE_FGPU;
+    } else if (strncmp(val, "bilinear", 8) == 0) {
         sd.compareMode = COMPARE_BILINEAR;
     } else if (strncmp(val, "catmull", 7) == 0) {
         sd.compareMode = COMPARE_CATMULL;
@@ -554,6 +565,7 @@ static void parseCompareString(SessionData& sd, const char* val) {
 }
 
 static const char* compareLabel(const SessionData& sd) {
+    if (sd.compareMode == COMPARE_FGPU)     return "fgpu";
     if (sd.compareMode == COMPARE_BILINEAR) return "bilinear";
     if (sd.compareMode == COMPARE_CATMULL)  return "catmull";
     return "nearest";
@@ -686,12 +698,14 @@ static float readConfiguredRenderScale() {
 
 static const char* modeLabel(const SessionData& sd) {
     if (sd.fullEyeMode) return "fulleye";
-    if (sd.dispMode == DISP_FGPU_SPLIT) return "fgpu_split";
-    if (sd.dispMode == DISP_FGPU)       return "fgpu";
-    if (sd.dispMode == DISP_BILINEAR)   return "bilinear";
-    if (sd.dispMode == DISP_SPLIT)      return "split";
-    if (sd.dispMode == DISP_GPU)        return "gpu";
-    if (sd.dispMode == DISP_NEAREST)    return "nearest";
+    if (sd.dispMode == DISP_SGSR1_SPLIT) return "sgsr1_split";
+    if (sd.dispMode == DISP_SGSR1)       return "sgsr1";
+    if (sd.dispMode == DISP_FGPU_SPLIT)  return "fgpu_split";
+    if (sd.dispMode == DISP_FGPU)        return "fgpu";
+    if (sd.dispMode == DISP_BILINEAR)    return "bilinear";
+    if (sd.dispMode == DISP_SPLIT)       return "split";
+    if (sd.dispMode == DISP_GPU)         return "gpu";
+    if (sd.dispMode == DISP_NEAREST)     return "nearest";
     return "npu";
 }
 
@@ -1158,14 +1172,102 @@ static const char* kGlesFragBody =
     "    return fromPercep(bic);\n"
     "}\n"
     "\n"
-    "mediump vec3 sampleCompare(int cmpMode, int ox, int oy, highp vec2 uv) {\n"
+    "mediump vec4 toPercep4(mediump vec4 c) {\n"
+    "    return (uFlags.z != 0) ? sqrt(max(c, vec4(0.0))) : c;\n"
+    "}\n"
+    "mediump vec4 gatherGreen(highp vec2 coord) {\n"
+    "#ifdef USE_TEX_ARRAY\n"
+    "    return textureGather(uLowEye, vec3(coord, float(uFlags.y)), 1);\n"
+    "#else\n"
+    "    return textureGather(uLowEye, coord, 1);\n"
+    "#endif\n"
+    "}\n"
+    // SGSR v1 Edge-Directed spatial upscaler adapted from SnapdragonGameStudios/snapdragon-gsr
+    // Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved. (BSD-3-Clause)
+    "mediump float sgsr1FastLanczos2(mediump float x) {\n"
+    "    mediump float wA = x - 4.0;\n"
+    "    mediump float wB = x * wA - wA;\n"
+    "    wA *= wA;\n"
+    "    return wB * wA;\n"
+    "}\n"
+    "mediump vec2 sgsr1WeightY(mediump float dx, mediump float dy, mediump float c, mediump vec3 data) {\n"
+    "    mediump float std = data.x;\n"
+    "    mediump vec2 dir = data.yz;\n"
+    "    mediump float edgeDis = dx * dir.y + dy * dir.x;\n"
+    "    mediump float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (clamp(c * c * std, 0.0, 1.0) * 0.7 - 1.0);\n"
+    "    mediump float w = sgsr1FastLanczos2(x);\n"
+    "    return vec2(w, w * c);\n"
+    "}\n"
+    "mediump vec2 sgsr1EdgeDir(mediump vec4 left, mediump vec4 right) {\n"
+    "    mediump float RxLz = right.x - left.z;\n"
+    "    mediump float RwLy = right.w - left.y;\n"
+    "    mediump vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);\n"
+    "    return delta * inversesqrt(delta.x * delta.x + delta.y * delta.y + 3.075740e-05);\n"
+    "}\n"
+    "mediump vec3 sampleSgsr1Edge(highp vec2 uv, mediump float sharpParam) {\n"
+    "    mediump vec3 baseLin = sampleBilinear(uv);\n"
+    "    mediump vec3 color = toPercep(baseLin);\n"
+    "    highp vec2 texSize = vec2(float(uDims.x), float(uDims.y));\n"
+    "    highp vec2 invSize = 1.0 / texSize;\n"
+    "    highp vec2 imgCoord = uv * texSize + vec2(-0.5, 0.5);\n"
+    "    highp vec2 imgCoordPixel = floor(imgCoord);\n"
+    "    highp vec2 coord = imgCoordPixel * invSize;\n"
+    "    mediump vec2 pl = imgCoord - imgCoordPixel;\n"
+    "    mediump vec4 left = toPercep4(gatherGreen(coord));\n"
+    "    mediump float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
+    "    if (edgeVote <= (4.0 / 255.0)) {\n"
+    "        return baseLin;\n"
+    "    }\n"
+    "    coord.x += invSize.x;\n"
+    "    mediump vec4 right = toPercep4(gatherGreen(coord + vec2(invSize.x, 0.0)));\n"
+    "    mediump vec4 upDown;\n"
+    "    upDown.xy = toPercep4(gatherGreen(coord + vec2(0.0, -invSize.y))).wz;\n"
+    "    upDown.zw = toPercep4(gatherGreen(coord + vec2(0.0,  invSize.y))).yx;\n"
+    "    mediump float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+    "    left -= vec4(mean);\n"
+    "    right -= vec4(mean);\n"
+    "    upDown -= vec4(mean);\n"
+    "    mediump float cw = color.g - mean;\n"
+    "    mediump float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +\n"
+    "                        abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +\n"
+    "                        abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n"
+    "    mediump float sumMean = min(10.14185 / max(sum, 1e-4), 120.0);\n"
+    "    mediump vec3 data = vec3(sumMean * sumMean, sgsr1EdgeDir(left, right));\n"
+    "    mediump vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);\n"
+    "    aWY += sgsr1WeightY(pl.x,       pl.y - 2.0, upDown.w, data);\n"
+    "    aWY += sgsr1WeightY(pl.x + 1.0, pl.y - 1.0, left.x,   data);\n"
+    "    aWY += sgsr1WeightY(pl.x,       pl.y - 1.0, left.y,   data);\n"
+    "    aWY += sgsr1WeightY(pl.x,       pl.y,       left.z,   data);\n"
+    "    aWY += sgsr1WeightY(pl.x + 1.0, pl.y,       left.w,   data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 1.0, right.x,  data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 2.0, pl.y - 1.0, right.y,  data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 2.0, pl.y,       right.z,  data);\n"
+    "    aWY += sgsr1WeightY(pl.x - 1.0, pl.y,       right.w,  data);\n"
+    "    mediump float finalY = aWY.y / aWY.x;\n"
+    "    mediump float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
+    "    mediump float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
+    "    mediump float sharpScale = (sharpParam > 1e-3) ? (2.0 * (sharpParam / 0.45)) : 2.0;\n"
+    "    mediump float deltaY = clamp(sharpScale * finalY, minY, maxY) - cw;\n"
+    "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n"
+    "    return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));\n"
+    "}\n"
+    "\n"
+    "mediump vec3 sampleCompare(int cmpMode, int ox, int oy, highp vec2 uv, highp float r, highp float rOuter) {\n"
+    "    if (cmpMode == 3) {\n"
+    "        if (r >= rOuter) return sampleBilinear(uv);\n"
+    "        mediump vec3 fc = sampleCatmullRom5Rcas(uv, uParams.y);\n"
+    "        highp float rIn = rOuter * 0.80;\n"
+    "        return (r <= rIn) ? fc : mix(sampleBilinear(uv), fc, smoothstep(rOuter, rIn, r));\n"
+    "    }\n"
     "    if (cmpMode == 2) return sampleBilinear(uv);\n"
     "    if (cmpMode == 1) return sampleCatmullRom5Rcas(uv, 0.0);\n"
     "    return sampleNearest(ox, oy);\n"
     "}\n"
     "\n"
     "void writeOut(mediump vec3 col) {\n"
-    "    if ((uFlags.x & 16) != 0) col = col.bgr;\n"
+    "    if ((uFlags.x & 32) != 0) col = col.bgr;\n"
     "    fragColor = vec4(col, 1.0);\n"
     "}\n"
     "\n"
@@ -1173,30 +1275,32 @@ static const char* kGlesFragBody =
     "    int ox = int(gl_FragCoord.x);\n"
     "    int oy = int(gl_FragCoord.y);\n"
     "    highp vec2 uv = gl_FragCoord.xy / vec2(float(uDims.z), float(uDims.w));\n"
-    "    int dispMode = uFlags.x & 7;\n"
-    "    int cmpMode  = (uFlags.x >> 6) & 3;\n"
-    "    bool hudOn   = (uFlags.x & 8) != 0;\n"
+    "    int dispMode = uFlags.x & 15;\n"
+    "    int cmpMode  = (uFlags.x >> 7) & 3;\n"
+    "    bool hudOn   = (uFlags.x & 16) != 0;\n"
     "    if (dispMode == 3) { writeOut(sampleNearest(ox, oy)); return; }\n"
     "    if (dispMode == 4) { writeOut(sampleBilinear(uv)); return; }\n"
     "    if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(uv, uParams.y)); return; }\n"
+    "    bool isSplit = (dispMode == 6 || dispMode == 8);\n"
+    "    bool useSgsr = (dispMode == 7 || dispMode == 8);\n"
     "    highp vec3 dEye = vec3(mix(uFov.x, uFov.y, uv.x), mix(uFov.z, uFov.w, uv.y), -1.0);\n"
     "    highp vec3 dHead = vec3(dot(uRow0, dEye), dot(uRow1, dEye), dot(uRow2, dEye));\n"
     "    highp vec2 headTan = dHead.xy / max(-dHead.z, 1e-4);\n"
     "    highp float r = length(headTan);\n"
     "    highp float rOuter = uParams.x * 1.18;\n"
-    "    if (dispMode == 6 && hudOn && abs(headTan.x) <= 0.0020) {\n"
+    "    if (isSplit && hudOn && abs(headTan.x) <= 0.0020) {\n"
     "        writeOut(hudColor(vec3(0.15, 0.95, 0.55))); return;\n"
     "    }\n"
     "    if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0020) {\n"
     "        writeOut(hudColor(vec3(0.15, 0.85, 1.00))); return;\n"
     "    }\n"
-    "    if (dispMode == 6 && headTan.x < 0.0) {\n"
-    "        writeOut(sampleCompare(cmpMode, ox, oy, uv)); return;\n"
+    "    if (isSplit && headTan.x < 0.0) {\n"
+    "        writeOut(sampleCompare(cmpMode, ox, oy, uv, r, rOuter)); return;\n"
     "    }\n"
     "    if (r >= rOuter) {\n"
     "        writeOut(sampleBilinear(uv)); return;\n"
     "    }\n"
-    "    mediump vec3 fovCol = sampleCatmullRom5Rcas(uv, uParams.y);\n"
+    "    mediump vec3 fovCol = useSgsr ? sampleSgsr1Edge(uv, uParams.y) : sampleCatmullRom5Rcas(uv, uParams.y);\n"
     "    highp float rInner = rOuter * 0.80;\n"
     "    if (r <= rInner) {\n"
     "        writeOut(fovCol); return;\n"
@@ -2006,10 +2110,10 @@ static void upscaleOneEyeGlesDirect(
     roiLowW = (roiLowW / 4) * 4;
     float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL);
 
-    int32_t baseFlags = (sd.dispMode & 7) |
-                        (sd.hudOn ? 8 : 0) |
-                        (sc.swapRB ? 16 : 0) |
-                        ((sd.compareMode & 3) << 6);
+    int32_t baseFlags = (sd.dispMode & 15) |
+                        (sd.hudOn ? 16 : 0) |
+                        (sc.swapRB ? 32 : 0) |
+                        ((sd.compareMode & 3) << 7);
 
     g.Uniform4i(pu.uDims, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
                           static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH));
@@ -2037,10 +2141,10 @@ static void upscaleOneEyeView(
     VkDescriptorSet dsPack = sc.dsPack[lowIdx][arrayLayer];
     VkDescriptorSet dsUnpack = sc.dsUnpack[lowIdx][arrayLayer];
 
-    int32_t baseFlags = (sd.dispMode & 7) |
-                        (sd.hudOn ? 8 : 0) |
-                        (sc.swapRB ? 16 : 0) |
-                        ((sd.compareMode & 3) << 6);
+    int32_t baseFlags = (sd.dispMode & 15) |
+                        (sd.hudOn ? 16 : 0) |
+                        (sc.swapRB ? 32 : 0) |
+                        ((sd.compareMode & 3) << 7);
     bool wantNpu = sd.npuReady && (sd.dispMode == DISP_NPU || sd.dispMode == DISP_SPLIT);
     bool useSem = asyncSem && !sd.fullEyeMode;
 
@@ -2158,7 +2262,7 @@ static void upscaleOneEyeView(
                 static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
                 static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
                 0, strips[s].outY, static_cast<int32_t>(sc.outW), strips[s].mhOut * 8,
-                bpr, 1, 0, baseFlags | 32,
+                bpr, 1, 0, baseFlags | 64,
                 tL, tR, tanY0, tanY1,
                 R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
                 R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],

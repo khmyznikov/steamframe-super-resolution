@@ -127,21 +127,22 @@ class VrPipelineTests(unittest.TestCase):
             self.assertIn("LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1", res["steam_launch_options"])
 
             live_file = Path(res["live_config_host"])
-            self.assertIn("mode=fgpu\n", live_file.read_text(encoding="utf-8"))
+            self.assertIn("mode=sgsr1\n", live_file.read_text(encoding="utf-8"))
 
             lepton_mod.write_live_config(
-                live_file, mode="fgpu_split", compare="bilinear", roi_size=768, hud=1, render_px=1920, sharpness=0.45
+                live_file, mode="sgsr1_split", compare="fgpu", roi_size=768, hud=1, render_px=1920, sharpness=0.45
             )
             txt = live_file.read_text(encoding="utf-8")
-            self.assertIn("mode=fgpu_split\n", txt)
-            self.assertIn("compare=bilinear\n", txt)
+            self.assertIn("mode=sgsr1_split\n", txt)
+            self.assertIn("compare=fgpu\n", txt)
             self.assertIn("scale=0.7143\n", txt)
             self.assertIn("render_px=1920\n", txt)
             self.assertIn("sharpness=0.45\n", txt)
 
             # Subsequent mode switch without --scale or --render-px preserves both.
-            lepton_mod.write_live_config(live_file, mode="fgpu", compare="bilinear", roi_size=768, hud=0)
+            lepton_mod.write_live_config(live_file, mode="sgsr1", compare="bilinear", roi_size=768, hud=0)
             txt2 = live_file.read_text(encoding="utf-8")
+            self.assertIn("mode=sgsr1\n", txt2)
             self.assertIn("scale=0.7143\n", txt2)
             self.assertIn("render_px=1920\n", txt2)
             self.assertIn("sharpness=0.45\n", txt2)

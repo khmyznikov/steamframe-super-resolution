@@ -17,8 +17,8 @@ DEFAULT_STEAM_ROOT = Path("/home/steamos/.local/share/Steam")
 LAYER_SO_NAME = "libXrApiLayer_SF_vr_upscale.so"
 MANIFEST_NAME = "XrApiLayer_SF_vr_upscale.json"
 
-MODES = ("fgpu", "fgpu_split", "gpu", "bilinear", "nearest", "split", "npu")
-COMPARES = ("bilinear", "nearest", "catmull")
+MODES = ("sgsr1", "sgsr1_split", "fgpu", "fgpu_split", "gpu", "bilinear", "nearest", "split", "npu")
+COMPARES = ("bilinear", "nearest", "catmull", "fgpu")
 
 
 def paths_for_steam(steam_root: Path):
@@ -248,7 +248,7 @@ def _read_existing_kv(live_path: Path) -> dict:
 def write_live_config(
     live_path: Path,
     *,
-    mode: str = "fgpu",
+    mode: str = "sgsr1",
     compare: str = "bilinear",
     roi_size: int = 768,
     hud: int = 0,
@@ -287,7 +287,7 @@ def write_live_config(
         raise ValueError("render_px must be 0 or a multiple of 4 in 256..2560")
 
     if sharpness is None:
-        default_sh = 0.45 if mode in ("fgpu", "fgpu_split") else 0.0
+        default_sh = 0.45 if mode in ("fgpu", "fgpu_split", "sgsr1", "sgsr1_split") else 0.0
         try:
             sharpness = float(existing["sharpness"]) if "sharpness" in existing else default_sh
         except ValueError:
@@ -363,7 +363,7 @@ def install_lepton_layer(
     if not layout["live_host"].exists():
         write_live_config(
             layout["live_host"],
-            mode="fgpu",
+            mode="sgsr1",
             compare="bilinear",
             roi_size=roi_size,
             hud=0,
@@ -460,7 +460,7 @@ def main(argv=None):
     uninst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 885000) whose Launch Options should be restored")
 
     mode_cmd = sub.add_parser("mode", help="switch live VR upscaling mode on the fly (scale/render-px/target-px apply on next game launch)")
-    mode_cmd.add_argument("mode", choices=MODES, help="fgpu (default), fgpu_split, gpu, bilinear, nearest, split (NPU), or npu")
+    mode_cmd.add_argument("mode", choices=MODES, help="sgsr1 (default), sgsr1_split, fgpu, fgpu_split, gpu, bilinear, nearest, split (NPU), or npu")
     mode_cmd.add_argument("--compare", choices=COMPARES, default="bilinear", help="left-side baseline in split / fgpu_split mode")
     mode_cmd.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=768, help="foveated low-res diameter/ROI (e.g. 768 for fgpu, 384/512 for npu)")
     mode_cmd.add_argument("--hud", type=int, choices=(0, 1), default=0, help="1=show split/ROI indicator, 0=hide (default 0)")
@@ -483,7 +483,7 @@ def main(argv=None):
             if args.scale is not None or args.render_px is not None:
                 write_live_config(
                     layout["live_host"],
-                    mode="fgpu",
+                    mode="sgsr1",
                     compare="bilinear",
                     roi_size=args.roi_size,
                     hud=0,

@@ -514,29 +514,30 @@ SF_VR_DAEMON_SOCK=/tmp/sf-vr-cdsp.sock SF_VR_MODE=foveated SF_VR_ROI_SIZE=512 \
 
 `vr/build_vr.sh` builds an Android Bionic (`aarch64-linux-android29`) OpenXR API
 layer (`android/libXrApiLayer_SF_vr_upscale.so`) with both a **Direct GLES 3.2
-Zero-Copy FBO fast-path** (`fgpu` default: 1-pass circular foveated 5-tap
-Catmull-Rom + zero-fetch FP16 RCAS inside the central foveal cone + wave-coherent
-1-tap hardware bilinear periphery, `0` staging copies, `2 µs` CPU draw overhead)
-and the **Vulkan ↔ Hexagon v75 CDSP `VRS2` NPU path**:
+Zero-Copy FBO fast-path** (`sgsr1` default: 1-pass circular foveated Qualcomm
+SGSR v1 12-tap anisotropic edge-directed Lanczos + `edgeVote` flat-pixel early
+exit + wave-coherent 1-tap hardware bilinear periphery, `0` staging copies,
+`2 µs` CPU draw overhead; plus `fgpu` 5-tap Catmull-Rom + RCAS) and the
+**Vulkan ↔ Hexagon v75 CDSP `VRS2` NPU path**:
 
 ```sh
 ./vr/build_vr.sh /tmp/sf-vr-build
 python3 -m scripts.sf_vr_lepton install --build-dir /tmp/sf-vr-build --appid 885000
 
-# Verified 120 Hz Optical-1:1 profile (1920² -> 3024² @ 120 Hz, 0/14,963 song drops, -1.14 W vs factory):
-python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+# Default verified 120 Hz Optical-1:1 profile (sgsr1, 1920² -> 3024² @ 120 Hz, 120.1 FPS, 0 drops):
+python3 -m scripts.sf_vr_lepton mode sgsr1 --roi 684 --sharpness 0.45 --hud 0 \
   --render-px 1920 --target-px 3024 --hz 120 --appid 885000
 
 # Verified 90 Hz profiles (battery headroom 3024², max-clarity 3408², or 100% factory-input 2160² -> 3024²):
-python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+python3 -m scripts.sf_vr_lepton mode sgsr1 --roi 684 --sharpness 0.45 --hud 0 \
   --render-px 1920 --target-px 3024 --hz 90 --appid 885000
-python3 -m scripts.sf_vr_lepton mode fgpu --roi 684 --sharpness 0.45 --hud 0 \
+python3 -m scripts.sf_vr_lepton mode sgsr1 --roi 684 --sharpness 0.45 --hud 0 \
   --render-px 1920 --target-px 3408 --hz 90 --appid 885000
-python3 -m scripts.sf_vr_lepton mode fgpu --roi 768 --sharpness 0.45 --hud 0 \
+python3 -m scripts.sf_vr_lepton mode sgsr1 --roi 768 --sharpness 0.45 --hud 0 \
   --render-px 2160 --target-px 3024 --hz 90 --appid 885000
 
-# Live side-by-side stereo split comparison (no game restart needed for mode/roi/sharpness/hud):
-python3 -m scripts.sf_vr_lepton mode fgpu_split --compare bilinear --roi 684 --sharpness 0.45 --hud 1
+# Live side-by-side stereo split comparison (e.g. Left = fgpu Catmull+RCAS vs Right = sgsr1 Edge-Directed):
+python3 -m scripts.sf_vr_lepton mode sgsr1_split --compare fgpu --roi 684 --sharpness 0.45 --hud 1
 python3 -m scripts.sf_vr_lepton status --watch
 # Clean up and restore previous Launch Options when finished:
 python3 -m scripts.sf_vr_lepton uninstall --appid 885000
@@ -548,10 +549,11 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Factory Default (Stock + Valve FDM)** | `2160²` $\to$ `2160²` (`4.67 MP`) | `120 Hz` | `119.9 FPS` (`0`) | `5.20 W` | **`18.73 W`** | *baseline* |
 | **Stock Optical-1:1 (Stock + Valve FDM)** | `3024²` $\to$ `3024²` (`9.14 MP`) | `90 Hz` | `48.2 FPS` (`47%` reproj) | `5.05 W` | `17.28 W` | `-1.45 W` *(fails 90 Hz)* |
-| **Direct GLES `fgpu` (`120 Hz` Optical-1:1)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`120 Hz`** | **`119.9 FPS` (`0 / 14,963`)** | **`4.97 W`** | **`17.59 W`** | **`-1.14 W` (`100%` song 120 Hz)** |
-| **`fgpu` (`90 Hz` Battery / Headroom)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`90.1 FPS` (`0`)** | **`4.45 W`** | **`16.19 W`** | **`-2.54 W` (`-14%`)** |
-| **`fgpu` (`90 Hz` Max Clarity `3408²`)** | **`1920²` $\to$ `3408²` (`11.61 MP`)** | **`90 Hz`** | **`89.7 FPS` (`0`)** | **`4.92 W`** | **`17.07 W`** | **`-1.66 W` (`-9%`)** |
-| **`fgpu` (`90 Hz` Zero-Input-Loss)** | **`2160²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`88.8 FPS` (`0`)** | `5.05 W` | **`17.28 W`** | **`-1.45 W` (`-8%`)** |
+| **Direct GLES `sgsr1` *(Default, `120 Hz`)*** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`120 Hz`** | **`120.1 FPS` (`0`)** | **`5.17 W`** | **`18.57 W`** | **`-0.16 W` (`+7 mW` `gfx` vs `fgpu`, best edges)** |
+| **Direct GLES `fgpu` (`120 Hz` Catmull+RCAS)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`120 Hz`** | **`119.9 FPS` (`0 / 14,963`)** | **`4.97–5.16 W`** | **`17.59–18.33 W`** | **`-0.40 to -1.14 W` (`100%` song 120 Hz)** |
+| **`fgpu` / `sgsr1` (`90 Hz` Battery / Headroom)** | **`1920²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`90.1 FPS` (`0`)** | **`4.45 W`** | **`16.19 W`** | **`-2.54 W` (`-14%`)** |
+| **`fgpu` / `sgsr1` (`90 Hz` Max Clarity `3408²`)** | **`1920²` $\to$ `3408²` (`11.61 MP`)** | **`90 Hz`** | **`89.7 FPS` (`0`)** | **`4.92 W`** | **`17.07 W`** | **`-1.66 W` (`-9%`)** |
+| **`fgpu` / `sgsr1` (`90 Hz` Zero-Input-Loss)** | **`2160²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`88.8 FPS` (`0`)** | `5.05 W` | **`17.28 W`** | **`-1.45 W` (`-8%`)** |
 
 ### Host-only checks
 

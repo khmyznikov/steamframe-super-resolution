@@ -199,7 +199,9 @@ struct PushUnpack {
 struct InstanceData {
     bool                                    used = false;
     bool                                    active = true;
+    bool                                    targetCached = false;
     float                                   renderScale = 0.5f;
+    uint32_t                                renderPx = 0;
     uint32_t                                origRecW = 0;
     uint32_t                                origRecH = 0;
     uint32_t                                scaledRecW = 0;
@@ -699,13 +701,6 @@ static void readConfiguredRenderTarget(float& outScale, uint32_t& outRenderPx) {
             }
         }
     }
-}
-
-static float readConfiguredRenderScale() {
-    float s = 5.0f / 7.0f;
-    uint32_t px = 0u;
-    readConfiguredRenderTarget(s, px);
-    return s;
 }
 
 static const char* modeLabel(const SessionData& sd) {
@@ -2451,23 +2446,35 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
     uint32_t viewCapacityInput, uint32_t* viewCountOutput, XrViewConfigurationView* views
 ) {
     PFN_xrEnumerateViewConfigurationViews nextFn = nullptr;
+    float cachedScale = 5.0f / 7.0f;
+    uint32_t cachedPx = 0u;
+    bool wasCached = false;
+    uint32_t prevOrigW = 0u, prevOrigH = 0u;
     {
         SpinGuard lk;
         InstanceData* id = findInstance(instance);
         if (!id || !id->nextEnumViews) return XR_ERROR_HANDLE_INVALID;
         nextFn = id->nextEnumViews;
+        wasCached = id->targetCached;
+        cachedScale = id->renderScale;
+        cachedPx = id->renderPx;
+        prevOrigW = id->origRecW;
+        prevOrigH = id->origRecH;
     }
     XrResult res = nextFn(instance, systemId, viewConfigurationType, viewCapacityInput, viewCountOutput, views);
     if (res == XR_SUCCESS && views != nullptr && viewCapacityInput > 0 &&
         viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) {
-        float scale = 5.0f / 7.0f;
-        uint32_t renderPx = 0u;
-        readConfiguredRenderTarget(scale, renderPx);
+        float scale = cachedScale;
+        uint32_t renderPx = cachedPx;
+        if (!wasCached) {
+            readConfiguredRenderTarget(scale, renderPx);
+        }
         uint32_t n = *viewCountOutput;
         uint32_t origW0 = views[0].recommendedImageRectWidth;
         uint32_t origH0 = views[0].recommendedImageRectHeight;
+        float effScale = scale;
         if (renderPx > 0u && origW0 > 0u && renderPx < origW0) {
-            scale = static_cast<float>(renderPx) / static_cast<float>(origW0);
+            effScale = static_cast<float>(renderPx) / static_cast<float>(origW0);
         }
         for (uint32_t i = 0; i < n; i++) {
             uint32_t ow = views[i].recommendedImageRectWidth;
@@ -2476,23 +2483,28 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
                 views[i].recommendedImageRectWidth  = renderPx;
                 views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * (static_cast<float>(renderPx) / static_cast<float>(ow)) + 0.5f) / 4u) * 4u;
             } else {
-                views[i].recommendedImageRectWidth  = (static_cast<uint32_t>(static_cast<float>(ow) * scale + 0.5f) / 4u) * 4u;
-                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * scale + 0.5f) / 4u) * 4u;
+                views[i].recommendedImageRectWidth  = (static_cast<uint32_t>(static_cast<float>(ow) * effScale + 0.5f) / 4u) * 4u;
+                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * effScale + 0.5f) / 4u) * 4u;
             }
         }
         {
             SpinGuard lk;
             InstanceData* id = findInstance(instance);
             if (id) {
-                id->renderScale = scale;
+                id->targetCached = true;
+                id->renderScale = effScale;
+                id->renderPx = renderPx;
                 id->origRecW = origW0;
                 id->origRecH = origH0;
                 id->scaledRecW = views[0].recommendedImageRectWidth;
                 id->scaledRecH = views[0].recommendedImageRectHeight;
             }
         }
-        SF_LOGI("EnumerateViews: scale=%.4f renderPx=%u recommended=%ux%u -> %ux%u",
-                scale, renderPx, origW0, origH0, views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
+        // Log only once on initial enumeration or if runtime recommended dimensions change (UE4 polls this 2x/frame)
+        if (prevOrigW != origW0 || prevOrigH != origH0) {
+            SF_LOGI("EnumerateViews: scale=%.4f renderPx=%u recommended=%ux%u -> %ux%u",
+                    effScale, renderPx, origW0, origH0, views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
+        }
     }
     return res;
 }
@@ -3649,7 +3661,12 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     InstanceData id = {};
     id.used = true;
     id.active = active;
-    id.renderScale = active ? readConfiguredRenderScale() : 1.0f;
+    if (active) {
+        readConfiguredRenderTarget(id.renderScale, id.renderPx);
+        id.targetCached = true;
+    } else {
+        id.renderScale = 1.0f;
+    }
     id.instance = *instance;
     id.nextGetProcAddr = nextGipa;
     nextGipa(*instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&id.nextDestroyInstance));

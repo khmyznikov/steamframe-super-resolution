@@ -14,9 +14,11 @@ if [ ! -f "$OUT_DIR/vr_s2d_u8.weights" ] || [ "$(wc -c < "$OUT_DIR/vr_s2d_u8.wei
     --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
 fi
 
-# 2. Compile Turnip GLSL compute shaders -> SPIR-V -> C uint32 headers
-glslc -fshader-stage=compute -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp" -o "$OUT_DIR/spv/pack.spv"
-glslc -fshader-stage=compute -O "$REPO_ROOT/vr/shaders/unpack_eye_foveated_u8.comp" -o "$OUT_DIR/spv/unpack.spv"
+# 2. Compile Turnip GLSL compute & graphics shaders -> SPIR-V -> C uint32 headers
+glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp"         -o "$OUT_DIR/spv/pack.spv"
+glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/unpack_eye_foveated_u8.comp"   -o "$OUT_DIR/spv/unpack.spv"
+glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/upscale_fullscreen.vert"       -o "$OUT_DIR/spv/upscale_vert.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/upscale_foveated.frag"         -o "$OUT_DIR/spv/upscale_frag.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
 import struct, sys
@@ -24,8 +26,10 @@ from pathlib import Path
 
 spv_dir = Path(sys.argv[1])
 for spv_name, hdr_name, sym in [
-    ("pack.spv", "pack_eye_s2d4_u8_spv.h", "kPackEyeSpv"),
-    ("unpack.spv", "unpack_eye_foveated_u8_spv.h", "kUnpackEyeSpv"),
+    ("pack.spv",         "pack_eye_s2d4_u8_spv.h",       "kPackEyeSpv"),
+    ("unpack.spv",       "unpack_eye_foveated_u8_spv.h", "kUnpackEyeSpv"),
+    ("upscale_vert.spv", "upscale_fullscreen_vert_spv.h","kUpscaleVertSpv"),
+    ("upscale_frag.spv", "upscale_foveated_frag_spv.h",  "kUpscaleFragSpv"),
 ]:
     raw = (spv_dir / spv_name).read_bytes()
     words = struct.unpack(f"<{len(raw)//4}I", raw)

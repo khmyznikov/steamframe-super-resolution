@@ -17,6 +17,8 @@
 #include "../include/sf_vr_proto.h"
 #include "pack_eye_s2d4_u8_spv.h"
 #include "unpack_eye_foveated_u8_spv.h"
+#include "upscale_fullscreen_vert_spv.h"
+#include "upscale_foveated_frag_spv.h"
 
 #ifdef SF_ANDROID_BIONIC
 typedef long ssize_t;
@@ -307,7 +309,7 @@ struct GlProgUniforms {
     int32_t  uRow2   = -1;
 };
 
-static constexpr uint32_t kFrameRing                = 2u;
+static constexpr uint32_t kFrameRing                = 4u;
 static constexpr uint32_t kGlTriangles              = 0x0004u;
 static constexpr uint32_t kGlCullFace               = 0x0B44u;
 static constexpr uint32_t kGlDepthTest              = 0x0B71u;
@@ -369,6 +371,7 @@ struct SessionData {
     GlDispatch               gl = {};
     bool                     glDirectReady = false;
     bool                     lastUsedGlDirect = false;
+    bool                     lastUsedVkDirect = false;
     GlProgUniforms           glProg2D = {};
     GlProgUniforms           glProgArr = {};
     uint32_t                 glLinearSampler = 0;
@@ -409,10 +412,14 @@ struct SessionData {
     VkSampler                linearSampler = VK_NULL_HANDLE;
     VkShaderModule           modPack = VK_NULL_HANDLE;
     VkShaderModule           modUnpack = VK_NULL_HANDLE;
+    VkShaderModule           modGfxVert = VK_NULL_HANDLE;
+    VkShaderModule           modGfxFrag = VK_NULL_HANDLE;
     VkDescriptorSetLayout    dslPack = VK_NULL_HANDLE;
     VkDescriptorSetLayout    dslUnpack = VK_NULL_HANDLE;
+    VkDescriptorSetLayout    dslGfx = VK_NULL_HANDLE;
     VkPipelineLayout         plPack = VK_NULL_HANDLE;
     VkPipelineLayout         plUnpack = VK_NULL_HANDLE;
+    VkPipelineLayout         plGfx = VK_NULL_HANDLE;
     VkPipeline               pipePack = VK_NULL_HANDLE;
     VkPipeline               pipeUnpack = VK_NULL_HANDLE;
     VkDescriptorPool         descPool = VK_NULL_HANDLE;
@@ -462,11 +469,16 @@ struct SwapchainData {
     VkDeviceMemory           lowMems[kMaxScImages] = {};
     VkImageView              lowViews[kMaxScImages][kMaxArrayLayers] = {};
     VkImage                  compImages[kMaxScImages] = {};
+    VkImageView              compViews[kMaxScImages][kMaxArrayLayers] = {};
+    VkFramebuffer            compFbos[kMaxScImages][kMaxArrayLayers] = {};
+    VkRenderPass             gfxRenderPass = VK_NULL_HANDLE;
+    VkPipeline               gfxPipeline = VK_NULL_HANDLE;
     uint32_t                 lowGlTex[kMaxScImages] = {};
     uint32_t                 lowGlMem[kMaxScImages] = {};
     uint32_t                 compGlTex[kMaxScImages] = {};
     VkDescriptorSet          dsPack[kMaxScImages][kMaxArrayLayers] = {};
     VkDescriptorSet          dsUnpack[kMaxScImages][kMaxArrayLayers] = {};
+    VkDescriptorSet          dsGfx[kMaxScImages][kMaxArrayLayers] = {};
 };
 
 static InstanceData   gInstances[kMaxInstances];
@@ -736,6 +748,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         "  \"hud\": %s,\n"
         "  \"npu_connected\": %s,\n"
         "  \"gles_direct\": %s,\n"
+        "  \"vk_direct\": %s,\n"
         "  \"render_scale\": %.4f,\n"
         "  \"app_eye\": [%u, %u],\n"
         "  \"compositor_eye\": [%u, %u],\n"
@@ -756,6 +769,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         sd.hudOn ? "true" : "false",
         sd.npuReady ? "true" : "false",
         sd.lastUsedGlDirect ? "true" : "false",
+        sd.lastUsedVkDirect ? "true" : "false",
         (sd.lastOutW > 0) ? (static_cast<double>(sd.lastAppW) / static_cast<double>(sd.lastOutW)) : 0.5,
         sd.lastAppW, sd.lastAppH,
         sd.lastOutW, sd.lastOutH,
@@ -1580,13 +1594,28 @@ static bool initVulkanPipelines(SessionData& sd) {
     cpUnpack.layout = sd.plUnpack;
     if (vkCreateComputePipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &cpUnpack, nullptr, &sd.pipeUnpack) != VK_SUCCESS) return false;
 
+    if (!sd.isGles) {
+        VkShaderModuleCreateInfo smVert = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleVertSpv), kUpscaleVertSpv};
+        VkShaderModuleCreateInfo smFrag = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleFragSpv), kUpscaleFragSpv};
+        if (vkCreateShaderModule(sd.vkDevice, &smVert, nullptr, &sd.modGfxVert) == VK_SUCCESS &&
+            vkCreateShaderModule(sd.vkDevice, &smFrag, nullptr, &sd.modGfxFrag) == VK_SUCCESS) {
+            VkDescriptorSetLayoutBinding gfxBinding = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dslGfxCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gfxBinding};
+            if (vkCreateDescriptorSetLayout(sd.vkDevice, &dslGfxCi, nullptr, &sd.dslGfx) == VK_SUCCESS) {
+                VkPushConstantRange pcrGfx = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushUnpack)};
+                VkPipelineLayoutCreateInfo plGfxCi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &sd.dslGfx, 1, &pcrGfx};
+                vkCreatePipelineLayout(sd.vkDevice, &plGfxCi, nullptr, &sd.plGfx);
+            }
+        }
+    }
+
     VkDescriptorPoolSize poolSizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
     };
     VkDescriptorPoolCreateInfo dpCi = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 3, poolSizes
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 512, 3, poolSizes
     };
     if (vkCreateDescriptorPool(sd.vkDevice, &dpCi, nullptr, &sd.descPool) != VK_SUCCESS) return false;
 
@@ -2128,6 +2157,101 @@ static void upscaleOneEyeGlesDirect(
     unpackMsAcc += (nowMs() - t0);
 }
 
+static void upscaleOneEyeVulkanDirect(
+    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer, uint32_t ringSlot,
+    const XrFovf& fov, const float R_eye_to_head[9], double& unpackMsAcc
+) {
+    double t0 = nowMs();
+    if (arrayLayer >= sc.arraySize) arrayLayer = 0;
+    uint32_t lowIdx = sc.lastReleasedIdx;
+    uint32_t compIdx = sc.activeCompIdx;
+
+    VkCommandBuffer cb = sd.unpackCmdBufs[ringSlot][arrayLayer];
+    VkFence fence = sd.unpackFences[ringSlot][arrayLayer];
+    vkWaitForFences(sd.vkDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(sd.vkDevice, 1, &fence);
+    vkResetCommandBuffer(cb, 0);
+
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    vkBeginCommandBuffer(cb, &bi);
+
+    VkImageMemoryBarrier lowToRead = {};
+    lowToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    lowToRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    lowToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    lowToRead.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    lowToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lowToRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    lowToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    lowToRead.image = sc.lowImages[lowIdx];
+    lowToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &lowToRead);
+
+    VkRenderPassBeginInfo rpBi = {};
+    rpBi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpBi.renderPass = sc.gfxRenderPass;
+    rpBi.framebuffer = sc.compFbos[compIdx][arrayLayer];
+    rpBi.renderArea = {{0, 0}, {sc.outW, sc.outH}};
+    vkCmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.gfxPipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sd.plGfx, 0, 1, &sc.dsGfx[lowIdx][arrayLayer], 0, nullptr);
+
+    VkViewport vp = {0.0f, 0.0f, static_cast<float>(sc.outW), static_cast<float>(sc.outH), 0.0f, 1.0f};
+    VkRect2D scis = {{0, 0}, {sc.outW, sc.outH}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &scis);
+
+    float tL = tanRad(fov.angleLeft);
+    float tR = tanRad(fov.angleRight);
+    float tD = tanRad(fov.angleDown);
+    float tU = tanRad(fov.angleUp);
+    if (tR - tL < 1e-3f) { tL = -1.0f; tR = 1.0f; }
+    if (tU - tD < 1e-3f) { tD = -1.0f; tU = 1.0f; }
+
+    int32_t roiLowW = minI32(sd.foveatedRoiLowPx, static_cast<int32_t>(sc.lowW));
+    roiLowW = (roiLowW / 4) * 4;
+    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL);
+
+    int32_t flags = (sd.dispMode & 15) |
+                    (sd.hudOn ? 16 : 0) |
+                    ((sd.compareMode & 3) << 7) |
+                    (sc.isSrgb ? 1024 : 0);
+    PushUnpack pc = {
+        static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
+        static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
+        0, 0, static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
+        0, 0, 0, flags,
+        tL, tR, tU, tD,
+        R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
+        R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
+        R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
+        roiHalfTan, sd.sharpness
+    };
+    vkCmdPushConstants(cb, sd.plGfx, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+
+    VkImageMemoryBarrier lowToAtt = {};
+    lowToAtt.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    lowToAtt.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    lowToAtt.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    lowToAtt.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lowToAtt.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    lowToAtt.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    lowToAtt.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    lowToAtt.image = sc.lowImages[lowIdx];
+    lowToAtt.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &lowToAtt);
+
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+    vkQueueSubmit(sd.vkQueue, 1, &si, fence);
+    unpackMsAcc += (nowMs() - t0);
+}
+
 static void upscaleOneEyeView(
     SessionData& sd, SwapchainData& sc, uint32_t arrayLayer, uint32_t ringSlot, bool asyncSem,
     const XrFovf& fov, const float R_eye_to_head[9],
@@ -2612,10 +2736,14 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
         if (sd.pipeUnpack)    vkDestroyPipeline(sd.vkDevice, sd.pipeUnpack, nullptr);
         if (sd.plPack)        vkDestroyPipelineLayout(sd.vkDevice, sd.plPack, nullptr);
         if (sd.plUnpack)      vkDestroyPipelineLayout(sd.vkDevice, sd.plUnpack, nullptr);
+        if (sd.plGfx)         vkDestroyPipelineLayout(sd.vkDevice, sd.plGfx, nullptr);
         if (sd.dslPack)       vkDestroyDescriptorSetLayout(sd.vkDevice, sd.dslPack, nullptr);
         if (sd.dslUnpack)     vkDestroyDescriptorSetLayout(sd.vkDevice, sd.dslUnpack, nullptr);
+        if (sd.dslGfx)        vkDestroyDescriptorSetLayout(sd.vkDevice, sd.dslGfx, nullptr);
         if (sd.modPack)       vkDestroyShaderModule(sd.vkDevice, sd.modPack, nullptr);
         if (sd.modUnpack)     vkDestroyShaderModule(sd.vkDevice, sd.modUnpack, nullptr);
+        if (sd.modGfxVert)    vkDestroyShaderModule(sd.vkDevice, sd.modGfxVert, nullptr);
+        if (sd.modGfxFrag)    vkDestroyShaderModule(sd.vkDevice, sd.modGfxFrag, nullptr);
         if (sd.linearSampler) vkDestroySampler(sd.vkDevice, sd.linearSampler, nullptr);
         if (sd.bufIn)         vkDestroyBuffer(sd.vkDevice, sd.bufIn, nullptr);
         if (sd.bufOut)        vkDestroyBuffer(sd.vkDevice, sd.bufOut, nullptr);
@@ -2699,7 +2827,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     bool swapRB = false, isSrgb = false;
     bool fmtOk = classifyColorFormat(sd.isGles, createInfo->format, appFmt, sampleUnormFmt, glInternalFmt, swapRB, isSrgb);
 
-    uint32_t maxLowDim = sd.fullEyeMode ? 1024u : 2560u;
+    uint32_t maxLowDim = sd.fullEyeMode ? 1024u : 3584u;
     bool eligible = (sd.vkDevice != VK_NULL_HANDLE) &&
                     fmtOk &&
                     (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
@@ -2786,6 +2914,83 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     sc.sampleUnormFormat = sampleUnormFmt;
     sc.swapRB = swapRB;
     sc.isSrgb = isSrgb;
+
+    if (!sd.isGles && sd.plGfx != VK_NULL_HANDLE && sd.modGfxVert != VK_NULL_HANDLE && sd.modGfxFrag != VK_NULL_HANDLE) {
+        VkAttachmentDescription colorAtt = {};
+        colorAtt.format = appFmt;
+        colorAtt.samples = VK_SAMPLE_COUNT_1_BIT;
+        colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAtt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAtt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        colorAtt.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        colorAtt.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference colorRef = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        VkSubpassDependency deps[2] = {};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+
+        VkRenderPassCreateInfo rpCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &colorAtt, 1, &subpass, 2, deps};
+        if (vkCreateRenderPass(sd.vkDevice, &rpCi, nullptr, &sc.gfxRenderPass) == VK_SUCCESS) {
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,   sd.modGfxVert, "main", nullptr},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, sd.modGfxFrag, "main", nullptr},
+            };
+            VkPipelineVertexInputStateCreateInfo viCi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr};
+            VkPipelineInputAssemblyStateCreateInfo iaCi = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+            VkPipelineViewportStateCreateInfo vpCi = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+            VkPipelineRasterizationStateCreateInfo rsCi = {};
+            rsCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+            rsCi.polygonMode = VK_POLYGON_MODE_FILL;
+            rsCi.cullMode = VK_CULL_MODE_NONE;
+            rsCi.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            rsCi.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo msCi = {};
+            msCi.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+            msCi.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineColorBlendAttachmentState cbAtt = {};
+            cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cbCi = {};
+            cbCi.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+            cbCi.attachmentCount = 1;
+            cbCi.pAttachments = &cbAtt;
+            VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dynCi = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynStates};
+
+            VkGraphicsPipelineCreateInfo gpCi = {};
+            gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpCi.stageCount = 2;
+            gpCi.pStages = stages;
+            gpCi.pVertexInputState = &viCi;
+            gpCi.pInputAssemblyState = &iaCi;
+            gpCi.pViewportState = &vpCi;
+            gpCi.pRasterizationState = &rsCi;
+            gpCi.pMultisampleState = &msCi;
+            gpCi.pColorBlendState = &cbCi;
+            gpCi.pDynamicState = &dynCi;
+            gpCi.layout = sd.plGfx;
+            gpCi.renderPass = sc.gfxRenderPass;
+            gpCi.subpass = 0;
+            vkCreateGraphicsPipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &sc.gfxPipeline);
+        }
+    }
 
     GlesContextScope glScope(sd);
     if (sd.isGles && sPtrOrig && sd.helperEglCtx) {
@@ -2875,6 +3080,9 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
         liCi.tiling = VK_IMAGE_TILING_OPTIMAL;
         liCi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) && !isSrgb) {
+            liCi.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
         liCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         vkCreateImage(sd.vkDevice, &liCi, nullptr, &sc.lowImages[i]);
 
@@ -2931,6 +3139,31 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsUnpack[i][layer], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diStg, nullptr, nullptr},
             };
             vkUpdateDescriptorSets(sd.vkDevice, 3, wU, 0, nullptr);
+
+            if (!sd.isGles && sc.gfxRenderPass != VK_NULL_HANDLE && sd.dslGfx != VK_NULL_HANDLE) {
+                VkDescriptorSetAllocateInfo dsAiG = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, sd.descPool, 1, &sd.dslGfx};
+                if (vkAllocateDescriptorSets(sd.vkDevice, &dsAiG, &sc.dsGfx[i][layer]) == VK_SUCCESS) {
+                    VkWriteDescriptorSet wG = {
+                        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc.dsGfx[i][layer], 0, 0, 1,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLow, nullptr, nullptr
+                    };
+                    vkUpdateDescriptorSets(sd.vkDevice, 1, &wG, 0, nullptr);
+                }
+
+                VkImageViewCreateInfo cvCi = {};
+                cvCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                cvCi.image = sc.compImages[i];
+                cvCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                cvCi.format = appFmt;
+                cvCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
+                if (vkCreateImageView(sd.vkDevice, &cvCi, nullptr, &sc.compViews[i][layer]) == VK_SUCCESS) {
+                    VkFramebufferCreateInfo fbCi = {
+                        VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
+                        sc.gfxRenderPass, 1, &sc.compViews[i][layer], sc.outW, sc.outH, 1
+                    };
+                    vkCreateFramebuffer(sd.vkDevice, &fbCi, nullptr, &sc.compFbos[i][layer]);
+                }
+            }
         }
     }
 
@@ -3036,11 +3269,15 @@ static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
         }
         for (uint32_t i = 0; i < sc.imgCount; i++) {
             for (uint32_t l = 0; l < sc.arraySize; l++) {
-                if (sc.lowViews[i][l]) vkDestroyImageView(sd.vkDevice, sc.lowViews[i][l], nullptr);
+                if (sc.compFbos[i][l])  vkDestroyFramebuffer(sd.vkDevice, sc.compFbos[i][l], nullptr);
+                if (sc.compViews[i][l]) vkDestroyImageView(sd.vkDevice, sc.compViews[i][l], nullptr);
+                if (sc.lowViews[i][l])  vkDestroyImageView(sd.vkDevice, sc.lowViews[i][l], nullptr);
             }
             if (sc.lowImages[i]) vkDestroyImage(sd.vkDevice, sc.lowImages[i], nullptr);
             if (sc.lowMems[i])   vkFreeMemory(sd.vkDevice, sc.lowMems[i], nullptr);
         }
+        if (sc.gfxPipeline)   vkDestroyPipeline(sd.vkDevice, sc.gfxPipeline, nullptr);
+        if (sc.gfxRenderPass) vkDestroyRenderPass(sd.vkDevice, sc.gfxRenderPass, nullptr);
     }
     return id.nextDestroySwapchain ? id.nextDestroySwapchain(sc.compSwapchain) : XR_SUCCESS;
 }
@@ -3157,9 +3394,12 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
     bool useDirectGles = sdPtr->isGles && glEndScope.valid && sdPtr->glDirectReady &&
                          !sdPtr->fullEyeMode &&
                          sdPtr->dispMode != DISP_NPU && sdPtr->dispMode != DISP_SPLIT;
+    bool allowDirectVk = !sdPtr->isGles && !sdPtr->fullEyeMode &&
+                         sdPtr->dispMode != DISP_NPU && sdPtr->dispMode != DISP_SPLIT;
     sdPtr->lastUsedGlDirect = useDirectGles;
+    sdPtr->lastUsedVkDirect = false;
     bool asyncSem = !useDirectGles && sdPtr->isGles && glEndScope.valid && sdPtr->hasExtSemaphores && !sdPtr->fullEyeMode;
-    uint32_t ringSlot = static_cast<uint32_t>(sdPtr->frameRingCounter++ & 1u);
+    uint32_t ringSlot = static_cast<uint32_t>(sdPtr->frameRingCounter++ & (kFrameRing - 1u));
     bool flushedGlesApp = false;
     GlesDirectStateGuard glDirectGuard(*sdPtr);
 
@@ -3242,6 +3482,10 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                     glDirectGuard.begin();
                     upscaleOneEyeGlesDirect(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
                                             modViews[li][vi].fov, R_eye_to_head, unpackMs);
+                } else if (allowDirectVk && scPtr->gfxPipeline != VK_NULL_HANDLE) {
+                    sdPtr->lastUsedVkDirect = true;
+                    upscaleOneEyeVulkanDirect(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot,
+                                              modViews[li][vi].fov, R_eye_to_head, unpackMs);
                 } else {
                     upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
                                       modViews[li][vi].fov, R_eye_to_head, packMs, cdspMs, unpackMs, usedNpu);

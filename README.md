@@ -555,6 +555,34 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
 | **`fgpu` / `sgsr1` (`90 Hz` Max Clarity `3408²`)** | **`1920²` $\to$ `3408²` (`11.61 MP`)** | **`90 Hz`** | **`89.7 FPS` (`0`)** | **`4.92 W`** | **`17.07 W`** | **`-1.66 W` (`-9%`)** |
 | **`fgpu` / `sgsr1` (`90 Hz` Zero-Input-Loss)** | **`2160²` $\to$ `3024²` (`9.14 MP`)** | **`90 Hz`** | **`88.8 FPS` (`0`)** | `5.05 W` | **`17.28 W`** | **`-1.45 W` (`-8%`)** |
 
+#### Architectural observations, native Vulkan game matrix, and roadmap
+
+1. **Why `1920² → 3024²` (`sgsr1`) outperforms Factory `2160² → 2160²` visually and electrically:**
+   - **VR lens distortion resampling:** Steam Frame pancake optics magnify the lens center by `~1.45×`. Submitting a `2160²` eye buffer causes `vrcompositor` to stretch the central `~1500²` texels across `2160²` physical panel pixels with a 1-pass bilinear warp + scalar `hwSharpening: 0.4`, softening high-frequency diagonals. Pre-upscaling `1920² → 3024²` (`1:1` optical center density) with 12-tap anisotropic edge-directed `SGSR v1` inside the central `~35°` foveal cone aligns edges *before* barrel distortion while cutting game + MSAA + bloom shading by `-21%`.
+   - **Why stock `VK_LAYER_VALVE_fdm_injection` misses GLES/Zink & offscreen-HDR titles:** On containerized Unity OpenGL ES 3.2 games running over Mesa Zink (such as *Synth Riders*, `Foveated Rendering API: Legacy`), 3D rendering, MSAA, and bloom execute in internal offscreen GL FBOs before resolving to the OpenXR swapchain—causing stock `3024²` with `fdm_injection` to fall to `48.2 FPS` (`47%` reprojection). Scaling `xrEnumerateViewConfigurationViews` shrinks *every* internal engine FBO automatically.
+
+2. **Spatial GPU (`SGSR v1`) vs Temporal GPU (`SGSR v2`) vs Hexagon v75 NPU (`VRS2`):**
+   - **Single-pass Spatial (`sgsr1` / `fgpu`):** Ideal universal OpenXR layer default (`0` engine integration, `2 µs` CPU draw overhead, `+7 mW` GPU delta over 5-tap Catmull via `edgeVote <= 4/255` flat-pixel early-out, locked `120 Hz`).
+   - **Multi-pass Temporal (`SGSR v2` / Vela `ANF`):** Requires engine-internal `InputDepth`, dynamic object `InputVelocity`, and per-frame Halton projection `jitterOffset` (`~5.3–5.7 ms` stereo at `3024²`), which closed-source OpenXR titles do not expose unless using `XR_FB_space_warp` / engine plugins.
+   - **Hexagon v75 CDSP NPU (`VRS2`):** Verified rock-solid on stock firmware (`+150–250 mW` NPU rail draw, `0` tracking drops), but synchronous single-frame spatial SR adds serial `xrEndFrame` latency (`~6.8 ms`) for `< 0.8 dB` over `SGSR v1`. High-ROI future NPU targets are **asynchronous NPU Optical Flow / SpaceWarp** (overlapping GPU rendering with `0 ms` serial stall) and **temporal NPU SR** when motion vectors are available.
+
+3. **Installed Steam Frame titles & Native Vulkan OpenXR compatibility:**
+   Both `libXrApiLayer_SF_vr_upscale.so` (host `glibc` `aarch64`, loadable user-local via `~/.local/share/openxr/1/api_layers/implicit.d/`) and `android/libXrApiLayer_SF_vr_upscale.so` (Lepton `Bionic` `aarch64`) already implement `XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`:
+
+   | AppID | Installed Title | Runtime / Engine | Graphics & XR Binding | Candidate Role |
+   | --- | --- | --- | --- | --- |
+   | `885000` | *Synth Riders* | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `GL_SRGB8_ALPHA8`, `arraySize=2`) | **Verified (`120.1 FPS` @ `3024²`)** — reference Direct GLES 3.2 FBO title |
+   | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | **`XR_KHR_vulkan_enable2`** (`VK_FORMAT_R8G8B8A8_SRGB`, `arraySize=2`, offscreen Vulkan swapchain) | **Verified (`vk_direct: true`, `1728² → 3024² @ 90 Hz`, `10.07 ms` GPU, `17.36 W` `VPH`, `0` drops)** — zero-copy `VkRenderPass` (`2.19 ms` / `457 FPS` bench) |
+   | `846470` | ***Moss VR*** | Lepton Android (`arm64`) / **Unreal Engine 4** | **`VulkanRHI` + OpenXR** (`XR_KHR_vulkan_enable`) | **Heavy UE4 Native Vulkan stress-test candidate** (deferred/forward HDR + foliage where pre-scaling shines most) |
+   | `620980` | *Beat Saber* | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ `wineopenxr.so` $\to$ **Host Linux `XR_KHR_vulkan_enable(2)`** | **Host `glibc` Linux / Proton Vulkan OpenXR candidate** (`~/.local/share/openxr/1/api_layers/implicit.d/`) |
+   | `658920` | *Half-Life 2: VR Mod* | Proton 11.0 (`ARM64` + FEX) / Source `x86_64` | Legacy `openvr_api.dll` (OpenVR, not OpenXR) | Out of scope for OpenXR layer unless bridged via OpenComposite |
+
+   *(Both GLES 3.2 games via Direct FBO and Native Vulkan games via `VkRenderPass` / `vkCmdDraw(3,1,0,0)` in [sf_vr_openxr_layer.cpp](./vr/openxr_layer/sf_vr_openxr_layer.cpp) now execute zero-copy GMEM/UBWC 1-pass foveated `SGSR v1` upscaling.)*
+
+4. **Decky-style "Steam Frame OpenXR Toolkit" plugin (`decky_plugin/`) & upstream paths:**
+   - **Decky + Standalone Web/VR Control Panel (`decky_plugin/`):** Provides a Decky Loader plugin (`plugin.json`, `main.py`, `dist/index.js`) that also runs standalone (`python3 decky_plugin/main.py --port 8765`), auto-discovering Lepton Android and Host/Proton OpenXR titles, isolating per-AppID `live_<appid>.ini` profiles + SteamVR `IVRSettings`, and streaming live FPS + `MAX34417` power telemetry.
+   - **Upstream proposal to Valve (`vrcompositor`):** While `/opt/steamvr/bin/linuxarm64/vrcompositor` (`deckard-steamvr-rel`) is proprietary, its lens warp + `hwSharpening` executes in `/opt/steamvr/resources/shaders/vulkan/distort_cs.spv` (`distort_cs_mc.spv`). Because Qualcomm `SGSR v1` is `BSD-3-Clause`, Valve could fuse 12-tap `SGSR v1` directly inside `distort_cs.spv`'s eye-tracked foveal gaze cone—eliminating even the intermediate `3024²` swapchain write (`~1 W` additional savings).
+
 ### Host-only checks
 
 ```sh

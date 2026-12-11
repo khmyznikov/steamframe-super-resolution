@@ -1,0 +1,11 @@
+{
+  "name": "Steam Frame OpenXR Toolkit",
+  "author": "steamframe-generator",
+  "flags": ["debug"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["vr", "openxr", "upscaler", "sgsr", "performance", "battery"],
+    "description": "Zero-copy Foveated SGSR v1 / Catmull+RCAS / Hexagon NPU OpenXR upscaler & live MAX34417 power monitor for Steam Frame (GLES, Native Vulkan, and Proton).",
+    "image": ""
+  }
+}

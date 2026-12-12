@@ -1,0 +1,896 @@
+// Unit + component tests for the native HUD (no framework; run via build_hud.sh --test or run_tests.sh).
+#include <arpa/inet.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <netinet/in.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "draw.h"
+#include "font.h"
+#include "hud_app.h"
+#include "json.h"
+#include "model.h"
+#include "openvr_min.h"
+#include "renderer.h"
+#include "steam_cdp.h"
+#include "ui.h"
+#include "util.h"
+#include "vr_runtime.h"
+
+using namespace sfhud;
+
+static int gFailures = 0;
+static int gChecks = 0;
+#define CHECK(cond)                                                                   \
+    do {                                                                              \
+        ++gChecks;                                                                    \
+        if (!(cond)) {                                                                \
+            ++gFailures;                                                              \
+            std::fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+        }                                                                             \
+    } while (0)
+#define CHECK_EQ(a, b)                                                                                          \
+    do {                                                                                                        \
+        ++gChecks;                                                                                              \
+        auto _va = (a);                                                                                         \
+        auto _vb = (b);                                                                                         \
+        if (!(_va == _vb)) {                                                                                    \
+            ++gFailures;                                                                                        \
+            std::fprintf(stderr, "  FAIL %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b);                       \
+        }                                                                                                       \
+    } while (0)
+
+static std::string makeTempDir() {
+    char tmpl[] = "/tmp/sf_vr_hud_test.XXXXXX";
+    char* d = mkdtemp(tmpl);
+    return d ? d : "/tmp";
+}
+
+static void put(const std::string& path, const std::string& data) { writeFileAtomic(path, data, 0644); }
+
+static std::string slurp(const std::string& path) {
+    std::string s;
+    readFile(path, s);
+    return s;
+}
+
+static std::string acf(uint32_t id, const std::string& name, const std::string& dir) {
+    return strfmt("\"AppState\"\n{\n\t\"appid\"\t\t\"%u\"\n\t\"Universe\"\t\t\"1\"\n\t\"name\"\t\t\"%s\"\n\t\"installdir\"\t\t\"%s\"\n"
+                  "\t\"UserConfig\"\n\t{\n\t\t\"name\"\t\t\"ignored\"\n\t}\n}\n",
+                  id, name.c_str(), dir.c_str());
+}
+
+// Fake Steam library: Lepton APK, Proton OpenXR, OpenVR-only, skipped runtime and a missing install dir.
+static HudPaths makeSteamTree(const std::string& root) {
+    HudPaths p;
+    p.steamRoot = root + "/Steam";
+    p.layerBuildDir = root + "/build";
+    p.hostOpenxrDir = root + "/openxr/implicit.d";
+    std::string sa = p.steamRoot + "/steamapps";
+    put(sa + "/appmanifest_885000.acf", acf(885000, "Moss Book II", "MossBookII"));
+    put(sa + "/common/MossBookII/moss.apk", "apk");
+    put(sa + "/appmanifest_438100.acf", acf(438100, "VRChat", "VRChat"));
+    put(sa + "/common/VRChat/Engine/Binaries/ThirdParty/OpenXR/win64/openxr_loader.dll", "dll");
+    put(sa + "/appmanifest_450390.acf", acf(450390, "The Lab", "The Lab"));
+    put(sa + "/common/The Lab/bin/openvr_api.dll", "dll");
+    put(sa + "/appmanifest_228980.acf", acf(228980, "Steamworks Common Redistributables", "Steamworks Shared"));
+    put(sa + "/common/Steamworks Shared/x.txt", "x");
+    put(sa + "/appmanifest_777.acf", acf(777, "Uninstalled", "Gone"));
+    put(p.steamRoot + "/config/steamvr.vrsettings",
+        "{\n  \"steam.app.885000\" : {\n    \"resolutionOverride\" : 3408,\n    \"preferredRefreshRate\" : 120.0\n  }\n}\n");
+    setenv("OPENVR_CONFIG_PATH", (p.steamRoot + "/config").c_str(), 1);
+    return p;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+static void testJson() {
+    Json j;
+    CHECK(Json::parse("{\"a\": [1, 2.5, \"x\\u00e9\\n\"], \"b\": {\"c\": true, \"d\": null}, \"e\": -3e2}", j));
+    CHECK_EQ(j.get("a").size(), size_t(3));
+    CHECK_EQ(j.get("a").at(2).asString(), std::string("x\xC3\xA9\n"));
+    CHECK(j.get("b").get("c").asBool());
+    CHECK(j.get("b").get("d").isNull());
+    CHECK_EQ(j.get("e").asNumber(), -300.0);
+    CHECK(!Json::parse("{\"a\": }", j));
+    CHECK(!Json::parse("[1, 2", j));
+    Json o = Json::object();
+    o.set("sharpness", Json::number(0.45));
+    o.set("n", Json::number(1920));
+    o.set("s", Json::string("q\"t"));
+    CHECK_EQ(o.dump(), std::string("{\"sharpness\":0.45,\"n\":1920,\"s\":\"q\\\"t\"}"));
+    CHECK_EQ(o.dump(2), std::string("{\n  \"sharpness\": 0.45,\n  \"n\": 1920,\n  \"s\": \"q\\\"t\"\n}"));
+    Json surrogate;
+    CHECK(Json::parse("\"\\ud83d\\ude00\"", surrogate));
+    CHECK_EQ(surrogate.asString(), std::string("\xF0\x9F\x98\x80"));
+}
+
+static void testLiveConfig() {
+    LiveConfig c;
+    CHECK_EQ(formatLiveIni(c),
+             std::string("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.7143\nrender_px=1920\nsharpness=0.45\n"));
+    std::string err;
+    CHECK(validateLiveConfig(c, &err));
+    LiveConfig bad = c;
+    bad.roi = 130;
+    CHECK(!validateLiveConfig(bad, &err));
+    bad = c;
+    bad.mode = "dlss";
+    CHECK(!validateLiveConfig(bad, &err));
+    bad = c;
+    bad.renderPx = 1922;
+    CHECK(!validateLiveConfig(bad, &err));
+    bad = c;
+    bad.sharpness = 1.6;
+    CHECK(!validateLiveConfig(bad, &err));
+    LiveConfig p = parseLiveIni("mode=fgpu_split\ncompare=catmull\nroi=616\nhud=1\nscale=0.5\nrender_px=1728\nsharpness=0.30\nbogus=1\n");
+    CHECK_EQ(p.mode, std::string("fgpu_split"));
+    CHECK_EQ(p.compare, std::string("catmull"));
+    CHECK_EQ(p.roi, 616);
+    CHECK_EQ(p.hud, 1);
+    CHECK_EQ(p.renderPx, 1728);
+    CHECK(std::fabs(p.sharpness - 0.30) < 1e-9);
+    CHECK_EQ(clampRoi(130), 128);
+    CHECK_EQ(clampRoi(687), 684);
+    CHECK_EQ(clampRoi(4000), 1536);
+
+    std::string root = makeTempDir();
+    HudPaths paths;
+    paths.steamRoot = root;
+    CHECK(writeLiveConfigs(paths, 885000, p, &err));
+    CHECK_EQ(slurp(root + "/logs/sf-vr-openxr/live_885000.ini"), formatLiveIni(p));
+    CHECK_EQ(slurp(root + "/logs/sf-vr-openxr/live.ini"), formatLiveIni(p));
+    CHECK(!fileExists(root + "/logs/sf-vr-openxr/live_885000.ini.tmp"));
+    struct stat st{};
+    stat((root + "/logs/sf-vr-openxr/live_885000.ini").c_str(), &st);
+    CHECK_EQ(st.st_mode & 0777, 0644u);
+    bool own = false;
+    CHECK(readLiveConfig(paths, 885000, &own) == p);
+    CHECK(own);
+    readLiveConfig(paths, 1234, &own);
+    CHECK(!own);
+
+    CHECK_EQ(kPresetCount, 4);
+    for (const Preset& pr : kPresets) CHECK(!modeIsSplit(pr.mode));  // debug/split preset removed from the flyout
+    CHECK_EQ(kPresets[2].renderPx, 1728);
+    CHECK_EQ(kPresets[2].roi, 616);
+    CHECK_EQ(kPresets[3].targetPx, 3408);
+    CHECK_EQ(kPresets[0].hz, 120);
+}
+
+static void testDiscovery() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    AcfInfo a;
+    CHECK(parseAcf(acf(885000, "Moss Book II", "MossBookII"), a));
+    CHECK_EQ(a.appid, 885000u);
+    CHECK_EQ(a.name, std::string("Moss Book II"));
+    CHECK_EQ(a.installDir, std::string("MossBookII"));
+    std::vector<std::string> libs = parseLibraryFolders(
+        "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"/home/steamos/.local/share/Steam\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/run/media/sd\"\n\t}\n}\n");
+    CHECK_EQ(libs.size(), size_t(2));
+    CHECK_EQ(libs[1], std::string("/run/media/sd"));
+
+    ProfilesDb db(p.profilesJson());
+    std::vector<GameInfo> games = discoverGames(p, db);
+    CHECK_EQ(games.size(), size_t(3));
+    if (games.size() == 3) {
+        CHECK_EQ(games[0].name, std::string("Moss Book II"));
+        CHECK(games[0].runtime == GameRuntime::LeptonAndroid);
+        CHECK_EQ(games[0].targetPx, 3408);
+        CHECK_EQ(games[0].hz, 120);
+        CHECK_EQ(games[1].name, std::string("The Lab"));
+        CHECK(games[1].runtime == GameRuntime::OpenVrLegacy);
+        CHECK(!games[1].supported());
+        CHECK_EQ(games[2].name, std::string("VRChat"));
+        CHECK(games[2].runtime == GameRuntime::HostProton);
+        CHECK_EQ(games[2].targetPx, 3024);
+        CHECK_EQ(games[2].hz, 90);
+    }
+}
+
+static void testLaunchOptionsAndProfiles() {
+    HudPaths p;
+    CHECK_EQ(buildLaunchOptions(p, 885000, GameRuntime::LeptonAndroid),
+             std::string("VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "LEPTON_ENV_FOVE_LEVEL=0 LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1 "
+                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/data/steamvr/logs/sf-vr-openxr/cdsp.sock "
+                         "LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_885000.ini "
+                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/data/steamvr/logs/sf-vr-openxr/telemetry_885000.json %command%"));
+    CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
+             std::string("ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json %command%"));
+    CHECK(launchOptionsEnabled(buildLaunchOptions(p, 1, GameRuntime::LeptonAndroid)));
+    CHECK(!launchOptionsEnabled("PROTON_LOG=1 %command%"));
+
+    std::string root = makeTempDir();
+    ProfilesDb db(root + "/toolkit_profiles.json");
+    db.load();
+    db.recordEnabled(885000, "PROTON_LOG=1 %command%", "ENABLE_SF_VR_UPSCALE=1 %command%");
+    db.recordEnabled(885000, "ENABLE_SF_VR_UPSCALE=1 %command%", "ENABLE_SF_VR_UPSCALE=1 X %command%");
+    CHECK_EQ(db.origLaunchOptions(885000), std::string("PROTON_LOG=1 %command%"));
+    CHECK(db.save(nullptr));
+    ProfilesDb again(root + "/toolkit_profiles.json");
+    again.load();
+    CHECK_EQ(again.lastKnownLaunchOptions(885000), std::string("ENABLE_SF_VR_UPSCALE=1 X %command%"));
+    CHECK_EQ(again.recordDisabled(885000), std::string("PROTON_LOG=1 %command%"));
+    CHECK_EQ(again.lastKnownLaunchOptions(885000), std::string("PROTON_LOG=1 %command%"));
+    CHECK(!again.json().get("885000").get("enabled").asBool(true));
+}
+
+static void testStaging() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
+    mkdirs(p.steamRoot + "/androidarm64");
+    mkdirs(p.steamRoot + "/steamapps/common/Lepton");
+    StageResult r = ensureLayersStaged(p);
+    CHECK(r.error.empty());
+    CHECK(r.androidBionic);
+    CHECK(r.hostGlibc);
+    CHECK_EQ(slurp(p.steamRoot + "/androidarm64/libXrApiLayer_SF_vr_upscale.so"), std::string("bionic"));
+    Json lepton, host;
+    CHECK(Json::parse(slurp(p.steamRoot + "/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/"
+                            "XrApiLayer_SF_vr_upscale.json"),
+                      lepton));
+    CHECK_EQ(lepton.get("api_layer").get("library_path").asString(), std::string("/system/lib64/libXrApiLayer_SF_vr_upscale.so"));
+    CHECK(Json::parse(slurp(p.hostImplicitManifest()), host));
+    CHECK_EQ(host.get("api_layer").get("library_path").asString(), realPath(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so"));
+    CHECK_EQ(host.get("api_layer").get("enable_environment").asString(), std::string("ENABLE_SF_VR_UPSCALE"));
+    LiveConfig def = parseLiveIni(slurp(p.liveHost(0)));
+    CHECK_EQ(def.roi, 384);
+    CHECK_EQ(def.renderPx, 0);
+    CHECK(startsWith(slurp(p.sharedHost() + "/launch_options.txt"), "VK_INSTANCE_LAYERS=none"));
+    struct stat st{};
+    stat(p.sharedHost().c_str(), &st);
+    CHECK_EQ(st.st_mode & 07777, 01777u);
+}
+
+static void testTelemetry() {
+    const char* sample =
+        "{\n  \"mode\": \"sgsr1\",\n  \"compare\": \"fgpu\",\n  \"roi_low_px\": 684,\n  \"sharpness\": 0.45,\n  \"hud\": false,\n"
+        "  \"npu_connected\": false,\n  \"gles_direct\": true,\n  \"vk_direct\": false,\n  \"render_scale\": 0.6349,\n"
+        "  \"app_eye\": [1920, 1920],\n  \"compositor_eye\": [3024, 3024],\n  \"array_size\": 1,\n  \"fps\": 119.98,\n"
+        "  \"frames\": 4242,\n  \"npu_eyes\": 0,\n  \"fallback_eyes\": 8484,\n  \"last_pack_ms\": 0.000,\n  \"last_cdsp_ms\": 0.000,\n"
+        "  \"last_unpack_ms\": 0.000,\n  \"last_endframe_ms\": 1.234\n}\n";
+    LayerTelemetry t;
+    CHECK(parseLayerTelemetry(sample, t));
+    CHECK_EQ(t.appW, 1920u);
+    CHECK_EQ(t.outH, 3024u);
+    CHECK(std::fabs(t.fps - 119.98) < 1e-9);
+    t.ageSec = 0.5;
+    CHECK_EQ(backendLabel(t), std::string("Direct GLES 3.2"));
+    t.glesDirect = false;
+    t.vkDirect = true;
+    CHECK_EQ(backendLabel(t), std::string("Direct Vulkan"));
+    t.npu = true;
+    t.mode = "npu";
+    CHECK_EQ(backendLabel(t), std::string("Hexagon NPU"));
+    t.ageSec = 30;
+    CHECK_EQ(backendLabel(t), std::string("Stock"));
+    CHECK_EQ(backendLabel(LayerTelemetry()), std::string("Stock"));
+
+    std::string root = makeTempDir();
+    HudPaths p;
+    p.steamRoot = root;
+    put(p.telemetryHost(0), sample);
+    LayerTelemetry r = readLayerTelemetry(p, 885000);
+    CHECK(r.valid);
+    CHECK_EQ(r.source, std::string("telemetry.json"));
+    put(p.telemetryHost(885000), std::string(sample).replace(std::string(sample).find("119.98"), 6, "089.50"));
+    r = readLayerTelemetry(p, 885000);
+    CHECK_EQ(r.source, std::string("telemetry_885000.json"));
+    CHECK(std::fabs(r.fps - 89.5) < 1e-9);
+
+    std::string sys = root + "/sysfs";
+    put(sys + "/sys/class/hwmon/hwmon53/power1_input", "7250000\n");
+    put(sys + "/sys/class/hwmon/hwmon52/power1_input", "2100000\n");
+    put(sys + "/sys/class/hwmon/hwmon52/power2_input", "100000\n");
+    put(sys + "/sys/class/hwmon/hwmon51/power1_input", "500000\n");
+    put(sys + "/sys/class/hwmon/hwmon51/power2_input", "400000\n");
+    put(sys + "/sys/class/hwmon/hwmon51/power3_input", "300000\n");
+    put(sys + "/sys/class/hwmon/hwmon51/power4_input", "50000\n");
+    put(sys + "/sys/class/devfreq/3d00000.gpu/cur_freq", "680000000\n");
+    put(sys + "/sys/class/hwmon/hwmon29/temp1_input", "61500\n");
+    put(sys + "/sys/class/hwmon/hwmon50/fan1_input", "3120\n");
+    HwTelemetry hw = readHwTelemetry(sys);
+    CHECK(std::fabs(hw.totalW - 7.25) < 1e-9);
+    CHECK(std::fabs(hw.gpuW - 2.1) < 1e-9);
+    CHECK(std::fabs(hw.cpuW - 1.2) < 1e-9);
+    CHECK(std::fabs(hw.npuW - 0.15) < 1e-9);
+    CHECK(std::isnan(hw.memW));
+    CHECK_EQ(hw.gpuMhz, 680.0);
+    CHECK(std::fabs(hw.gpuTempC - 61.5) < 1e-9);
+    CHECK_EQ(hw.fanRpm, 3120.0);
+
+    CompositorSample a, b;
+    a.valid = b.valid = true;
+    a.pid = b.pid = 7;
+    a.tMs = 1000;
+    b.tMs = 2000;
+    a.submits = 100;
+    b.submits = 220;
+    a.reprojected = 5;
+    b.reprojected = 9;
+    a.dropped = 1;
+    b.dropped = 3;
+    b.gpuMs = 6.25f;
+    CompositorRates rr = computeRates(a, b);
+    CHECK(rr.valid);
+    CHECK(std::fabs(rr.appFps - 120.0) < 1e-9);
+    CHECK(std::fabs(rr.reprojFps - 4.0) < 1e-9);
+    CHECK(std::fabs(rr.droppedPerSec - 2.0) < 1e-9);
+    CHECK(std::fabs(rr.gpuMs - 6.25) < 1e-6);
+    b.pid = 8;
+    CHECK(!computeRates(a, b).valid);
+    CHECK_EQ(appIdFromAppKey("steam.app.885000"), 885000u);
+    CHECK_EQ(appIdFromAppKey("system.vrdashboard"), 0u);
+}
+
+// ---- Fake Steam CEF DevTools server (HTTP /json + one WebSocket Runtime.evaluate per connection)
+struct FakeCef {
+    int listenFd = -1;
+    int port = 0;
+    std::thread thread;
+    std::string stored = "PROTON_LOG=1 %command%";
+    std::vector<std::string> expressions;
+
+    void start(int connections) {
+        listenFd = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        socklen_t len = sizeof(addr);
+        getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len);
+        port = ntohs(addr.sin_port);
+        listen(listenFd, 8);
+        thread = std::thread([this, connections] {
+            for (int i = 0; i < connections; ++i) serveOne();
+        });
+    }
+    static std::string recvUntil(int fd, const std::string& marker) {
+        std::string buf;
+        char tmp[4096];
+        while (buf.find(marker) == std::string::npos) {
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.append(tmp, static_cast<size_t>(n));
+        }
+        return buf;
+    }
+    void serveOne() {
+        int fd = accept(listenFd, nullptr, nullptr);
+        if (fd < 0) return;
+        std::string req = recvUntil(fd, "\r\n\r\n");
+        if (startsWith(req, "GET /json ")) {
+            std::string body = strfmt("[{\"title\": \"Steam\", \"webSocketDebuggerUrl\": \"ws://127.0.0.1:%d/devtools/page/A\"},"
+                                      " {\"title\": \"SharedJSContext\", \"webSocketDebuggerUrl\": \"ws://127.0.0.1:%d/devtools/page/B\"}]",
+                                      port, port);
+            std::string resp = strfmt("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", body.size()) + body;
+            send(fd, resp.data(), resp.size(), 0);
+        } else if (req.find("/devtools/page/B") != std::string::npos) {
+            std::string hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+            send(fd, hs.data(), hs.size(), 0);
+            std::string buf, payload;
+            size_t consumed = 0;
+            int opcode = 0;
+            bool fin = false;
+            char tmp[65536];
+            while (wsDecodeFrame(buf, consumed, opcode, fin, payload) == 0) {
+                ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                buf.append(tmp, static_cast<size_t>(n));
+            }
+            Json msg;
+            Json::parse(payload, msg);
+            std::string expr = msg.get("params").get("expression").asString();
+            expressions.push_back(expr);
+            Json value = Json::object();
+            size_t set = expr.find("SetAppLaunchOptions(885000, ");
+            if (set != std::string::npos) {
+                size_t start = set + std::strlen("SetAppLaunchOptions(885000, ");
+                size_t end = expr.find("); await", start);
+                Json lit;
+                Json::parse(expr.substr(start, end - start), lit);
+                stored = lit.asString();
+                value.set("appid", Json::number(885000));
+                value.set("name", Json::string("Moss Book II"));
+                value.set("launchOptions", Json::string(stored));
+            } else {
+                value.set("885000", Json::string(stored));
+            }
+            Json inner = Json::object();
+            inner.set("type", Json::string("object"));
+            inner.set("value", value);
+            Json res = Json::object();
+            res.set("result", inner);
+            Json reply = Json::object();
+            reply.set("id", Json::number(1));
+            reply.set("result", res);
+            std::string text = reply.dump();
+            // Unmasked server frame, split into a fragment + continuation to exercise reassembly.
+            size_t half = text.size() / 2;
+            std::string f1, f2;
+            f1 += static_cast<char>(0x01);
+            f2 += static_cast<char>(0x80);
+            auto addLen = [](std::string& f, size_t n) {
+                if (n < 126) {
+                    f += static_cast<char>(n);
+                } else {
+                    f += static_cast<char>(126);
+                    f += static_cast<char>((n >> 8) & 0xFF);
+                    f += static_cast<char>(n & 0xFF);
+                }
+            };
+            addLen(f1, half);
+            f1 += text.substr(0, half);
+            addLen(f2, text.size() - half);
+            f2 += text.substr(half);
+            std::string both = f1 + f2;
+            send(fd, both.data(), both.size(), 0);
+        }
+        close(fd);
+    }
+    void stop() {
+        if (thread.joinable()) thread.join();
+        if (listenFd >= 0) close(listenFd);
+    }
+};
+
+static void testCdp() {
+    std::string host, path;
+    int port = 0;
+    CHECK(parseHttpUrl("http://127.0.0.1:8080/json", host, port, path));
+    CHECK_EQ(host, std::string("127.0.0.1"));
+    CHECK_EQ(port, 8080);
+    CHECK_EQ(path, std::string("/json"));
+    CHECK(parseHttpUrl("ws://127.0.0.1:8080/devtools/page/ABC", host, port, path));
+    CHECK_EQ(path, std::string("/devtools/page/ABC"));
+    const uint8_t b64[] = {'h', 'e', 'l', 'l', 'o'};
+    CHECK_EQ(base64Encode(b64, 5), std::string("aGVsbG8="));
+    int status = 0;
+    std::string body;
+    CHECK(splitHttpResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", status, body));
+    CHECK_EQ(status, 200);
+    CHECK_EQ(body, std::string("hello world"));
+
+    const uint8_t mask[4] = {0x11, 0x22, 0x33, 0x44};
+    for (size_t n : {size_t(5), size_t(200), size_t(70000)}) {
+        std::string payload(n, 'x');
+        payload[0] = 'A';
+        std::string f = wsEncodeClientFrame(payload, mask);
+        size_t consumed = 0;
+        int opcode = 0;
+        bool fin = false;
+        std::string out;
+        CHECK_EQ(wsDecodeFrame(f, consumed, opcode, fin, out), 1);
+        CHECK_EQ(out, payload);
+        CHECK_EQ(consumed, f.size());
+        CHECK(fin);
+        CHECK_EQ(opcode, 1);
+        CHECK_EQ(wsDecodeFrame(f.substr(0, f.size() - 1), consumed, opcode, fin, out), 0);
+    }
+    CHECK(jsSetLaunchOptions(885000, "A=\"b\" %command%").find("SetAppLaunchOptions(885000, \"A=\\\"b\\\" %command%\")") !=
+          std::string::npos);
+
+    FakeCef cef;
+    cef.start(4);
+    SteamCdpClient client(strfmt("http://127.0.0.1:%d/json", cef.port));
+    std::string out, err, verified;
+    CHECK(client.get(885000, out, err));
+    CHECK_EQ(out, std::string("PROTON_LOG=1 %command%"));
+    CHECK(client.set(885000, "ENABLE_SF_VR_UPSCALE=1 \"q\" %command%", verified, err));
+    CHECK_EQ(verified, std::string("ENABLE_SF_VR_UPSCALE=1 \"q\" %command%"));
+    cef.stop();
+    CHECK_EQ(cef.expressions.size(), size_t(2));
+    if (!cef.expressions.empty()) CHECK(cef.expressions[0].find("RegisterForAppDetails") != std::string::npos);
+
+    SteamCdpClient dead("http://127.0.0.1:1/json");
+    CHECK(!dead.get(1, out, err));
+    CHECK(!err.empty());
+}
+
+// ---- HudApp with fake bridges
+
+struct FakeBridge : SteamVrBridge {
+    std::map<std::string, int> settings;
+    uint32_t active = 0;
+    int setCalls = 0;
+    bool connected() const override { return true; }
+    bool setAppInt(uint32_t appid, const char* key, int value, std::string&) override {
+        settings[strfmt("steam.app.%u/%s", appid, key)] = value;
+        ++setCalls;
+        return true;
+    }
+    bool getAppInt(uint32_t appid, const char* key, int& value) override {
+        auto it = settings.find(strfmt("steam.app.%u/%s", appid, key));
+        if (it == settings.end()) return false;
+        value = it->second;
+        return true;
+    }
+    uint32_t activeSceneAppId() override { return active; }
+    bool sampleCompositor(CompositorSample& s) override {
+        s.valid = true;
+        s.pid = 99;
+        return true;
+    }
+    float displayHz() override { return 120.0f; }
+};
+
+struct FakeLaunchOptions : LaunchOptionsClient {
+    std::map<uint32_t, std::string> opts;
+    bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string&) override {
+        for (uint32_t id : ids)
+            if (opts.count(id)) out[id] = opts[id];
+        return true;
+    }
+    bool get(uint32_t id, std::string& out, std::string&) override {
+        out = opts[id];
+        return true;
+    }
+    bool set(uint32_t id, const std::string& o, std::string& verified, std::string&) override {
+        opts[id] = o;
+        verified = o;
+        return true;
+    }
+};
+
+static Rect findWidget(const Ui& ui, const std::string& id) {
+    for (const auto& kv : ui.layout)
+        if (kv.first == id) return kv.second;
+    return Rect{-1, -1, 0, 0};
+}
+
+struct UiDriver {
+    Ui& ui;
+    HudApp& app;
+    double now = 1000.0;
+    UiInput in;
+    void frame() {
+        now += 16.0;
+        app.tick(now, true);
+        ui.begin(in, now, 1280, 800);
+        app.build(ui);
+        ui.end();
+        in.pressed = in.released = false;
+        in.scroll = 0;
+    }
+    bool click(const std::string& id) {
+        frame();
+        Rect r = findWidget(ui, id);
+        if (r.w <= 0) return false;
+        in.x = r.cx();
+        in.y = r.cy();
+        in.inside = true;
+        frame();
+        in.down = in.pressed = true;
+        frame();
+        in.down = false;
+        in.released = true;
+        frame();
+        return true;
+    }
+};
+
+static void testHudApp() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    FakeBridge vr;
+    vr.active = 885000;
+    FakeLaunchOptions lo;
+    lo.opts[885000] = "PROTON_LOG=1 %command%";
+    lo.opts[438100] = "ENABLE_SF_VR_UPSCALE=1 SF_VR_LIVE_FILE=x %command%";
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, &vr, &lo, false);
+    UiDriver d{ui, app};
+    app.onShown(d.now);
+    d.frame();
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(app.games().size(), size_t(3));
+    CHECK_EQ(app.activeAppId(), 885000u);
+    CHECK_EQ(app.selectedAppId(), 885000u);
+    CHECK_EQ(app.targetPx(), 3408);
+    bool vrchatEnabled = false;
+    for (const GameInfo& g : app.games())
+        if (g.appid == 438100) vrchatEnabled = g.enabled && g.launchOptionsKnown;
+    CHECK(vrchatEnabled);
+
+    // 1-click preset through the real layout: "90 Hz Battery Saver"
+    CHECK(d.click("preset.1"));
+    LiveConfig live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.mode, std::string("sgsr1"));
+    CHECK_EQ(live.roi, 684);
+    CHECK_EQ(live.renderPx, 1920);
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 90);
+    CHECK_EQ(app.matchingPreset(), 1);
+    CHECK_EQ(slurp(p.liveHost(0)), slurp(p.liveHost(885000)));
+
+    // Mode / A/B / Split HUD live under the Advanced settings toggle.
+    d.frame();
+    CHECK(findWidget(ui, "live.mode.1").w <= 0);
+    CHECK(d.click("live.advanced"));
+    CHECK(app.advancedOpen());
+    for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
+    CHECK(d.click("live.mode.1"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("fgpu"));
+    CHECK(d.click("live.ab.1"));
+    CHECK(d.click("live.hud"));
+    live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.mode, std::string("fgpu_split"));
+    CHECK_EQ(live.compare, std::string("catmull"));
+    CHECK_EQ(live.hud, 1);
+    CHECK_EQ(app.matchingPreset(), -1);
+    CHECK(d.click("live.mode.0"));  // switching the mode keeps the A/B split
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
+    CHECK(d.click("live.ab.0"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
+    CHECK(d.click("live.advanced"));
+    CHECK(!app.advancedOpen());
+    for (int i = 0; i < 60; ++i) d.frame();
+
+    // ROI hover description
+    d.frame();
+    Rect roiInfo = findWidget(ui, "live.roi.info");
+    CHECK(roiInfo.w > 0);
+    size_t drawnBefore = ui.dl.instances().size();
+    d.in.x = roiInfo.cx();
+    d.in.y = roiInfo.cy();
+    d.in.inside = true;
+    d.frame();
+    CHECK(ui.dl.instances().size() > drawnBefore + 40);  // tooltip card + wrapped text drawn on hover
+    d.in.x = 5;
+    d.in.y = 5;
+    d.frame();
+
+    // Drag the ROI slider to its right end; the final value lands on release.
+    d.frame();
+    Rect roi = findWidget(ui, "live.roi");
+    CHECK(roi.w > 0);
+    d.in.x = roi.x + 12;
+    d.in.y = roi.cy();
+    d.in.inside = true;
+    d.in.down = d.in.pressed = true;
+    d.frame();
+    for (int i = 0; i < 5; ++i) {
+        d.in.x = roi.right() + 40;
+        d.frame();
+    }
+    d.in.down = false;
+    d.in.released = true;
+    d.frame();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 1536);
+
+    // Next-launch controls
+    CHECK(d.click("next.render.2"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1728);
+    CHECK(d.click("next.target.3"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3408);
+    CHECK(d.click("next.hz.1"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+
+    // Enable the layer through the toggle: Launch Options + profiles DB + live config
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(launchOptionsEnabled(lo.opts[885000]));
+    CHECK(lo.opts[885000].find("LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_885000.ini") != std::string::npos);
+    ProfilesDb db(p.profilesJson());
+    db.load();
+    CHECK_EQ(db.origLaunchOptions(885000), std::string("PROTON_LOG=1 %command%"));
+    CHECK(app.status().kind == StatusLine::Ok);
+    // ...and disable restores the original options.
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
+
+    // Select another game from the library list; legacy OpenVR titles disable the controls.
+    CHECK(d.click("game.450390"));
+    CHECK_EQ(app.selectedAppId(), 450390u);
+    int before = vr.setCalls;
+    d.click("next.target.0");
+    CHECK_EQ(vr.setCalls, before);
+    CHECK(d.click("game.0"));
+    CHECK_EQ(app.selectedAppId(), 0u);
+    CHECK(d.click("preset.0"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(0))).renderPx, 1920);
+    CHECK_EQ(app.matchingPreset(), 0);  // global entry ignores per-app SteamVR settings
+
+    // Widget ids recorded for --dump-layout / integration tests
+    d.frame();
+    CHECK(findWidget(ui, "preset.3").w > 0);
+    CHECK(findWidget(ui, "preset.4").w <= 0);
+    CHECK(findWidget(ui, "library.refresh").w > 0);
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+}
+
+static void testReviewRegressions() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    lo.opts[885000] = "PROTON_LOG=1 %command%";
+    HudApp app(p, &vr, &lo, false);
+    app.refreshGames();
+    app.waitJobs();
+    app.selectApp(885000);
+
+    // Staging failure must abort the enable (no Launch Options pointing at a missing layer).
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    mkdirs(p.steamRoot + "/androidarm64");
+    chmod((p.steamRoot + "/androidarm64").c_str(), 0555);
+    app.setEnabled(true);
+    app.waitJobs();
+    chmod((p.steamRoot + "/androidarm64").c_str(), 0755);
+    if (geteuid() != 0) {
+        CHECK(app.status().kind == StatusLine::Error);
+        CHECK(app.status().text.find("layer staging") != std::string::npos);
+        CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
+    }
+
+    // A throttled (mid-drag) live change is persisted by flushLive() on hide / shutdown.
+    app.tick(10000.0, false);
+    LiveConfig c = app.live();
+    c.roi = 512;
+    app.setLive(c, true);
+    c.roi = 768;
+    app.setLive(c, false);  // within the 120 ms throttle window -> stays dirty
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 512);
+    app.flushLive();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 768);
+}
+
+static void testScrollAndDrag() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    for (uint32_t i = 0; i < 20; ++i) {
+        uint32_t id = 900000 + i;
+        put(strfmt("%s/steamapps/appmanifest_%u.acf", p.steamRoot.c_str(), id), acf(id, strfmt("Game %02u", i), strfmt("G%u", i)));
+        put(strfmt("%s/steamapps/common/G%u/game.apk", p.steamRoot.c_str(), i), "apk");
+    }
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, nullptr, nullptr, false);
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(app.games().size(), size_t(23));
+    Rect first = findWidget(ui, "game.0");
+    // Drag-scroll the library: press on a row and move up 200 px; no row may be clicked.
+    d.in.x = first.cx();
+    d.in.y = first.cy() + 120;
+    d.in.inside = true;
+    d.in.down = d.in.pressed = true;
+    d.frame();
+    for (int i = 1; i <= 10; ++i) {
+        d.in.y -= 20;
+        d.frame();
+    }
+    d.in.down = false;
+    d.in.released = true;
+    d.frame();
+    CHECK_EQ(app.selectedAppId(), 0u);
+    for (int i = 0; i < 40; ++i) d.frame();
+    Rect after = findWidget(ui, "game.0");
+    CHECK(after.w <= 0 || after.h < first.h);  // scrolled out (or clipped)
+    // Wheel scroll back to top (pointer over the list)
+    d.in.y = first.cy() + 200;
+    d.in.scroll = -5000;
+    d.frame();
+    for (int i = 0; i < 60; ++i) d.frame();
+    CHECK(findWidget(ui, "game.0").h >= first.h - 0.5f);
+}
+
+static void testFontAndDraw() {
+    FontAtlas b;
+    b.loadBuiltin();
+    CHECK(b.glyph('A') && b.glyph('A')->hasBitmap);
+    CHECK(b.measure("ABC", 44) > 0);
+    CHECK(std::fabs(b.measure("AB", 22) * 2 - b.measure("AB", 44)) < 1e-3);
+    DrawList dl;
+    dl.clear(100, 50);
+    dl.textIn(b, Rect{0, 0, 40, 20}, 16, rgb(0xFFFFFF), "A very long game title that must elide", Align::Left);
+    float maxRight = 0;
+    for (const DrawInstance& in : dl.instances()) maxRight = std::max(maxRight, in.rect[0] + in.rect[2]);
+    CHECK(maxRight <= 40 + 8);
+    size_t i = 0;
+    CHECK_EQ(utf8Next("\xE2\x86\x92", i), 0x2192u);
+    CHECK_EQ(i, size_t(3));
+    FontAtlas ttf;
+    std::string err;
+    for (const char* cand : {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"}) {
+        if (!isFile(cand)) continue;
+        CHECK(ttf.loadTtf(cand, err));
+        CHECK(ttf.glyph(0x2192) != nullptr);
+        CHECK(ttf.capHeight(44) > 20 && ttf.capHeight(44) < 44);
+        break;
+    }
+    CHECK(!ttf.loadTtf("/nonexistent.ttf", err));
+}
+
+static void testPngAndManifest() {
+    std::vector<uint8_t> px(4 * 3 * 2, 0x7F);
+    std::string png = encodePng(3, 2, px);
+    CHECK_EQ(png.substr(0, 8), std::string("\x89PNG\r\n\x1a\n", 8));
+    CHECK_EQ(png.substr(png.size() - 8), std::string("IEND\xAE\x42\x60\x82", 8));
+    Json m;
+    CHECK(Json::parse(buildVrManifest("/opt/x/sf_vr_hud", "/opt/x/icon.png"), m));
+    const Json& app = m.get("applications").at(0);
+    CHECK_EQ(app.get("app_key").asString(), std::string(kAppKey));
+    CHECK(app.get("is_dashboard_overlay").asBool());
+    CHECK_EQ(app.get("binary_path_linux").asString(), std::string("/opt/x/sf_vr_hud"));
+    CHECK_EQ(app.get("binary_path_linux_arm").asString(), std::string("/opt/x/sf_vr_hud"));
+}
+
+static void testOpenVrMin() {
+    void* table[80];
+    for (int i = 0; i < 80; ++i) table[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000 + i));
+    auto f = ovr::fnSlot<ovr::fn::SetOverlayTexture>(table, ovr::kIVROverlayMethods, "SetOverlayTexture");
+    CHECK_EQ(reinterpret_cast<uintptr_t>(f), uintptr_t(0x1000 + 58));
+    CHECK(ovr::fnSlot<ovr::fn::SetOverlayTexture>(table, ovr::kIVROverlayMethods, "NoSuchMethod") == nullptr);
+    std::map<std::string, std::string> env = readProcEnviron(getpid());
+    CHECK(!env.empty());
+    std::string root = makeTempDir();
+    std::string json =
+        "{\"consts\": [{\"constname\": \"IVROverlay_Version\", \"constval\": \"IVROverlay_028\"},"
+        " {\"constname\": \"IVRSettings_Version\", \"constval\": \"IVRSettings_003\"}],"
+        " \"methods\": [{\"classname\": \"vr::IVRSettings\", \"methodname\": \"GetSettingsErrorNameFromEnum\"},"
+        " {\"classname\": \"vr::IVRSettings\", \"methodname\": \"SetInt32\"}]}";
+    put(root + "/api.json", json);
+    bool ok = true;
+    std::string report = verifyAbiAgainstJson(root + "/api.json", ok);
+    CHECK(!ok);  // truncated IVRSettings_003 method list must be flagged
+    CHECK(report.find("IVROverlay_028") != std::string::npos);
+    CHECK(report.find("IVRSettings_003 MISMATCH") != std::string::npos);
+}
+
+int main() {
+    struct {
+        const char* name;
+        void (*fn)();
+    } tests[] = {
+        {"json", testJson},
+        {"live_config", testLiveConfig},
+        {"discovery", testDiscovery},
+        {"launch_options_profiles", testLaunchOptionsAndProfiles},
+        {"layer_staging", testStaging},
+        {"telemetry", testTelemetry},
+        {"steam_cdp", testCdp},
+        {"hud_app_ui", testHudApp},
+        {"review_regressions", testReviewRegressions},
+        {"library_scroll_drag", testScrollAndDrag},
+        {"font_draw", testFontAndDraw},
+        {"png_manifest", testPngAndManifest},
+        {"openvr_min", testOpenVrMin},
+    };
+    for (auto& t : tests) {
+        int before = gFailures;
+        t.fn();
+        std::printf("%-26s %s\n", t.name, gFailures == before ? "ok" : "FAILED");
+    }
+    std::printf("%d checks, %d failures\n", gChecks, gFailures);
+    return gFailures ? 1 : 0;
+}

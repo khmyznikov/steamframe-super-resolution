@@ -1,0 +1,93 @@
+// OpenVR runtime glue: dlopen(libopenvr_api.so) + VR_InitInternal2 + C FnTable interfaces, compositor
+// environment import (same pattern as scripts/sf_vr_lepton.py::set_steamvr_app_video) and ABI verification.
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "hud_app.h"
+#include "openvr_min.h"
+#include "vk_loader.h"
+
+namespace sfhud {
+
+inline constexpr const char* kDefaultOpenVrLib = "/opt/steamvr/bin/linuxarm64/libopenvr_api.so";
+inline constexpr const char* kDefaultOpenVrApiJson = "/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers/openvr_api.json";
+inline constexpr const char* kAppKey = "steamframe.sf_vr_hud";
+inline constexpr const char* kOverlayKey = "steamframe.sf_vr_hud.flyout";
+inline constexpr const char* kImportedEnvKeys[] = {"VR_OVERRIDE", "OPENVR_CONFIG_PATH", "XDG_RUNTIME_DIR", "STEAM_RUNTIME",
+                                                   "LD_LIBRARY_PATH", "PATH", "HOME"};
+
+class OpenVrRuntime : public SteamVrBridge {
+public:
+    ~OpenVrRuntime() override;
+    bool load(const std::string& libPath, std::string& err);
+    bool init(ovr::EVRApplicationType type, std::string& err);
+    void shutdown();
+    bool interfaceVersionValid(const char* version) const;
+
+    // SteamVrBridge
+    bool connected() const override { return initialized_; }
+    bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) override;
+    bool getAppInt(uint32_t appid, const char* key, int& value) override;
+    uint32_t activeSceneAppId() override;
+    bool sampleCompositor(CompositorSample& out) override;
+    float displayHz() override;
+
+    std::vector<std::string> vulkanInstanceExtensions();
+    std::vector<std::string> vulkanDeviceExtensions(VkPhysicalDevice phys);
+    VkPhysicalDevice outputDevice(VkInstance instance);
+    std::string overlayErrorName(ovr::EVROverlayError e);
+
+    struct {
+        ovr::fn::CreateDashboardOverlay CreateDashboardOverlay = nullptr;
+        ovr::fn::DestroyOverlay DestroyOverlay = nullptr;
+        ovr::fn::SetOverlayTexture SetOverlayTexture = nullptr;
+        ovr::fn::SetOverlayFromFile SetOverlayFromFile = nullptr;
+        ovr::fn::SetOverlayInputMethod SetOverlayInputMethod = nullptr;
+        ovr::fn::SetOverlayMouseScale SetOverlayMouseScale = nullptr;
+        ovr::fn::SetOverlayFlag SetOverlayFlag = nullptr;
+        ovr::fn::SetOverlayWidthInMeters SetOverlayWidthInMeters = nullptr;
+        ovr::fn::IsOverlayVisible IsOverlayVisible = nullptr;
+        ovr::fn::PollNextOverlayEvent PollNextOverlayEvent = nullptr;
+        ovr::fn::GetOverlayErrorNameFromEnum GetOverlayErrorNameFromEnum = nullptr;
+        ovr::fn::AddApplicationManifest AddApplicationManifest = nullptr;
+        ovr::fn::RemoveApplicationManifest RemoveApplicationManifest = nullptr;
+        ovr::fn::IdentifyApplication IdentifyApplication = nullptr;
+        ovr::fn::SetApplicationAutoLaunch SetApplicationAutoLaunch = nullptr;
+        ovr::fn::GetCurrentSceneProcessId GetCurrentSceneProcessId = nullptr;
+        ovr::fn::GetApplicationKeyByProcessId GetApplicationKeyByProcessId = nullptr;
+        ovr::fn::SetInt32 SetInt32 = nullptr;
+        ovr::fn::GetInt32 GetInt32 = nullptr;
+        ovr::fn::GetFloat GetFloat = nullptr;
+        ovr::fn::GetFrameTiming GetFrameTiming = nullptr;
+        ovr::fn::GetCumulativeStats GetCumulativeStats = nullptr;
+        ovr::fn::GetVulkanInstanceExtensionsRequired GetVulkanInstanceExtensionsRequired = nullptr;
+        ovr::fn::GetVulkanDeviceExtensionsRequired GetVulkanDeviceExtensionsRequired = nullptr;
+        ovr::fn::GetOutputDevice GetOutputDevice = nullptr;
+        ovr::fn::GetFloatTrackedDeviceProperty GetFloatTrackedDeviceProperty = nullptr;
+        ovr::fn::PollNextEvent PollNextEvent = nullptr;
+        ovr::fn::AcknowledgeQuit_Exiting AcknowledgeQuit_Exiting = nullptr;
+    } fn;
+
+private:
+    void* lib_ = nullptr;
+    ovr::fn::VR_InitInternal2 initInternal2_ = nullptr;
+    ovr::fn::VR_InitInternal initInternal_ = nullptr;
+    ovr::fn::VR_ShutdownInternal shutdownInternal_ = nullptr;
+    ovr::fn::VR_GetGenericInterface getGenericInterface_ = nullptr;
+    ovr::fn::VR_IsInterfaceVersionValid isInterfaceVersionValid_ = nullptr;
+    bool initialized_ = false;
+};
+
+int findProcessByComm(const std::string& comm);
+std::map<std::string, std::string> readProcEnviron(int pid);
+// Copies VR_OVERRIDE / OPENVR_CONFIG_PATH / XDG_RUNTIME_DIR / STEAM_RUNTIME / LD_LIBRARY_PATH / PATH / HOME from the
+// running vrcompositor. Returns false when vrcompositor is not running. *ldChanged reports LD_LIBRARY_PATH changes.
+bool importCompositorEnvironment(bool* ldChanged = nullptr);
+// Cross-checks the pinned FnTable method orders against a runtime openvr_api.json. Returns a human report.
+std::string verifyAbiAgainstJson(const std::string& jsonPath, bool& ok);
+std::string buildVrManifest(const std::string& binaryPath, const std::string& iconPath);
+
+}  // namespace sfhud

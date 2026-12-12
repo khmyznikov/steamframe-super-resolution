@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Steam Frame Immersive VR CDSP + OpenXR layer + benchmark bundle into OUT_DIR.
+# Build the Steam Frame Immersive VR CDSP + OpenXR layer + benchmark + native HUD flyout bundle into OUT_DIR.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,5 +71,10 @@ g++ -std=c++17 -O3 \
   -I"$REPO_ROOT/vr/include" \
   "$REPO_ROOT/vr/tests/vr_end_to_end_bench.cpp" \
   -lvulkan -ldl -lpthread -o "$OUT_DIR/vr_end_to_end_bench"
+
+# 6. Native SteamVR dashboard flyout (sf_vr_hud; C++17 + OpenVR overlay + Vulkan) -> $OUT_DIR/hud
+if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
+  bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"
+fi
 
 echo "Built VR bundle in $OUT_DIR"

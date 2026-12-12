@@ -579,9 +579,115 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
 
    *(Both GLES 3.2 games via Direct FBO and Native Vulkan games via `VkRenderPass` / `vkCmdDraw(3,1,0,0)` in [sf_vr_openxr_layer.cpp](./vr/openxr_layer/sf_vr_openxr_layer.cpp) now execute zero-copy GMEM/UBWC 1-pass foveated `SGSR v1` upscaling.)*
 
-4. **Decky-style "Steam Frame OpenXR Toolkit" plugin (`decky_plugin/`) & upstream paths:**
-   - **Decky + Standalone Web/VR Control Panel (`decky_plugin/`):** Provides a Decky Loader plugin (`plugin.json`, `main.py`, `dist/index.js`) that also runs standalone (`python3 decky_plugin/main.py --port 8765`), auto-discovering Lepton Android and Host/Proton OpenXR titles, isolating per-AppID `live_<appid>.ini` profiles + SteamVR `IVRSettings`, and streaming live FPS + `MAX34417` power telemetry.
+4. **On-device UI & upstream paths:**
+   - **Native SteamVR dashboard flyout:** Per-game tuning, presets and live telemetry are provided by the native [`sf_vr_hud`](#native-steamvr-dashboard-flyout-vrhud) overlay described below. It replaces the earlier Decky/Python web UI, which has been removed.
    - **Upstream proposal to Valve (`vrcompositor`):** While `/opt/steamvr/bin/linuxarm64/vrcompositor` (`deckard-steamvr-rel`) is proprietary, its lens warp + `hwSharpening` executes in `/opt/steamvr/resources/shaders/vulkan/distort_cs.spv` (`distort_cs_mc.spv`). Because Qualcomm `SGSR v1` is `BSD-3-Clause`, Valve could fuse 12-tap `SGSR v1` directly inside `distort_cs.spv`'s eye-tracked foveal gaze cone—eliminating even the intermediate `3024²` swapchain write (`~1 W` additional savings).
+
+#### Native SteamVR dashboard flyout (`vr/hud/`)
+
+`sf_vr_hud` is a native C++17 `aarch64` binary (no Python, Node, browser or
+CEF runtime) that puts an **Upscaler** icon in the Steam Frame SteamVR
+dashboard bottom bar. Selecting it opens a SteamOS-dark flyout for tuning
+every OpenXR super-resolution setting and watching live telemetry with the
+laser pointer.
+
+- **Official OpenVR overlay path:** `dlopen("/opt/steamvr/bin/linuxarm64/libopenvr_api.so")`,
+  `VR_InitInternal2(VRApplication_Overlay)`, and
+  `IVROverlay::CreateDashboardOverlay`. The bottom-bar thumbnail is set with
+  `SetOverlayFromFile`, and input uses `VROverlayInputMethod_Mouse`,
+  `SetOverlayMouseScale`, smooth scroll, and `PollNextOverlayEvent`. The binary
+  registers its `.vrmanifest` with `IVRApplications::AddApplicationManifest` +
+  `SetApplicationAutoLaunch`.
+- **ABI with no SDK download:** [`vr/include/openvr_min.h`](./vr/include/openvr_min.h)
+  declares the C `FnTable:` interfaces pinned to the SteamOS `0.5.11` SDK
+  generation (`IVROverlay_027`, `IVRApplications_007`, `IVRSettings_003`,
+  `IVRCompositor_027`, `IVRSystem_022`) and Linux `pack(4)` structs.
+  `vr/hud/tests/abi_check.cpp` matches it against Valve's `openvr.h` /
+  `openvr_capi.h` slot offsets. On the device, run
+  `sf_vr_hud --verify-abi` to check the runtime's own `openvr_api.json`.
+- **Vulkan renderer:** One instanced draw renders analytic anti-aliased SDF
+  shapes and an SDF font atlas into double-buffered `R8G8B8A8` images. Text
+  uses Steam's own client UI font (GoNotoKurrent on Steam Frame, or Motiva
+  Sans), then Noto/DejaVu, then a built-in face. The layout uses large,
+  Steam Deck-style type and touch targets for laser use. The images stay in
+  `TRANSFER_SRC_OPTIMAL` and are
+  submitted as `VRVulkanTextureData_t` / `TextureType_Vulkan`. Instance and
+  device extensions plus the physical device come from
+  `IVRCompositor::GetVulkan*ExtensionsRequired` and
+  `IVRSystem::GetOutputDevice`. `libvulkan.so.1` is also loaded with `dlopen`.
+- **Idle cost:** While `IVROverlay::IsOverlayVisible` is false, the HUD only
+  polls visibility every `250 ms`. It does not render, read files or sample
+  telemetry, and measured `0` CPU ticks over 3 s. While visible, it redraws
+  on input or animation and otherwise at the `2 Hz` telemetry rate.
+- **Controls:** The live ini is byte-identical to `scripts/sf_vr_lepton.py`
+  (test-enforced):
+  - **Live (instant):** foveal ROI (hover the ⓘ for an explanation) and
+    sharpness. An **Advanced settings** toggle reveals the mode (SGSR →
+    `sgsr1`, Catmull → `fgpu`), A/B compare (Off, or Catmull on the left
+    half → `<mode>_split` + `compare=catmull`) and the split HUD. Changes are
+    written atomically (`tmp` + `rename`, `0644`) to `live_<appid>.ini` and
+    `live.ini`.
+  - **Next launch:** `render_px` (`1440`–`2160`) plus SteamVR
+    `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`.
+  - **One-click presets:** 120 Hz Optical 1:1, 90 Hz Battery Saver, 90 Hz
+    Heavy Vulkan / UE4 and 90 Hz Max Clarity 3408.
+  - **Per-game layer toggle:** stages the Lepton Bionic and host glibc layers,
+    then sets or restores Steam Launch
+    Options through a pure C++ WebSocket client for the local CEF DevTools
+    endpoint (`http://127.0.0.1:8080/json` → `SharedJSContext` →
+    `SteamClient.Apps.SetAppLaunchOptions`). The original options are kept
+    in `toolkit_profiles.json` in the shared layer state directory.
+- **Game selection & telemetry:** The library is scanned from
+  `appmanifest_*.acf` (plus `libraryfolders.vdf`) and tags each title as
+  Lepton APK, Proton/host OpenXR, or OpenVR-only. The running title is
+  selected automatically through
+  `GetCurrentSceneProcessId` → `GetApplicationKeyByProcessId` (`steam.app.<appid>`).
+  The header shows:
+  - the backend (`Direct GLES 3.2`, `Direct Vulkan`, `Hexagon NPU`, `Layer GPU`, or `Stock`) and `app_eye → compositor_eye` from `telemetry_<appid>.json`;
+  - app, reprojected and dropped FPS from `GetCumulativeStats`, plus `m_flTotalRenderGpuMs` from `GetFrameTiming`;
+  - `MAX34417` Total `VPH`, GPU, CPU and NSP power, Adreno MHz, GPU temperature and fan RPM.
+
+```sh
+# Build (also step 6 of ./vr/build_vr.sh -> $OUT_DIR/hud; SF_VR_BUILD_HUD=0 skips it)
+./vr/hud/build_hud.sh /tmp/sf-vr-build/hud
+# Install as a systemd user service (~/.config/systemd/user/sf-vr-hud.service) + icon + .vrmanifest
+SF_VR_HUD_ARGS="--layer-build-dir /tmp/sf-vr-build" ./vr/hud/install_hud.sh /tmp/sf-vr-build/hud
+journalctl --user -u sf-vr-hud -f
+./vr/hud/install_hud.sh --uninstall        # stop service, unregister from SteamVR, remove files
+```
+
+The service runs `sf_vr_hud --service`. It waits for `vrcompositor` and
+copies `VR_OVERRIDE`, `OPENVR_CONFIG_PATH`, `XDG_RUNTIME_DIR`,
+`STEAM_RUNTIME`, `LD_LIBRARY_PATH`, `PATH` and `HOME` from
+`/proc/<pid>/environ`, the same pattern as `set_steamvr_app_video`. It then
+re-execs once so `LD_LIBRARY_PATH` takes effect. A per-user `flock` keeps
+SteamVR auto-launch and systemd from running duplicate instances. Other useful
+tools are `--status` (JSON games and telemetry), `--set-live APPID k=v,...`,
+`--print-launch-options APPID lepton|host`, `--headless-png OUT.png` and
+`--dump-layout`.
+
+**Headset-free verification (aarch64 WSL2 / any Linux):**
+`./vr/hud/build_hud.sh /tmp/sf-vr-build/hud --test` builds `sf_vr_hud`, the
+unit tests and a mock `libopenvr_api.so`. It then runs:
+
+- C++ unit tests for the live ini, ACF/VDF parsing, layer staging, telemetry,
+  profiles DB, CDP over a real loopback WebSocket server, and UI clicks and
+  drags through the real layout.
+- A headless Vulkan render (lavapipe) of the flyout and icon to PNG.
+- A full VR session against the mock runtime. A scripted laser click on a
+  preset produces the expected `live_<appid>.ini` and `IVRSettings` writes
+  plus `TextureType_Vulkan` submits, with no submits while hidden.
+- An idle-CPU measurement, an install/uninstall smoke test in a sandboxed
+  `HOME`, and a live ini byte-parity check against `scripts/sf_vr_lepton.py`.
+
+Build products only go to `OUT_DIR`/`/tmp`. Set `OPENVR_SDK_INCLUDE` to an
+OpenVR SDK `headers/` directory to add the compile-time ABI cross-check. Use
+`VULKAN_INCLUDE` / `GLSLC` when the Vulkan headers or `glslc` are not on the
+default paths. When cross-building on a newer distro (e.g. aarch64 Ubuntu WSL)
+for the headset, add `LDFLAGS="-static-libstdc++ -static-libgcc"`; the result
+needs only glibc ≤ 2.43, which matches SteamOS `0.5.11`. The generated
+`.vrmanifest` sets `binary_path_linux_arm`, which is the key SteamVR's
+`linuxarm64` vrserver reads, alongside `binary_path_linux`.
 
 ### Host-only checks
 
@@ -591,6 +697,8 @@ python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
 # All 39 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR VRS2/daemon/ELF/Lepton, and ONNX fixtures
 python3 -m pip install -r requirements-quicksrnet.txt
 python3 -m unittest discover -s tests -v
+# Native SteamVR flyout: C++ unit tests + headless Vulkan + mock-OpenVR session (needs g++, glslc, Vulkan headers)
+./vr/hud/build_hud.sh /tmp/sf-vr-build/hud --test
 ```
 
 These tests never load QAIRT or open devices. The three upstream repositories

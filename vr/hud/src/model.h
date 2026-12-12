@@ -1,0 +1,206 @@
+// Core HUD model: live hot-reload config, presets, Steam library discovery, per-AppID profiles,
+// Launch Options builder, OpenXR layer staging and telemetry readers. The live ini format is byte-compatible
+// with scripts/sf_vr_lepton.py; toolkit_profiles.json / Launch Options keep the earlier toolkit's format so
+// existing headset state keeps working.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "json.h"
+
+namespace sfhud {
+
+inline constexpr const char* kModes[] = {"sgsr1", "fgpu", "sgsr1_split", "fgpu_split", "gpu",
+                                         "bilinear", "nearest", "npu", "split"};
+inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
+inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};
+inline constexpr int kTargetPxOptions[] = {2160, 2880, 3024, 3408};
+inline constexpr int kHzOptions[] = {90, 120};
+inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 4185400, 4628740};
+inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
+inline constexpr const char* kLayerManifestName = "XrApiLayer_SF_vr_upscale.json";
+inline constexpr const char* kEnableMarker = "ENABLE_SF_VR_UPSCALE=1";
+
+bool isValidMode(const std::string& m);
+bool isValidCompare(const std::string& c);
+bool modeIsSplit(const std::string& m);
+
+struct LiveConfig {
+    std::string mode = "sgsr1";
+    std::string compare = "fgpu";
+    int roi = 684;
+    int hud = 0;
+    double scale = 5.0 / 7.0;
+    int renderPx = 1920;
+    double sharpness = 0.45;
+
+    bool operator==(const LiveConfig& o) const {
+        return mode == o.mode && compare == o.compare && roi == o.roi && hud == o.hud && renderPx == o.renderPx &&
+               std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3;
+    }
+};
+
+// Same validation ranges as scripts/sf_vr_lepton.py::write_live_config.
+bool validateLiveConfig(const LiveConfig& c, std::string* err);
+std::string formatLiveIni(const LiveConfig& c);
+LiveConfig parseLiveIni(const std::string& text, const LiveConfig& defaults = LiveConfig());
+int clampRoi(int roi);
+double clampSharpness(double sh);
+
+struct Preset {
+    const char* id;
+    const char* title;
+    const char* caption;  // short tile caption, e.g. "120 Hz"
+    const char* name;     // tile name without the refresh rate
+    const char* detail;
+    const char* mode;
+    const char* compare;
+    int roi;
+    double sharpness;
+    int hud;
+    int renderPx;
+    int targetPx;
+    int hz;
+};
+inline constexpr Preset kPresets[] = {
+    {"120hz_optical", "120 Hz Optical 1:1", "120 Hz", "Optical 1:1", "1920 \xE2\x86\x92 3024 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3024, 120},
+    {"90hz_battery", "90 Hz Battery Saver", "90 Hz", "Battery Saver", "1920 \xE2\x86\x92 3024 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3024, 90},
+    {"90hz_heavy_vk", "90 Hz Heavy Vulkan / UE4", "90 Hz", "Heavy Vulkan / UE4", "1728 \xE2\x86\x92 3024 \xC2\xB7 ROI 616", "sgsr1", "bilinear", 616, 0.45, 0, 1728, 3024, 90},
+    {"90hz_clarity_3408", "90 Hz Max Clarity 3408", "90 Hz", "Max Clarity 3408", "1920 \xE2\x86\x92 3408 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3408, 90},
+};
+inline constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
+LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base);
+
+struct HudPaths {
+    std::string steamRoot = "/home/steamos/.local/share/Steam";
+    std::string sharedContainer = "/data/steamvr/logs/sf-vr-openxr";
+    std::string sysfsRoot;  // prefix prepended to /sys/... paths (tests use a fake tree)
+    std::string layerBuildDir = "/home/steamos/sf-vr-upscale/build";
+    std::string hostOpenxrDir;     // default ~/.local/share/openxr/1/api_layers/implicit.d
+    std::string sharedHostOverride;  // default <steamRoot>/logs/sf-vr-openxr
+
+    std::string sharedHost() const;
+    std::string liveHost(uint32_t appid) const;     // live_<appid>.ini, or live.ini when appid == 0
+    std::string liveContainer(uint32_t appid) const;
+    std::string telemetryHost(uint32_t appid) const;  // telemetry_<appid>.json, or telemetry.json
+    std::string telemetryContainer(uint32_t appid) const;
+    std::string profilesJson() const;
+    std::string sockHost() const;
+    std::string sockContainer() const;
+    std::string hostImplicitManifest() const;
+    std::vector<std::string> steamvrSettingsCandidates() const;
+};
+
+// Writes live_<appid>.ini and the live.ini fallback atomically (0644), validating first.
+bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c, std::string* err);
+LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFile = nullptr);
+
+enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy };
+const char* runtimeLabel(GameRuntime r);
+
+struct GameInfo {
+    uint32_t appid = 0;
+    std::string name;
+    std::string installDir;
+    GameRuntime runtime = GameRuntime::HostProton;
+    bool enabled = false;
+    bool launchOptionsKnown = false;  // true when read live from Steam (CEF), false when from profiles DB
+    std::string launchOptions;
+    int targetPx = 3024;
+    int hz = 90;
+    bool supported() const { return runtime != GameRuntime::OpenVrLegacy; }
+};
+
+struct AcfInfo {
+    uint32_t appid = 0;
+    std::string name;
+    std::string installDir;
+};
+bool parseAcf(const std::string& text, AcfInfo& out);
+std::vector<std::string> parseLibraryFolders(const std::string& vdfText);
+std::vector<std::string> steamLibraryRoots(const std::string& steamRoot);
+GameRuntime detectRuntime(const std::string& installPath);
+
+// Reads per-app resolutionOverride / preferredRefreshRate from steamvr.vrsettings on disk.
+void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz);
+
+class ProfilesDb {
+public:
+    explicit ProfilesDb(std::string path) : path_(std::move(path)) {}
+    void load();
+    bool save(std::string* err = nullptr) const;
+    std::string lastKnownLaunchOptions(uint32_t appid) const;
+    bool hasOrig(uint32_t appid) const;
+    std::string origLaunchOptions(uint32_t appid) const;
+    void recordEnabled(uint32_t appid, const std::string& currentOptions, const std::string& newOptions);
+    std::string recordDisabled(uint32_t appid);  // returns the restored launch options
+    const Json& json() const { return db_; }
+
+private:
+    Json& rec(uint32_t appid);
+    std::string path_;
+    Json db_ = Json::object();
+};
+
+std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db);
+
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime);
+bool launchOptionsEnabled(const std::string& opts);
+
+struct StageResult {
+    bool androidBionic = false;
+    bool hostGlibc = false;
+    std::string error;
+};
+// Stages the Lepton Bionic + host glibc implicit OpenXR layers from the layer build dir.
+StageResult ensureLayersStaged(const HudPaths& paths);
+
+struct LayerTelemetry {
+    bool valid = false;
+    double ageSec = 1e9;
+    std::string source;
+    std::string mode, compare;
+    int roi = 0;
+    double sharpness = 0.0;
+    bool hud = false, npu = false, glesDirect = false, vkDirect = false;
+    double renderScale = 0.0;
+    uint32_t appW = 0, appH = 0, outW = 0, outH = 0;
+    double fps = 0.0;
+    double frames = 0.0;
+    double lastEndframeMs = 0.0;
+    double lastCdspMs = 0.0;
+};
+bool parseLayerTelemetry(const std::string& text, LayerTelemetry& out);
+// Prefers telemetry_<appid>.json, falling back to the newest telemetry*.json.
+LayerTelemetry readLayerTelemetry(const HudPaths& paths, uint32_t appid);
+// "Direct GLES 3.2", "Direct Vulkan", "Hexagon NPU", "Layer GPU" or "Stock" (layer inactive/stale).
+std::string backendLabel(const LayerTelemetry& t, double staleSec = 5.0);
+
+struct HwTelemetry {
+    double totalW = NAN, gpuW = NAN, cpuW = NAN, npuW = NAN, memW = NAN;
+    double gpuMhz = NAN, gpuTempC = NAN, fanRpm = NAN;
+};
+HwTelemetry readHwTelemetry(const std::string& sysfsRoot);
+
+struct CompositorSample {
+    bool valid = false;
+    double tMs = 0.0;
+    uint32_t pid = 0;
+    uint32_t presents = 0, dropped = 0, reprojected = 0, submits = 0;
+    float gpuMs = 0.0f;
+};
+struct CompositorRates {
+    bool valid = false;
+    double appFps = 0.0, reprojFps = 0.0, droppedPerSec = 0.0;
+    uint32_t droppedTotal = 0;
+    double gpuMs = 0.0;
+};
+CompositorRates computeRates(const CompositorSample& prev, const CompositorSample& cur);
+
+uint32_t appIdFromAppKey(const std::string& key);  // "steam.app.885000" -> 885000
+
+}  // namespace sfhud

@@ -1,0 +1,692 @@
+// sf_vr_hud — native Steam Frame SteamVR dashboard flyout for the OpenXR super-resolution layer.
+//
+// VR mode (default): waits for vrcompositor, imports its environment, VR_Init(VRApplication_Overlay),
+// registers the .vrmanifest (+auto-launch), creates a dashboard overlay whose thumbnail appears in the
+// SteamVR/Steam Frame bottom bar, and renders the flyout with Vulkan only while the overlay is visible.
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include "font.h"
+#include "hud_app.h"
+#include "renderer.h"
+#include "util.h"
+#include "vr_runtime.h"
+
+using namespace sfhud;
+
+namespace {
+
+volatile sig_atomic_t gStop = 0;
+void onSignal(int) { gStop = 1; }
+
+struct Options {
+    HudPaths paths;
+    std::string openvrLib = kDefaultOpenVrLib;
+    std::string cdpUrl = "http://127.0.0.1:8080/json";
+    std::string font;
+    std::string manifest;
+    std::string iconPath;
+    uint32_t width = 1280, height = 800;
+    bool service = false;
+    bool noWait = false;
+    bool noCdp = false;
+    bool autoLaunch = true;
+    double hiddenPollMs = 250.0;
+    double exitAfterMs = 0.0;
+    // headless
+    std::string headlessPng;
+    uint32_t selectApp = 0;
+    bool selectSet = false;
+    std::string script;
+    bool useCdpHeadless = false;
+};
+
+std::string defaultDataDir() { return joinPath(homeDir(), ".local/share/sf-vr-hud"); }
+
+void usage() {
+    std::printf(
+        "sf_vr_hud — Steam Frame OpenXR upscaler dashboard flyout (native OpenVR overlay + Vulkan)\n\n"
+        "VR mode (default):\n"
+        "  --service              systemd mode: wait for the single-instance lock and vrcompositor, run one session\n"
+        "  --no-wait              do not wait for vrcompositor (tests / mock runtime)\n"
+        "  --openvr-lib PATH      libopenvr_api.so (default %s)\n"
+        "  --manifest PATH        .vrmanifest to register (default ~/.local/share/sf-vr-hud/sf_vr_hud.vrmanifest)\n"
+        "  --icon PATH            bottom-bar thumbnail PNG (default ~/.local/share/sf-vr-hud/icon.png)\n"
+        "  --no-autolaunch        do not call IVRApplications::SetApplicationAutoLaunch\n"
+        "  --hidden-poll-ms N     visibility poll interval while hidden (default 250)\n"
+        "  --exit-after-ms N      exit after N ms (tests)\n"
+        "Common:\n"
+        "  --steam-root DIR       Steam root (default /home/steamos/.local/share/Steam)\n"
+        "  --shared-dir DIR       layer state dir (default <steam-root>/logs/sf-vr-openxr)\n"
+        "  --sysfs-root DIR       prefix for /sys telemetry paths (tests)\n"
+        "  --layer-build-dir DIR  built OpenXR layer bundle for staging (default /home/steamos/sf-vr-upscale/build)\n"
+        "  --openxr-implicit-dir DIR  host implicit layer manifest dir\n"
+        "  --cdp-url URL          Steam CEF DevTools listing (default http://127.0.0.1:8080/json)\n"
+        "  --no-cdp               never touch Steam Launch Options\n"
+        "  --font PATH            TTF/OTF for the UI (default: Motiva Sans / Noto / DejaVu / built-in; 'builtin' forces it)\n"
+        "  --size WxH             panel texture size (default 1280x800)\n"
+        "Tools:\n"
+        "  --headless-png OUT     render the flyout offscreen (no OpenVR) to a PNG\n"
+        "      --select APPID     preselect a game;  --script 'move:x,y;click:x,y;scroll:dy;frames:n'\n"
+        "      --use-cdp          query Steam CEF for Launch Options in headless mode\n"
+        "  --dump-layout          print interactive widget rects (id x y w h) for the current state\n"
+        "  --write-icon OUT [--icon-size N]   render the bottom-bar icon PNG\n"
+        "  --write-manifest OUT --binary PATH --icon PATH\n"
+        "  --print-launch-options APPID lepton|host\n"
+        "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
+        "  --list-presets         print the 1-click presets (id mode compare roi sharpness hud render_px target_px hz)\n"
+        "  --status               print discovered games + telemetry as JSON\n"
+        "  --verify-abi [JSON]    check pinned FnTables against a runtime openvr_api.json\n"
+        "  --unregister           (SteamVR running) disable auto-launch + RemoveApplicationManifest\n",
+        kDefaultOpenVrLib);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame building shared by VR / headless / layout dump
+
+void buildFrame(Ui& ui, HudApp& app, const UiInput& in, double nowMs, uint32_t w, uint32_t h) {
+    ui.begin(in, nowMs, static_cast<float>(w), static_cast<float>(h));
+    app.build(ui);
+    ui.end();
+}
+
+const Color kClear = rgb(0x0B1016);
+
+std::string fontLabel(const FontAtlas& f) {
+    std::string s = baseName(f.source());
+    size_t dot = s.rfind('.');
+    return dot == std::string::npos ? s : s.substr(0, dot);
+}
+
+bool renderIconPng(GpuContext& gpu, const FontAtlas& font, const HudApp& app, uint32_t size, const std::string& out,
+                   std::string& err) {
+    UiRenderer r;
+    if (!r.init(gpu, size, size, font, err)) {
+        r.destroy();
+        return false;
+    }
+    DrawList dl;
+    dl.clear(static_cast<float>(size), static_cast<float>(size));
+    app.drawIcon(dl, font, static_cast<float>(size));
+    std::vector<uint8_t> px;
+    bool ok = r.render(dl, Color{0, 0, 0, 0}, err) && r.readback(px, err) && writePng(out, size, size, px, &err);
+    r.destroy();
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless
+
+struct ScriptStep {
+    std::string op;
+    float a = 0, b = 0;
+};
+
+std::vector<ScriptStep> parseScript(const std::string& s) {
+    std::vector<ScriptStep> out;
+    for (const std::string& raw : split(s, ';')) {
+        std::string step = trim(raw);
+        if (step.empty()) continue;
+        ScriptStep st;
+        size_t c = step.find(':');
+        st.op = step.substr(0, c);
+        if (c != std::string::npos) {
+            std::vector<std::string> nums = split(step.substr(c + 1), ',');
+            double v = 0;
+            if (!nums.empty() && parseDouble(nums[0], v)) st.a = static_cast<float>(v);
+            if (nums.size() > 1 && parseDouble(nums[1], v)) st.b = static_cast<float>(v);
+        }
+        out.push_back(st);
+    }
+    return out;
+}
+
+int runHeadless(const Options& o) {
+    FontAtlas font;
+    loadBestFont(font, o.font, o.paths.steamRoot);
+    SteamCdpClient cdp(o.cdpUrl);
+    HudApp app(o.paths, nullptr, o.useCdpHeadless ? &cdp : nullptr, false);
+    app.refreshGames();
+    app.waitJobs();
+    if (o.selectSet) app.selectApp(o.selectApp);
+    double now = 1000.0;
+    app.onShown(now);
+    app.tick(now, true);
+
+    GpuContext gpu;
+    std::string err;
+    if (!gpu.create({}, nullptr, nullptr, err)) {
+        std::fprintf(stderr, "sf_vr_hud: Vulkan init failed: %s\n", err.c_str());
+        return 3;
+    }
+    app.footerInfo = strfmt("Vulkan \xC2\xB7 %s \xC2\xB7 %s \xC2\xB7 headless", gpu.deviceName.c_str(), fontLabel(font).c_str());
+    UiRenderer renderer;
+    if (!renderer.init(gpu, o.width, o.height, font, err)) {
+        std::fprintf(stderr, "sf_vr_hud: renderer init failed: %s\n", err.c_str());
+        renderer.destroy();
+        gpu.destroy();
+        return 3;
+    }
+    Ui ui(font);
+    UiInput in;
+    auto frame = [&](double dtMs) {
+        now += dtMs;
+        app.tick(now, true);
+        buildFrame(ui, app, in, now, o.width, o.height);
+        in.pressed = in.released = false;
+        in.scroll = 0;
+    };
+    frame(16);
+    for (const ScriptStep& st : parseScript(o.script)) {
+        if (st.op == "move") {
+            in.x = st.a;
+            in.y = st.b;
+            in.inside = true;
+            frame(16);
+        } else if (st.op == "click") {
+            in.x = st.a;
+            in.y = st.b;
+            in.inside = true;
+            in.down = in.pressed = true;
+            frame(16);
+            in.down = false;
+            in.released = true;
+            frame(16);
+        } else if (st.op == "scroll") {
+            in.scroll = st.a;
+            in.inside = true;
+            frame(16);
+        } else if (st.op == "frames") {
+            for (int i = 0; i < static_cast<int>(st.a); ++i) frame(16);
+        } else if (st.op == "leave") {
+            in.inside = false;
+            frame(16);
+        }
+    }
+    for (int i = 0; i < 90 && ui.animating(); ++i) frame(16);
+    double t0 = monoMs();
+    bool ok = renderer.render(ui.dl, kClear, err);
+    double renderMs = monoMs() - t0;
+    std::vector<uint8_t> px;
+    ok = ok && renderer.readback(px, err) && writePng(o.headlessPng, o.width, o.height, px, &err);
+    if (!ok) std::fprintf(stderr, "sf_vr_hud: headless render failed: %s\n", err.c_str());
+    else
+        std::printf("{\"png\": %s, \"width\": %u, \"height\": %u, \"instances\": %zu, \"render_ms\": %.3f, \"device\": %s, "
+                    "\"font\": %s, \"selected\": %u, \"status\": %s}\n",
+                    jsonEscape(o.headlessPng).c_str(), o.width, o.height, ui.dl.instances().size(), renderMs,
+                    jsonEscape(gpu.deviceName).c_str(), jsonEscape(font.source()).c_str(), app.selectedAppId(),
+                    jsonEscape(app.status().text).c_str());
+    renderer.destroy();
+    gpu.destroy();
+    return ok ? 0 : 3;
+}
+
+int runDumpLayout(const Options& o) {
+    FontAtlas font;
+    loadBestFont(font, o.font, o.paths.steamRoot);
+    HudApp app(o.paths, nullptr, nullptr, false);
+    app.refreshGames();
+    app.waitJobs();
+    if (o.selectSet) app.selectApp(o.selectApp);
+    app.tick(1000.0, false);
+    Ui ui(font);
+    buildFrame(ui, app, UiInput{}, 1000.0, o.width, o.height);
+    for (const auto& kv : ui.layout)
+        std::printf("%s %.1f %.1f %.1f %.1f\n", kv.first.c_str(), kv.second.x, kv.second.y, kv.second.w, kv.second.h);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// VR mode
+
+int acquireLock(bool wait) {
+    std::string dir = getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "/tmp";
+    std::string path = joinPath(dir, strfmt("sf_vr_hud-%u.lock", static_cast<unsigned>(getuid())));
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;
+    while (flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) != 0) {
+        if (errno == EINTR && !gStop) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int runVr(const Options& o, char** argv) {
+    int lockFd = acquireLock(o.service);
+    if (lockFd == -1) {
+        std::fprintf(stderr, "sf_vr_hud: another instance is already running\n");
+        return 0;
+    }
+
+    if (!o.noWait) {
+        bool announced = false;
+        while (!gStop && findProcessByComm("vrcompositor") < 0) {
+            if (!announced) std::fprintf(stderr, "sf_vr_hud: waiting for SteamVR (vrcompositor)...\n");
+            announced = true;
+            sleep(2);
+        }
+        if (gStop) return 0;
+        bool ldChanged = false;
+        importCompositorEnvironment(&ldChanged);
+        if (ldChanged && !getenv("SF_VR_HUD_REEXEC")) {
+            // glibc snapshots LD_LIBRARY_PATH at startup; re-exec so vrclient's dependencies resolve like vrcompositor's.
+            setenv("SF_VR_HUD_REEXEC", "1", 1);
+            if (lockFd >= 0) close(lockFd);
+            execv("/proc/self/exe", argv);
+            std::fprintf(stderr, "sf_vr_hud: re-exec failed (%s), continuing\n", std::strerror(errno));
+            lockFd = acquireLock(o.service);
+        }
+    }
+
+    OpenVrRuntime vr;
+    std::string err;
+    if (!vr.load(o.openvrLib, err) || !vr.init(ovr::VRApplication_Overlay, err)) {
+        std::fprintf(stderr, "sf_vr_hud: OpenVR init failed: %s\n", err.c_str());
+        return 2;
+    }
+
+    std::string dataDir = defaultDataDir();
+    std::string manifest = o.manifest.empty() ? joinPath(dataDir, "sf_vr_hud.vrmanifest") : o.manifest;
+    std::string iconPath = o.iconPath.empty() ? joinPath(dataDir, "icon.png") : o.iconPath;
+    if (isFile(manifest) && vr.fn.AddApplicationManifest) {
+        ovr::EVRApplicationError ae = vr.fn.AddApplicationManifest(realPath(manifest).c_str(), false);
+        if (ae != ovr::VRApplicationError_None) std::fprintf(stderr, "sf_vr_hud: AddApplicationManifest error %d\n", ae);
+        if (o.autoLaunch && vr.fn.SetApplicationAutoLaunch) vr.fn.SetApplicationAutoLaunch(kAppKey, true);
+        if (vr.fn.IdentifyApplication) vr.fn.IdentifyApplication(static_cast<uint32_t>(getpid()), kAppKey);
+    }
+
+    GpuContext gpu;
+    if (!gpu.create(vr.vulkanInstanceExtensions(), [&](VkInstance inst) { return vr.outputDevice(inst); },
+                    [&](VkPhysicalDevice phys) { return vr.vulkanDeviceExtensions(phys); }, err)) {
+        std::fprintf(stderr, "sf_vr_hud: Vulkan init failed: %s\n", err.c_str());
+        return 3;
+    }
+    FontAtlas font;
+    loadBestFont(font, o.font, o.paths.steamRoot);
+    SteamCdpClient cdp(o.cdpUrl);
+    int rc = 0;
+    {
+        HudApp app(o.paths, &vr, o.noCdp ? nullptr : &cdp, true);
+        app.footerInfo = strfmt("Vulkan \xC2\xB7 %s \xC2\xB7 %s", gpu.deviceName.c_str(), fontLabel(font).c_str());
+        if (!renderIconPng(gpu, font, app, 256, iconPath, err))
+            std::fprintf(stderr, "sf_vr_hud: icon render failed: %s\n", err.c_str());
+
+        UiRenderer renderer;
+        ovr::VROverlayHandle_t main = 0, thumb = 0;
+        if (!renderer.init(gpu, o.width, o.height, font, err)) {
+            std::fprintf(stderr, "sf_vr_hud: renderer init failed: %s\n", err.c_str());
+            rc = 3;
+        } else {
+            ovr::EVROverlayError oe = vr.fn.CreateDashboardOverlay(kOverlayKey, "Upscaler", &main, &thumb);
+            if (oe == ovr::VROverlayError_KeyInUse) {
+                std::fprintf(stderr, "sf_vr_hud: overlay key already in use (another instance)\n");
+                rc = 0;
+                main = 0;
+            } else if (oe != ovr::VROverlayError_None) {
+                std::fprintf(stderr, "sf_vr_hud: CreateDashboardOverlay failed: %s\n", vr.overlayErrorName(oe).c_str());
+                rc = 2;
+                main = 0;
+            }
+        }
+        if (main) {
+            if (thumb && isFile(iconPath)) vr.fn.SetOverlayFromFile(thumb, iconPath.c_str());
+            vr.fn.SetOverlayWidthInMeters(main, 2.0f);
+            vr.fn.SetOverlayInputMethod(main, ovr::VROverlayInputMethod_Mouse);
+            ovr::HmdVector2_t scale{{static_cast<float>(o.width), static_cast<float>(o.height)}};
+            vr.fn.SetOverlayMouseScale(main, &scale);
+            vr.fn.SetOverlayFlag(main, ovr::VROverlayFlags_SendVRSmoothScrollEvents, true);
+
+            ovr::VRVulkanTextureData_t vkData{};
+            vkData.m_pDevice = reinterpret_cast<ovr::VkDevice_T*>(gpu.device);
+            vkData.m_pPhysicalDevice = reinterpret_cast<ovr::VkPhysicalDevice_T*>(gpu.phys);
+            vkData.m_pInstance = reinterpret_cast<ovr::VkInstance_T*>(gpu.instance);
+            vkData.m_pQueue = reinterpret_cast<ovr::VkQueue_T*>(gpu.queue);
+            vkData.m_nQueueFamilyIndex = gpu.queueFamily;
+            vkData.m_nWidth = o.width;
+            vkData.m_nHeight = o.height;
+            vkData.m_nFormat = static_cast<uint32_t>(renderer.format());
+            vkData.m_nSampleCount = 1;
+
+            Ui ui(font);
+            UiInput in;
+            bool wasVisible = false;
+            bool dirty = true;
+            double start = monoMs();
+            auto submit = [&](double now) {
+                buildFrame(ui, app, in, now, o.width, o.height);
+                in.pressed = in.released = false;
+                in.scroll = 0;
+                if (!renderer.render(ui.dl, kClear, err)) {
+                    std::fprintf(stderr, "sf_vr_hud: render failed: %s\n", err.c_str());
+                    return;
+                }
+                vkData.m_nImage = reinterpret_cast<uint64_t>(renderer.currentImage());
+                ovr::Texture_t tex{&vkData, ovr::TextureType_Vulkan, ovr::ColorSpace_Auto};
+                ovr::EVROverlayError te = vr.fn.SetOverlayTexture(main, &tex);
+                if (te != ovr::VROverlayError_None)
+                    std::fprintf(stderr, "sf_vr_hud: SetOverlayTexture: %s\n", vr.overlayErrorName(te).c_str());
+            };
+            submit(monoMs());  // seed the panel so the first dashboard open is never blank
+
+            bool running = true;
+            while (running && !gStop) {
+                double now = monoMs();
+                if (o.exitAfterMs > 0 && now - start > o.exitAfterMs) break;
+                ovr::VREvent_t ev{};
+                while (vr.fn.PollNextEvent(&ev, sizeof(ev))) {
+                    if (ev.eventType == ovr::VREvent_Quit || ev.eventType == ovr::VREvent_DriverRequestedQuit) {
+                        if (vr.fn.AcknowledgeQuit_Exiting) vr.fn.AcknowledgeQuit_Exiting();
+                        running = false;
+                    }
+                }
+                bool inputChanged = false;
+                while (vr.fn.PollNextOverlayEvent(main, &ev, sizeof(ev))) {
+                    switch (ev.eventType) {
+                        case ovr::VREvent_MouseMove:
+                            in.x = ev.data.mouse.x;
+                            in.y = static_cast<float>(o.height) - ev.data.mouse.y;
+                            in.inside = true;
+                            inputChanged = true;
+                            break;
+                        case ovr::VREvent_MouseButtonDown:
+                            if (ev.data.mouse.button & ovr::VRMouseButton_Left) {
+                                in.x = ev.data.mouse.x;
+                                in.y = static_cast<float>(o.height) - ev.data.mouse.y;
+                                in.inside = in.down = in.pressed = true;
+                                inputChanged = true;
+                            }
+                            break;
+                        case ovr::VREvent_MouseButtonUp:
+                            if (ev.data.mouse.button & ovr::VRMouseButton_Left) {
+                                in.x = ev.data.mouse.x;
+                                in.y = static_cast<float>(o.height) - ev.data.mouse.y;
+                                in.down = false;
+                                in.released = true;
+                                inputChanged = true;
+                            }
+                            break;
+                        case ovr::VREvent_ScrollSmooth:
+                            in.scroll += -ev.data.scroll.ydelta * 360.0f;
+                            inputChanged = true;
+                            break;
+                        case ovr::VREvent_ScrollDiscrete:
+                            in.scroll += -ev.data.scroll.ydelta * 64.0f;
+                            inputChanged = true;
+                            break;
+                        case ovr::VREvent_FocusLeave:
+                            in.inside = false;
+                            if (in.down) {
+                                in.down = false;
+                                in.released = true;
+                            }
+                            inputChanged = true;
+                            break;
+                        case ovr::VREvent_Quit:
+                            running = false;
+                            break;
+                        default: break;
+                    }
+                }
+                bool visible = vr.fn.IsOverlayVisible(main);
+                if (!visible) {
+                    if (wasVisible) {
+                        app.flushLive();
+                        app.tick(now, false);
+                        in = UiInput{};
+                    }
+                    wasVisible = false;
+                    usleep(static_cast<useconds_t>(o.hiddenPollMs * 1000.0));
+                    continue;
+                }
+                if (!wasVisible) {
+                    app.onShown(now);
+                    dirty = true;
+                }
+                wasVisible = true;
+                dirty |= app.tick(now, true);
+                if (dirty || inputChanged || ui.animating()) {
+                    submit(now);
+                    dirty = false;
+                }
+                usleep(ui.animating() || in.down ? 11000 : 16000);
+            }
+            app.flushLive();
+            vr.fn.DestroyOverlay(main);
+            std::fprintf(stderr, "sf_vr_hud: session ended (%llu frames rendered)\n",
+                         static_cast<unsigned long long>(renderer.framesRendered()));
+        }
+        renderer.destroy();
+    }
+    gpu.destroy();
+    vr.shutdown();
+    if (lockFd >= 0) close(lockFd);
+    return rc;
+}
+
+int runUnregister(const Options& o) {
+    if (findProcessByComm("vrcompositor") >= 0) importCompositorEnvironment(nullptr);
+    OpenVrRuntime vr;
+    std::string err;
+    if (!vr.load(o.openvrLib, err) || !vr.init(ovr::VRApplication_Background, err)) {
+        std::fprintf(stderr, "sf_vr_hud: --unregister needs a running SteamVR: %s\n", err.c_str());
+        return 2;
+    }
+    std::string manifest = o.manifest.empty() ? joinPath(defaultDataDir(), "sf_vr_hud.vrmanifest") : o.manifest;
+    if (vr.fn.SetApplicationAutoLaunch) vr.fn.SetApplicationAutoLaunch(kAppKey, false);
+    int rc = 0;
+    if (vr.fn.RemoveApplicationManifest) {
+        ovr::EVRApplicationError e = vr.fn.RemoveApplicationManifest(realPath(manifest).c_str());
+        if (e != ovr::VRApplicationError_None) {
+            std::fprintf(stderr, "sf_vr_hud: RemoveApplicationManifest(%s) error %d\n", manifest.c_str(), e);
+            rc = 1;
+        }
+    }
+    vr.shutdown();
+    std::printf("unregistered %s\n", kAppKey);
+    return rc;
+}
+
+bool parseLiveSpec(const std::string& spec, LiveConfig& c) {
+    for (const std::string& kv : split(spec, ',')) {
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(kv.substr(0, eq)), v = trim(kv.substr(eq + 1));
+        long iv = 0;
+        double dv = 0;
+        if (k == "mode") c.mode = v;
+        else if (k == "compare") c.compare = v;
+        else if (k == "roi" && parseInt(v, iv)) c.roi = static_cast<int>(iv);
+        else if (k == "hud" && parseInt(v, iv)) c.hud = iv ? 1 : 0;
+        else if (k == "scale" && parseDouble(v, dv)) c.scale = dv;
+        else if (k == "render_px" && parseInt(v, iv)) c.renderPx = static_cast<int>(iv);
+        else if (k == "sharpness" && parseDouble(v, dv)) c.sharpness = dv;
+        else return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options o;
+    std::string writeIcon, writeManifest, binaryPath, verifyJson;
+    uint32_t iconSize = 256;
+    bool dumpLayout = false, status = false, verifyAbi = false, unregister = false;
+    long printLoAppid = -1;
+    std::string printLoRuntime;
+    long setLiveAppid = -1;
+    std::string setLiveSpec;
+    std::string sharedDir;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "sf_vr_hud: %s needs a value\n", a.c_str());
+                std::exit(64);
+            }
+            return argv[++i];
+        };
+        long v = 0;
+        if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else if (a == "--service") o.service = true;
+        else if (a == "--no-wait") o.noWait = true;
+        else if (a == "--no-cdp") o.noCdp = true;
+        else if (a == "--no-autolaunch") o.autoLaunch = false;
+        else if (a == "--openvr-lib") o.openvrLib = next();
+        else if (a == "--manifest") o.manifest = next();
+        else if (a == "--icon") o.iconPath = next();
+        else if (a == "--hidden-poll-ms" && parseInt(next(), v)) o.hiddenPollMs = static_cast<double>(v);
+        else if (a == "--exit-after-ms" && parseInt(next(), v)) o.exitAfterMs = static_cast<double>(v);
+        else if (a == "--steam-root") o.paths.steamRoot = next();
+        else if (a == "--shared-dir") sharedDir = next();
+        else if (a == "--sysfs-root") o.paths.sysfsRoot = next();
+        else if (a == "--layer-build-dir") o.paths.layerBuildDir = next();
+        else if (a == "--openxr-implicit-dir") o.paths.hostOpenxrDir = next();
+        else if (a == "--cdp-url") o.cdpUrl = next();
+        else if (a == "--font") o.font = next();
+        else if (a == "--size") {
+            std::vector<std::string> wh = split(next(), 'x');
+            long w = 0, h = 0;
+            if (wh.size() != 2 || !parseInt(wh[0], w) || !parseInt(wh[1], h) || w < 640 || h < 400 || w > 4096 || h > 4096) {
+                std::fprintf(stderr, "sf_vr_hud: --size expects WxH (min 640x400)\n");
+                return 64;
+            }
+            o.width = static_cast<uint32_t>(w);
+            o.height = static_cast<uint32_t>(h);
+        } else if (a == "--headless-png") o.headlessPng = next();
+        else if (a == "--select" && parseInt(next(), v)) {
+            o.selectApp = static_cast<uint32_t>(v);
+            o.selectSet = true;
+        } else if (a == "--script") o.script = next();
+        else if (a == "--use-cdp") o.useCdpHeadless = true;
+        else if (a == "--dump-layout") dumpLayout = true;
+        else if (a == "--write-icon") writeIcon = next();
+        else if (a == "--icon-size" && parseInt(next(), v)) iconSize = static_cast<uint32_t>(std::max(32L, std::min(1024L, v)));
+        else if (a == "--write-manifest") writeManifest = next();
+        else if (a == "--binary") binaryPath = next();
+        else if (a == "--print-launch-options" && parseInt(next(), printLoAppid)) printLoRuntime = next();
+        else if (a == "--set-live" && parseInt(next(), setLiveAppid)) setLiveSpec = next();
+        else if (a == "--status") status = true;
+        else if (a == "--list-presets") {
+            for (const Preset& p : kPresets)
+                std::printf("%s %s %s %d %.2f %d %d %d %d\n", p.id, p.mode, p.compare, p.roi, p.sharpness, p.hud, p.renderPx,
+                            p.targetPx, p.hz);
+            return 0;
+        }
+        else if (a == "--unregister") unregister = true;
+        else if (a == "--verify-abi") {
+            verifyAbi = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') verifyJson = argv[++i];
+        } else {
+            std::fprintf(stderr, "sf_vr_hud: unknown or invalid argument '%s' (see --help)\n", a.c_str());
+            return 64;
+        }
+    }
+    o.paths.sharedHostOverride = sharedDir;
+
+    // sigaction without SA_RESTART so a blocking flock()/sleep() in --service mode returns EINTR on stop.
+    struct sigaction sa {};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    if (verifyAbi) {
+        bool ok = false;
+        std::string path = verifyJson.empty() ? kDefaultOpenVrApiJson : verifyJson;
+        std::printf("%s", verifyAbiAgainstJson(path, ok).c_str());
+        return ok ? 0 : 1;
+    }
+    if (unregister) return runUnregister(o);
+    if (printLoAppid >= 0) {
+        GameRuntime rt = printLoRuntime == "lepton" ? GameRuntime::LeptonAndroid : GameRuntime::HostProton;
+        std::printf("%s\n", buildLaunchOptions(o.paths, static_cast<uint32_t>(printLoAppid), rt).c_str());
+        return 0;
+    }
+    if (setLiveAppid >= 0) {
+        LiveConfig c = readLiveConfig(o.paths, static_cast<uint32_t>(setLiveAppid));
+        std::string err;
+        if (!parseLiveSpec(setLiveSpec, c) || !writeLiveConfigs(o.paths, static_cast<uint32_t>(setLiveAppid), c, &err)) {
+            std::fprintf(stderr, "sf_vr_hud: --set-live failed: %s\n", err.empty() ? "bad key" : err.c_str());
+            return 2;
+        }
+        std::printf("%s", formatLiveIni(c).c_str());
+        return 0;
+    }
+    if (!writeManifest.empty()) {
+        std::string err;
+        std::string bin = binaryPath.empty() ? realPath("/proc/self/exe") : binaryPath;
+        std::string icon = o.iconPath.empty() ? joinPath(defaultDataDir(), "icon.png") : o.iconPath;
+        if (!writeFileAtomic(writeManifest, buildVrManifest(bin, icon), 0644, &err)) {
+            std::fprintf(stderr, "sf_vr_hud: %s\n", err.c_str());
+            return 2;
+        }
+        std::printf("%s\n", writeManifest.c_str());
+        return 0;
+    }
+    if (!writeIcon.empty()) {
+        FontAtlas font;
+        loadBestFont(font, o.font, o.paths.steamRoot);
+        GpuContext gpu;
+        std::string err;
+        HudApp app(o.paths, nullptr, nullptr, false);
+        bool ok = gpu.create({}, nullptr, nullptr, err) && renderIconPng(gpu, font, app, iconSize, writeIcon, err);
+        gpu.destroy();
+        if (!ok) {
+            std::fprintf(stderr, "sf_vr_hud: --write-icon failed: %s\n", err.c_str());
+            return 3;
+        }
+        std::printf("%s\n", writeIcon.c_str());
+        return 0;
+    }
+    if (dumpLayout) return runDumpLayout(o);
+    if (status) {
+        ProfilesDb db(o.paths.profilesJson());
+        db.load();
+        Json out = Json::object();
+        Json games = Json::array();
+        for (const GameInfo& g : discoverGames(o.paths, db)) {
+            Json j = Json::object();
+            j.set("appid", Json::number(g.appid));
+            j.set("name", Json::string(g.name));
+            j.set("runtime", Json::string(runtimeLabel(g.runtime)));
+            j.set("enabled", Json::boolean(g.enabled));
+            j.set("target_px", Json::number(g.targetPx));
+            j.set("hz", Json::number(g.hz));
+            LiveConfig c = readLiveConfig(o.paths, g.appid);
+            j.set("live", Json::string(formatLiveIni(c)));
+            games.push(j);
+        }
+        out.set("games", games);
+        LayerTelemetry lt = readLayerTelemetry(o.paths, 0);
+        out.set("backend", Json::string(backendLabel(lt)));
+        HwTelemetry hw = readHwTelemetry(o.paths.sysfsRoot);
+        Json h = Json::object();
+        auto num = [](double v) { return std::isfinite(v) ? Json::number(std::round(v * 100.0) / 100.0) : Json(); };
+        h.set("total_vph_w", num(hw.totalW));
+        h.set("gpu_w", num(hw.gpuW));
+        h.set("cpu_w", num(hw.cpuW));
+        h.set("npu_w", num(hw.npuW));
+        h.set("gpu_mhz", num(hw.gpuMhz));
+        h.set("gpu_temp_c", num(hw.gpuTempC));
+        h.set("fan_rpm", num(hw.fanRpm));
+        out.set("hardware", h);
+        std::printf("%s\n", out.dump(2).c_str());
+        return 0;
+    }
+    if (!o.headlessPng.empty()) return runHeadless(o);
+    return runVr(o, argv);
+}

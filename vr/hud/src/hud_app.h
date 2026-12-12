@@ -1,0 +1,170 @@
+// The Steam Frame upscaler flyout: state, actions (live ini, SteamVR settings, Launch Options) and the
+// SteamOS-dark-themed panel layout built every frame with the immediate-mode UI.
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "model.h"
+#include "steam_cdp.h"
+#include "ui.h"
+
+namespace sfhud {
+
+// Implemented by the OpenVR runtime glue (and by fakes in tests / headless mode).
+class SteamVrBridge {
+public:
+    virtual ~SteamVrBridge() = default;
+    virtual bool connected() const = 0;
+    virtual bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) = 0;
+    virtual bool getAppInt(uint32_t appid, const char* key, int& value) = 0;
+    virtual uint32_t activeSceneAppId() = 0;
+    virtual bool sampleCompositor(CompositorSample& out) = 0;
+    virtual float displayHz() = 0;
+};
+
+class JobRunner {
+public:
+    explicit JobRunner(bool async) : async_(async) {}
+    ~JobRunner();
+    void post(std::function<void()> job);
+    void waitIdle();
+
+private:
+    void loop();
+    bool async_;
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    bool busy_ = false;
+    bool stop_ = false;
+};
+
+struct StatusLine {
+    enum Kind { Info, Ok, Error } kind = Info;
+    std::string text;
+    double atMs = -1e9;
+};
+
+class HudApp {
+public:
+    HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs = true);
+    ~HudApp();
+
+    void refreshGames();
+    void onShown(double nowMs);
+    // Applies finished background jobs, flushes throttled writes and refreshes telemetry (2 Hz).
+    // Returns true when the panel must be redrawn.
+    bool tick(double nowMs, bool visible);
+    void build(Ui& ui);
+    void drawIcon(DrawList& dl, const FontAtlas& font, float size) const;
+
+    // Actions (also used by tests / CLI)
+    void selectApp(uint32_t appid);
+    void setLive(const LiveConfig& c, bool final);
+    void applyPreset(int index);
+    void setTargetPx(int px);
+    void setHz(int hz);
+    void setEnabled(bool enable);
+    void waitJobs() { jobs_.waitIdle(); drainResults(); }
+    // Writes any throttled live change immediately (hide / quit / shutdown).
+    void flushLive() {
+        if (liveDirty_) writeLiveNow();
+    }
+
+    const std::vector<GameInfo>& games() const { return games_; }
+    uint32_t selectedAppId() const { return selected_; }
+    uint32_t activeAppId() const { return activeAppId_; }
+    const LiveConfig& live() const { return live_; }
+    int targetPx() const { return targetPx_; }
+    int hz() const { return hz_; }
+    const StatusLine& status() const { return status_; }
+    int matchingPreset() const;
+    bool advancedOpen() const { return advanced_; }
+    std::string footerInfo;  // e.g. "Vulkan · Turnip Adreno 750 · Noto Sans" (shown under Advanced)
+
+private:
+    const GameInfo* selectedGame() const;
+    GameInfo* findGame(uint32_t appid);
+    void setStatus(StatusLine::Kind k, const std::string& text);
+    void post(std::function<void()> work);
+    void postResult(std::function<void()> apply);
+    void drainResults();
+    void writeLiveNow();
+    void refreshTelemetry(double nowMs);
+
+    // Panel sections
+    void drawBackground(Ui& ui);
+    void drawHeader(Ui& ui, const Rect& r);
+    void drawLibrary(Ui& ui, const Rect& r);
+    void drawGameHeader(Ui& ui, const Rect& r);
+    void drawPresets(Ui& ui, const Rect& r);
+    float liveCardHeight() const;
+    void drawLive(Ui& ui, const Rect& r);
+    void drawNextLaunch(Ui& ui, const Rect& r);
+    void drawToast(Ui& ui);
+    void drawTooltip(Ui& ui);
+
+    // Widgets
+    int segmented(Ui& ui, const std::string& id, const Rect& r, const std::vector<std::string>& labels, int selected,
+                  bool enabled = true);
+    bool toggle(Ui& ui, const std::string& id, const Rect& r, bool on, bool enabled = true);
+    bool slider(Ui& ui, const std::string& id, const Rect& r, double& value, double lo, double hi, double step,
+                bool enabled, bool& released);
+    bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true);
+    void card(Ui& ui, const Rect& r, const std::string& title, const std::string& hint);
+    void rowLabel(Ui& ui, const Rect& r, const std::string& text);
+
+    HudPaths paths_;
+    SteamVrBridge* vr_;
+    LaunchOptionsClient* lo_;
+    ProfilesDb db_;
+    JobRunner jobs_;
+    std::mutex resultsMu_;
+    std::vector<std::function<void()>> results_;
+
+    std::vector<GameInfo> games_;
+    bool discovering_ = false;
+    bool discoveredOnce_ = false;
+    uint32_t selected_ = 0;
+    uint32_t activeAppId_ = 0;
+    uint32_t lastAutoSelected_ = 0;
+    LiveConfig live_;
+    bool liveFromAppFile_ = false;
+    int targetPx_ = 3024;
+    int hz_ = 90;
+    bool enableBusy_ = false;
+    bool liveDirty_ = false;
+    double lastLiveWriteMs_ = -1e9;
+    double nowMs_ = 0.0;
+
+    double listScroll_ = 0.0;
+    double listScrollTarget_ = 0.0;
+    double rightScroll_ = 0.0;
+    double rightScrollTarget_ = 0.0;
+    bool advanced_ = false;
+    bool revealAdvanced_ = false;
+    struct Tooltip {
+        bool show = false;
+        Rect anchor;
+        std::string title, text;
+    } tooltip_;
+
+    LayerTelemetry layerTelem_;
+    HwTelemetry hw_;
+    CompositorSample compPrev_;
+    CompositorRates rates_;
+    float displayHz_ = 0.0f;
+    double lastTelemetryMs_ = -1e9;
+
+    StatusLine status_;
+};
+
+}  // namespace sfhud

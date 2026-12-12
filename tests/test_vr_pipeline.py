@@ -7,7 +7,6 @@ import unittest
 
 import numpy as np
 
-from decky_plugin.py_modules import sf_vr_toolkit as tk_mod
 from scripts import sf_vr_cdspd as daemon_mod
 from scripts import sf_vr_lepton as lepton_mod
 from scripts import vr_cdsp_kernel as vk
@@ -168,50 +167,6 @@ class VrPipelineTests(unittest.TestCase):
         w0 = vk.make_default_weights()
         w1 = train_mod.weights_from_dict(train_mod.weights_to_dict(w0))
         self.assertEqual(vk.pack_vr_weights(w0), vk.pack_vr_weights(w1))
-
-    def test_decky_toolkit_discovers_games_and_isolates_per_app_profiles(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            build_dir = root / "build"
-            (build_dir / "android").mkdir(parents=True)
-            (build_dir / lepton_mod.LAYER_SO_NAME).write_bytes(b"\x7fELF-glibc")
-            (build_dir / "android" / lepton_mod.LAYER_SO_NAME).write_bytes(b"\x7fELF-bionic")
-
-            steam_root = root / "Steam"
-            (steam_root / "androidarm64").mkdir(parents=True)
-            steamapps = steam_root / "steamapps"
-            (steamapps / "common" / "SynthRiders").mkdir(parents=True)
-            (steamapps / "common" / "SynthRiders" / "SynthRidersFrame.apk").write_bytes(b"PK")
-            (steamapps / "common" / "Beat Saber" / "Plugins").mkdir(parents=True)
-            (steamapps / "common" / "Beat Saber" / "Plugins" / "UnityOpenXR.dll").write_bytes(b"MZ")
-            (steamapps / "common" / "HL2VR" / "bin").mkdir(parents=True)
-            (steamapps / "common" / "HL2VR" / "bin" / "openvr_api.dll").write_bytes(b"MZ")
-
-            (steamapps / "appmanifest_885000.acf").write_text('"appid" "885000"\n"name" "Synth Riders"\n"installdir" "SynthRiders"\n')
-            (steamapps / "appmanifest_620980.acf").write_text('"appid" "620980"\n"name" "Beat Saber"\n"installdir" "Beat Saber"\n')
-            (steamapps / "appmanifest_658920.acf").write_text('"appid" "658920"\n"name" "HL2VR"\n"installdir" "HL2VR"\n')
-
-            tk = tk_mod.SfVrToolkit(
-                steam_root=steam_root,
-                build_dir=build_dir,
-                host_openxr_dir=root / "host_openxr",
-                steamvr_settings_path=root / "steamvr.vrsettings",
-            )
-            staged = tk.ensure_layers_staged()
-            self.assertEqual(staged, {"android_bionic": True, "host_glibc": True})
-
-            games = {g["appid"]: g for g in tk.discover_games(query_steam_cef=False)}
-            self.assertEqual(games[885000]["runtime"], "lepton_android")
-            self.assertEqual(games[620980]["runtime"], "host_proton")
-            self.assertEqual(games[658920]["runtime"], "openvr_legacy")
-            self.assertFalse(games[658920]["supported"])
-
-            r1 = tk.apply_profile(885000, render_px=1920, mode="sgsr1", apply_steam_cef=False, apply_steamvr=False)
-            r2 = tk.apply_profile(620980, render_px=2160, mode="fgpu", apply_steam_cef=False, apply_steamvr=False)
-            self.assertEqual(r1["config"]["render_px"], "1920")
-            self.assertEqual(r2["config"]["render_px"], "2160")
-            self.assertIn("live_885000.ini", tk.build_launch_options_for_app(885000, "lepton_android"))
-            self.assertIn("live_620980.ini", tk.build_launch_options_for_app(620980, "host_proton"))
 
 
 if __name__ == "__main__":

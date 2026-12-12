@@ -297,6 +297,8 @@ void HudApp::setEnabled(bool enable) {
             if (!st.error.empty()) {
                 // Never point Launch Options at a layer that failed to stage.
                 err = "layer staging: " + st.error;
+            } else if (runtime == GameRuntime::OpenVrLegacy && !st.openvrShim) {
+                err = std::string("layer staging: missing ") + kOpenVrShimSoName;
             } else if (!lo) {
                 err = "Steam CEF client unavailable";
             } else if (writeLiveConfigs(paths, appid, live, nullptr) && lo->get(appid, cur, err) &&
@@ -913,7 +915,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Display res");
     std::vector<std::string> tp;
     for (int px : kTargetPxOptions) tp.push_back(std::to_string(px));
-    float tW = 330;
+    float tW = 410;
     int ti = segmented(ui, "next.target", Rect{r.x + x0 + lw, y + 2, tW, rowH - 4}, tp,
                        vrOk ? indexOf(kTargetPxOptions, targetPx_) : -1, vrOk);
     if (ti >= 0) setTargetPx(kTargetPxOptions[ti]);

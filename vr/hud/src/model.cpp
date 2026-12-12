@@ -108,6 +108,7 @@ std::string HudPaths::telemetryContainer(uint32_t appid) const {
 std::string HudPaths::profilesJson() const { return joinPath(sharedHost(), "toolkit_profiles.json"); }
 std::string HudPaths::sockHost() const { return joinPath(sharedHost(), "cdsp.sock"); }
 std::string HudPaths::sockContainer() const { return joinPath(sharedContainer, "cdsp.sock"); }
+std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
 std::string HudPaths::hostImplicitManifest() const {
     std::string dir = hostOpenxrDir.empty() ? joinPath(homeDir(), ".local/share/openxr/1/api_layers/implicit.d")
                                             : hostOpenxrDir;
@@ -148,7 +149,7 @@ const char* runtimeLabel(GameRuntime r) {
     switch (r) {
         case GameRuntime::LeptonAndroid: return "Android \xC2\xB7 Lepton";
         case GameRuntime::HostProton: return "Proton / Host";
-        case GameRuntime::OpenVrLegacy: return "OpenVR only";
+        case GameRuntime::OpenVrLegacy: return "OpenVR \xC2\xB7 Proton";
     }
     return "?";
 }
@@ -260,9 +261,9 @@ GameRuntime detectRuntime(const std::string& installPath) {
                 continue;
             }
             std::string lname = toLower(e->d_name);
-            if (endsWith(lname, ".dll")) {
+            if (endsWith(lname, ".dll") || endsWith(lname, ".so")) {
                 if (lname.find("openxr") != std::string::npos) hasOpenXr = true;
-                else if (lname == "openvr_api.dll") hasOpenVr = true;
+                else if (lname == "openvr_api.dll" || lname == "libopenvr_api.so") hasOpenVr = true;
             }
         }
         closedir(d);
@@ -371,9 +372,16 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
             "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %%command%%",
             paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
     }
+    if (runtime == GameRuntime::OpenVrLegacy) {
+        return strfmt(
+            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s taskset -c 2-7 %%command%%",
+            paths.openvrShimHost().c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(),
+            paths.telemetryHost(appid).c_str());
+    }
     return strfmt(
         "ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
-        "SF_VR_TELEMETRY_FILE=%s %%command%%",
+        "SF_VR_TELEMETRY_FILE=%s taskset -c 2-7 %%command%%",
         paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str());
 }
 
@@ -446,6 +454,18 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
             return r;
         }
         r.hostGlibc = true;
+    }
+
+    std::string openvrSrc = joinPath(paths.layerBuildDir, kOpenVrShimSoName);
+    if (isFile(openvrSrc)) {
+        std::string err;
+        if (!copyFileAtomic(openvrSrc, paths.openvrShimHost(), 0755, &err)) {
+            r.error = err;
+            return r;
+        }
+        r.openvrShim = true;
+    } else if (isFile(paths.openvrShimHost())) {
+        r.openvrShim = true;
     }
     return r;
 }

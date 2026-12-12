@@ -189,7 +189,7 @@ static void testDiscovery() {
         CHECK_EQ(games[0].hz, 120);
         CHECK_EQ(games[1].name, std::string("The Lab"));
         CHECK(games[1].runtime == GameRuntime::OpenVrLegacy);
-        CHECK(!games[1].supported());
+        CHECK(games[1].supported());
         CHECK_EQ(games[2].name, std::string("VRChat"));
         CHECK(games[2].runtime == GameRuntime::HostProton);
         CHECK_EQ(games[2].targetPx, 3024);
@@ -209,8 +209,15 @@ static void testLaunchOptionsAndProfiles() {
              std::string("ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json %command%"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
+    CHECK_EQ(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy),
+             std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
+                         "ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json taskset -c 2-7 %command%"));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 1, GameRuntime::LeptonAndroid)));
+    CHECK(launchOptionsEnabled(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy)));
     CHECK(!launchOptionsEnabled("PROTON_LOG=1 %command%"));
 
     std::string root = makeTempDir();
@@ -233,13 +240,16 @@ static void testStaging() {
     HudPaths p = makeSteamTree(root);
     put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
     put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
+    put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
     mkdirs(p.steamRoot + "/androidarm64");
     mkdirs(p.steamRoot + "/steamapps/common/Lepton");
     StageResult r = ensureLayersStaged(p);
     CHECK(r.error.empty());
     CHECK(r.androidBionic);
     CHECK(r.hostGlibc);
+    CHECK(r.openvrShim);
     CHECK_EQ(slurp(p.steamRoot + "/androidarm64/libXrApiLayer_SF_vr_upscale.so"), std::string("bionic"));
+    CHECK_EQ(slurp(p.openvrShimHost()), std::string("openvr_shim"));
     Json lepton, host;
     CHECK(Json::parse(slurp(p.steamRoot + "/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/"
                             "XrApiLayer_SF_vr_upscale.json"),
@@ -681,7 +691,9 @@ static void testHudApp() {
     // Next-launch controls
     CHECK(d.click("next.render.2"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1728);
-    CHECK(d.click("next.target.3"));
+    CHECK(d.click("next.target.1"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 2496);
+    CHECK(d.click("next.target.4"));
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3408);
     CHECK(d.click("next.hz.1"));
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
@@ -702,12 +714,23 @@ static void testHudApp() {
     d.frame();
     CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
 
-    // Select another game from the library list; legacy OpenVR titles disable the controls.
+    // Select an OpenVR-only title: controls are enabled; enabling requires staged libsf_vr_openvr_upscale.so.
     CHECK(d.click("game.450390"));
     CHECK_EQ(app.selectedAppId(), 450390u);
-    int before = vr.setCalls;
-    d.click("next.target.0");
-    CHECK_EQ(vr.setCalls, before);
+    CHECK(d.click("next.target.0"));
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(app.status().kind == StatusLine::Error);
+    CHECK(app.status().text.find("libsf_vr_openvr_upscale.so") != std::string::npos);
+    put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(app.status().kind == StatusLine::Ok);
+    CHECK(lo.opts[450390].find("LD_PRELOAD=") != std::string::npos);
+    CHECK(lo.opts[450390].find("libsf_vr_openvr_upscale.so") != std::string::npos);
     CHECK(d.click("game.0"));
     CHECK_EQ(app.selectedAppId(), 0u);
     CHECK(d.click("preset.0"));

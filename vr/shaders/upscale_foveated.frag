@@ -20,7 +20,7 @@ layout(push_constant) uniform PushConsts {
     int bpr;
     int npuActive;
     int featherPx;
-    int modeFlags; // bits 0..3: dispMode | bit 4: hud | bits 7..8: compare | bit 10 (1024): isSrgbAttachment
+    int modeFlags; // bits 0..3: dispMode | bit 4: hud | bits 7..8: compare | bit 10 (1024): unormInSrgbOut | bit 11 (2048): srgbInSrgbOut | bit 12 (4096): hasSrcSubrect
     float tanL;
     float tanR;
     float tanY0;
@@ -32,7 +32,23 @@ layout(push_constant) uniform PushConsts {
     float sharpness;
 } pc;
 
-vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt) {
+vec3 toPercep(vec3 c) {
+    return ((pc.modeFlags & 2048) != 0) ? sqrt(max(c, vec3(0.0))) : c;
+}
+
+vec4 toPercep4(vec4 c) {
+    return ((pc.modeFlags & 2048) != 0) ? sqrt(max(c, vec4(0.0))) : c;
+}
+
+vec3 fromPercep(vec3 c) {
+    return ((pc.modeFlags & 2048) != 0) ? (c * c) : c;
+}
+
+vec3 hudColor(vec3 srgbCol) {
+    return ((pc.modeFlags & 2048) != 0) ? (srgbCol * srgbCol) : srgbCol;
+}
+
+vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt, vec2 uvLo, vec2 uvHi) {
     vec2 texSize = vec2(float(pc.inW), float(pc.inH));
     vec2 invSize = 1.0 / texSize;
     vec2 pos = uv * texSize;
@@ -46,9 +62,9 @@ vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt) {
     vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
     vec2 w3f  = 0.5 * (f3 - f2);
 
-    vec2 tc0  = clamp((tc1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
-    vec2 tc3  = clamp((tc1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
-    vec2 tc12 = clamp((tc1 + w2f / max(w12f, vec2(1e-5))) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+    vec2 tc0  = clamp((tc1 - 1.0) * invSize, uvLo, uvHi);
+    vec2 tc3  = clamp((tc1 + 2.0) * invSize, uvLo, uvHi);
+    vec2 tc12 = clamp((tc1 + w2f / max(w12f, vec2(1e-5))) * invSize, uvLo, uvHi);
 
     f16vec2 w0 = f16vec2(w0f), w12 = f16vec2(w12f), w3 = f16vec2(w3f);
     float16_t s0 = w12.x * w0.y;
@@ -58,11 +74,11 @@ vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt) {
     float16_t s4 = w12.x * w3.y;
     float16_t invSum = float16_t(1.0) / max(w12.x + w12.y - s2, float16_t(1e-3));
 
-    f16vec3 c0 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc0.y ), 0.0).rgb);
-    f16vec3 c1 = f16vec3(textureLod(uLowResEye, vec2(tc0.x,  tc12.y), 0.0).rgb);
-    f16vec3 c2 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc12.y), 0.0).rgb);
-    f16vec3 c3 = f16vec3(textureLod(uLowResEye, vec2(tc3.x,  tc12.y), 0.0).rgb);
-    f16vec3 c4 = f16vec3(textureLod(uLowResEye, vec2(tc12.x, tc3.y ), 0.0).rgb);
+    f16vec3 c0 = f16vec3(toPercep(textureLod(uLowResEye, vec2(tc12.x, tc0.y ), 0.0).rgb));
+    f16vec3 c1 = f16vec3(toPercep(textureLod(uLowResEye, vec2(tc0.x,  tc12.y), 0.0).rgb));
+    f16vec3 c2 = f16vec3(toPercep(textureLod(uLowResEye, vec2(tc12.x, tc12.y), 0.0).rgb));
+    f16vec3 c3 = f16vec3(toPercep(textureLod(uLowResEye, vec2(tc3.x,  tc12.y), 0.0).rgb));
+    f16vec3 c4 = f16vec3(toPercep(textureLod(uLowResEye, vec2(tc12.x, tc3.y ), 0.0).rgb));
 
     f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
@@ -76,16 +92,16 @@ vec3 sampleCatmullRom5Rcas(vec2 uv, float sharpAmt) {
         f16vec3 hiLim = min(cMax + float16_t(0.05) * float16_t(sharpAmt) * span, f16vec3(1.0));
         bicubic = clamp(bicubic + (bicubic - neigh) * wSharp, loLim, hiLim);
     }
-    return vec3(bicubic);
+    return fromPercep(vec3(bicubic));
 }
 
 vec3 sampleBilinear(vec2 uv) {
     return textureLod(uLowResEye, uv, 0.0).rgb;
 }
 
-vec3 sampleNearest(int ox, int oy) {
-    int sx = clamp((ox * pc.inW) / max(pc.outW, 1), 0, pc.inW - 1);
-    int sy = clamp((oy * pc.inH) / max(pc.outH, 1), 0, pc.inH - 1);
+vec3 sampleNearest(int ox, int oy, ivec2 subOrigin, ivec2 subSize) {
+    int sx = subOrigin.x + clamp((ox * subSize.x) / max(pc.outW, 1), 0, subSize.x - 1);
+    int sy = subOrigin.y + clamp((oy * subSize.y) / max(pc.outH, 1), 0, subSize.y - 1);
     return texelFetch(uLowResEye, ivec2(sx, sy), 0).rgb;
 }
 
@@ -115,70 +131,72 @@ vec2 sgsr1EdgeDirection(vec4 left, vec4 right) {
     return delta * inversesqrt(delta.x * delta.x + delta.y * delta.y + 3.075740e-05);
 }
 
-vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness) {
-    vec3 color = textureLod(uLowResEye, uv, 0.0).rgb;
+vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     vec2 texSize = vec2(float(pc.inW), float(pc.inH));
     vec2 invSize = 1.0 / texSize;
+    uv = clamp(uv, uvLo + 1.5 * invSize, max(uvLo + 1.5 * invSize, uvHi - 1.5 * invSize));
+    vec3 baseLin = textureLod(uLowResEye, uv, 0.0).rgb;
+    vec3 color = toPercep(baseLin);
     vec2 imgCoord = uv * texSize + vec2(-0.5, 0.5);
     vec2 imgCoordPixel = floor(imgCoord);
     vec2 coord = imgCoordPixel * invSize;
     vec2 pl = imgCoord - imgCoordPixel;
-    vec4 left = textureGather(uLowResEye, coord, 1);
+    vec4 left = toPercep4(textureGather(uLowResEye, coord, 1));
 
     float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
-    if (edgeVote > (4.0 / 255.0)) {
-        coord.x += invSize.x;
-        vec4 right = textureGather(uLowResEye, coord + vec2(invSize.x, 0.0), 1);
-        vec4 upDown;
-        upDown.xy = textureGather(uLowResEye, coord + vec2(0.0, -invSize.y), 1).wz;
-        upDown.zw = textureGather(uLowResEye, coord + vec2(0.0,  invSize.y), 1).yx;
-
-        float mean = (left.y + left.z + right.x + right.w) * 0.25;
-        left -= vec4(mean);
-        right -= vec4(mean);
-        upDown -= vec4(mean);
-        float cw = color.g - mean;
-
-        float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
-                    abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
-                    abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
-        float sumMean = min(10.14185 / max(sum, 1e-5), 120.0);
-        vec3 data = vec3(sumMean * sumMean, sgsr1EdgeDirection(left, right));
-
-        vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
-        aWY += sgsr1WeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
-        aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
-        aWY += sgsr1WeightY(pl.x,       pl.y - 2.0, upDown.w, data);
-        aWY += sgsr1WeightY(pl.x + 1.0, pl.y - 1.0, left.x,   data);
-        aWY += sgsr1WeightY(pl.x,       pl.y - 1.0, left.y,   data);
-        aWY += sgsr1WeightY(pl.x,       pl.y,       left.z,   data);
-        aWY += sgsr1WeightY(pl.x + 1.0, pl.y,       left.w,   data);
-        aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 1.0, right.x,  data);
-        aWY += sgsr1WeightY(pl.x - 2.0, pl.y - 1.0, right.y,  data);
-        aWY += sgsr1WeightY(pl.x - 2.0, pl.y,       right.z,  data);
-        aWY += sgsr1WeightY(pl.x - 1.0, pl.y,       right.w,  data);
-
-        float finalY = aWY.y / aWY.x;
-        float maxY = max(max(left.y, left.z), max(right.x, right.w));
-        float minY = min(min(left.y, left.z), min(right.x, right.w));
-        float sharpScale = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
-        float deltaY = clamp(sharpScale * finalY, minY, maxY) - cw;
-        deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
-        color = clamp(color + vec3(deltaY), 0.0, 1.0);
+    if (edgeVote <= (4.0 / 255.0)) {
+        return baseLin;
     }
-    return color;
+    coord.x += invSize.x;
+    vec4 right = toPercep4(textureGather(uLowResEye, coord + vec2(invSize.x, 0.0), 1));
+    vec4 upDown;
+    upDown.xy = toPercep4(textureGather(uLowResEye, coord + vec2(0.0, -invSize.y), 1)).wz;
+    upDown.zw = toPercep4(textureGather(uLowResEye, coord + vec2(0.0,  invSize.y), 1)).yx;
+
+    float mean = (left.y + left.z + right.x + right.w) * 0.25;
+    left -= vec4(mean);
+    right -= vec4(mean);
+    upDown -= vec4(mean);
+    float cw = color.g - mean;
+
+    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
+                abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
+                abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+    float sumMean = min(10.14185 / max(sum, 1e-5), 120.0);
+    vec3 data = vec3(sumMean * sumMean, sgsr1EdgeDirection(left, right));
+
+    vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
+    aWY += sgsr1WeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
+    aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
+    aWY += sgsr1WeightY(pl.x,       pl.y - 2.0, upDown.w, data);
+    aWY += sgsr1WeightY(pl.x + 1.0, pl.y - 1.0, left.x,   data);
+    aWY += sgsr1WeightY(pl.x,       pl.y - 1.0, left.y,   data);
+    aWY += sgsr1WeightY(pl.x,       pl.y,       left.z,   data);
+    aWY += sgsr1WeightY(pl.x + 1.0, pl.y,       left.w,   data);
+    aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 1.0, right.x,  data);
+    aWY += sgsr1WeightY(pl.x - 2.0, pl.y - 1.0, right.y,  data);
+    aWY += sgsr1WeightY(pl.x - 2.0, pl.y,       right.z,  data);
+    aWY += sgsr1WeightY(pl.x - 1.0, pl.y,       right.w,  data);
+
+    float finalY = aWY.y / aWY.x;
+    float maxY = max(max(left.y, left.z), max(right.x, right.w));
+    float minY = min(min(left.y, left.z), min(right.x, right.w));
+    float sharpScale = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
+    float deltaY = clamp(sharpScale * finalY, minY, maxY) - cw;
+    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
+    return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
 }
 
-vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 uv, float r, float rOuter) {
+vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 srcUv, vec2 uvLo, vec2 uvHi, ivec2 subOrigin, ivec2 subSize, float r, float rOuter) {
     if (compareMode == 3) {
-        if (r >= rOuter) return sampleBilinear(uv);
-        vec3 fc = sampleCatmullRom5Rcas(uv, pc.sharpness);
+        if (r >= rOuter) return sampleBilinear(srcUv);
+        vec3 fc = sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
         float rIn = rOuter * 0.80;
-        return (r <= rIn) ? fc : mix(sampleBilinear(uv), fc, smoothstep(rOuter, rIn, r));
+        return (r <= rIn) ? fc : mix(sampleBilinear(srcUv), fc, smoothstep(rOuter, rIn, r));
     }
-    if (compareMode == 2) return sampleBilinear(uv);
-    if (compareMode == 1) return sampleCatmullRom5Rcas(uv, 0.0);
-    return sampleNearest(ox, oy);
+    if (compareMode == 2) return sampleBilinear(srcUv);
+    if (compareMode == 1) return sampleCatmullRom5Rcas(srcUv, 0.0, uvLo, uvHi);
+    return sampleNearest(ox, oy, subOrigin, subSize);
 }
 
 void writeOut(vec3 col) {
@@ -197,13 +215,20 @@ void main() {
     int oy = int(gl_FragCoord.y);
     vec2 uv = gl_FragCoord.xy / vec2(float(pc.outW), float(pc.outH));
 
+    ivec2 subOrigin = ((pc.modeFlags & 4096) != 0) ? ivec2(pc.roiOutX, pc.roiOutY) : ivec2(0, 0);
+    ivec2 subSize   = ((pc.modeFlags & 4096) != 0) ? ivec2(pc.roiOutW, pc.roiOutH) : ivec2(pc.inW, pc.inH);
+    vec2 invSize    = 1.0 / vec2(float(pc.inW), float(pc.inH));
+    vec2 uvLo       = (vec2(subOrigin) + vec2(0.5)) * invSize;
+    vec2 uvHi       = (vec2(subOrigin + subSize) - vec2(0.5)) * invSize;
+    vec2 srcUv      = clamp((vec2(subOrigin) + uv * vec2(subSize)) * invSize, uvLo, uvHi);
+
     int  dispMode    = pc.modeFlags & 15;
     bool hudOn       = (pc.modeFlags & 16) != 0;
     int  compareMode = (pc.modeFlags >> 7) & 3;
 
-    if (dispMode == 3) { writeOut(sampleNearest(ox, oy)); return; }
-    if (dispMode == 4) { writeOut(sampleBilinear(uv)); return; }
-    if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(uv, pc.sharpness)); return; }
+    if (dispMode == 3) { writeOut(sampleNearest(ox, oy, subOrigin, subSize)); return; }
+    if (dispMode == 4) { writeOut(sampleBilinear(srcUv)); return; }
+    if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi)); return; }
 
     vec3 dEye = vec3(mix(pc.tanL, pc.tanR, uv.x), mix(pc.tanY0, pc.tanY1, uv.y), -1.0);
     vec3 dHead = vec3(
@@ -219,28 +244,29 @@ void main() {
     bool useSgsr = (dispMode == 7 || dispMode == 8);
 
     if (isSplit && hudOn && abs(headTan.x) <= 0.0020) {
-        writeOut(vec3(0.15, 0.95, 0.55));
+        writeOut(hudColor(vec3(0.15, 0.95, 0.55)));
         return;
     }
     if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0020) {
-        writeOut(vec3(0.15, 0.85, 1.00));
+        writeOut(hudColor(vec3(0.15, 0.85, 1.00)));
         return;
     }
     if (isSplit && headTan.x < 0.0) {
-        writeOut(sampleCompareBaseline(compareMode, ox, oy, uv, r, rOuter));
+        writeOut(sampleCompareBaseline(compareMode, ox, oy, srcUv, uvLo, uvHi, subOrigin, subSize, r, rOuter));
         return;
     }
     if (r >= rOuter) {
-        writeOut(sampleBilinear(uv));
+        writeOut(sampleBilinear(srcUv));
         return;
     }
 
-    vec3 fovCol = useSgsr ? sampleSgsr1Edge(uv, pc.sharpness) : sampleCatmullRom5Rcas(uv, pc.sharpness);
+    vec3 fovCol = useSgsr ? sampleSgsr1Edge(srcUv, pc.sharpness, uvLo, uvHi)
+                          : sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
     float rInner = rOuter * 0.80;
     if (r <= rInner) {
         writeOut(fovCol);
         return;
     }
-    vec3 linCol = sampleBilinear(uv);
+    vec3 linCol = sampleBilinear(srcUv);
     writeOut(mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));
 }

@@ -12,6 +12,7 @@ HUD="$OUT_DIR/sf_vr_hud"
 MOCK="$OUT_DIR/libopenvr_api_mock.so"
 WORK="$(mktemp -d /tmp/sf_vr_hud_it.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
+export XDG_RUNTIME_DIR="$WORK"
 
 pass() { echo "ok    $*"; }
 fail() { echo "FAIL  $*" >&2; exit 1; }
@@ -92,7 +93,7 @@ pass "icon + .vrmanifest"
 "$HUD" --status "${COMMON[@]}" > "$WORK/status.json"
 need '"backend": "Direct GLES 3.2"' "$WORK/status.json"
 need '"total_vph_w": 7.84' "$WORK/status.json"
-need '"runtime": "OpenVR only"' "$WORK/status.json"
+need '"runtime": "OpenVR · Proton"' "$WORK/status.json"
 pass "--status discovery + telemetry"
 
 echo "== mock OpenVR runtime session (scripted laser click on preset 0)"

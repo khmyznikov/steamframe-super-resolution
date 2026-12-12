@@ -566,18 +566,20 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
    - **Multi-pass Temporal (`SGSR v2` / Vela `ANF`):** Requires engine-internal `InputDepth`, dynamic object `InputVelocity`, and per-frame Halton projection `jitterOffset` (`~5.3–5.7 ms` stereo at `3024²`), which closed-source OpenXR titles do not expose unless using `XR_FB_space_warp` / engine plugins.
    - **Hexagon v75 CDSP NPU (`VRS2`):** Verified rock-solid on stock firmware (`+150–250 mW` NPU rail draw, `0` tracking drops), but synchronous single-frame spatial SR adds serial `xrEndFrame` latency (`~6.8 ms`) for `< 0.8 dB` over `SGSR v1`. High-ROI future NPU targets are **asynchronous NPU Optical Flow / SpaceWarp** (overlapping GPU rendering with `0 ms` serial stall) and **temporal NPU SR** when motion vectors are available.
 
-3. **Installed Steam Frame titles & Native Vulkan OpenXR compatibility:**
-   Both `libXrApiLayer_SF_vr_upscale.so` (host `glibc` `aarch64`, loadable user-local via `~/.local/share/openxr/1/api_layers/implicit.d/`) and `android/libXrApiLayer_SF_vr_upscale.so` (Lepton `Bionic` `aarch64`) already implement `XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`:
+3. **Installed Steam Frame titles — OpenXR (Lepton + Proton) & OpenVR (`VRClientCoreFactory` shim):**
+   - **OpenXR titles:** `libXrApiLayer_SF_vr_upscale.so` (host `glibc` `aarch64`, via `~/.local/share/openxr/1/api_layers/implicit.d/`) and `android/libXrApiLayer_SF_vr_upscale.so` (Lepton `Bionic` `aarch64`) intercept `XR_KHR_opengl_es_enable`, `XR_KHR_vulkan_enable`, and `XR_KHR_vulkan_enable2`.
+   - **OpenVR titles (*Half-Life 2: VR Mod*, etc.):** [`vr/openvr_shim/sf_vr_openvr_upscale.cpp`](./vr/openvr_shim/sf_vr_openvr_upscale.cpp) builds `libsf_vr_openvr_upscale.so`, a freestanding `aarch64` C++17 interceptor (`NEEDED`: `libc.so.6` / `libm.so.6` only — zero `libstdc++` or link-time `libvulkan`, so `SteamLinuxRuntime_4-arm64` / `pressure-vessel` preloads it cleanly without container ABI clashes). Because Proton 11 ARM64's `aarch64-unix/vrclient.so` already translates 32-bit/64-bit Windows D3D9/D3D11 eye textures (DXVK) into native `aarch64` Turnip `VRVulkanTextureData_t` (`VK_FORMAT_B8G8R8A8_SRGB`) before `dlopen`ing `/opt/steamvr/bin/linuxarm64/vrclient.so`, intercepting `dlopen` on SteamVR's `vrclient.so` (leaving `dlsym` untouched so `gameoverlayrenderer.so`'s `RTLD_NEXT` hooks never collide) scales `IVRSystem::GetRecommendedRenderTargetSize` (`VRApplication_Scene` only) and runs the exact same zero-copy `VkRenderPass` `SGSR v1` shader inside `IVRCompositor::Submit` (`IVRCompositor_029` slot `6` / `015..028` slot `5`, preserving `Submit_TextureWithPose`, D3D9 Y-flipped `VRTextureBounds_t`, side-by-side `2W × H` stereo-atlas cropping with seam-clamped `SGSR v1` taps, MSAA resolve, and non-mutable UBWC `SRGB` image views).
+     - **OpenVR `dmabuf` copy & Source Engine FEX notes:** Unlike OpenXR (`xrAcquireSwapchainImage`, `0` copies), OpenVR's `vrclient.so` blits each submitted `VkImage` into an internal remote `dmabuf` image—doubling output bandwidth (`+0.76 ms` per MP/eye on Adreno 750) and making **`2496²`** (`1.16×` panel supersampling, `9.42 ms` GPU) the `90 Hz` sweet spot over `3024²` (`11.6 ms`). Pinning Proton/FEX onto Snapdragon big + Cortex-X4 cores (`taskset -c 2-7`) and enabling Source Engine multi-threading / `45 Hz` tick interpolation (`sv_alternateticks 1`, `cl_threaded_bone_setup 1`, `r_threaded_particles 1`, `mat_forcehardwaresync 0`, `hlvr_cheaper_sky 1`) keeps 32-bit `i386` `appCPU` at `7.24 ms` (`-25.5%` CPU power).
 
-   | AppID | Installed Title | Runtime / Engine | Graphics & XR Binding | Candidate Role |
+   | AppID | Installed Title | Runtime / Engine | Graphics & XR Binding | Status |
    | --- | --- | --- | --- | --- |
    | `885000` | *Synth Riders* | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `GL_SRGB8_ALPHA8`, `arraySize=2`) | **Verified (`120.1 FPS` @ `3024²`)** — reference Direct GLES 3.2 FBO title |
    | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | **`XR_KHR_vulkan_enable2`** (`VK_FORMAT_R8G8B8A8_SRGB`, `arraySize=2`, offscreen Vulkan swapchain) | **Verified (`vk_direct: true`, `1728² → 3024² @ 90 Hz`, `10.07 ms` GPU, `17.36 W` `VPH`, `0` drops)** — zero-copy `VkRenderPass` (`2.19 ms` / `457 FPS` bench) |
    | `846470` | ***Moss VR*** | Lepton Android (`arm64`) / **Unreal Engine 4** | **`VulkanRHI` + OpenXR** (`XR_KHR_vulkan_enable`) | **Verified (`vk_direct: true`, `50 µs` draw, `0` drops)** — UE4 per-frame `xrEnumerateViewConfigurationViews` cached (`1920²/2160² → 3024² @ 90 Hz` sweet spot vs `2160²` stock) |
    | `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ `wineopenxr.so` $\to$ **Host Linux `XR_KHR_vulkan_enable(2)`** | **Verified (`vk_direct: true`, `1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`, `0` drops)** — Host `glibc` + Proton 11 ARM64 via `~/.local/share/openxr/1/api_layers/implicit.d/` |
-   | `658920` | *Half-Life 2: VR Mod* | Proton 11.0 (`ARM64` + FEX) / Source `x86_64` | Legacy `openvr_api.dll` (OpenVR, not OpenXR) | Out of scope for OpenXR layer unless bridged via OpenComposite |
+   | `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `openvr_api.dll` $\to$ **`IVRCompositor_029` Vulkan (`BGRA8_SRGB` `2W×H` atlas)** | **Verified (`90.1 FPS`, `0` reproj, `0` drops @ `1536² → 2496² @ 90 Hz`, `7.24 ms` CPU / `9.42 ms` GPU, `0.11 ms` `Submit`)** — `libsf_vr_openvr_upscale.so` via `sf_vr_hud` |
 
-   *(Both GLES 3.2 games via Direct FBO and Native Vulkan games via `VkRenderPass` / `vkCmdDraw(3,1,0,0)` in [sf_vr_openxr_layer.cpp](./vr/openxr_layer/sf_vr_openxr_layer.cpp) now execute zero-copy GMEM/UBWC 1-pass foveated `SGSR v1` upscaling.)*
+   *(GLES 3.2 OpenXR via Direct FBO, Native/Proton Vulkan OpenXR via `libXrApiLayer_SF_vr_upscale.so`, and Proton/Host OpenVR via `libsf_vr_openvr_upscale.so` all share the zero-copy GMEM/UBWC 1-pass foveated `SGSR v1` shader and `live_<appid>.ini` / `telemetry_<appid>.json` protocol.)*
 
 4. **On-device UI & upstream paths:**
    - **Native SteamVR dashboard flyout:** Per-game tuning, presets and live telemetry are provided by the native [`sf_vr_hud`](#native-steamvr-dashboard-flyout-vrhud) overlay described below. It replaces the earlier Decky/Python web UI, which has been removed.
@@ -628,18 +630,20 @@ laser pointer.
     written atomically (`tmp` + `rename`, `0644`) to `live_<appid>.ini` and
     `live.ini`.
   - **Next launch:** `render_px` (`1440`–`2160`) plus SteamVR
-    `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`.
+    `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`
+    (`2160` / `2496` / `2880` / `3024` / `3408` px, `90` / `120` Hz).
   - **One-click presets:** 120 Hz Optical 1:1, 90 Hz Battery Saver, 90 Hz
     Heavy Vulkan / UE4 and 90 Hz Max Clarity 3408.
-  - **Per-game layer toggle:** stages the Lepton Bionic and host glibc layers,
-    then sets or restores Steam Launch
+  - **Per-game layer toggle:** stages the Lepton Bionic layer, host glibc OpenXR
+    layer, and Proton/host OpenVR `libsf_vr_openvr_upscale.so` shim, then sets
+    or restores Steam Launch
     Options through a pure C++ WebSocket client for the local CEF DevTools
     endpoint (`http://127.0.0.1:8080/json` → `SharedJSContext` →
     `SteamClient.Apps.SetAppLaunchOptions`). The original options are kept
     in `toolkit_profiles.json` in the shared layer state directory.
 - **Game selection & telemetry:** The library is scanned from
   `appmanifest_*.acf` (plus `libraryfolders.vdf`) and tags each title as
-  Lepton APK, Proton/host OpenXR, or OpenVR-only. The running title is
+  `Android · Lepton`, `Proton / Host` (OpenXR), or `OpenVR · Proton`. The running title is
   selected automatically through
   `GetCurrentSceneProcessId` → `GetApplicationKeyByProcessId` (`steam.app.<appid>`).
   The header shows:
@@ -663,7 +667,7 @@ copies `VR_OVERRIDE`, `OPENVR_CONFIG_PATH`, `XDG_RUNTIME_DIR`,
 re-execs once so `LD_LIBRARY_PATH` takes effect. A per-user `flock` keeps
 SteamVR auto-launch and systemd from running duplicate instances. Other useful
 tools are `--status` (JSON games and telemetry), `--set-live APPID k=v,...`,
-`--print-launch-options APPID lepton|host`, `--headless-png OUT.png` and
+`--print-launch-options APPID lepton|host|openvr`, `--headless-png OUT.png` and
 `--dump-layout`.
 
 **Headset-free verification (aarch64 WSL2 / any Linux):**

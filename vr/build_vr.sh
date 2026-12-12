@@ -44,6 +44,13 @@ g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti \
   -lvulkan -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
 cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLayer_SF_vr_upscale.json"
 
+# 3b. Compile freestanding Host/Proton OpenVR Vulkan interceptor (zero libstdc++ / zero link-time libvulkan
+#     so pressure-vessel / SteamLinuxRuntime_4-arm64 loads it cleanly without container ABI clashes)
+gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
+  -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"
+
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer when Lepton rootfs is present
 LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton/images/rootfs}"
 LEPTON_BIONIC_LIB="$LEPTON_ROOTFS/system/apex/com.android.runtime/lib64/bionic"
@@ -66,11 +73,20 @@ if [ -f "$LEPTON_BIONIC_LIB/libc.so" ] && command -v clang++ >/dev/null 2>&1 && 
   rm -f "$OUT_DIR/android/sf_vr_openxr_layer.o"
 fi
 
-# 5. Compile end-to-end stereo VR benchmark & conformance binary
+# 5. Compile end-to-end stereo VR benchmark & conformance binaries
 g++ -std=c++17 -O3 \
   -I"$REPO_ROOT/vr/include" \
   "$REPO_ROOT/vr/tests/vr_end_to_end_bench.cpp" \
   -lvulkan -ldl -lpthread -o "$OUT_DIR/vr_end_to_end_bench"
+
+g++ -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -DBUILD_MOCK_VRCLIENT=1 \
+  -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/tests/openvr_shim_test.cpp" \
+  -o "$OUT_DIR/libmock_vrclient.so"
+g++ -std=c++17 -O2 \
+  -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/tests/openvr_shim_test.cpp" \
+  -lvulkan -ldl -lpthread -o "$OUT_DIR/openvr_shim_test"
 
 # 6. Native SteamVR dashboard flyout (sf_vr_hud; C++17 + OpenVR overlay + Vulkan) -> $OUT_DIR/hud
 if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then

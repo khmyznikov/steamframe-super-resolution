@@ -79,7 +79,7 @@ void usage() {
         "  --dump-layout          print interactive widget rects (id x y w h) for the current state\n"
         "  --write-icon OUT [--icon-size N]   render the bottom-bar icon PNG\n"
         "  --write-manifest OUT --binary PATH --icon PATH\n"
-        "  --print-launch-options APPID lepton|host\n"
+        "  --print-launch-options APPID lepton|host|openvr\n"
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
         "  --list-presets         print the 1-click presets (id mode compare roi sharpness hud render_px target_px hz)\n"
         "  --status               print discovered games + telemetry as JSON\n"
@@ -612,7 +612,9 @@ int main(int argc, char** argv) {
     }
     if (unregister) return runUnregister(o);
     if (printLoAppid >= 0) {
-        GameRuntime rt = printLoRuntime == "lepton" ? GameRuntime::LeptonAndroid : GameRuntime::HostProton;
+        GameRuntime rt = printLoRuntime == "lepton" ? GameRuntime::LeptonAndroid
+                       : printLoRuntime == "openvr" ? GameRuntime::OpenVrLegacy
+                                                    : GameRuntime::HostProton;
         std::printf("%s\n", buildLaunchOptions(o.paths, static_cast<uint32_t>(printLoAppid), rt).c_str());
         return 0;
     }

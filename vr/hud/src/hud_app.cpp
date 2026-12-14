@@ -76,12 +76,13 @@ int indexOf(const T (&arr)[N], const T& v) {
     return -1;
 }
 
-const std::vector<std::string> kModeOpts{"SGSR", "Catmull"};
-const std::vector<std::string> kAbOpts{"Off", "Catmull"};
+const std::vector<std::string> kModeOpts{"SGSR 1", "Catmull", "SGSR 2"};
+const std::vector<std::string> kAbOpts{"Off", "Split"};
 const std::vector<std::string> kHzOpts{"90 Hz", "120 Hz"};
 
 std::string baseMode(const std::string& mode) {
     if (mode == "sgsr1_split") return "sgsr1";
+    if (mode == "sgsr2_split") return "sgsr2";
     if (mode == "fgpu_split") return "fgpu";
     return mode;
 }
@@ -836,31 +837,31 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
 
     if (!advanced_) return;
 
-    // Advanced: mode (SGSR | Catmull), A/B compare (Off | Catmull) and the split HUD
+    // Advanced: mode (SGSR 1 | Catmull | SGSR 2), A/B compare (Off | Split) and the split HUD
     y += rowH + 10;
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.8f));
     y += 10;
     std::string base = baseMode(live_.mode);
     bool split = modeIsSplit(live_.mode);
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Mode");
-    int modeIdx = base == "sgsr1" ? 0 : base == "fgpu" ? 1 : -1;
-    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, 340, rowH - 4}, kModeOpts, modeIdx, enabled);
+    int modeIdx = base == "sgsr1" ? 0 : base == "fgpu" ? 1 : base == "sgsr2" ? 2 : -1;
+    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, 440, rowH - 4}, kModeOpts, modeIdx, enabled);
     if (modeIdx < 0)
-        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + 356, y, cw - 356, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
+        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + 456, y, cw - 456, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
     if (nm >= 0) {
         LiveConfig c = live_;
-        std::string nb = nm == 0 ? "sgsr1" : "fgpu";
+        std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "fgpu" : "sgsr2";
         c.mode = split ? nb + "_split" : nb;
         setLive(c, true);
     }
 
     y += rowH + 10;
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "A/B compare");
-    int abIdx = !split ? 0 : (live_.compare == "catmull" ? 1 : -1);
+    int abIdx = !split ? 0 : 1;
     int na = segmented(ui, "live.ab", Rect{r.x + x0 + lw, y + 2, 260, rowH - 4}, kAbOpts, abIdx, enabled);
     if (na >= 0) {
         LiveConfig c = live_;
-        std::string b = (base == "sgsr1" || base == "fgpu") ? base : std::string("sgsr1");
+        std::string b = (base == "sgsr1" || base == "fgpu" || base == "sgsr2") ? base : std::string("sgsr1");
         if (na == 0) {
             c.mode = b;
         } else {
@@ -878,9 +879,11 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     }
 
     y += rowH + 8;
+    std::string splitDesc = base == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"
+                          : base == "fgpu"  ? "A/B: left half Catmull, right half Catmull + RCAS"
+                                            : "A/B: left half Catmull, right half SGSR 1";
     ui.dl.textIn(ui.font, Rect{r.x + x0, y, r.w - 2 * x0, 18}, kCaps, t.faint,
-                 (split ? "A/B: left half Catmull, right half " + std::string(base == "fgpu" ? "Catmull + RCAS" : "SGSR")
-                        : std::string("Single upscaler across the view")) +
+                 (split ? splitDesc : std::string("Single upscaler across the view")) +
                      (footerInfo.empty() ? std::string() : "  \xC2\xB7  " + footerInfo),
                  Align::Left);
 }

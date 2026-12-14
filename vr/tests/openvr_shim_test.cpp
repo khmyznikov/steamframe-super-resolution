@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <string>
 #include <vector>
@@ -44,11 +45,40 @@ struct HmdMatrix34_t {
     float m[3][4];
 };
 
+struct HmdMatrix44_t {
+    float m[4][4];
+};
+
+struct HmdVector2_t {
+    float v[2];
+};
+
+struct VRTextureDepthInfo_t {
+    void* handle;
+    HmdMatrix44_t mProjection;
+    HmdVector2_t vRange;
+};
+
 struct VRTextureWithPose_t {
     void* handle;
     int32_t eType;
     int32_t eColorSpace;
     HmdMatrix34_t mDeviceToAbsoluteTracking;
+};
+
+struct VRTextureWithPoseAndDepth_t {
+    VRTextureWithPose_t pose;
+    VRTextureDepthInfo_t depth;
+};
+
+struct TrackedDevicePose_t {
+    HmdMatrix34_t mDeviceToAbsoluteTracking;
+    float         vVelocity[3];
+    float         vAngularVelocity[3];
+    int32_t       eTrackingResult;
+    bool          bPoseIsValid;
+    bool          bDeviceIsConnected;
+    char          pad[2];
 };
 
 #ifdef BUILD_MOCK_VRCLIENT
@@ -90,6 +120,15 @@ static HmdMatrix34_t mockSysEyeMat(void*, int eEye) {
     m.m[0][3] = (eEye == 0) ? -0.032f : 0.032f;
     return m;
 }
+static HmdMatrix44_t mockSysGetProjectionMatrix(void*, int, float, float) {
+    HmdMatrix44_t m = {};
+    m.m[0][0] = 1.0f;
+    m.m[1][1] = 1.0f;
+    m.m[2][2] = -1.0001f;
+    m.m[2][3] = -0.07f;
+    m.m[3][2] = -1.0f;
+    return m;
+}
 static void mockSysGetProjectionRaw(void*, int, float* l, float* r, float* t, float* b) {
     if (l) *l = -1.0f;
     if (r) *r = 1.0f;
@@ -100,7 +139,7 @@ static void mockNoop(void*) {}
 
 static void* gMockSysVtable[16] = {
     reinterpret_cast<void*>(&mockSysGetRecommendedRenderTargetSize), // [0]
-    reinterpret_cast<void*>(&mockNoop),                              // [1] GetProjectionMatrix
+    reinterpret_cast<void*>(&mockSysGetProjectionMatrix),            // [1] GetProjectionMatrix
     reinterpret_cast<void*>(&mockSysGetProjectionRaw),               // [2] GetProjectionRaw
     reinterpret_cast<void*>(&mockNoop),                              // [3] ComputeDistortion
     reinterpret_cast<void*>(&mockSysEyeMat),                         // [4] GetEyeToHeadTransform
@@ -135,14 +174,47 @@ static int mockComp029Submit(void*, int eEye, const Texture_t* pTex, const VRTex
     return 0;
 }
 
+static int mockComp029WaitGetPoses(
+    void*, TrackedDevicePose_t* pRenderPoseArray, uint32_t unRenderPoseArrayCount,
+    TrackedDevicePose_t* pGamePoseArray, uint32_t unGamePoseArrayCount
+) {
+    static int sWaitIdx = 0;
+    sWaitIdx++;
+    float baseX = 10.0f + 0.01f * static_cast<float>(sWaitIdx);
+    if (pRenderPoseArray && unRenderPoseArrayCount > 0) {
+        HmdMatrix34_t m = {};
+        m.m[0][0] = 1.0f;
+        m.m[1][1] = 1.0f;
+        m.m[2][2] = 1.0f;
+        m.m[0][3] = baseX;
+        pRenderPoseArray[0] = {};
+        pRenderPoseArray[0].mDeviceToAbsoluteTracking = m;
+        pRenderPoseArray[0].bPoseIsValid = true;
+        pRenderPoseArray[0].bDeviceIsConnected = true;
+    }
+    if (pGamePoseArray && unGamePoseArrayCount > 0) {
+        // Predicted +11.1ms ahead (+0.001622 delta, exact Source Engine mat_queue_mode 2 behavior!)
+        HmdMatrix34_t mg = {};
+        mg.m[0][0] = 1.0f;
+        mg.m[1][1] = 1.0f;
+        mg.m[2][2] = 1.0f;
+        mg.m[0][3] = baseX + 0.001622f;
+        pGamePoseArray[0] = {};
+        pGamePoseArray[0].mDeviceToAbsoluteTracking = mg;
+        pGamePoseArray[0].bPoseIsValid = true;
+        pGamePoseArray[0].bDeviceIsConnected = true;
+    }
+    return 0;
+}
+
 static void* gMockComp029Vtable[16] = {
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [0] SetTrackingSpace
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [1] GetTrackingSpace
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [2] WaitGetPoses
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [3] GetLastPoses
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [4] GetLastPoseForTrackedDeviceIndex
-    reinterpret_cast<void*>(&mockCompWrongSlot), // [5] PrepareSubmit (new in 029!)
-    reinterpret_cast<void*>(&mockComp029Submit), // [6] Submit (slot 6 in 029!)
+    reinterpret_cast<void*>(&mockCompWrongSlot),        // [0] SetTrackingSpace
+    reinterpret_cast<void*>(&mockCompWrongSlot),        // [1] GetTrackingSpace
+    reinterpret_cast<void*>(&mockComp029WaitGetPoses),  // [2] WaitGetPoses
+    reinterpret_cast<void*>(&mockCompWrongSlot),        // [3] GetLastPoses
+    reinterpret_cast<void*>(&mockCompWrongSlot),        // [4] GetLastPoseForTrackedDeviceIndex
+    reinterpret_cast<void*>(&mockCompWrongSlot),        // [5] PrepareSubmit (new in 029!)
+    reinterpret_cast<void*>(&mockComp029Submit),        // [6] Submit (slot 6 in 029!)
 };
 static void** gMockComp029Obj = gMockComp029Vtable;
 
@@ -448,9 +520,206 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));
     CHECK(checkEyeImg(rightOutImg, 60,  210, 90,  200, 50,  190, false));
 
-    // 5. Cleanup tears down Vulkan resources cleanly before vkDestroyDevice
+    // 5. Verify 2-pass SGSR v2 (sgsr2) with real VK_FORMAT_D24_UNORM_S8_UINT (format 129) depth atlas + hot-reload!
+    VkFormat depthFmt = VK_FORMAT_D24_UNORM_S8_UINT;
+    VkFormatProperties fp = {};
+    vkGetPhysicalDeviceFormatProperties(phys, depthFmt, &fp);
+    if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+        depthFmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    }
+    VkImage depthImg = VK_NULL_HANDLE;
+    VkImageCreateInfo dCi = imCi;
+    dCi.format = depthFmt;
+    dCi.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    CHECK(vkCreateImage(dev, &dCi, nullptr, &depthImg) == VK_SUCCESS);
+    vkGetImageMemoryRequirements(dev, depthImg, &mreq);
+    mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size,
+           findMem(mp, mreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    VkDeviceMemory depthMem = VK_NULL_HANDLE;
+    CHECK(vkAllocateMemory(dev, &mai, nullptr, &depthMem) == VK_SUCCESS);
+    CHECK(vkBindImageMemory(dev, depthImg, depthMem, 0) == VK_SUCCESS);
+
+    vkResetCommandBuffer(cb, 0);
+    vkBeginCommandBuffer(cb, &cbbi);
+    VkImageMemoryBarrier db = {};
+    db.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    db.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    db.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    db.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    db.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    db.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    db.image = depthImg;
+    db.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &db);
+    // Clear depth to 80 meters (1.0001 - 0.07 / 80.0 = 0.999225) so world-distance persistence executes!
+    VkClearDepthStencilValue cdv = {1.0001f - (0.07f / 80.0f), 0};
+    vkCmdClearDepthStencilImage(cb, depthImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cdv, 1, &db.subresourceRange);
+    db.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    db.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    db.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    db.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &db);
+    vkEndCommandBuffer(cb);
+    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+    vkQueueWaitIdle(queue);
+
+    if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+        FILE* f = std::fopen(lf, "wb");
+        if (f) {
+            std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n");
+            std::fclose(f);
+        }
+        struct timespec ts = {0, 270000000}; // >250ms hot-reload interval
+        nanosleep(&ts, nullptr);
+    }
+
+    VRVulkanTextureData_t depthVd = vd;
+    depthVd.m_nImage = reinterpret_cast<uint64_t>(depthImg);
+    depthVd.m_nFormat = static_cast<uint32_t>(depthFmt);
+
+    VRTextureWithPoseAndDepth_t tpd2 = {};
+    tpd2.pose = tpd.pose;
+    tpd2.pose.mDeviceToAbsoluteTracking.m[0][0] = 1.0f;
+    tpd2.pose.mDeviceToAbsoluteTracking.m[1][1] = 1.0f;
+    tpd2.pose.mDeviceToAbsoluteTracking.m[2][2] = 1.0f;
+    tpd2.depth.handle = &depthVd;
+    tpd2.depth.vRange = {{0.0f, 1.0f}};
+    tpd2.depth.mProjection.m[2][2] = -1.0001f;
+    tpd2.depth.mProjection.m[2][3] = -0.07f;
+    tpd2.depth.mProjection.m[3][2] = -1.0f;
+
+    using GetProjMatFn = HmdMatrix44_t (*)(void*, int, float, float);
+    using WaitGetPosesFn = int (*)(void*, TrackedDevicePose_t*, uint32_t, TrackedDevicePose_t*, uint32_t);
+    auto getProjMat = reinterpret_cast<GetProjMatFn>(sysVt[1]);
+    auto waitGetPoses = reinterpret_cast<WaitGetPosesFn>(compVt[2]);
+
+    // 5a. Default mode=sgsr2: verify real sub-pixel post persistence at 80m!
+    // Paint a 1-texel dark vertical post at left-eye center x = recW/2 (864) on frames 0..7, then erase it on frame 8!
+    auto uploadLeftCenterPost = [&](bool drawPost) -> bool {
+        uint8_t* mp2 = nullptr;
+        if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+        uint32_t postX = recW / 2;
+        for (uint32_t y = atlasH / 2; y < atlasH / 2 + 120; y++) {
+            uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + postX) * 4;
+            if (drawPost) { p[0] = 250; p[1] = 250; p[2] = 250; p[3] = 255; }
+            else          { p[0] = 30;  p[1] = 110; p[2] = 230; p[3] = 255; }
+        }
+        vkUnmapMemory(dev, uploadMem);
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkImageMemoryBarrier bPre = {};
+        bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.image = srcImg;
+        bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        VkBufferImageCopy upBic = {};
+        upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        upBic.imageExtent = {atlasW, atlasH, 1};
+        vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+        bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        vkEndCommandBuffer(cb);
+        if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+        vkQueueWaitIdle(queue);
+        return true;
+    };
+
+    CHECK(uploadLeftCenterPost(true));
+    TrackedDevicePose_t steadyGp = {};
+    for (int f = 0; f < 8; f++) {
+        TrackedDevicePose_t rp0 = {}, gp0 = {};
+        CHECK(waitGetPoses(comp, &rp0, 1, &gp0, 1) == 0);
+        if (f == 0) steadyGp = gp0;
+        HmdMatrix44_t pmHold = getProjMat(sys, 0, 3.0f, 20000.0f);
+        CHECK(std::fabs(pmHold.m[0][2]) < 1e-7f && std::fabs(pmHold.m[1][2]) < 1e-7f); // Zero camera jitter!
+        tpd2.pose = tpd.pose;
+        tpd2.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+        for (int e = 0; e < 2; e++) {
+            CHECK(submitFn(comp, e, reinterpret_cast<const Texture_t*>(&tpd2), e == 0 ? &leftBounds : &rightBounds, 0x18) == 0);
+            if (e == 0) leftOutImg = cap->lastImage;
+            else        rightOutImg = cap->lastImage;
+        }
+    }
+    // Frame 8: erase the 1-texel post completely from srcImg and verify sgsr1_hold retains >60% of its contrast!
+    CHECK(uploadLeftCenterPost(false));
+    tpd2.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+    CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+    leftOutImg = cap->lastImage;
+    CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    rightOutImg = cap->lastImage;
+
+    {
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkBufferImageCopy rbic = {};
+        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rbic.imageExtent = {3024, 3024, 1};
+        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+        vkEndCommandBuffer(cb);
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        vkQueueWaitIdle(queue);
+        uint8_t* rb = nullptr;
+        CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+        int bgG = rb[(1560ull * 3024ull + 1490ull) * 4ull + 1]; // Orange background G (~110) at y=1560 (src y~891)
+        int maxPostG = 0;
+        for (int ox = 1510; ox <= 1515; ox++) {
+            int g = rb[(1560ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull + 1];
+            if (g > maxPostG) maxPostG = g;
+        }
+        std::printf("Persistence check on vanished post: bgG=%d retainedPostG=%d\n", bgG, maxPostG);
+        vkUnmapMemory(dev, rbMem);
+        CHECK(maxPostG > bgG + 60); // Post was 100% absent from srcImg, yet retained >60/255 contrast in output!
+    }
+    std::printf("Verifying 1-pass Foveated Thin-Feature Persistence (sgsr1_hold) output...\n");
+    CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));
+    CHECK(checkEyeImg(rightOutImg, 60,  210, 90,  200, 50,  190, false));
+
+    // 5b. Opt-in SF_VR_SGSR2_FULL=1: 2-pass pose-matched jittered SGSR v2
+    setenv("SF_VR_SGSR2_FULL", "1", 1);
+    TrackedDevicePose_t renderPose = {}, queuedGamePose = {};
+    CHECK(waitGetPoses(comp, &renderPose, 1, &queuedGamePose, 1) == 0);
+    (void)getProjMat(sys, 0, 3.0f, 20000.0f);
+    (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+    for (int f = 0; f < 22; f++) {
+        TrackedDevicePose_t nextRenderPose = {}, nextGamePose = {};
+        CHECK(waitGetPoses(comp, &nextRenderPose, 1, &nextGamePose, 1) == 0);
+        HmdMatrix44_t pm0Sky   = getProjMat(sys, 0, 3.0f, 20000.0f);
+        HmdMatrix44_t pm1Sky   = getProjMat(sys, 1, 3.0f, 20000.0f);
+        HmdMatrix44_t pm0World = getProjMat(sys, 0, 3.0f, 20000.0f);
+        HmdMatrix44_t pm1World = getProjMat(sys, 1, 3.0f, 20000.0f);
+        if (f == 15) {
+            CHECK(std::fabs(pm0World.m[0][2]) > 1e-5f && std::fabs(pm1World.m[0][2]) > 1e-5f);
+            CHECK(std::fabs(pm0Sky.m[0][2] - pm0World.m[0][2]) < 1e-7f);
+            CHECK(std::fabs(pm0Sky.m[1][2] - pm0World.m[1][2]) < 1e-7f);
+        }
+        tpd2.pose.mDeviceToAbsoluteTracking = queuedGamePose.mDeviceToAbsoluteTracking;
+        queuedGamePose = nextGamePose;
+        for (int e = 0; e < 2; e++) {
+            CHECK(submitFn(comp, e, reinterpret_cast<const Texture_t*>(&tpd2), e == 0 ? &leftBounds : &rightBounds, 0x18) == 0);
+            if (e == 0) leftOutImg = cap->lastImage;
+            else        rightOutImg = cap->lastImage;
+        }
+    }
+    unsetenv("SF_VR_SGSR2_FULL");
+    std::printf("Verifying SGSR v2 2-pass temporal output...\n");
+    CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));
+    CHECK(checkEyeImg(rightOutImg, 60,  210, 90,  200, 50,  190, false));
+
+    // 6. Cleanup tears down Vulkan resources cleanly before vkDestroyDevice
     reinterpret_cast<CleanupFn>(coreVt[1])(core);
     CHECK(cap->cleanupCalls == 1);
+
+    vkDestroyImage(dev, depthImg, nullptr);
+    vkFreeMemory(dev, depthMem, nullptr);
 
     vkDestroyBuffer(dev, rbBuf, nullptr);
     vkFreeMemory(dev, rbMem, nullptr);

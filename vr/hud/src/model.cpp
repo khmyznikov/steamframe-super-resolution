@@ -23,14 +23,17 @@ bool isValidCompare(const std::string& c) {
     return false;
 }
 
-bool modeIsSplit(const std::string& m) { return m == "sgsr1_split" || m == "fgpu_split" || m == "split"; }
+bool modeIsSplit(const std::string& m) {
+    return m == "sgsr1_split" || m == "sgsr2_split" || m == "fgpu_split" || m == "split";
+}
 
 bool validateLiveConfig(const LiveConfig& c, std::string* err) {
     auto bad = [&](const char* msg) {
         if (err) *err = msg;
         return false;
     };
-    if (!isValidMode(c.mode)) return bad("mode must be one of sgsr1/fgpu/sgsr1_split/fgpu_split/gpu/bilinear/nearest/npu/split");
+    if (!isValidMode(c.mode))
+        return bad("mode must be one of sgsr1/sgsr2/fgpu/sgsr1_split/sgsr2_split/fgpu_split/gpu/bilinear/nearest/npu/split");
     if (!isValidCompare(c.compare)) return bad("compare must be one of fgpu/bilinear/catmull/nearest");
     if (c.roi < 128 || c.roi > 1536 || (c.roi % 4) != 0) return bad("roi must be a multiple of 4 in 128..1536");
     if (!(c.scale >= 0.35 && c.scale <= 0.90)) return bad("scale must be in 0.35..0.90");

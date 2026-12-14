@@ -181,9 +181,15 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     float finalY = aWY.y / aWY.x;
     float maxY = max(max(left.y, left.z), max(right.x, right.w));
     float minY = min(min(left.y, left.z), min(right.x, right.w));
-    float sharpScale = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
-    float deltaY = clamp(sharpScale * finalY, minY, maxY) - cw;
-    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
+    float baseGain = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
+    // Calm high-contrast silhouettes & thin wires (preserving MSAA fractional coverage without re-stair-stepping)
+    // while keeping full crispness on low/medium-contrast surface textures!
+    float span = maxY - minY;
+    float highContrast = smoothstep(0.14, 0.42, span);
+    float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
+    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
+    float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
+    deltaY = clamp(deltaY, -limit, limit);
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
 }
 
@@ -192,7 +198,7 @@ vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 srcUv, vec2 uvL
         if (r >= rOuter) return sampleBilinear(srcUv);
         vec3 fc = sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
         float rIn = rOuter * 0.80;
-        return (r <= rIn) ? fc : mix(sampleBilinear(srcUv), fc, smoothstep(rOuter, rIn, r));
+        return (r <= rIn) ? fc : mix(fc, sampleBilinear(srcUv), smoothstep(rIn, rOuter, r));
     }
     if (compareMode == 2) return sampleBilinear(srcUv);
     if (compareMode == 1) return sampleCatmullRom5Rcas(srcUv, 0.0, uvLo, uvHi);
@@ -268,5 +274,5 @@ void main() {
         return;
     }
     vec3 linCol = sampleBilinear(srcUv);
-    writeOut(mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));
+    writeOut(mix(fovCol, linCol, smoothstep(rInner, rOuter, r)));
 }

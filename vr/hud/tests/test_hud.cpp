@@ -650,7 +650,11 @@ static void testHudApp() {
     CHECK_EQ(app.matchingPreset(), -1);
     CHECK(d.click("live.mode.0"));  // switching the mode keeps the A/B split
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
+    CHECK(d.click("live.mode.2"));  // SGSR 2 temporal keeps split -> sgsr2_split
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2_split"));
     CHECK(d.click("live.ab.0"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2"));
+    CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.advanced"));
     CHECK(!app.advancedOpen());

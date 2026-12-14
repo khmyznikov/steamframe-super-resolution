@@ -14,7 +14,7 @@
 
 namespace sfhud {
 
-inline constexpr const char* kModes[] = {"sgsr1", "fgpu", "sgsr1_split", "fgpu_split", "gpu",
+inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "sgsr1_split", "sgsr2_split", "fgpu_split", "gpu",
                                          "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};

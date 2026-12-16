@@ -193,6 +193,66 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
 }
 
+// Fast 1-pass FXAA 3.11 Console/Mobile directional + ridge-aware sub-pixel anti-aliasing on low-res eye input:
+// - Snaps neighborhood luma probes to exact input texel centers (preventing 8:13 upscaling phase shimmer)
+// - Uses curvature vs net-gradient ridge detection to soften 1-px bold $alphatest bars without blurring wall textures
+vec3 applyFxaaEdges(vec3 fovCol, vec2 uv, vec2 uvLo, vec2 uvHi) {
+    vec2 texSize = vec2(float(pc.inW), float(pc.inH));
+    vec2 invSize = 1.0 / texSize;
+    vec2 tc = clamp((floor(uv * texSize) + vec2(0.5)) * invSize, uvLo, uvHi);
+    vec2 h = 0.5 * invSize;
+    vec3 rgbM  = textureLod(uLowResEye, tc, 0.0).rgb;
+    vec3 rgbNW = textureLod(uLowResEye, clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbNE = textureLod(uLowResEye, clamp(tc + vec2( h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbSW = textureLod(uLowResEye, clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbSE = textureLod(uLowResEye, clamp(tc + vec2( h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+
+    float lumaM  = toPercep(rgbM).g;
+    float lumaNW = toPercep(rgbNW).g;
+    float lumaNE = toPercep(rgbNE).g;
+    float lumaSW = toPercep(rgbSW).g;
+    float lumaSE = toPercep(rgbSE).g;
+
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    float range = lumaMax - lumaMin;
+    float edgeMask = smoothstep(0.08, 0.24, range);
+    if (edgeMask <= 0.001) {
+        return fovCol;
+    }
+
+    vec2 dir;
+    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * invSize;
+
+    vec3 rgbA = 0.5 * (
+        textureLod(uLowResEye, clamp(uv + dir * (1.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb +
+        textureLod(uLowResEye, clamp(uv + dir * (2.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb);
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        textureLod(uLowResEye, clamp(uv - dir * 0.5, uvLo, uvHi), 0.0).rgb +
+        textureLod(uLowResEye, clamp(uv + dir * 0.5, uvLo, uvHi), 0.0).rgb);
+
+    float lumaB = toPercep(rgbB).g;
+    vec3 fxaaEdge = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+
+    // Ridge-aware thin-bar detector: isolated 1-px bars have high symmetric curvature and cancelling net gradient
+    float rangeInv = 1.0 / max(range, 1e-4);
+    vec3 rgbAvg4 = 0.25 * (rgbNW + rgbNE + rgbSW + rgbSE);
+    float avg4 = 0.25 * (lumaNW + lumaNE + lumaSW + lumaSE);
+    float curvature = clamp(abs(avg4 - lumaM) * rangeInv, 0.0, 1.0);
+    float gx = 0.5 * ((lumaNE + lumaSE) - (lumaNW + lumaSW));
+    float gy = 0.5 * ((lumaSW + lumaSE) - (lumaNW + lumaNE));
+    float gradient = clamp(max(abs(gx), abs(gy)) * rangeInv, 0.0, 1.0);
+    float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
+    float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
+    vec3 fxaaCol = mix(fxaaEdge, rgbAvg4, subpix);
+
+    return mix(fovCol, fxaaCol, 0.90 * edgeMask);
+}
+
 vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 srcUv, vec2 uvLo, vec2 uvHi, ivec2 subOrigin, ivec2 subSize, float r, float rOuter) {
     if (compareMode == 3) {
         if (r >= rOuter) return sampleBilinear(srcUv);
@@ -268,6 +328,9 @@ void main() {
 
     vec3 fovCol = useSgsr ? sampleSgsr1Edge(srcUv, pc.sharpness, uvLo, uvHi)
                           : sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
+    if ((pc.modeFlags & 8192) != 0) {
+        fovCol = applyFxaaEdges(fovCol, srcUv, uvLo, uvHi);
+    }
     float rInner = rOuter * 0.80;
     if (r <= rInner) {
         writeOut(fovCol);

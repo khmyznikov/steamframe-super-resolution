@@ -81,6 +81,30 @@ struct TrackedDevicePose_t {
     char          pad[2];
 };
 
+struct InputDigitalActionData_t {
+    bool     bActive;
+    uint8_t  pad0[7];
+    uint64_t activeOrigin;
+    bool     bState;
+    bool     bChanged;
+    uint8_t  pad1[2];
+    float    fUpdateTime;
+};
+
+struct InputAnalogActionData_t {
+    bool     bActive;
+    uint8_t  pad0[7];
+    uint64_t activeOrigin;
+    float    x;
+    float    y;
+    float    z;
+    float    deltaX;
+    float    deltaY;
+    float    deltaZ;
+    float    fUpdateTime;
+    uint8_t  pad1[4];
+};
+
 #ifdef BUILD_MOCK_VRCLIENT
 
 // Mock /opt/steamvr/bin/linuxarm64/vrclient.so exporting VRClientCoreFactory with exact
@@ -218,6 +242,54 @@ static void* gMockComp029Vtable[16] = {
 };
 static void** gMockComp029Obj = gMockComp029Vtable;
 
+static float gMockMoveX = 0.0f, gMockMoveY = 0.0f, gMockTrigX = 0.0f;
+static int mockInputNoop() { return 0; }
+static int mockInputGetActionHandle(void*, const char* name, uint64_t* outH) {
+    if (!name || !outH) return 1;
+    if (std::strcmp(name, "/actions/move/in/Move") == 0) *outH = 0x1001ull;
+    else if (std::strcmp(name, "/actions/default/in/TriggerPull") == 0) *outH = 0x2002ull;
+    else *outH = 0x3003ull;
+    return 0;
+}
+static int mockInputGetDigital(void*, uint64_t, InputDigitalActionData_t* outD, uint32_t, uint64_t) {
+    if (outD) *outD = {};
+    return 0;
+}
+static int mockInputGetAnalog(void*, uint64_t act, InputAnalogActionData_t* outA, uint32_t, uint64_t) {
+    if (!outA) return 1;
+    *outA = {};
+    outA->bActive = true;
+    if (act == 0x1001ull)      { outA->x = gMockMoveX; outA->y = gMockMoveY; }
+    else if (act == 0x2002ull) { outA->x = gMockTrigX; }
+    return 0;
+}
+extern "C" __attribute__((visibility("default"))) void sfMockSetInput(float moveX, float moveY, float trigX) {
+    gMockMoveX = moveX;
+    gMockMoveY = moveY;
+    gMockTrigX = trigX;
+}
+static void* gMockInput011Vtable[32] = {
+    reinterpret_cast<void*>(&mockInputNoop),            // [0] SetActionManifestPath
+    reinterpret_cast<void*>(&mockInputNoop),            // [1] GetActionSetHandle
+    reinterpret_cast<void*>(&mockInputGetActionHandle), // [2] GetActionHandle
+    reinterpret_cast<void*>(&mockInputNoop),            // [3] GetInputSourceHandle
+    reinterpret_cast<void*>(&mockInputNoop),            // [4] UpdateActionState
+    reinterpret_cast<void*>(&mockInputGetDigital),      // [5] GetDigitalActionData
+    reinterpret_cast<void*>(&mockInputGetAnalog),       // [6] GetAnalogActionData
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+    reinterpret_cast<void*>(&mockInputNoop), reinterpret_cast<void*>(&mockInputNoop),
+};
+static void** gMockInput011Obj = gMockInput011Vtable;
+
 static int mockCoreInit(void*, int eAppType, const char*) {
     gCap.initCalls++;
     gCap.lastAppType = eAppType;
@@ -229,6 +301,7 @@ static void* mockCoreGetGeneric(void*, const char* ver, int* pErr) {
     if (pErr) *pErr = 0;
     if (std::strncmp(ver, "IVRSystem_", 10) == 0) return &gMockSysObj;
     if (std::strcmp(ver, "IVRCompositor_029") == 0) return &gMockComp029Obj;
+    if (std::strcmp(ver, "IVRInput_011") == 0) return &gMockInput011Obj;
     return nullptr;
 }
 
@@ -293,8 +366,10 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     setenv("DISABLE_SF_VR_UPSCALE", "1", 1);
     void* hRaw = dlopen(mockSoPath, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
     unsetenv("DISABLE_SF_VR_UPSCALE");
+    using SetInputFn = void (*)(float, float, float);
     auto getCap = reinterpret_cast<GetCapFn>(dlsym(hRaw ? hRaw : h, "sfMockGetCapture"));
-    CHECK(factory != nullptr && getCap != nullptr);
+    auto setMockInput = reinterpret_cast<SetInputFn>(dlsym(hRaw ? hRaw : h, "sfMockSetInput"));
+    CHECK(factory != nullptr && getCap != nullptr && setMockInput != nullptr);
 
     int rc = -1;
     void** core = reinterpret_cast<void**>(factory("IVRClientCore_003", &rc));
@@ -319,6 +394,17 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     void** comp = reinterpret_cast<void**>(reinterpret_cast<GetGenFn>(coreVt[3])(core, "IVRCompositor_029", &err));
     CHECK(comp != nullptr && err == 0);
     void** compVt = reinterpret_cast<void**>(*comp);
+
+    void** vrIn = reinterpret_cast<void**>(reinterpret_cast<GetGenFn>(coreVt[3])(core, "IVRInput_011", &err));
+    CHECK(vrIn != nullptr && err == 0);
+    void** vrInVt = reinterpret_cast<void**>(*vrIn);
+    using GetActHandleFn = int (*)(void*, const char*, uint64_t*);
+    using GetAnalogFn    = int (*)(void*, uint64_t, InputAnalogActionData_t*, uint32_t, uint64_t);
+    auto getActHandle = reinterpret_cast<GetActHandleFn>(vrInVt[2]);
+    auto getAnalog    = reinterpret_cast<GetAnalogFn>(vrInVt[6]);
+    uint64_t hMove = 0, hTrig = 0;
+    CHECK(getActHandle(vrIn, "/actions/move/in/Move", &hMove) == 0 && hMove == 0x1001ull);
+    CHECK(getActHandle(vrIn, "/actions/default/in/TriggerPull", &hTrig) == 0 && hTrig == 0x2002ull);
 
     // 2. Create real Vulkan device + non-mutable VK_FORMAT_B8G8R8A8_SRGB image (exact DXVK D3D9 contract)
     VkApplicationInfo appInfo = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "ovr_test", 1, "ovr_test", 1, VK_API_VERSION_1_2};
@@ -678,6 +764,259 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         std::printf("Persistence check on vanished post: bgG=%d retainedPostG=%d\n", bgG, maxPostG);
         vkUnmapMemory(dev, rbMem);
         CHECK(maxPostG > bgG + 60); // Post was 100% absent from srcImg, yet retained >60/255 contrast in output!
+    }
+    // Verify corrupt/non-rigid submitted pose (~10^8 garbage reproducing Exp 12) falls back to WaitGetPoses cleanly
+    {
+        VRTextureWithPoseAndDepth_t badTpd = tpd2;
+        badTpd.pose.mDeviceToAbsoluteTracking.m[0][0] = 1.0e8f;
+        badTpd.pose.mDeviceToAbsoluteTracking.m[1][2] = -3.5e7f;
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&badTpd), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&badTpd), &rightBounds, 0x18) == 0);
+    }
+
+    // 5a-2. Verify Experiment 16 fixes under mode=sgsr1 (hold=1):
+    //   (A) Stationary 1D post + weapon TriggerPull=1.0 retains full >=80/255 contrast (not diluted "half way"!)
+    //   (B) 2D moving barrel (16x16 px) while standing 100% still leaves ZERO ghost wake (blob2D + patchDiff)
+    //   (C) Sideways sprint/strafe via IVRInput_011 (/actions/move/in/Move x=0.92) on featureless background leaves ZERO ghost!
+    if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+        FILE* f = std::fopen(lf, "wb");
+        if (f) {
+            std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\nhold=1\n");
+            std::fclose(f);
+        }
+        struct timespec ts = {0, 270000000};
+        nanosleep(&ts, nullptr);
+    }
+    auto uploadSceneObj = [&](int objMode) -> bool {
+        // objMode: 0 = empty background, 1 = 1x120 thin post, 2 = 16x16 solid 2D barrel at center
+        uint8_t* mp2 = nullptr;
+        if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+        uint32_t postX = recW / 2;
+        for (uint32_t y = 0; y < atlasH; y++) {
+            for (uint32_t x = 0; x < recW; x++) {
+                uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
+                bool baseTop = (y < atlasH / 2);
+                p[0] = baseTop ? 220 : 30;
+                p[1] = baseTop ? 180 : 110;
+                p[2] = baseTop ? 40  : 230;
+                p[3] = 255;
+                if (objMode == 1 && x == postX && y >= atlasH / 2 && y < atlasH / 2 + 120) {
+                    p[0] = 250; p[1] = 250; p[2] = 250;
+                } else if (objMode == 2 && x >= postX - 8 && x <= postX + 8 &&
+                           y >= atlasH / 2 + 20 && y <= atlasH / 2 + 44) {
+                    p[0] = 245; p[1] = 245; p[2] = 245;
+                }
+            }
+        }
+        vkUnmapMemory(dev, uploadMem);
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkImageMemoryBarrier bPre = {};
+        bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.image = srcImg;
+        bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        VkBufferImageCopy upBic = {};
+        upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        upBic.imageExtent = {atlasW, atlasH, 1};
+        vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+        bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        vkEndCommandBuffer(cb);
+        if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+        vkQueueWaitIdle(queue);
+        return true;
+    };
+    auto readCenterPatchMaxG = [&](uint64_t imgH, int& outBgG) -> int {
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkBufferImageCopy rbic = {};
+        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rbic.imageExtent = {3024, 3024, 1};
+        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(imgH), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+        vkEndCommandBuffer(cb);
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        uint8_t* rb = nullptr;
+        vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+        outBgG = rb[(1560ull * 3024ull + 1470ull) * 4ull + 1];
+        int maxG = 0;
+        for (int ox = 1510; ox <= 1515; ox++) {
+            int g = rb[(1568ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull + 1];
+            if (g > maxG) maxG = g;
+        }
+        vkUnmapMemory(dev, rbMem);
+        return maxG;
+    };
+
+    // (A) Weapon TriggerPull=1.0 while aiming at 1D post must retain full >80/255 contrast!
+    InputAnalogActionData_t actData = {};
+    setMockInput(0.0f, 0.0f, 1.0f);
+    CHECK(uploadSceneObj(1));
+    for (int f = 0; f < 6; f++) {
+        CHECK(getAnalog(vrIn, hTrig, &actData, sizeof(actData), 0) == 0);
+        tpd2.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    }
+    CHECK(uploadSceneObj(0));
+    CHECK(getAnalog(vrIn, hTrig, &actData, sizeof(actData), 0) == 0);
+    CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+    leftOutImg = cap->lastImage;
+    CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    {
+        int bgG = 0;
+        int trigPostG = readCenterPatchMaxG(leftOutImg, bgG);
+        std::printf("Trigger-aim stationary 1D post check: bgG=%d retainedPostG=%d\n", bgG, trigPostG);
+        CHECK(trigPostG > bgG + 80);
+    }
+
+    // (B) 2D moving barrel (16x24 px) shot/displaced while standing 100% still must leave ZERO ghost wake!
+    setMockInput(0.0f, 0.0f, 0.0f);
+    CHECK(uploadSceneObj(2));
+    for (int f = 0; f < 6; f++) {
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    }
+    CHECK(uploadSceneObj(0));
+    CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+    leftOutImg = cap->lastImage;
+    CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    {
+        int bgG = 0;
+        int barrelGhostG = readCenterPatchMaxG(leftOutImg, bgG);
+        std::printf("Shot-barrel 2D motion check: bgG=%d barrelGhostG=%d\n", bgG, barrelGhostG);
+        CHECK(barrelGhostG <= bgG + 4);
+    }
+
+    // (C) Sideways sprint/strafe via IVRInput_011 (x=+0.92, featureless wall) must cut 1D post ghosting to ZERO!
+    CHECK(uploadSceneObj(1));
+    for (int f = 0; f < 6; f++) {
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    }
+    setMockInput(0.92f, 0.0f, 0.0f);
+    CHECK(getAnalog(vrIn, hMove, &actData, sizeof(actData), 0) == 0);
+    CHECK(uploadSceneObj(0));
+    CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+    leftOutImg = cap->lastImage;
+    CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    rightOutImg = cap->lastImage;
+    {
+        int bgG = 0;
+        int strafeGhostG = readCenterPatchMaxG(leftOutImg, bgG);
+        std::printf("Sideways-sprint IVRInput anti-ghosting check: bgG=%d strafeGhostG=%d\n", bgG, strafeGhostG);
+        CHECK(strafeGhostG <= bgG + 4);
+    }
+    setMockInput(0.0f, 0.0f, 0.0f);
+
+    // (D) Top-down Vulkan (vFlipped=true) vertical head-pitch reprojection sign check:
+    // Drain locoCooldownFrames, draw a 1-px horizontal top-rail at srcY=896 (outY=1568), then pitch HMD DOWN
+    // so a stationary world rail moves UP to outY=1565 while erasing srcImg: correct tanY0=tanU tracks it!
+    for (int f = 0; f < 26; f++) {
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+    }
+    {
+        uint8_t* mp2 = nullptr;
+        CHECK(vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) == VK_SUCCESS);
+        for (uint32_t x = recW / 2 - 40; x <= recW / 2 + 40; x++) {
+            uint8_t* p = mp2 + (static_cast<size_t>(896u) * atlasW + x) * 4;
+            p[0] = 250; p[1] = 250; p[2] = 250; p[3] = 255;
+        }
+        vkUnmapMemory(dev, uploadMem);
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkImageMemoryBarrier bPre = {};
+        bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bPre.image = srcImg;
+        bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        VkBufferImageCopy upBic = {};
+        upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        upBic.imageExtent = {atlasW, atlasH, 1};
+        vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+        bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+        vkEndCommandBuffer(cb);
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        vkQueueWaitIdle(queue);
+    }
+    for (int f = 0; f < 6; f++) {
+        int flagsD = (f == 0) ? (0x18 | 0x20) : 0x18; // Seed clean history on frame 0 via FrameDiscontinuity
+        tpd2.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, flagsD) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, flagsD) == 0);
+    }
+    CHECK(uploadSceneObj(0));
+    {
+        // Pitch HMD DOWN by dTheta = -2.0 / 864.0 rad around +X (forward -Z tilts toward -Y -> image shifts UP by 3.5 out px)
+        float th = -2.0f / 864.0f;
+        float cs = std::cos(th), sn = std::sin(th);
+        VRTextureWithPoseAndDepth_t pitchTpd = tpd2;
+        pitchTpd.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+        pitchTpd.pose.mDeviceToAbsoluteTracking.m[1][1] =  cs;
+        pitchTpd.pose.mDeviceToAbsoluteTracking.m[1][2] = -sn;
+        pitchTpd.pose.mDeviceToAbsoluteTracking.m[2][1] =  sn;
+        pitchTpd.pose.mDeviceToAbsoluteTracking.m[2][2] =  cs;
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&pitchTpd), &leftBounds, 0x18) == 0);
+        leftOutImg = cap->lastImage;
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&pitchTpd), &rightBounds, 0x18) == 0);
+        rightOutImg = cap->lastImage;
+
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkBufferImageCopy rbic = {};
+        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rbic.imageExtent = {3024, 3024, 1};
+        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+        vkEndCommandBuffer(cb);
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        vkQueueWaitIdle(queue);
+        uint8_t* rb = nullptr;
+        CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+        int bgG = rb[(1580ull * 3024ull + 1512ull) * 4ull + 1];
+        int shiftedMaxG = 0, wrongDirMaxG = 0;
+        // With vFlipped=true (row 0 = bottom, row H-1 = top), pitching HMD DOWN shifts world features UP in lens
+        // = toward higher VkImage row indices (1568.5 + 3.5 = 1572)!
+        for (int oy = 1570; oy <= 1574; oy++) {
+            int g = rb[(static_cast<uint64_t>(oy) * 3024ull + 1512ull) * 4ull + 1];
+            if (g > shiftedMaxG) shiftedMaxG = g;
+        }
+        for (int oy = 1563; oy <= 1566; oy++) {
+            int g = rb[(static_cast<uint64_t>(oy) * 3024ull + 1512ull) * 4ull + 1];
+            if (g > wrongDirMaxG) wrongDirMaxG = g;
+        }
+        vkUnmapMemory(dev, rbMem);
+        std::printf("Pitch-down top-rail reprojection check: bgG=%d shiftedG=%d wrongDirG=%d\n",
+                    bgG, shiftedMaxG, wrongDirMaxG);
+        CHECK(shiftedMaxG > bgG + 70 && wrongDirMaxG <= bgG + 4);
+    }
+    tpd2.pose.mDeviceToAbsoluteTracking = steadyGp.mDeviceToAbsoluteTracking;
+    if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+        FILE* f = std::fopen(lf, "wb");
+        if (f) {
+            std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n");
+            std::fclose(f);
+        }
+        struct timespec ts = {0, 270000000};
+        nanosleep(&ts, nullptr);
     }
     std::printf("Verifying 1-pass Foveated Thin-Feature Persistence (sgsr1_hold) output...\n");
     CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));

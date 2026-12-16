@@ -57,6 +57,12 @@ gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno
   "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
   -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"
 
+# 3c. Compile freestanding Adreno GMEM Tile MSRTSS Vulkan layer (zero libstdc++ / zero link-time libvulkan)
+gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  "$REPO_ROOT/vr/vulkan_layer/sf_vr_msrtss_layer.cpp" \
+  -lpthread -o "$OUT_DIR/libVkLayer_SF_vr_msrtss.so"
+cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_vr_msrtss.json"
+
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer when Lepton rootfs is present
 LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton/images/rootfs}"
 LEPTON_BIONIC_LIB="$LEPTON_ROOTFS/system/apex/com.android.runtime/lib64/bionic"

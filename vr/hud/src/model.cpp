@@ -43,9 +43,18 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
     return true;
 }
 
+static bool isKnownExtraKey(const std::string& k) {
+    return k == "alphass" || k == "fxaa" || k == "farsmooth" || k == "hold" ||
+           k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+}
+
 std::string formatLiveIni(const LiveConfig& c) {
-    return strfmt("mode=%s\ncompare=%s\nroi=%d\nhud=%d\nscale=%.4f\nrender_px=%d\nsharpness=%.2f\n", c.mode.c_str(),
-                  c.compare.c_str(), c.roi, c.hud ? 1 : 0, c.scale, c.renderPx, c.sharpness);
+    std::string out = strfmt("mode=%s\ncompare=%s\nroi=%d\nhud=%d\nscale=%.4f\nrender_px=%d\nsharpness=%.2f\n",
+                             c.mode.c_str(), c.compare.c_str(), c.roi, c.hud ? 1 : 0, c.scale, c.renderPx, c.sharpness);
+    for (const auto& kv : c.extra) {
+        if (isKnownExtraKey(kv.first)) out += kv.first + "=" + kv.second + "\n";
+    }
+    return out;
 }
 
 LiveConfig parseLiveIni(const std::string& text, const LiveConfig& defaults) {
@@ -58,13 +67,20 @@ LiveConfig parseLiveIni(const std::string& text, const LiveConfig& defaults) {
         std::string v = trim(line.substr(eq + 1));
         long iv = 0;
         double dv = 0.0;
-        if (k == "mode" && isValidMode(v)) c.mode = v;
-        else if (k == "compare" && isValidCompare(v)) c.compare = v;
-        else if (k == "roi" && parseInt(v, iv)) c.roi = static_cast<int>(iv);
-        else if (k == "hud" && parseInt(v, iv)) c.hud = iv ? 1 : 0;
-        else if (k == "scale" && parseDouble(v, dv)) c.scale = dv;
-        else if (k == "render_px" && parseInt(v, iv)) c.renderPx = static_cast<int>(iv);
-        else if (k == "sharpness" && parseDouble(v, dv)) c.sharpness = dv;
+        if (k == "mode") { if (isValidMode(v)) c.mode = v; }
+        else if (k == "compare") { if (isValidCompare(v)) c.compare = v; }
+        else if (k == "roi") { if (parseInt(v, iv)) c.roi = static_cast<int>(iv); }
+        else if (k == "hud") { if (parseInt(v, iv)) c.hud = iv ? 1 : 0; }
+        else if (k == "scale") { if (parseDouble(v, dv)) c.scale = dv; }
+        else if (k == "render_px") { if (parseInt(v, iv)) c.renderPx = static_cast<int>(iv); }
+        else if (k == "sharpness") { if (parseDouble(v, dv)) c.sharpness = dv; }
+        else if (isKnownExtraKey(k)) {
+            bool updated = false;
+            for (auto& kv : c.extra) {
+                if (kv.first == k) { kv.second = v; updated = true; break; }
+            }
+            if (!updated) c.extra.emplace_back(k, v);
+        }
     }
     return c;
 }
@@ -112,10 +128,17 @@ std::string HudPaths::profilesJson() const { return joinPath(sharedHost(), "tool
 std::string HudPaths::sockHost() const { return joinPath(sharedHost(), "cdsp.sock"); }
 std::string HudPaths::sockContainer() const { return joinPath(sharedContainer, "cdsp.sock"); }
 std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
+std::string HudPaths::vkMsrtssSoHost() const { return joinPath(sharedHost(), kVkMsrtssSoName); }
 std::string HudPaths::hostImplicitManifest() const {
     std::string dir = hostOpenxrDir.empty() ? joinPath(homeDir(), ".local/share/openxr/1/api_layers/implicit.d")
                                             : hostOpenxrDir;
     return joinPath(dir, "XrApiLayer_SF_vr_upscale_host.json");
+}
+std::string HudPaths::hostVulkanImplicitManifest() const {
+    std::string dir = !hostVulkanDir.empty() ? hostVulkanDir
+                    : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
+                                              : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
+    return joinPath(dir, "VkLayer_SF_vr_msrtss.json");
 }
 std::vector<std::string> HudPaths::steamvrSettingsCandidates() const {
     std::vector<std::string> out;
@@ -132,7 +155,14 @@ bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c
         mkdirs(dir, 0755);
         chmod(dir.c_str(), 01777);
     }
-    std::string body = formatLiveIni(c);
+    LiveConfig appCfg = c;
+    if (appid && appCfg.extra.empty()) {
+        std::string existing;
+        if (readFile(paths.liveHost(appid), existing)) {
+            appCfg.extra = parseLiveIni(existing).extra;
+        }
+    }
+    std::string body = formatLiveIni(appCfg);
     if (appid && !writeFileAtomic(paths.liveHost(appid), body, 0644, err)) return false;
     return writeFileAtomic(paths.liveHost(0), body, 0644, err);
 }
@@ -469,6 +499,42 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         r.openvrShim = true;
     } else if (isFile(paths.openvrShimHost())) {
         r.openvrShim = true;
+    }
+
+    std::string vkSrc = joinPath(paths.layerBuildDir, kVkMsrtssSoName);
+    if (isFile(vkSrc)) {
+        std::string err;
+        if (!copyFileAtomic(vkSrc, paths.vkMsrtssSoHost(), 0755, &err)) {
+            r.error = err;
+            return r;
+        }
+        Json funcs = Json::object();
+        funcs.set("vkGetInstanceProcAddr", Json::string("sf_msrtss_GetInstanceProcAddr"));
+        funcs.set("vkGetDeviceProcAddr", Json::string("sf_msrtss_GetDeviceProcAddr"));
+        Json disEnv = Json::object();
+        disEnv.set("DISABLE_SF_VR_UPSCALE", Json::string("1"));
+        Json enEnv = Json::object();
+        enEnv.set("ENABLE_SF_VR_UPSCALE", Json::string("1"));
+        Json vkLayer = Json::object();
+        vkLayer.set("name", Json::string("VK_LAYER_SF_vr_msrtss"));
+        vkLayer.set("type", Json::string("GLOBAL"));
+        vkLayer.set("library_path", Json::string(paths.vkMsrtssSoHost()));
+        vkLayer.set("api_version", Json::string("1.3.268"));
+        vkLayer.set("implementation_version", Json::string("1"));
+        vkLayer.set("description", Json::string("Steam Frame Adreno GMEM Tile MSRTSS & SPIR-V AlphaSS Layer"));
+        vkLayer.set("disable_environment", disEnv);
+        vkLayer.set("enable_environment", enEnv);
+        vkLayer.set("functions", funcs);
+        Json vkManifest = Json::object();
+        vkManifest.set("file_format_version", Json::string("1.0.0"));
+        vkManifest.set("layer", vkLayer);
+        if (!writeFileAtomic(paths.hostVulkanImplicitManifest(), vkManifest.dump(2) + "\n", 0644, &err)) {
+            r.error = err;
+            return r;
+        }
+        r.vulkanLayer = true;
+    } else if (isFile(paths.vkMsrtssSoHost())) {
+        r.vulkanLayer = true;
     }
     return r;
 }

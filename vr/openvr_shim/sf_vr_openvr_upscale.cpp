@@ -44,6 +44,7 @@ enum DispMode : int32_t {
     DISP_SGSR1_SPLIT = 8,
     DISP_SGSR2       = 9,
     DISP_SGSR2_SPLIT = 10,
+    DISP_OFF         = 11,
 };
 
 enum CompareMode : int32_t {
@@ -149,6 +150,32 @@ static_assert(sizeof(VRTextureDepthInfo_t) == 80, "VRTextureDepthInfo_t ABI mism
 static_assert(sizeof(VRTextureWithDepth_t) == 96, "VRTextureWithDepth_t ABI mismatch");
 static_assert(sizeof(VRTextureWithPoseAndDepth_t) == 144, "VRTextureWithPoseAndDepth_t ABI mismatch");
 static_assert(sizeof(TrackedDevicePose_t) == 80, "TrackedDevicePose_t ABI mismatch");
+
+struct InputDigitalActionData_t {
+    bool     bActive;
+    uint8_t  pad0[7];
+    uint64_t activeOrigin;
+    bool     bState;
+    bool     bChanged;
+    uint8_t  pad1[2];
+    float    fUpdateTime;
+};
+static_assert(sizeof(InputDigitalActionData_t) == 24, "InputDigitalActionData_t ABI mismatch");
+
+struct InputAnalogActionData_t {
+    bool     bActive;
+    uint8_t  pad0[7];
+    uint64_t activeOrigin;
+    float    x;
+    float    y;
+    float    z;
+    float    deltaX;
+    float    deltaY;
+    float    deltaZ;
+    float    fUpdateTime;
+    uint8_t  pad1[4];
+};
+static_assert(sizeof(InputAnalogActionData_t) == 48, "InputAnalogActionData_t ABI mismatch");
 
 struct VRVulkanTextureData_t {
     uint64_t         m_nImage;
@@ -481,6 +508,9 @@ struct OpenVrState {
     int32_t     dispMode = DISP_SGSR1;
     int32_t     compareMode = COMPARE_FGPU;
     bool        hudOn = false;
+    bool        fxaaOn = true;
+    bool        farSmoothOn = false;
+    bool        holdOn = true;
     int32_t     roiLowPx = 616;
     float       sharpness = 0.45f;
     char        liveFilePath[256] = {};
@@ -509,6 +539,13 @@ struct OpenVrState {
     int         compSubmitSlot = 6;
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
+
+    void*       inputObj = nullptr;
+    void*       origInputVtbl[32] = {};
+    void*       hookInputVtbl[32] = {};
+    uint64_t    locoHandles[32] = {};
+    uint32_t    locoHandleCount = 0;
+    int32_t     locoCooldownFrames = 0;
 
     struct PoseJitterEntry {
         bool          valid = false;
@@ -547,6 +584,8 @@ struct OpenVrState {
     float         prevEyeToWorld[2][12] = {};
     float         prevTanX0[2] = {}, prevTanX1[2] = {}, prevTanY0[2] = {}, prevTanY1[2] = {};
     uint32_t      histParity[2] = {};
+    uint32_t      holdQuietFrames = 0;
+    int32_t       holdRecoveryStage = 0;
 
     // Vulkan pipeline & ring-buffered output resources
     VkDispatch            vk = {};
@@ -623,7 +662,8 @@ struct OpenVrState {
 static OpenVrState gSt = {};
 
 static void parseMode(const char* val) {
-    if (strncmp(val, "sgsr2_split", 11) == 0)      gSt.dispMode = DISP_SGSR2_SPLIT;
+    if (strncmp(val, "off", 3) == 0)               gSt.dispMode = DISP_OFF;
+    else if (strncmp(val, "sgsr2_split", 11) == 0) gSt.dispMode = DISP_SGSR2_SPLIT;
     else if (strncmp(val, "sgsr2", 5) == 0)        gSt.dispMode = DISP_SGSR2;
     else if (strncmp(val, "sgsr1_split", 11) == 0) gSt.dispMode = DISP_SGSR1_SPLIT;
     else if (strncmp(val, "sgsr1", 5) == 0)        gSt.dispMode = DISP_SGSR1;
@@ -645,6 +685,7 @@ static void parseCompare(const char* val) {
 
 static const char* modeLabel() {
     switch (gSt.dispMode) {
+        case DISP_OFF:         return "off";
         case DISP_SGSR2_SPLIT: return "sgsr2_split";
         case DISP_SGSR2:       return "sgsr2";
         case DISP_SGSR1_SPLIT: return "sgsr1_split";
@@ -714,6 +755,12 @@ static void loadInitialPathsAndTarget() {
                         if (r >= 128 && r <= 1536) gSt.roiLowPx = (r / 4) * 4;
                     } else if (strncmp(p, "hud=", 4) == 0) {
                         gSt.hudOn = (atoi(p + 4) != 0);
+                    } else if (strncmp(p, "fxaa=", 5) == 0) {
+                        gSt.fxaaOn = (atoi(p + 5) != 0);
+                    } else if (strncmp(p, "farsmooth=", 10) == 0) {
+                        gSt.farSmoothOn = (atoi(p + 10) != 0);
+                    } else if (strncmp(p, "hold=", 5) == 0) {
+                        gSt.holdOn = (atoi(p + 5) != 0);
                     } else if (strncmp(p, "sharpness=", 10) == 0) {
                         float sh = parseFloatSimple(p + 10);
                         if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -758,6 +805,12 @@ static void pollLiveConfig(double now) {
             if (r >= 128 && r <= 1536) gSt.roiLowPx = (r / 4) * 4;
         } else if (strncmp(p, "hud=", 4) == 0) {
             gSt.hudOn = (atoi(p + 4) != 0);
+        } else if (strncmp(p, "fxaa=", 5) == 0) {
+            gSt.fxaaOn = (atoi(p + 5) != 0);
+        } else if (strncmp(p, "farsmooth=", 10) == 0) {
+            gSt.farSmoothOn = (atoi(p + 10) != 0);
+        } else if (strncmp(p, "hold=", 5) == 0) {
+            gSt.holdOn = (atoi(p + 5) != 0);
         } else if (strncmp(p, "sharpness=", 10) == 0) {
             float sh = parseFloatSimple(p + 10);
             if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -1405,6 +1458,29 @@ static bool ensureMsaaResolveTarget(int eye, uint32_t w, uint32_t h) {
     return true;
 }
 
+static bool isRigidPose34(const HmdMatrix34_t& m, float maxTrans, float* outDet = nullptr) {
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 4; c++) {
+            if (!__builtin_isfinite(m.m[r][c])) {
+                if (outDet) *outDet = -999.0f;
+                return false;
+            }
+        }
+    }
+    float n0 = m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0];
+    float n1 = m.m[0][1] * m.m[0][1] + m.m[1][1] * m.m[1][1] + m.m[2][1] * m.m[2][1];
+    float n2 = m.m[0][2] * m.m[0][2] + m.m[1][2] * m.m[1][2] + m.m[2][2] * m.m[2][2];
+    float det = m.m[0][0] * (m.m[1][1] * m.m[2][2] - m.m[1][2] * m.m[2][1]) -
+                m.m[0][1] * (m.m[1][0] * m.m[2][2] - m.m[1][2] * m.m[2][0]) +
+                m.m[0][2] * (m.m[1][0] * m.m[2][1] - m.m[1][1] * m.m[2][0]);
+    if (outDet) *outDet = det;
+    if (fabsf(n0 - 1.0f) > 0.05f || fabsf(n1 - 1.0f) > 0.05f || fabsf(n2 - 1.0f) > 0.05f || fabsf(det - 1.0f) > 0.05f) {
+        return false;
+    }
+    float t2 = m.m[0][3] * m.m[0][3] + m.m[1][3] * m.m[1][3] + m.m[2][3] * m.m[2][3];
+    return t2 <= (maxTrans * maxTrans);
+}
+
 static void refreshEyeGeometryIfNeeded(int eye) {
     if (gSt.eyeGeom[eye].valid || !gSt.sysObj || !gSt.origSysVtbl[2] || !gSt.origSysVtbl[4]) return;
     using PFN_GetProjMat = HmdMatrix44_t (*)(void*, int, float, float);
@@ -1445,6 +1521,9 @@ static void refreshEyeGeometryIfNeeded(int eye) {
         g.tanU = (pfBot > pfTop) ? pfBot : -pfTop;
         g.tanD = (pfBot > pfTop) ? pfTop : -pfBot;
     }
+    if (!isRigidPose34(m, 2.0f)) {
+        m = {{{1, 0, 0, (eye == 0) ? -0.032f : 0.032f}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    }
     g.R[0] = m.m[0][0]; g.R[1] = m.m[0][1]; g.R[2] = m.m[0][2];
     g.R[3] = m.m[1][0]; g.R[4] = m.m[1][1]; g.R[5] = m.m[1][2];
     g.R[6] = m.m[2][0]; g.R[7] = m.m[2][1]; g.R[8] = m.m[2][2];
@@ -1478,7 +1557,7 @@ static void computeUvToPrevUv(
     float tx0, float tx1, float ty0, float ty1,
     float jx, float jy, uint32_t subW, uint32_t subH,
     bool forceReset, float outCols[16], bool& outReverseZ, float& outReset,
-    float* outInvZ0 = nullptr, float* outInvZ1 = nullptr
+    float* outInvZ0 = nullptr, float* outInvZ1 = nullptr, float* outRotPx = nullptr
 ) {
     float curE2W[12] = {};
     mulAffine34(hmdPose, gSt.eyeGeom[eye].e2h, curE2W);
@@ -1499,19 +1578,12 @@ static void computeUvToPrevUv(
     float ty0p = cut ? ty0 : gSt.prevTanY0[eye];
     float ty1p = cut ? ty1 : gSt.prevTanY1[eye];
 
-    // Invert upper-left 3x3 of prevE2W (handles pure rotation and any world-scale)
-    float m00 = prevE2W[0], m01 = prevE2W[1], m02 = prevE2W[2],  ptx = prevE2W[3];
-    float m10 = prevE2W[4], m11 = prevE2W[5], m12 = prevE2W[6],  pty = prevE2W[7];
-    float m20 = prevE2W[8], m21 = prevE2W[9], m22 = prevE2W[10], ptz = prevE2W[11];
-    float c00 = m11 * m22 - m12 * m21, c01 = m02 * m21 - m01 * m22, c02 = m01 * m12 - m02 * m11;
-    float c10 = m12 * m20 - m10 * m22, c11 = m00 * m22 - m02 * m20, c12 = m02 * m10 - m00 * m12;
-    float c20 = m10 * m21 - m11 * m20, c21 = m01 * m20 - m00 * m21, c22 = m00 * m11 - m01 * m10;
-    float det = m00 * c00 + m10 * c01 + m20 * c02;
-    float invDet = (fabsf(det) > 1e-8f) ? (1.0f / det) : 1.0f;
+    // Orthonormal inverse of upper-left 3x3 of prevE2W via transpose (zero division blow-up!)
+    float ptx = prevE2W[3], pty = prevE2W[7], ptz = prevE2W[11];
     float invP[9] = {
-        c00 * invDet, c01 * invDet, c02 * invDet,
-        c10 * invDet, c11 * invDet, c12 * invDet,
-        c20 * invDet, c21 * invDet, c22 * invDet,
+        prevE2W[0], prevE2W[4], prevE2W[8],
+        prevE2W[1], prevE2W[5], prevE2W[9],
+        prevE2W[2], prevE2W[6], prevE2W[10],
     };
 
     // T = prevE2W^-1 * curE2W = [A | b]
@@ -1562,6 +1634,26 @@ static void computeUvToPrevUv(
 
     float dx = tx1 - tx0;
     float dy = ty1 - ty0;
+    if (outRotPx) {
+        if (cut) {
+            *outRotPx = 999.0f;
+        } else {
+            // Cancellation-free bounded rotation angle from A = prevR^T * curR via atan2(2*sin, 2*cos)
+            float rx = A[7] - A[5];
+            float ry = A[2] - A[6];
+            float rz = A[3] - A[1];
+            float s2 = sqrtf(rx * rx + ry * ry + rz * rz);
+            float c2 = A[0] + A[4] + A[8] - 1.0f;
+            float thetaRad = atan2f(s2, c2);
+            float rpx = thetaRad * (static_cast<float>(subW) / fmaxf(fabsf(dx), 0.1f));
+            if (!__builtin_isfinite(rpx) || rpx < 0.0f) {
+                cut = true;
+                *outRotPx = 999.0f;
+            } else {
+                *outRotPx = (rpx > 999.0f) ? 999.0f : rpx;
+            }
+        }
+    }
     float tx0Eff = tx0 - (jx / static_cast<float>(subW)) * dx;
     float ty0Eff = ty0 - (jy / static_cast<float>(subH)) * dy;
 
@@ -1613,7 +1705,10 @@ static void hook_SysGetRecommendedRenderTargetSize(void* self, uint32_t* pnWidth
     if (ow == 0 || oh == 0) return;
 
     uint32_t sw = ow, sh = oh;
-    if (gSt.renderPx > 0u && gSt.renderPx < ow) {
+    if (gSt.dispMode == DISP_OFF) {
+        sw = ow;
+        sh = oh;
+    } else if (gSt.renderPx > 0u && gSt.renderPx <= ow) {
         sw = gSt.renderPx;
         sh = (static_cast<uint32_t>(static_cast<float>(oh) * (static_cast<float>(gSt.renderPx) / static_cast<float>(ow)) + 0.5f) / 4u) * 4u;
     } else {
@@ -1697,13 +1792,15 @@ static int hook_CompositorWaitGetPoses(
     int rc = orig(self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
     bool hasRenderPtr = (pRenderPoseArray && unRenderPoseArrayCount > 0);
     bool hasGamePtr   = (pGamePoseArray && unGamePoseArrayCount > 0);
-    if (gSt.sceneActive && (hasRenderPtr || hasGamePtr)) {
+    if (rc == 0 && gSt.sceneActive && (hasRenderPtr || hasGamePtr)) {
         SpinGuard lk;
         gSt.waitPoseCalls++;
-        if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid) {
+        if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
+            isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
             gSt.lastWaitHmdPose = pRenderPoseArray[0].mDeviceToAbsoluteTracking;
             gSt.hasWaitHmdPose = true;
-        } else if (hasGamePtr && pGamePoseArray[0].bPoseIsValid) {
+        } else if (hasGamePtr && pGamePoseArray[0].bPoseIsValid &&
+                   isRigidPose34(pGamePoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
             gSt.lastWaitHmdPose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
             gSt.hasWaitHmdPose = true;
         }
@@ -1735,6 +1832,104 @@ static int hook_CompositorWaitGetPoses(
         ent.jx = jx;
         ent.jy = jy;
         gSt.poseRing[idx] = ent;
+    }
+    return rc;
+}
+
+static bool containsSubstrCI(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    for (const char* h = hay; *h; h++) {
+        const char* p = h;
+        const char* n = needle;
+        while (*p && *n) {
+            char cp = (*p >= 'A' && *p <= 'Z') ? static_cast<char>(*p + 32) : *p;
+            char cn = (*n >= 'A' && *n <= 'Z') ? static_cast<char>(*n + 32) : *n;
+            if (cp != cn) break;
+            p++;
+            n++;
+        }
+        if (*n == '\0') return true;
+    }
+    return false;
+}
+
+static bool isLocomotionActionName(const char* name) {
+    if (!name || !name[0]) return false;
+    if (containsSubstrCI(name, "handpose") || containsSubstrCI(name, "pointer") ||
+        containsSubstrCI(name, "skeleton") || containsSubstrCI(name, "curl") ||
+        containsSubstrCI(name, "trigger")  || containsSubstrCI(name, "attack") ||
+        containsSubstrCI(name, "eject")    || containsSubstrCI(name, "bugbait") ||
+        containsSubstrCI(name, "menu")     || containsSubstrCI(name, "haptic") ||
+        containsSubstrCI(name, "handbrake")|| containsSubstrCI(name, "lights") ||
+        containsSubstrCI(name, "squad")) {
+        return false;
+    }
+    return containsSubstrCI(name, "/move")      || containsSubstrCI(name, "locomotion") ||
+           containsSubstrCI(name, "walk")       || containsSubstrCI(name, "strafe")     ||
+           containsSubstrCI(name, "turn")       || containsSubstrCI(name, "/jump")      ||
+           containsSubstrCI(name, "accelerate") || containsSubstrCI(name, "/brake")     ||
+           containsSubstrCI(name, "/boost")     || containsSubstrCI(name, "steer")      ||
+           containsSubstrCI(name, "drive")      || containsSubstrCI(name, "teleport")   ||
+           containsSubstrCI(name, "dash");
+}
+
+static bool isLocomotionHandleLocked(uint64_t handle) {
+    if (handle == 0) return false;
+    for (uint32_t i = 0; i < gSt.locoHandleCount; i++) {
+        if (gSt.locoHandles[i] == handle) return true;
+    }
+    return false;
+}
+
+static int hook_InputGetActionHandle(void* self, const char* pchActionName, uint64_t* pHandle) {
+    using PFN_Orig = int (*)(void*, const char*, uint64_t*);
+    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[2]);
+    int rc = orig(self, pchActionName, pHandle);
+    if (rc == 0 && pchActionName && pHandle && *pHandle != 0 && isLocomotionActionName(pchActionName)) {
+        SpinGuard lk;
+        if (!isLocomotionHandleLocked(*pHandle) && gSt.locoHandleCount < 32u) {
+            gSt.locoHandles[gSt.locoHandleCount++] = *pHandle;
+            logMsg("Registered locomotion action '%s' -> 0x%llx",
+                   pchActionName, static_cast<unsigned long long>(*pHandle));
+        }
+    }
+    return rc;
+}
+
+static int hook_InputGetDigitalActionData(
+    void* self, uint64_t action, InputDigitalActionData_t* pActionData,
+    uint32_t unActionDataSize, uint64_t ulRestrictToDevice
+) {
+    using PFN_Orig = int (*)(void*, uint64_t, InputDigitalActionData_t*, uint32_t, uint64_t);
+    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[5]);
+    int rc = orig(self, action, pActionData, unActionDataSize, ulRestrictToDevice);
+    if (rc == 0 && pActionData && unActionDataSize >= 18u && pActionData->bActive && pActionData->bState) {
+        SpinGuard lk;
+        if (isLocomotionHandleLocked(action) && gSt.locoCooldownFrames < 18) {
+            gSt.locoCooldownFrames = 18;
+        }
+    }
+    return rc;
+}
+
+static int hook_InputGetAnalogActionData(
+    void* self, uint64_t action, InputAnalogActionData_t* pActionData,
+    uint32_t unActionDataSize, uint64_t ulRestrictToDevice
+) {
+    using PFN_Orig = int (*)(void*, uint64_t, InputAnalogActionData_t*, uint32_t, uint64_t);
+    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[6]);
+    int rc = orig(self, action, pActionData, unActionDataSize, ulRestrictToDevice);
+    if (rc == 0 && pActionData && unActionDataSize >= 24u && pActionData->bActive) {
+        float x = pActionData->x;
+        float y = pActionData->y;
+        if ((x * x + y * y) >= (0.08f * 0.08f)) {
+            SpinGuard lk;
+            bool isLoco = isLocomotionHandleLocked(action) ||
+                          (gSt.locoHandleCount == 0u && (fabsf(y) >= 0.08f || x <= -0.08f));
+            if (isLoco) {
+                gSt.locoCooldownFrames = 24; // ~266 ms at 90 Hz covers Source Engine stop-friction coasting
+            }
+        }
     }
     return rc;
 }
@@ -1810,13 +2005,29 @@ static int hook_CompositorSubmit(
             outH = ((static_cast<uint32_t>(static_cast<float>(eyeInH) / s + 0.5f) + 1u) / 2u) * 2u;
         }
 
-        if (outW <= eyeInW || !ensureVulkanPipeline(*vd, appFmt, unormFmt, isSrgb, outW, outH)) {
-            return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
-        }
-
         gSt.inW = eyeInW;
         gSt.inH = eyeInH;
         gSt.inSamples = vd->m_nSampleCount > 0 ? vd->m_nSampleCount : 1u;
+
+        if (gSt.dispMode == DISP_OFF || outW <= eyeInW || !ensureVulkanPipeline(*vd, appFmt, unormFmt, isSrgb, outW, outH)) {
+            outW = 0;
+        }
+    }
+    if (outW == 0) {
+        int rcPassthru = origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        if (eEye == 1) {
+            double tNow = nowMs();
+            SpinGuard lk;
+            gSt.frames++;
+            gSt.lastUnpackMs = 0.0;
+            gSt.eyeDrawMsAcc = 0.0;
+            gSt.lastEndframeMs = tNow - tCall0;
+            flushTelemetry(tNow);
+        }
+        return rcPassthru;
+    }
+    {
+        SpinGuard lk;
 
         VkImageView srcColorView = VK_NULL_HANDLE;
         VkDescriptorSet srcDs = VK_NULL_HANDLE;
@@ -1835,8 +2046,10 @@ static int hook_CompositorSubmit(
             }
         }
 
-        // Check if SGSR v2 (2-pass-fs) is requested and a valid Vulkan depth texture is attached
+        // Check if depth-guided temporal hold (SGSR v1 or v2) or 2-pass SGSR v2 is active
         bool wantSgsr2 = (gSt.dispMode == DISP_SGSR2 || gSt.dispMode == DISP_SGSR2_SPLIT);
+        bool wantDepthHold = wantSgsr2 ||
+                             ((gSt.dispMode == DISP_SGSR1 || gSt.dispMode == DISP_SGSR1_SPLIT) && gSt.holdOn);
         const VRTextureDepthInfo_t* depthInfo = nullptr;
         const VRVulkanTextureData_t* depthVd = nullptr;
         uint32_t depthLayer = 0;
@@ -1844,7 +2057,7 @@ static int hook_CompositorSubmit(
         VkImageAspectFlags depthBarrierAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         VkImageView depthView = VK_NULL_HANDLE;
 
-        if (wantSgsr2 && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
+        if (wantDepthHold && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
                 depthInfo = &reinterpret_cast<const VRTextureWithPoseAndDepth_t*>(pTexture)->depth;
             } else {
@@ -1874,10 +2087,10 @@ static int hook_CompositorSubmit(
         uint32_t mdaTargetW = (eyeInW / 2u >= 64u) ? (eyeInW / 2u) : eyeInW;
         uint32_t mdaTargetH = (eyeInH / 2u >= 64u) ? (eyeInH / 2u) : eyeInH;
         bool fullSgsr2 = wantFullSgsr2Jitter();
-        bool useHold = wantSgsr2 && !fullSgsr2 && !isMsaa && (depthView != VK_NULL_HANDLE) &&
-                       (depthVd->m_nWidth == vd->m_nWidth) && (depthVd->m_nHeight == vd->m_nHeight);
         bool useSgsr2 = wantSgsr2 && fullSgsr2 && (depthView != VK_NULL_HANDLE) && ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH);
-        if (wantSgsr2 && !useHold && !useSgsr2) {
+        bool useHold = wantDepthHold && !useSgsr2 && !isMsaa && (depthView != VK_NULL_HANDLE) &&
+                       (depthVd->m_nWidth == vd->m_nWidth) && (depthVd->m_nHeight == vd->m_nHeight);
+        if (!useHold && !useSgsr2) {
             gSt.prevEyeValid[eEye] = false;
         }
         gSt.sgsr2DepthActive = (useHold || useSgsr2);
@@ -1948,10 +2161,13 @@ static int hook_CompositorSubmit(
         const auto& eg = gSt.eyeGeom[eEye];
         float tanX0 = uFlipped ? eg.tanR : eg.tanL;
         float tanX1 = uFlipped ? eg.tanL : eg.tanR;
+        // OpenVR VRTextureBounds_t defines (0,0) at top-left: when vMin=1, vMax=0 (vFlipped=true, e.g. HL2VR),
+        // VkImage row 0 (eyeUV.y=0) is bottom (eg.tanD) and row H-1 (eyeUV.y=1) is top (eg.tanU).
         float tanY0 = vFlipped ? eg.tanD : eg.tanU;
         float tanY1 = vFlipped ? eg.tanU : eg.tanD;
-        int32_t roiLowW = (minI32(gSt.roiLowPx, static_cast<int32_t>(eyeInW)) / 4) * 4;
-        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW)) * (eg.tanR - eg.tanL);
+        // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
+        float roiNorm = fminf(static_cast<float>((gSt.roiLowPx / 4) * 4) / 1536.0f, 1.0f);
+        float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL);
 
         if (useHold) {
             // 1-pass Foveated Thin-Feature Persistence + Calm SGSR v1:
@@ -1999,20 +2215,53 @@ static int hook_CompositorSubmit(
 
             HmdMatrix34_t hmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
             bool poseValid = false;
+            int poseSrc = 0;
+            float subDet = 0.0f, waitDet = 0.0f;
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
-                hmdPose = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
-                poseValid = true;
-            } else if (gSt.hasWaitHmdPose) {
+                const HmdMatrix34_t& cand = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
+                if (isRigidPose34(cand, 10000.0f, &subDet)) {
+                    hmdPose = cand;
+                    poseValid = true;
+                    poseSrc = 1;
+                }
+            }
+            if (!poseValid && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f, &waitDet)) {
                 hmdPose = gSt.lastWaitHmdPose;
                 poseValid = true;
+                poseSrc = 2;
             }
 
-            bool forceReset = ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0) || !poseValid;
+            bool forceReset = !gSt.holdOn || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0) || !poseValid;
             float uvCols[16] = {};
             bool revZ = false;
-            float resetVal = 0.0f, invZ0 = 0.0f, invZ1 = 0.0f;
+            float resetVal = 0.0f, invZ0 = 0.0f, invZ1 = 0.0f, rotPx = 0.0f;
             computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
-                              0.0f, 0.0f, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal, &invZ0, &invZ1);
+                              0.0f, 0.0f, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal, &invZ0, &invZ1, &rotPx);
+
+            // Experiment 18 binocular head-turn + controller stick locomotion/strafe veto:
+            // Keep hold active across standing VR sway (< 3.4 px/frame); cut instantly on stick or deliberate head turns!
+            bool locoMoving = (gSt.locoCooldownFrames > 0);
+            if (eEye == 0) {
+                if (forceReset || resetVal > 0.5f || rotPx >= 3.40f || locoMoving) {
+                    gSt.holdQuietFrames = 0;
+                } else if (gSt.holdQuietFrames < 1000u) {
+                    gSt.holdQuietFrames++;
+                }
+                if (gSt.holdQuietFrames == 0u)      gSt.holdRecoveryStage = 0;
+                else if (gSt.holdQuietFrames == 1u) gSt.holdRecoveryStage = 2;
+                else                                gSt.holdRecoveryStage = 3;
+                if ((gSt.frames % 450u) == 60u) {
+                    logMsg("HoldPose frame=%llu src=%d subDet=%.4f rotPx=%.3f loco=%d quiet=%u stage=%d",
+                           static_cast<unsigned long long>(gSt.frames), poseSrc, subDet, rotPx,
+                           gSt.locoCooldownFrames, gSt.holdQuietFrames, gSt.holdRecoveryStage);
+                }
+            } else {
+                if (forceReset || resetVal > 0.5f || rotPx >= 3.40f || locoMoving) {
+                    gSt.holdQuietFrames = 0;
+                    gSt.holdRecoveryStage = 0;
+                }
+                if (gSt.locoCooldownFrames > 0) gSt.locoCooldownFrames--;
+            }
 
             Sgsr1HoldPush pcHold = {};
             auto packRow = [&](float dst[4], int row) {
@@ -2047,11 +2296,16 @@ static int hook_CompositorSubmit(
             pcHold.invZ0 = invZ0;
             pcHold.invZ1 = invZ1;
             pcHold.sharpness = gSt.sharpness;
+            int holdStageBits = gSt.holdOn ? (gSt.holdRecoveryStage & 3) : 0;
+            bool isSplitHold = (gSt.dispMode == DISP_SGSR1_SPLIT || gSt.dispMode == DISP_SGSR2_SPLIT);
             pcHold.modeFlags = (gSt.hudOn ? 16 : 0) |
-                               ((gSt.dispMode == DISP_SGSR2_SPLIT) ? 512 : 0) |
+                               (isSplitHold ? 512 : 0) |
                                (isSrgb ? 2048 : 0) |
                                (hasSubrect ? 4096 : 0) |
-                               ((resetVal > 0.5f) ? 16384 : 0);
+                               (gSt.fxaaOn ? 8192 : 0) |
+                               ((resetVal > 0.5f) ? 16384 : 0) |
+                               (wantSgsr2 ? 32768 : 0) |
+                               (holdStageBits << 16);
 
             VkRenderPassBeginInfo rpHoldBi = {
                 VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
@@ -2125,9 +2379,15 @@ static int hook_CompositorSubmit(
             v.UpdateDescriptorSets(gSt.vkDevice, 2, writes, 0, nullptr);
 
             HmdMatrix34_t hmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+            bool sgsr2PoseOk = false;
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
-                hmdPose = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
-            } else if (gSt.hasWaitHmdPose) {
+                const HmdMatrix34_t& cand = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
+                if (isRigidPose34(cand, 10000.0f)) {
+                    hmdPose = cand;
+                    sgsr2PoseOk = true;
+                }
+            }
+            if (!sgsr2PoseOk && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f)) {
                 hmdPose = gSt.lastWaitHmdPose;
             }
 
@@ -2313,7 +2573,8 @@ static int hook_CompositorSubmit(
                             (gSt.hudOn ? 16 : 0) |
                             ((gSt.compareMode & 3) << 7) |
                             (isSrgb ? 2048 : 0) |
-                            (shaderSubrect ? 4096 : 0);
+                            (shaderSubrect ? 4096 : 0) |
+                            (gSt.fxaaOn ? 8192 : 0);
             PushUnpack pc = {
                 shaderInW, shaderInH,
                 static_cast<int32_t>(outW), static_cast<int32_t>(outH),
@@ -2413,6 +2674,9 @@ static void hook_CoreCleanup(void* self) {
         SpinGuard lk;
         destroyVulkanState();
         gSt.sceneActive = false;
+        gSt.inputObj = nullptr;
+        gSt.locoHandleCount = 0;
+        gSt.locoCooldownFrames = 0;
     }
     using PFN_Cleanup = void (*)(void*);
     auto orig = reinterpret_cast<PFN_Cleanup>(gSt.origCoreVtbl[1]);
@@ -2451,6 +2715,24 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
                 gSt.hookCompVtbl[gSt.compSubmitSlot] = reinterpret_cast<void*>(&hook_CompositorSubmit);
                 *reinterpret_cast<void***>(iface) = gSt.hookCompVtbl;
                 logMsg("Hooked %s (%p) submitSlot=%d", pchNameAndVersion, iface, gSt.compSubmitSlot);
+            }
+        }
+    } else if (strncmp(pchNameAndVersion, "IVRInput_", 9) == 0) {
+        int ver = atoi(pchNameAndVersion + 9);
+        if (ver >= 4) {
+            void** vptr = *reinterpret_cast<void***>(iface);
+            if (vptr && vptr != gSt.hookInputVtbl) {
+                gSt.inputObj = iface;
+                size_t nSlots = (ver >= 11) ? 29u : ((ver == 10) ? 27u : 25u);
+                memset(gSt.origInputVtbl, 0, sizeof(gSt.origInputVtbl));
+                memset(gSt.hookInputVtbl, 0, sizeof(gSt.hookInputVtbl));
+                memcpy(gSt.origInputVtbl, vptr, nSlots * sizeof(void*));
+                memcpy(gSt.hookInputVtbl, vptr, nSlots * sizeof(void*));
+                gSt.hookInputVtbl[2] = reinterpret_cast<void*>(&hook_InputGetActionHandle);
+                gSt.hookInputVtbl[5] = reinterpret_cast<void*>(&hook_InputGetDigitalActionData);
+                gSt.hookInputVtbl[6] = reinterpret_cast<void*>(&hook_InputGetAnalogActionData);
+                *reinterpret_cast<void***>(iface) = gSt.hookInputVtbl;
+                logMsg("Hooked %s (%p) slots=%zu", pchNameAndVersion, iface, nSlots);
             }
         }
     }

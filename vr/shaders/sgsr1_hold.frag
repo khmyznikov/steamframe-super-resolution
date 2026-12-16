@@ -22,7 +22,9 @@ layout(push_constant) uniform HoldPush {
     float invZ0;       // metric 1/Z_meters = invZ0 + invZ1 * rawDepth
     float invZ1;
     float sharpness;
-    int   modeFlags;   // bit 4: hud | bit 9 (512): split | bit 11 (2048): srgb | bit 12 (4096): subrect | bit 14 (16384): reset
+    // bit 4: hud | bit 9 (512): split | bit 11 (2048): srgb | bit 12 (4096): subrect |
+    // bit 13 (8192): fxaa | bit 14 (16384): reset | bit 15 (32768): vanishPersist | bits 16..17: quiet recovery (0..3)
+    int   modeFlags;
 } hp;
 
 vec3 toPercep(vec3 c) {
@@ -125,103 +127,210 @@ vec3 sampleSgsr1Calm(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
 }
 
-// Signed isolated narrow-line impulse detector: nonzero on thin bright/dark posts & rails, ~0 on flat surfaces
-float linePulse(float l, float c, float r) {
-    return max(0.0, min(c - l, c - r)) + min(0.0, max(c - l, c - r));
+// Experiment 10 texel-center-snapped Ridge FXAA 3.11 Console pass
+vec3 applyFxaaEdges(vec3 fovCol, vec2 uv, vec2 uvLo, vec2 uvHi) {
+    vec2 texSize = vec2(float(hp.sizes.x), float(hp.sizes.y));
+    vec2 invSize = 1.0 / texSize;
+    vec2 tc = clamp((floor(uv * texSize) + vec2(0.5)) * invSize, uvLo, uvHi);
+    vec2 h = 0.5 * invSize;
+    vec3 rgbM  = textureLod(uLowResEye, tc, 0.0).rgb;
+    vec3 rgbNW = textureLod(uLowResEye, clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbNE = textureLod(uLowResEye, clamp(tc + vec2( h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbSW = textureLod(uLowResEye, clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+    vec3 rgbSE = textureLod(uLowResEye, clamp(tc + vec2( h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+
+    float lumaM  = toPercep(rgbM).g;
+    float lumaNW = toPercep(rgbNW).g;
+    float lumaNE = toPercep(rgbNE).g;
+    float lumaSW = toPercep(rgbSW).g;
+    float lumaSE = toPercep(rgbSE).g;
+
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    float range = lumaMax - lumaMin;
+    float edgeMask = smoothstep(0.08, 0.24, range);
+    if (edgeMask <= 0.001) {
+        return fovCol;
+    }
+
+    vec2 dir;
+    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * invSize;
+
+    vec3 rgbA = 0.5 * (
+        textureLod(uLowResEye, clamp(uv + dir * (1.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb +
+        textureLod(uLowResEye, clamp(uv + dir * (2.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb);
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        textureLod(uLowResEye, clamp(uv - dir * 0.5, uvLo, uvHi), 0.0).rgb +
+        textureLod(uLowResEye, clamp(uv + dir * 0.5, uvLo, uvHi), 0.0).rgb);
+
+    float lumaB = toPercep(rgbB).g;
+    vec3 fxaaEdge = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+
+    float rangeInv = 1.0 / max(range, 1e-4);
+    vec3 rgbAvg4 = 0.25 * (rgbNW + rgbNE + rgbSW + rgbSE);
+    float avg4 = 0.25 * (lumaNW + lumaNE + lumaSW + lumaSE);
+    float curvature = clamp(abs(avg4 - lumaM) * rangeInv, 0.0, 1.0);
+    float gx = 0.5 * ((lumaNE + lumaSE) - (lumaNW + lumaSW));
+    float gy = 0.5 * ((lumaSW + lumaSE) - (lumaNW + lumaNE));
+    float gradient = clamp(max(abs(gx), abs(gy)) * rangeInv, 0.0, 1.0);
+    float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
+    float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
+    vec3 fxaaCol = mix(fxaaEdge, rgbAvg4, subpix);
+
+    return mix(fovCol, fxaaCol, 0.90 * edgeMask);
 }
 
-vec3 stabilizeThinFeatures(vec3 current, vec2 eyeUV, vec2 srcUV, vec2 uvLo, vec2 uvHi, float r, float rOuter) {
-    if ((hp.modeFlags & 16384) != 0 || r >= rOuter) return current;
+// 5-tap anti-ringing Catmull-Rom history fetch (zero second-order blur drift across frames)
+vec3 historyCR5(vec2 uv) {
+    vec2 size = vec2(float(hp.sizes.z), float(hp.sizes.w));
+    vec2 invSize = 1.0 / size;
+    vec2 pos = uv * size;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f   = pos - tc1;
+    vec2 f2  = f * f;
+    vec2 f3  = f2 * f;
+
+    vec2 w0  = f2 - 0.5 * (f3 + f);
+    vec2 w12 = 1.0 - 0.5 * f2 + 0.5 * f;
+    vec2 w2  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3  = 0.5 * (f3 - f2);
+
+    vec2 tc0  = clamp((tc1 - 1.0) * invSize, vec2(0.001), vec2(0.999));
+    vec2 tc3  = clamp((tc1 + 2.0) * invSize, vec2(0.001), vec2(0.999));
+    vec2 tc12 = clamp((tc1 + w2 / max(w12, vec2(1e-4))) * invSize, vec2(0.001), vec2(0.999));
+
+    vec3 c0 = textureLod(uPrevOutput, vec2(tc12.x, tc0.y),  0.0).rgb;
+    vec3 c1 = textureLod(uPrevOutput, vec2(tc0.x,  tc12.y), 0.0).rgb;
+    vec3 c2 = textureLod(uPrevOutput, tc12,                 0.0).rgb;
+    vec3 c3 = textureLod(uPrevOutput, vec2(tc3.x,  tc12.y), 0.0).rgb;
+    vec3 c4 = textureLod(uPrevOutput, vec2(tc12.x, tc3.y),  0.0).rgb;
+
+    float s0 = w12.x * w0.y;
+    float s1 = w0.x  * w12.y;
+    float s2 = w12.x * w12.y;
+    float s3 = w3.x  * w12.y;
+    float s4 = w12.x * w3.y;
+    float norm = max(s0 + s1 + s2 + s3 + s4, 1e-5);
+    vec3 res = (c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) / norm;
+
+    vec3 lo = min(c2, min(min(c0, c1), min(c3, c4)));
+    vec3 hi = max(c2, max(max(c0, c1), max(c3, c4)));
+    return clamp(res, lo, hi);
+}
+
+// Sample 7-tap foreground-dilating depth neighborhood (+-1 cross + +-2 horizontal texels):
+// - outRhoNear: nearest foreground 1/Z_meters (rejects hands/weapons < 3.5 m)
+// - outZReproj: ALWAYS dilated to the closest foreground depth in the neighborhood so 1-px fence poles
+//   in front of 30-120 m walls/sky reproject with the pole's exact 3D depth instead of snapping to the wall!
+bool sampleDepthNeighborhood(vec2 srcUV, vec2 uvLo, vec2 uvHi, vec2 invTex, out float outRhoNear, out float outZReproj) {
+    float rawZ = textureLod(uInputDepth, srcUV, 0.0).r;
+    bool hasValid = (rawZ > 1e-6);
+    float rhoMax = hasValid ? max(hp.invZ0 + hp.invZ1 * rawZ, 0.0) : 0.0;
+    float bestZ = rawZ;
+
+    const vec2 kOffs[6] = vec2[6](
+        vec2(-invTex.x, 0.0), vec2(invTex.x, 0.0),
+        vec2(0.0, -invTex.y), vec2(0.0, invTex.y),
+        vec2(-2.0 * invTex.x, 0.0), vec2(2.0 * invTex.x, 0.0)
+    );
+    for (int i = 0; i < 6; i++) {
+        float nz = textureLod(uInputDepth, clamp(srcUV + kOffs[i], uvLo, uvHi), 0.0).r;
+        if (nz > 1e-6) {
+            float nRho = max(hp.invZ0 + hp.invZ1 * nz, 0.0);
+            if (!hasValid || nRho > rhoMax) {
+                rhoMax = nRho;
+                bestZ  = nz;
+            }
+            hasValid = true;
+        }
+    }
+    outRhoNear = rhoMax;
+    outZReproj = bestZ;
+    return hasValid;
+}
+
+float max3(vec3 v) {
+    return max(v.r, max(v.g, v.b));
+}
+
+vec3 stabilizeThinFeatures(
+    vec3 current, vec2 eyeUV, vec2 srcUV, vec2 uvLo, vec2 uvHi, float r, float rHoldOuter,
+    float rhoNear, float zReproj
+) {
+    int recoveryStage = (hp.modeFlags >> 16) & 3;
+    if ((hp.modeFlags & 16384) != 0 || recoveryStage == 0 || r >= rHoldOuter) return current;
+
+    float farTrust = 1.0 - smoothstep(1.0 / 5.0, 1.0 / 3.5, rhoNear);
+    if (farTrust <= 0.0) return current;
 
     vec2 outSize = vec2(float(hp.sizes.z), float(hp.sizes.w));
     vec2 renderSize = vec2(float(hp.subRect.z), float(hp.subRect.w));
     vec2 invTex = 1.0 / vec2(float(hp.sizes.x), float(hp.sizes.y));
 
-    float rawZ = textureLod(uInputDepth, srcUV, 0.0).r;
-    float zForReproj = rawZ;
-    float farTrust = 1.0;
-    if (rawZ <= 1e-6) {
-        // Exact 0.0 indicates cleared depth; fall back to pure rotational reprojection (z=1.0 -> invZ ~ 0)
-        zForReproj = 1.0;
-    } else {
-        float rho = max(hp.invZ0 + hp.invZ1 * rawZ, 0.0);
-        // Reject close-up hands / weapons (< 1.1..2.2 m) so viewmodels never trail; full trust >= 2.2 m
-        farTrust = 1.0 - smoothstep(1.0 / 2.2, 1.0 / 1.1, rho);
-        if (farTrust <= 0.0) return current;
-    }
-
-    vec4 point = vec4(eyeUV, zForReproj, 1.0);
+    vec4 point = vec4(eyeUV, zReproj, 1.0);
     float w = dot(hp.rowW, point);
     if (w <= 1e-5) return current;
 
     vec2 prevUV = vec2(dot(hp.rowU, point), dot(hp.rowV, point)) / w;
-    if (prevUV.x <= 0.002 || prevUV.x >= 0.998 || prevUV.y <= 0.002 || prevUV.y >= 0.998) return current;
+    vec2 margin = 6.0 / outSize;
+    if (prevUV.x <= margin.x || prevUV.x >= (1.0 - margin.x) ||
+        prevUV.y <= margin.y || prevUV.y >= (1.0 - margin.y)) return current;
 
+    // Continuous standing-sway gate: natural VR head sway (0.5 - 1.8 px/frame) gets full reprojection lock,
+    // fading smoothly to 0% by 3.4 px/frame on deliberate head turns while IVRInput cuts stick motion!
     float motion = length((prevUV - eyeUV) * renderSize);
-    if (motion >= 2.20) return current;
+    float still = 1.0 - smoothstep(1.80, 3.40, motion);
+    if (still <= 0.0) return current;
 
-    vec3 history = textureLod(uPrevOutput, prevUV, 0.0).rgb;
-    if (abs(current.g - history.g) < (2.0 / 255.0)) return current;
+    vec3 history = historyCR5(prevUV);
+    vec3 pC = toPercep(current);
+    vec3 pH = toPercep(history);
+    if (max3(abs(pC - pH)) < (1.0 / 255.0)) return current;
 
-    vec2 sX = vec2(1.25 * invTex.x, 0.0);
-    vec2 sY = vec2(0.0, 1.25 * invTex.y);
-    vec2 hX = vec2(1.25 / max(renderSize.x, 1.0), 0.0);
-    vec2 hY = vec2(0.0, 1.25 / max(renderSize.y, 1.0));
+    // Outer +-3.0 render-texel 4-corner check (above SGSRv1 +-23/255 sharpening delta so walls behind fences
+    // keep staticTrust == 1.000, while 2D moving barrels/NPCs/explosions release cleanly):
+    vec2 dS = 3.0 * invTex;
+    vec2 dH = 3.0 / max(renderSize, vec2(1.0));
+    vec3 cNW = toPercep(textureLod(uLowResEye, clamp(srcUV + vec2(-dS.x, -dS.y), uvLo, uvHi), 0.0).rgb);
+    vec3 cNE = toPercep(textureLod(uLowResEye, clamp(srcUV + vec2( dS.x, -dS.y), uvLo, uvHi), 0.0).rgb);
+    vec3 cSW = toPercep(textureLod(uLowResEye, clamp(srcUV + vec2(-dS.x,  dS.y), uvLo, uvHi), 0.0).rgb);
+    vec3 cSE = toPercep(textureLod(uLowResEye, clamp(srcUV + vec2( dS.x,  dS.y), uvLo, uvHi), 0.0).rgb);
 
-    float cL = textureLod(uLowResEye,  clamp(srcUV  - sX, uvLo, uvHi), 0.0).g;
-    float cR = textureLod(uLowResEye,  clamp(srcUV  + sX, uvLo, uvHi), 0.0).g;
-    float cU = textureLod(uLowResEye,  clamp(srcUV  - sY, uvLo, uvHi), 0.0).g;
-    float cD = textureLod(uLowResEye,  clamp(srcUV  + sY, uvLo, uvHi), 0.0).g;
+    vec3 hNW = toPercep(textureLod(uPrevOutput, clamp(prevUV + vec2(-dH.x, -dH.y), margin, 1.0 - margin), 0.0).rgb);
+    vec3 hNE = toPercep(textureLod(uPrevOutput, clamp(prevUV + vec2( dH.x, -dH.y), margin, 1.0 - margin), 0.0).rgb);
+    vec3 hSW = toPercep(textureLod(uPrevOutput, clamp(prevUV + vec2(-dH.x,  dH.y), margin, 1.0 - margin), 0.0).rgb);
+    vec3 hSE = toPercep(textureLod(uPrevOutput, clamp(prevUV + vec2( dH.x,  dH.y), margin, 1.0 - margin), 0.0).rgb);
 
-    float hL = textureLod(uPrevOutput, clamp(prevUV - hX, vec2(0.002), vec2(0.998)), 0.0).g;
-    float hR = textureLod(uPrevOutput, clamp(prevUV + hX, vec2(0.002), vec2(0.998)), 0.0).g;
-    float hU = textureLod(uPrevOutput, clamp(prevUV - hY, vec2(0.002), vec2(0.998)), 0.0).g;
-    float hD = textureLod(uPrevOutput, clamp(prevUV + hY, vec2(0.002), vec2(0.998)), 0.0).g;
+    vec3 curMean4  = 0.25 * (cNW + cNE + cSW + cSE);
+    vec3 histMean4 = 0.25 * (hNW + hNE + hSW + hSE);
+    float patchDiff = max3(abs(curMean4 - histMean4));
 
-    float nowPH = linePulse(cL, current.g, cR);
-    float oldPH = linePulse(hL, history.g, hR);
-    float nowPV = linePulse(cU, current.g, cD);
-    float oldPV = linePulse(hU, history.g, hD);
+    float dC  = max3(abs(pC - pH));
+    float dNW = max3(abs(cNW - hNW));
+    float dNE = max3(abs(cNE - hNE));
+    float dSW = max3(abs(cSW - hSW));
+    float dSE = max3(abs(cSE - hSE));
+    float blob2D = min(dC, min(max(dNW, dSE), max(dNE, dSW)));
 
-    bool useVert = max(abs(nowPH), abs(oldPH)) >= max(abs(nowPV), abs(oldPV));
-    float nowPulse = useVert ? nowPH : nowPV;
-    float oldPulse = useVert ? oldPH : oldPV;
-    if (nowPulse * oldPulse < -0.002) return current;
+    float staticTrust = (1.0 - smoothstep(0.048, 0.115, patchDiff)) *
+                        (1.0 - smoothstep(0.058, 0.125, blob2D));
+    if (staticTrust <= 0.001) return current;
 
-    float newStrength = abs(nowPulse);
-    float oldStrength = abs(oldPulse);
-    float lineTrust = smoothstep(0.015, 0.065, max(newStrength, oldStrength));
-    if (lineTrust <= 0.001) return current;
+    float feather = 1.0 - smoothstep(rHoldOuter * 0.80, rHoldOuter, r);
+    float recovery = float(recoveryStage) / 3.0;
+    float keepMax = mix(0.92, 0.80, smoothstep(0.80, 2.50, motion));
+    float keep = keepMax * still * farTrust * staticTrust * feather * recovery;
 
-    // Perpendicular +-0.55 output-px ridge extremum guard prevents bilinear resampling from washing out 1px posts
-    float ridgeAmt = smoothstep(0.015, 0.060, oldStrength) * (1.0 - smoothstep(0.50, 1.30, motion));
-    if (ridgeAmt > 0.01) {
-        vec2 perpOff = useVert ? vec2(0.55 / outSize.x, 0.0) : vec2(0.0, 0.55 / outSize.y);
-        vec3 hN1 = textureLod(uPrevOutput, clamp(prevUV - perpOff, vec2(0.002), vec2(0.998)), 0.0).rgb;
-        vec3 hN2 = textureLod(uPrevOutput, clamp(prevUV + perpOff, vec2(0.002), vec2(0.998)), 0.0).rgb;
-        vec3 hPeak = (oldPulse > 0.0) ? max(history, max(hN1, hN2)) : min(history, min(hN1, hN2));
-        history = mix(history, hPeak, 0.58 * ridgeAmt);
-    }
+    vec3 pO = mix(pC, pH, clamp(keep, 0.0, 0.92));
 
-    // Flank-only background agreement (excludes center so a disappearing post never triggers self-rejection!)
-    float flankDiff = useVert ? max(abs(cL - hL), abs(cR - hR))
-                              : max(abs(cU - hU), abs(cD - hD));
-    float bgTrust = 1.0 - smoothstep(0.055, 0.17, flankDiff);
-
-    // Fast acquisition (58% immediate uptake when a post appears) + 94% hold when a sub-pixel post vanishes!
-    float acquiring = smoothstep(0.010, 0.065, newStrength - oldStrength);
-    float vanishing = smoothstep(0.010, 0.065, oldStrength - newStrength);
-    float keep = 0.82;
-    keep = mix(keep, 0.42, acquiring);
-    keep = mix(keep, 0.94, vanishing);
-
-    keep = mix(keep, 0.12, smoothstep(0.65, 1.65, motion));
-    keep *= 1.0 - smoothstep(1.65, 2.20, motion);
-
-    float feather = 1.0 - smoothstep(rOuter * 0.80, rOuter, r);
-    keep *= farTrust * lineTrust * bgTrust * feather;
-
-    return mix(current, history, clamp(keep, 0.0, 0.95));
+    // Only nudge large (> 14/255) stale residuals; keep subtle (< 14/255) dark<->brown pillar shimmer locked at 0 LSB!
+    vec3 stuck = step(abs(pO - pH), vec3(0.75 / 255.0)) * step(vec3(14.0 / 255.0), abs(pC - pH));
+    pO = mix(pO, pH + sign(pC - pH) * (1.0 / 255.0), stuck);
+    return fromPercep(pO);
 }
 
 void main() {
@@ -255,24 +364,38 @@ void main() {
         return;
     }
 
-    // Left half in sgsr2_split: pure spatial Calm SGSR v1 for live A/B comparison against Foveated Persistence
-    if (isSplit && dEye.x < 0.0) {
-        vec3 leftCol = (r < rOuter) ? sampleSgsr1Calm(srcUV, hp.sharpness, uvLo, uvHi) : sampleBilinear(srcUV);
-        outColor = vec4(clamp(leftCol, 0.0, 1.0), 1.0);
-        return;
-    }
-
-    if (r >= rOuter) {
+    float rHoldOuter = rOuter * 1.28;
+    if (r >= rHoldOuter) {
         outColor = vec4(clamp(sampleBilinear(srcUV), 0.0, 1.0), 1.0);
         return;
     }
 
-    vec3 spatial = sampleSgsr1Calm(srcUV, hp.sharpness, uvLo, uvHi);
-    float rInner = rOuter * 0.80;
-    if (r > rInner) {
-        spatial = mix(spatial, sampleBilinear(srcUV), smoothstep(rInner, rOuter, r));
+    vec3 spatial;
+    if (r >= rOuter) {
+        spatial = sampleBilinear(srcUV);
+    } else {
+        spatial = sampleSgsr1Calm(srcUV, hp.sharpness, uvLo, uvHi);
+        if ((hp.modeFlags & 8192) != 0) {
+            spatial = applyFxaaEdges(spatial, srcUV, uvLo, uvHi);
+        }
+        float rInner = rOuter * 0.80;
+        if (r > rInner) {
+            spatial = mix(spatial, sampleBilinear(srcUV), smoothstep(rInner, rOuter, r));
+        }
     }
 
-    vec3 outRgb = stabilizeThinFeatures(spatial, eyeUV, srcUV, uvLo, uvHi, r, rOuter);
+    // Left half in split mode shows spatial SGSRv1 + FXAA; right half adds Experiment 17 Hold
+    if (isSplit && dEye.x < 0.0) {
+        outColor = vec4(clamp(spatial, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    float rhoNear = 0.0;
+    float zReproj = 0.0;
+    bool hasDepth = sampleDepthNeighborhood(srcUV, uvLo, uvHi, invTex, rhoNear, zReproj);
+
+    vec3 outRgb = hasDepth
+        ? stabilizeThinFeatures(spatial, eyeUV, srcUV, uvLo, uvHi, r, rHoldOuter, rhoNear, zReproj)
+        : spatial;
     outColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
 }

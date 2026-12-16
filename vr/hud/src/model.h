@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "json.h"
@@ -23,6 +24,7 @@ inline constexpr int kHzOptions[] = {90, 120};
 inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 4185400, 4628740};
 inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
+inline constexpr const char* kVkMsrtssSoName = "libVkLayer_SF_vr_msrtss.so";
 inline constexpr const char* kLayerManifestName = "XrApiLayer_SF_vr_upscale.json";
 inline constexpr const char* kEnableMarker = "ENABLE_SF_VR_UPSCALE=1";
 
@@ -38,10 +40,11 @@ struct LiveConfig {
     double scale = 5.0 / 7.0;
     int renderPx = 1920;
     double sharpness = 0.45;
+    std::vector<std::pair<std::string, std::string>> extra;
 
     bool operator==(const LiveConfig& o) const {
         return mode == o.mode && compare == o.compare && roi == o.roi && hud == o.hud && renderPx == o.renderPx &&
-               std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3;
+               std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3 && extra == o.extra;
     }
 };
 
@@ -82,6 +85,7 @@ struct HudPaths {
     std::string sysfsRoot;  // prefix prepended to /sys/... paths (tests use a fake tree)
     std::string layerBuildDir = "/home/steamos/sf-vr-upscale/build";
     std::string hostOpenxrDir;     // default ~/.local/share/openxr/1/api_layers/implicit.d
+    std::string hostVulkanDir;     // default ~/.local/share/vulkan/implicit_layer.d
     std::string sharedHostOverride;  // default <steamRoot>/logs/sf-vr-openxr
 
     std::string sharedHost() const;
@@ -93,7 +97,9 @@ struct HudPaths {
     std::string sockHost() const;
     std::string sockContainer() const;
     std::string openvrShimHost() const;
+    std::string vkMsrtssSoHost() const;
     std::string hostImplicitManifest() const;
+    std::string hostVulkanImplicitManifest() const;
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
@@ -157,6 +163,7 @@ struct StageResult {
     bool androidBionic = false;
     bool hostGlibc = false;
     bool openvrShim = false;
+    bool vulkanLayer = false;
     std::string error;
 };
 // Stages the Lepton Bionic + host glibc implicit OpenXR layers from the layer build dir.

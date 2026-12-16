@@ -158,6 +158,18 @@ static void testLiveConfig() {
     readLiveConfig(paths, 1234, &own);
     CHECK(!own);
 
+    // Verify known shim/layer keys (alphass, fxaa, farsmooth, hold) survive HUD render_px edits
+    LiveConfig ext = parseLiveIni("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1536\nsharpness=0.45\nalphass=1\nfxaa=1\nfarsmooth=1\nhold=1\n");
+    CHECK_EQ(ext.extra.size(), 4u);
+    CHECK(writeLiveConfigs(paths, 658920, ext, &err));
+    LiveConfig hudEdit = LiveConfig{};
+    hudEdit.renderPx = 1728;
+    CHECK(writeLiveConfigs(paths, 658920, hudEdit, &err));
+    LiveConfig reloaded = readLiveConfig(paths, 658920, &own);
+    CHECK_EQ(reloaded.renderPx, 1728);
+    CHECK_EQ(reloaded.extra.size(), 4u);
+    CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\nfarsmooth=1\nhold=1\n") != std::string::npos);
+
     CHECK_EQ(kPresetCount, 4);
     for (const Preset& pr : kPresets) CHECK(!modeIsSplit(pr.mode));  // debug/split preset removed from the flyout
     CHECK_EQ(kPresets[2].renderPx, 1728);
@@ -241,6 +253,7 @@ static void testStaging() {
     put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
     put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
     put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_msrtss.so", "vk_msrtss");
     mkdirs(p.steamRoot + "/androidarm64");
     mkdirs(p.steamRoot + "/steamapps/common/Lepton");
     StageResult r = ensureLayersStaged(p);
@@ -248,8 +261,13 @@ static void testStaging() {
     CHECK(r.androidBionic);
     CHECK(r.hostGlibc);
     CHECK(r.openvrShim);
+    CHECK(r.vulkanLayer);
     CHECK_EQ(slurp(p.steamRoot + "/androidarm64/libXrApiLayer_SF_vr_upscale.so"), std::string("bionic"));
     CHECK_EQ(slurp(p.openvrShimHost()), std::string("openvr_shim"));
+    CHECK_EQ(slurp(p.vkMsrtssSoHost()), std::string("vk_msrtss"));
+    Json vkM;
+    CHECK(Json::parse(slurp(p.hostVulkanImplicitManifest()), vkM));
+    CHECK_EQ(vkM.get("layer").get("library_path").asString(), p.vkMsrtssSoHost());
     Json lepton, host;
     CHECK(Json::parse(slurp(p.steamRoot + "/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/"
                             "XrApiLayer_SF_vr_upscale.json"),

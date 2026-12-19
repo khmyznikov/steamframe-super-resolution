@@ -76,9 +76,9 @@ int indexOf(const T (&arr)[N], const T& v) {
     return -1;
 }
 
-const std::vector<std::string> kModeOpts{"SGSR 1", "Catmull", "SGSR 2"};
+const std::vector<std::string> kModeOpts{"SGSR 1", "Catmull", "SGSR 2", "Pass"};
 const std::vector<std::string> kAbOpts{"Off", "Split"};
-const std::vector<std::string> kHzOpts{"90 Hz", "120 Hz"};
+const std::vector<std::string> kHzOpts{"72", "80", "90", "120 Hz"};
 
 std::string baseMode(const std::string& mode) {
     if (mode == "sgsr1_split") return "sgsr1";
@@ -1092,21 +1092,25 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     std::string base = baseMode(live_.mode);
     bool split = modeIsSplit(live_.mode);
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Mode");
-    int modeIdx = base == "sgsr1" ? 0 : base == "fgpu" ? 1 : base == "sgsr2" ? 2 : -1;
-    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, 440, rowH - 4}, kModeOpts, modeIdx, enabled);
+    int modeIdx = base == "sgsr1" ? 0 : base == "fgpu" ? 1 : base == "sgsr2" ? 2 : base == "passthru" ? 3 : -1;
+    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, 540, rowH - 4}, kModeOpts, modeIdx, enabled);
     if (modeIdx < 0)
-        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + 456, y, cw - 456, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
+        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + 552, y, cw - 552, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
     if (nm >= 0) {
         LiveConfig c = live_;
-        std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "fgpu" : "sgsr2";
-        c.mode = split ? nb + "_split" : nb;
+        if (nm == 3) {
+            c.mode = "passthru";
+        } else {
+            std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "fgpu" : "sgsr2";
+            c.mode = split ? nb + "_split" : nb;
+        }
         setLive(c, true);
     }
 
     y += rowH + 10;
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "A/B compare");
     int abIdx = !split ? 0 : 1;
-    int na = segmented(ui, "live.ab", Rect{r.x + x0 + lw, y + 2, 260, rowH - 4}, kAbOpts, abIdx, enabled);
+    int na = segmented(ui, "live.ab", Rect{r.x + x0 + lw, y + 2, 260, rowH - 4}, kAbOpts, abIdx, enabled && base != "passthru");
     if (na >= 0) {
         LiveConfig c = live_;
         std::string b = (base == "sgsr1" || base == "fgpu" || base == "sgsr2") ? base : std::string("sgsr1");
@@ -1130,8 +1134,10 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     std::string splitDesc = base == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"
                           : base == "fgpu"  ? "A/B: left half Catmull, right half Catmull + RCAS"
                                             : "A/B: left half Catmull, right half SGSR 1";
+    std::string singleDesc = base == "passthru" ? "Low-res passthrough (0 app upscale \xC2\xB7 SteamVR foveated sharpen)"
+                                                : "Single upscaler across the view";
     ui.dl.textIn(ui.font, Rect{r.x + x0, y, r.w - 2 * x0, 18}, kCaps, t.faint,
-                 (split ? splitDesc : std::string("Single upscaler across the view")) +
+                 (split ? splitDesc : singleDesc) +
                      (footerInfo.empty() ? std::string() : "  \xC2\xB7  " + footerInfo),
                  Align::Left);
 }
@@ -1167,11 +1173,11 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Display res");
     std::vector<std::string> tp;
     for (int px : kTargetPxOptions) tp.push_back(std::to_string(px));
-    float tW = 410;
+    float tW = 368;
     int ti = segmented(ui, "next.target", Rect{r.x + x0 + lw, y + 2, tW, rowH - 4}, tp,
                        vrOk ? indexOf(kTargetPxOptions, targetPx_) : -1, vrOk);
     if (ti >= 0) setTargetPx(kTargetPxOptions[ti]);
-    float hx = r.x + x0 + lw + tW + 18;
+    float hx = r.x + x0 + lw + tW + 14;
     float hW = r.right() - 22 - hx;
     int hi = segmented(ui, "next.hz", Rect{hx, y + 2, hW, rowH - 4}, kHzOpts, vrOk ? indexOf(kHzOptions, hz_) : -1, vrOk);
     if (hi >= 0) setHz(kHzOptions[hi]);

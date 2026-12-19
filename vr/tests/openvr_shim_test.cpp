@@ -161,20 +161,31 @@ static void mockSysGetProjectionRaw(void*, int, float* l, float* r, float* t, fl
 }
 static void mockNoop(void*) {}
 
-static void* gMockSysVtable[16] = {
+static int mockCompWrongSlot(void*) {
+    std::fprintf(stderr, "FATAL: wrong OpenVR vtable slot called!\n");
+    std::abort();
+    return -1;
+}
+
+static void* gMockSysVtable[72] = {
     reinterpret_cast<void*>(&mockSysGetRecommendedRenderTargetSize), // [0]
     reinterpret_cast<void*>(&mockSysGetProjectionMatrix),            // [1] GetProjectionMatrix
     reinterpret_cast<void*>(&mockSysGetProjectionRaw),               // [2] GetProjectionRaw
     reinterpret_cast<void*>(&mockNoop),                              // [3] ComputeDistortion
-    reinterpret_cast<void*>(&mockSysEyeMat),                         // [4] GetEyeToHeadTransform
+    reinterpret_cast<void*>(&mockSysEyeMat),                         // [4] GetEyeToHeadTransform (<026)
+    reinterpret_cast<void*>(&mockCompWrongSlot),                     // [5] Poisoned on <026!
 };
 static void** gMockSysObj = gMockSysVtable;
 
-static int mockCompWrongSlot(void*) {
-    std::fprintf(stderr, "FATAL: wrong IVRCompositor vtable slot called!\n");
-    std::abort();
-    return -1;
-}
+static void* gMockSys026Vtable[72] = {
+    reinterpret_cast<void*>(&mockSysGetRecommendedRenderTargetSize), // [0]
+    reinterpret_cast<void*>(&mockSysGetProjectionMatrix),            // [1] GetProjectionMatrix
+    reinterpret_cast<void*>(&mockSysGetProjectionRaw),               // [2] GetProjectionRaw
+    reinterpret_cast<void*>(&mockNoop),                              // [3] ComputeDistortion
+    reinterpret_cast<void*>(&mockCompWrongSlot),                     // [4] ComputeDistortionSet (poisoned!)
+    reinterpret_cast<void*>(&mockSysEyeMat),                         // [5] GetEyeToHeadTransform (>=026!)
+};
+static void** gMockSys026Obj = gMockSys026Vtable;
 
 // IVRCompositor_029 slot 6: Submit(this, EVREye, const Texture_t*, const VRTextureBounds_t*, EVRSubmitFlags)
 static int mockComp029Submit(void*, int eEye, const Texture_t* pTex, const VRTextureBounds_t* pBounds, int nFlags) {
@@ -299,6 +310,7 @@ static void mockCoreCleanup(void*) { gCap.cleanupCalls++; }
 static bool mockCoreIsValid(void*, const char*) { return true; }
 static void* mockCoreGetGeneric(void*, const char* ver, int* pErr) {
     if (pErr) *pErr = 0;
+    if (std::strcmp(ver, "IVRSystem_026") == 0) return &gMockSys026Obj;
     if (std::strncmp(ver, "IVRSystem_", 10) == 0) return &gMockSysObj;
     if (std::strcmp(ver, "IVRCompositor_029") == 0) return &gMockComp029Obj;
     if (std::strcmp(ver, "IVRInput_011") == 0) return &gMockInput011Obj;
@@ -1052,6 +1064,49 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     std::printf("Verifying SGSR v2 2-pass temporal output...\n");
     CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));
     CHECK(checkEyeImg(rightOutImg, 60,  210, 90,  200, 50,  190, false));
+
+    // 5c. Phase 1 checks:
+    //   (1) mode=passthru scales recommended target (1728x1728) yet forwards srcImg unscaled with original bounds/flags
+    //   (2) IVRSystem_026 upgrades sysObj cleanly and calls GetEyeToHeadTransform at slot 5 (slot 4 is poisoned!)
+    if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+        FILE* f = std::fopen(lf, "wb");
+        if (f) {
+            std::fprintf(f, "mode=passthru\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n");
+            std::fclose(f);
+        }
+        struct timespec ts = {0, 270000000};
+        nanosleep(&ts, nullptr);
+    }
+    {
+        uint32_t pw = 0, ph = 0;
+        reinterpret_cast<void (*)(void*, uint32_t*, uint32_t*)>(sysVt[0])(sys, &pw, &ph);
+        CHECK(pw == 1728 && ph == 1728);
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(cap->lastImage == reinterpret_cast<uint64_t>(srcImg));
+        CHECK(cap->lastW == atlasW && cap->lastH == atlasH);
+        CHECK(cap->lastFlags == 0x18);
+        CHECK(cap->hadBounds && std::fabs(cap->lastBounds.uMax - 0.5f) < 1e-6f && std::fabs(cap->lastBounds.vMin - 1.0f) < 1e-6f);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        std::printf("Phase 1 passthru check passed: submitted raw %ux%u srcImg with original bounds & flags!\n",
+                    cap->lastW, cap->lastH);
+    }
+    {
+        void* sys026 = reinterpret_cast<GetGenFn>(coreVt[3])(core, "IVRSystem_026", &err);
+        CHECK(sys026 != nullptr && err == 0);
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+        }
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(cap->lastW == 3024 && cap->lastH == 3024);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        std::printf("Phase 1 IVRSystem_026 slot-5 GetEyeToHeadTransform check passed!\n");
+    }
 
     // 6. Cleanup tears down Vulkan resources cleanly before vkDestroyDevice
     reinterpret_cast<CleanupFn>(coreVt[1])(core);

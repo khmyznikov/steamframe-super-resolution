@@ -17,7 +17,7 @@ DEFAULT_STEAM_ROOT = Path("/home/steamos/.local/share/Steam")
 LAYER_SO_NAME = "libXrApiLayer_SF_vr_upscale.so"
 MANIFEST_NAME = "XrApiLayer_SF_vr_upscale.json"
 
-MODES = ("sgsr1", "sgsr1_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "gpu", "bilinear", "nearest", "split", "npu")
+MODES = ("sgsr1", "sgsr1_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "passthru", "gpu", "bilinear", "nearest", "split", "npu")
 COMPARES = ("bilinear", "nearest", "catmull", "fgpu")
 
 

@@ -48,6 +48,7 @@ enum DispMode : int32_t {
     DISP_SGSR2       = 9,
     DISP_SGSR2_SPLIT = 10,
     DISP_OFF         = 11,
+    DISP_PASSTHRU    = 12,
 };
 
 enum CompareMode : int32_t {
@@ -513,7 +514,7 @@ struct OpenVrState {
     bool        hudOn = false;
     bool        fxaaOn = true;
     bool        farSmoothOn = false;
-    bool        holdOn = true;
+    bool        holdOn = false;
     bool        affinityOn = true;
     bool        affinityApplied = false;
     bool        affinityPinnedSubmit = false;
@@ -542,17 +543,19 @@ struct OpenVrState {
     void*       hookCoreVtbl[kMaxVtblSlots] = {};
 
     void*       sysObj = nullptr;
+    int         sysVer = 0;
     void*       origSysVtbl[kMaxVtblSlots] = {};
     void*       hookSysVtbl[kMaxVtblSlots] = {};
 
     void*       compObj = nullptr;
+    int         compVer = 0;
     int         compSubmitSlot = 6;
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
 
     void*       inputObj = nullptr;
-    void*       origInputVtbl[32] = {};
-    void*       hookInputVtbl[32] = {};
+    void*       origInputVtbl[kMaxVtblSlots] = {};
+    void*       hookInputVtbl[kMaxVtblSlots] = {};
     uint64_t    locoHandles[32] = {};
     uint32_t    locoHandleCount = 0;
     int32_t     locoCooldownFrames = 0;
@@ -608,6 +611,7 @@ struct OpenVrState {
     uint32_t              inW = 0, inH = 0;
     uint32_t              inSamples = 1;
     uint32_t              outW = 0, outH = 0;
+    uint32_t              submittedW = 0, submittedH = 0;
 
     VkSampler             linearSampler = VK_NULL_HANDLE;
     VkSampler             nearestSampler = VK_NULL_HANDLE;
@@ -673,6 +677,7 @@ static OpenVrState gSt = {};
 
 static void parseMode(const char* val) {
     if (strncmp(val, "off", 3) == 0)               gSt.dispMode = DISP_OFF;
+    else if (strncmp(val, "passthru", 8) == 0)     gSt.dispMode = DISP_PASSTHRU;
     else if (strncmp(val, "sgsr2_split", 11) == 0) gSt.dispMode = DISP_SGSR2_SPLIT;
     else if (strncmp(val, "sgsr2", 5) == 0)        gSt.dispMode = DISP_SGSR2;
     else if (strncmp(val, "sgsr1_split", 11) == 0) gSt.dispMode = DISP_SGSR1_SPLIT;
@@ -696,6 +701,7 @@ static void parseCompare(const char* val) {
 static const char* modeLabel() {
     switch (gSt.dispMode) {
         case DISP_OFF:         return "off";
+        case DISP_PASSTHRU:    return "passthru";
         case DISP_SGSR2_SPLIT: return "sgsr2_split";
         case DISP_SGSR2:       return "sgsr2";
         case DISP_SGSR1_SPLIT: return "sgsr1_split";
@@ -906,9 +912,9 @@ static void flushTelemetry(double now) {
         static_cast<unsigned long long>(gSt.jitExactMatches),
         static_cast<unsigned long long>(gSt.jitMisses),
         static_cast<unsigned long long>(gSt.jitHeldWaits),
-        (gSt.outW > 0) ? (static_cast<double>(gSt.inW) / static_cast<double>(gSt.outW)) : 0.5,
+        (gSt.submittedW > 0) ? (static_cast<double>(gSt.inW) / static_cast<double>(gSt.submittedW)) : 0.5,
         gSt.inW, gSt.inH,
-        gSt.outW, gSt.outH,
+        gSt.submittedW, gSt.submittedH,
         gSt.inSamples,
         fps,
         static_cast<unsigned long long>(gSt.frames),
@@ -1507,18 +1513,23 @@ static bool isRigidPose34(const HmdMatrix34_t& m, float maxTrans, float* outDet 
 }
 
 static void refreshEyeGeometryIfNeeded(int eye) {
-    if (gSt.eyeGeom[eye].valid || !gSt.sysObj || !gSt.origSysVtbl[2] || !gSt.origSysVtbl[4]) return;
+    int e2hSlot = (gSt.sysVer >= 26) ? 5 : 4;
+    if (gSt.eyeGeom[eye].valid || !gSt.sysObj || !gSt.origSysVtbl[2] || !gSt.origSysVtbl[e2hSlot]) return;
     using PFN_GetProjMat = HmdMatrix44_t (*)(void*, int, float, float);
     using PFN_GetProjRaw = void (*)(void*, int, float*, float*, float*, float*);
     using PFN_GetEyeToHead = HmdMatrix34_t (*)(void*, int);
 
     auto getProjMat = reinterpret_cast<PFN_GetProjMat>(gSt.origSysVtbl[1]);
     auto getProj    = reinterpret_cast<PFN_GetProjRaw>(gSt.origSysVtbl[2]);
-    auto getE2H     = reinterpret_cast<PFN_GetEyeToHead>(gSt.origSysVtbl[4]);
+    auto getE2H     = reinterpret_cast<PFN_GetEyeToHead>(gSt.origSysVtbl[e2hSlot]);
 
     float pfL = -1.0f, pfR = 1.0f, pfTop = -1.0f, pfBot = 1.0f;
     getProj(gSt.sysObj, eye, &pfL, &pfR, &pfTop, &pfBot);
     HmdMatrix34_t m = getE2H(gSt.sysObj, eye);
+    float e2hDet = 0.0f;
+    bool e2hOk = isRigidPose34(m, 2.0f, &e2hDet);
+    logMsg("EyeToHead[%d]: sysVer=%d slot=%d valid=%d det=%.4f ipdX=%.4f",
+           eye, gSt.sysVer, e2hSlot, e2hOk ? 1 : 0, e2hDet, m.m[0][3]);
 
     auto& g = gSt.eyeGeom[eye];
     g.tanL = pfL;
@@ -2177,9 +2188,12 @@ static int hook_CompositorSubmit(
         gSt.inH = eyeInH;
         gSt.inSamples = vd->m_nSampleCount > 0 ? vd->m_nSampleCount : 1u;
 
-        if (gSt.dispMode == DISP_OFF || outW <= eyeInW || !ensureVulkanPipeline(*vd, appFmt, unormFmt, isSrgb, outW, outH)) {
+        if (gSt.dispMode == DISP_OFF || gSt.dispMode == DISP_PASSTHRU || outW <= eyeInW ||
+            !ensureVulkanPipeline(*vd, appFmt, unormFmt, isSrgb, outW, outH)) {
             outW = 0;
         }
+        gSt.submittedW = (outW > 0) ? outW : eyeInW;
+        gSt.submittedH = (outW > 0) ? outH : eyeInH;
     }
     if (outW == 0) {
         int rcPassthru = origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
@@ -2187,6 +2201,8 @@ static int hook_CompositorSubmit(
             double tNow = nowMs();
             SpinGuard lk;
             gSt.frames++;
+            gSt.sgsr2DepthActive = false;
+            gSt.sgsr2JitterActive = false;
             gSt.lastUnpackMs = 0.0;
             gSt.eyeDrawMsAcc = 0.0;
             gSt.lastEndframeMs = tNow - tCall0;
@@ -2399,7 +2415,8 @@ static int hook_CompositorSubmit(
                 poseSrc = 2;
             }
 
-            bool forceReset = !gSt.holdOn || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0) || !poseValid;
+            bool activeHold = wantSgsr2 || gSt.holdOn;
+            bool forceReset = !activeHold || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0) || !poseValid;
             float uvCols[16] = {};
             bool revZ = false;
             float resetVal = 0.0f, invZ0 = 0.0f, invZ1 = 0.0f, rotPx = 0.0f;
@@ -2464,7 +2481,7 @@ static int hook_CompositorSubmit(
             pcHold.invZ0 = invZ0;
             pcHold.invZ1 = invZ1;
             pcHold.sharpness = gSt.sharpness;
-            int holdStageBits = gSt.holdOn ? (gSt.holdRecoveryStage & 3) : 0;
+            int holdStageBits = activeHold ? (gSt.holdRecoveryStage & 3) : 0;
             bool isSplitHold = (gSt.dispMode == DISP_SGSR1_SPLIT || gSt.dispMode == DISP_SGSR2_SPLIT);
             pcHold.modeFlags = (gSt.hudOn ? 16 : 0) |
                                (isSplitHold ? 512 : 0) |
@@ -2842,6 +2859,10 @@ static void hook_CoreCleanup(void* self) {
         SpinGuard lk;
         destroyVulkanState();
         gSt.sceneActive = false;
+        gSt.sysObj = nullptr;
+        gSt.sysVer = 0;
+        gSt.compObj = nullptr;
+        gSt.compVer = 0;
         gSt.inputObj = nullptr;
         gSt.locoHandleCount = 0;
         gSt.locoCooldownFrames = 0;
@@ -2859,16 +2880,20 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
 
     SpinGuard lk;
     if (strncmp(pchNameAndVersion, "IVRSystem_", 10) == 0) {
+        int ver = atoi(pchNameAndVersion + 10);
         void** vptr = *reinterpret_cast<void***>(iface);
-        if (vptr && vptr != gSt.hookSysVtbl) {
+        if (vptr && vptr != gSt.hookSysVtbl && ver >= gSt.sysVer) {
             gSt.sysObj = iface;
+            gSt.sysVer = ver;
+            gSt.eyeGeom[0].valid = false;
+            gSt.eyeGeom[1].valid = false;
             memcpy(gSt.origSysVtbl, vptr, sizeof(gSt.origSysVtbl));
             memcpy(gSt.hookSysVtbl, vptr, sizeof(gSt.hookSysVtbl));
             gSt.hookSysVtbl[0] = reinterpret_cast<void*>(&hook_SysGetRecommendedRenderTargetSize);
             gSt.hookSysVtbl[1] = reinterpret_cast<void*>(&hook_SysGetProjectionMatrix);
             gSt.hookSysVtbl[2] = reinterpret_cast<void*>(&hook_SysGetProjectionRaw);
             *reinterpret_cast<void***>(iface) = gSt.hookSysVtbl;
-            logMsg("Hooked %s (%p)", pchNameAndVersion, iface);
+            logMsg("Hooked %s (%p) sysVer=%d", pchNameAndVersion, iface, gSt.sysVer);
         }
     } else if (strncmp(pchNameAndVersion, "IVRCompositor_", 14) == 0) {
         int ver = atoi(pchNameAndVersion + 14);
@@ -2876,6 +2901,7 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
             void** vptr = *reinterpret_cast<void***>(iface);
             if (vptr && vptr != gSt.hookCompVtbl) {
                 gSt.compObj = iface;
+                gSt.compVer = ver;
                 gSt.compSubmitSlot = (ver >= 29) ? 6 : 5;
                 memcpy(gSt.origCompVtbl, vptr, sizeof(gSt.origCompVtbl));
                 memcpy(gSt.hookCompVtbl, vptr, sizeof(gSt.hookCompVtbl));
@@ -2891,7 +2917,7 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
             void** vptr = *reinterpret_cast<void***>(iface);
             if (vptr && vptr != gSt.hookInputVtbl) {
                 gSt.inputObj = iface;
-                size_t nSlots = (ver >= 11) ? 29u : ((ver == 10) ? 27u : 25u);
+                size_t nSlots = (ver >= 11) ? 36u : ((ver == 10) ? 32u : 28u);
                 memset(gSt.origInputVtbl, 0, sizeof(gSt.origInputVtbl));
                 memset(gSt.hookInputVtbl, 0, sizeof(gSt.hookInputVtbl));
                 memcpy(gSt.origInputVtbl, vptr, nSlots * sizeof(void*));

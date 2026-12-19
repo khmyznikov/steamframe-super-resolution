@@ -679,6 +679,8 @@ static void testHudApp() {
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2_split"));
     CHECK(d.click("live.ab.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2"));
+    CHECK(d.click("live.mode.3"));  // passthru never attaches _split
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("passthru"));
     CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.advanced"));
@@ -724,7 +726,11 @@ static void testHudApp() {
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 2496);
     CHECK(d.click("next.target.4"));
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3408);
+    CHECK(d.click("next.hz.0"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 72);
     CHECK(d.click("next.hz.1"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 80);
+    CHECK(d.click("next.hz.3"));
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
 
     // Enable the layer through the toggle: Launch Options + profiles DB + live config

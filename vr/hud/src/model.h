@@ -15,12 +15,12 @@
 
 namespace sfhud {
 
-inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "sgsr1_split", "sgsr2_split", "fgpu_split", "gpu",
-                                         "bilinear", "nearest", "npu", "split"};
+inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "passthru", "sgsr1_split", "sgsr2_split", "fgpu_split",
+                                         "gpu", "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};
 inline constexpr int kTargetPxOptions[] = {2160, 2496, 2880, 3024, 3408};
-inline constexpr int kHzOptions[] = {90, 120};
+inline constexpr int kHzOptions[] = {72, 80, 90, 120};
 inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 4185400, 4628740};
 inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";

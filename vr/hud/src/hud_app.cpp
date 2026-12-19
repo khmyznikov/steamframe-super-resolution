@@ -1024,7 +1024,7 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
     }
 }
 
-float HudApp::liveCardHeight() const { return advanced_ ? 368.0f : 156.0f; }
+float HudApp::liveCardHeight() const { return advanced_ ? 424.0f : 156.0f; }
 
 void HudApp::drawLive(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
@@ -1150,6 +1150,18 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
         setLive(c, true);
     }
+
+    y += rowH + 8;
+    rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Zero-Copy");
+    bool zeroCopyOn = live_.getExtraInt("zerocopy", 0) != 0;
+    Rect zcSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+    if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, enabled)) {
+        LiveConfig c = live_;
+        c.setExtra("zerocopy", zeroCopyOn ? "0" : "1");
+        setLive(c, true);
+    }
+    ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 360, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
+                 zeroCopyOn ? "Direct GetSubmitTexture (0 copy)" : "Internal Ring + Compositor Copy", Align::Left, 0.2f);
 
     y += rowH + 8;
     std::string splitDesc = base == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"

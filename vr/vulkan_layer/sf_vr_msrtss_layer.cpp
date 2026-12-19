@@ -1339,29 +1339,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
             cur = cur->pNext;
         }
 
-        VkPhysicalDeviceExternalImageFormatInfo extInfo = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, extType
-        };
-        VkPhysicalDeviceImageFormatInfo2 ifi = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-            extType ? &extInfo : nullptr,
-            pCreateInfo->format,
-            pCreateInfo->imageType,
-            pCreateInfo->tiling,
-            pCreateInfo->usage,
-            pCreateInfo->flags | VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT
-        };
-        VkExternalImageFormatProperties extProps = {VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES, nullptr, {}};
-        VkImageFormatProperties2 ifp2 = {
-            VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-            extType ? &extProps : nullptr,
-            {}
-        };
-        if (inst->GetImgFmtProps2(d->physDev, &ifi, &ifp2) == VK_SUCCESS) {
-            uint8_t sc = static_cast<uint8_t>(ifp2.imageFormatProperties.sampleCounts & 0x0Fu);
-            if ((sc & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT)) != 0) {
-                modCi.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
-                sampleMask = sc;
+        if (extType == 0) {
+            VkPhysicalDeviceImageFormatInfo2 ifi = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                nullptr,
+                pCreateInfo->format,
+                pCreateInfo->imageType,
+                pCreateInfo->tiling,
+                pCreateInfo->usage,
+                pCreateInfo->flags | VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT
+            };
+            VkImageFormatProperties2 ifp2 = {
+                VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+                nullptr,
+                {}
+            };
+            if (inst->GetImgFmtProps2(d->physDev, &ifi, &ifp2) == VK_SUCCESS) {
+                uint8_t sc = static_cast<uint8_t>(ifp2.imageFormatProperties.sampleCounts & 0x0Fu);
+                if ((sc & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT)) != 0) {
+                    modCi.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+                    sampleMask = sc;
+                }
             }
         }
     }

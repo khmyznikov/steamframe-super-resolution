@@ -126,6 +126,8 @@ struct CaptureState {
     VRTextureBounds_t lastBounds = {0, 0, 0, 0};
     bool hadBounds = false;
     float lastPoseM03 = 0.0f;
+    int getSubmitTexCalls = 0;
+    int zeroCopySubmits = 0;
 };
 
 static CaptureState gCap;
@@ -223,6 +225,38 @@ static void* gMockSys026Vtable[72] = {
 };
 static void** gMockSys026Obj = gMockSys026Vtable;
 
+static int gMockFrameIdx = 0;
+static uint64_t gMockSharedImgs[2][3] = {};
+
+extern "C" __attribute__((visibility("default"))) void sfMockSetSharedImages(const uint64_t imgs[6]) {
+    if (!imgs) {
+        std::memset(gMockSharedImgs, 0, sizeof(gMockSharedImgs));
+        return;
+    }
+    for (int e = 0; e < 2; e++) {
+        for (int s = 0; s < 3; s++) gMockSharedImgs[e][s] = imgs[e * 3 + s];
+    }
+}
+
+// IVRCompositor_029 slot 5: GetSubmitTexture(this, Texture_t* pOut, bool* pNeedsFlush, int eEye, const Texture_t* pDesc, const VRTextureBounds_t*, int)
+static int mockComp029GetSubmitTexture(
+    void*, Texture_t* pOut, bool* pNeedsFlush, int eEye,
+    const Texture_t* pDesc, const VRTextureBounds_t*, int
+) {
+    gCap.getSubmitTexCalls++;
+    if (pNeedsFlush) *pNeedsFlush = false;
+    if (!pOut || pOut->eType != 2 || !pOut->handle || !pDesc || pDesc->eType != 2 || !pDesc->handle) return 2;
+    const auto* dvd = reinterpret_cast<const VRVulkanTextureData_t*>(pDesc->handle);
+    if (dvd->m_nImage == 0) return 2; // Exact host vrclient.so 0x242a18 check!
+    int eye = (eEye == 1) ? 1 : 0;
+    int slot = gMockFrameIdx % 3;
+    if (gMockSharedImgs[eye][slot] == 0) return 2;
+    auto* ovd = reinterpret_cast<VRVulkanTextureData_t*>(pOut->handle);
+    std::memcpy(ovd, dvd, sizeof(VRVulkanTextureData_t));
+    ovd->m_nImage = gMockSharedImgs[eye][slot];
+    return 0;
+}
+
 // IVRCompositor_029 slot 6: Submit(this, EVREye, const Texture_t*, const VRTextureBounds_t*, EVRSubmitFlags)
 static int mockComp029Submit(void*, int eEye, const Texture_t* pTex, const VRTextureBounds_t* pBounds, int nFlags) {
     gCap.submitCalls++;
@@ -237,6 +271,11 @@ static int mockComp029Submit(void*, int eEye, const Texture_t* pTex, const VRTex
         gCap.lastH = vd->m_nHeight;
         gCap.lastFmt = vd->m_nFormat;
         gCap.lastSamples = vd->m_nSampleCount;
+        int eye = (eEye == 1) ? 1 : 0;
+        int slot = gMockFrameIdx % 3;
+        if (vd->m_nImage != 0 && vd->m_nImage == gMockSharedImgs[eye][slot]) {
+            gCap.zeroCopySubmits++;
+        }
     }
     if (pTex && (nFlags & 0x08)) {
         const auto* tp = reinterpret_cast<const VRTextureWithPose_t*>(pTex);
@@ -249,9 +288,8 @@ static int mockComp029WaitGetPoses(
     void*, TrackedDevicePose_t* pRenderPoseArray, uint32_t unRenderPoseArrayCount,
     TrackedDevicePose_t* pGamePoseArray, uint32_t unGamePoseArrayCount
 ) {
-    static int sWaitIdx = 0;
-    sWaitIdx++;
-    float baseX = 10.0f + 0.01f * static_cast<float>(sWaitIdx);
+    gMockFrameIdx++;
+    float baseX = 10.0f + 0.01f * static_cast<float>(gMockFrameIdx);
     if (pRenderPoseArray && unRenderPoseArrayCount > 0) {
         HmdMatrix34_t m = {};
         m.m[0][0] = 1.0f;
@@ -279,13 +317,13 @@ static int mockComp029WaitGetPoses(
 }
 
 static void* gMockComp029Vtable[16] = {
-    reinterpret_cast<void*>(&mockCompWrongSlot),        // [0] SetTrackingSpace
-    reinterpret_cast<void*>(&mockCompWrongSlot),        // [1] GetTrackingSpace
-    reinterpret_cast<void*>(&mockComp029WaitGetPoses),  // [2] WaitGetPoses
-    reinterpret_cast<void*>(&mockCompWrongSlot),        // [3] GetLastPoses
-    reinterpret_cast<void*>(&mockCompWrongSlot),        // [4] GetLastPoseForTrackedDeviceIndex
-    reinterpret_cast<void*>(&mockCompWrongSlot),        // [5] PrepareSubmit (new in 029!)
-    reinterpret_cast<void*>(&mockComp029Submit),        // [6] Submit (slot 6 in 029!)
+    reinterpret_cast<void*>(&mockCompWrongSlot),           // [0] SetTrackingSpace
+    reinterpret_cast<void*>(&mockCompWrongSlot),           // [1] GetTrackingSpace
+    reinterpret_cast<void*>(&mockComp029WaitGetPoses),     // [2] WaitGetPoses
+    reinterpret_cast<void*>(&mockCompWrongSlot),           // [3] GetLastPoses
+    reinterpret_cast<void*>(&mockCompWrongSlot),           // [4] GetLastPoseForTrackedDeviceIndex
+    reinterpret_cast<void*>(&mockComp029GetSubmitTexture), // [5] GetSubmitTexture (slot 5 in 029!)
+    reinterpret_cast<void*>(&mockComp029Submit),           // [6] Submit (slot 6 in 029!)
 };
 static void** gMockComp029Obj = gMockComp029Vtable;
 
@@ -383,6 +421,8 @@ struct CaptureState {
     VRTextureBounds_t lastBounds;
     bool hadBounds;
     float lastPoseM03;
+    int getSubmitTexCalls;
+    int zeroCopySubmits;
 };
 
 #define CHECK(cond)                                                                      \
@@ -416,10 +456,13 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     unsetenv("DISABLE_SF_VR_UPSCALE");
     using SetInputFn = void (*)(float, float, float);
     using SetGazeFn  = void (*)(bool, float, float, float, float);
+    using SetSharedFn= void (*)(const uint64_t[6]);
     auto getCap = reinterpret_cast<GetCapFn>(dlsym(hRaw ? hRaw : h, "sfMockGetCapture"));
     auto setMockInput = reinterpret_cast<SetInputFn>(dlsym(hRaw ? hRaw : h, "sfMockSetInput"));
     auto setMockGaze  = reinterpret_cast<SetGazeFn>(dlsym(hRaw ? hRaw : h, "sfMockSetGaze"));
-    CHECK(factory != nullptr && getCap != nullptr && setMockInput != nullptr && setMockGaze != nullptr);
+    auto setMockShared= reinterpret_cast<SetSharedFn>(dlsym(hRaw ? hRaw : h, "sfMockSetSharedImages"));
+    CHECK(factory != nullptr && getCap != nullptr && setMockInput != nullptr &&
+          setMockGaze != nullptr && setMockShared != nullptr);
 
     int rc = -1;
     void** core = reinterpret_cast<void**>(factory("IVRClientCore_003", &rc));
@@ -1215,9 +1258,90 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         std::printf("Phase 2 blink-hold check passed!\n");
     }
 
-    // 6. Cleanup tears down Vulkan resources cleanly before vkDestroyDevice
-    reinterpret_cast<CleanupFn>(coreVt[1])(core);
-    CHECK(cap->cleanupCalls == 1);
+    // 5e. Phase 3 Zero-Copy GetSubmitTexture conformance:
+    //   Allocate 6 shared 3024x3024 VkImages (3-ring x 2 eyes, usage 0x17 matching CVRSharedVulkanTexture),
+    //   enable zerocopy=1, verify 100% identity match in Submit (skipping vkCmdCopyImage), and verify
+    //   direct SGSRv1 pixel output rendered into the borrowed VkImage in VK_IMAGE_LAYOUT_GENERAL!
+    {
+        CHECK(uploadSceneObj(0)); // Restore clean top/bottom color pattern on left eye
+        VkImage sharedVk[6] = {};
+        VkDeviceMemory sharedMem[6] = {};
+        uint64_t sharedHandles[6] = {};
+        VkImageCreateInfo zcCi = imCi;
+        zcCi.extent = {3024, 3024, 1};
+        zcCi.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (int i = 0; i < 6; i++) {
+            CHECK(vkCreateImage(dev, &zcCi, nullptr, &sharedVk[i]) == VK_SUCCESS);
+            VkMemoryRequirements zmr = {};
+            vkGetImageMemoryRequirements(dev, sharedVk[i], &zmr);
+            VkMemoryAllocateInfo zmai = {
+                VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, zmr.size,
+                findMem(mp, zmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            };
+            CHECK(vkAllocateMemory(dev, &zmai, nullptr, &sharedMem[i]) == VK_SUCCESS);
+            CHECK(vkBindImageMemory(dev, sharedVk[i], sharedMem[i], 0) == VK_SUCCESS);
+            sharedHandles[i] = reinterpret_cast<uint64_t>(sharedVk[i]);
+        }
+        setMockShared(sharedHandles);
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\nhold=0\neyetrack=0\nzerocopy=1\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+        }
+        int prevZc = cap->zeroCopySubmits;
+        int prevGs = cap->getSubmitTexCalls;
+        uint64_t lastZcLeft = 0, lastZcRight = 0;
+        TrackedDevicePose_t zp0 = {}, zp1 = {};
+        for (int f = 0; f < 4; f++) {
+            CHECK(waitGetPoses(comp, &zp0, 1, &zp1, 1) == 0);
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            lastZcLeft = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            lastZcRight = cap->lastImage;
+        }
+        CHECK(cap->getSubmitTexCalls - prevGs == 8);
+        CHECK(cap->zeroCopySubmits - prevZc == 8);
+
+        // Read back directly from VK_IMAGE_LAYOUT_GENERAL (CVRSharedVulkanTexture handoff layout!)
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkBufferImageCopy rbic = {};
+        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rbic.imageExtent = {3024, 3024, 1};
+        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(lastZcLeft), VK_IMAGE_LAYOUT_GENERAL, rbBuf, 1, &rbic);
+        vkEndCommandBuffer(cb);
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        vkQueueWaitIdle(queue);
+        uint8_t* rb = nullptr;
+        CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+        const uint8_t* topPx = rb + (600ull * 3024ull + 1512ull) * 4ull;
+        const uint8_t* botPx = rb + (2400ull * 3024ull + 1512ull) * 4ull;
+        std::printf("Phase 3 Zero-Copy shared VkImage GENERAL check: zcSubmits=%d top=(%u,%u,%u) bot=(%u,%u,%u)\n",
+                    cap->zeroCopySubmits - prevZc,
+                    topPx[0], topPx[1], topPx[2], botPx[0], botPx[1], botPx[2]);
+        // Remember vFlipped=true ({0,1,0.5,0}) flips top/bottom in output -> row 600 has bot color (30,110,230), row 2400 has top (220,180,40) OR vice-versa depending on outBounds!
+        // In our shader, output preserves vFlipped (row 600 = src row ~342 = (220,180,40), row 2400 = src row ~1371 = (30,110,230))!
+        bool matchNormal = (std::abs((int)topPx[0] - 220) <= 6 && std::abs((int)botPx[0] - 30) <= 6);
+        bool matchFlip   = (std::abs((int)topPx[0] - 30)  <= 6 && std::abs((int)botPx[0] - 220) <= 6);
+        vkUnmapMemory(dev, rbMem);
+        CHECK(matchNormal || matchFlip);
+        (void)lastZcRight;
+
+        // Destroy our mock shared images ONLY AFTER CoreCleanup (or wait idle + clear mock first!)
+        setMockShared(nullptr);
+        // CoreCleanup will destroy zcCache framebuffers/views before we destroy sharedVk[0..5]!
+        reinterpret_cast<CleanupFn>(coreVt[1])(core);
+        CHECK(cap->cleanupCalls == 1);
+        for (int i = 0; i < 6; i++) {
+            vkDestroyImage(dev, sharedVk[i], nullptr);
+            vkFreeMemory(dev, sharedMem[i], nullptr);
+        }
+    }
 
     vkDestroyImage(dev, depthImg, nullptr);
     vkFreeMemory(dev, depthMem, nullptr);

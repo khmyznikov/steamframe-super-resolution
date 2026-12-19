@@ -633,14 +633,24 @@ laser pointer.
     `live.ini`.
   - **Next launch:** `render_px` (`1440`–`2160`) plus SteamVR
     `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`
-    (`2160` / `2496` / `2880` / `3024` / `3408` px, `90` / `120` Hz).
+    (`2160` / `2496` / `2880` / `3024` / `3408` px, `90` / `120` Hz), plus
+    per-title **CPU Affinity** (pins main thread to Cortex-X4 Prime `CPU 7` and
+    separates render worker + `dxvk-cs` onto dedicated `3.15 GHz` A720 cores
+    avoiding `softapmanager`, both live and on launch) and **Boost Config**
+    (writes or cleanly restores Source VR `sf_vr_boost.cfg` with Adreno LRZ
+    `r_fastzreject 0` and `45 Hz` interpolated server ticks).
+  - **Direct Launch button:** launches the selected VR game directly from the
+    flyout (`IVRApplications::LaunchApplication("steam.app.<appid>")` with
+    Steam CEF fallback), applying its current Upscaler, CPU Affinity, and Boost
+    Config toggles beforehand. (`sudo ./vr/hud/pin_softap_lp.sh` optionally
+    confines `softapmanager` to LP efficiency cores `0–1` across reboots.)
   - **One-click presets:** 120 Hz Optical 1:1, 90 Hz Battery Saver, 90 Hz
     Heavy Vulkan / UE4 and 90 Hz Max Clarity 3408.
   - **Per-game layer toggle:** stages the Lepton Bionic layer, host glibc OpenXR
     layer, Proton/host OpenVR `libsf_vr_openvr_upscale.so` shim, and implicit
     Vulkan `libVkLayer_SF_vr_msrtss.so` layer (`VkLayer_SF_vr_msrtss.json`),
-    preserving extra per-app live config keys (`alphass`, `fxaa`, `hold`) across
-    HUD resolution/preset edits, then sets or restores Steam Launch
+    preserving extra per-app live config keys (`alphass`, `fxaa`, `hold`,
+    `affinity`) across HUD resolution/preset edits, then sets or restores Steam Launch
     Options through a pure C++ WebSocket client for the local CEF DevTools
     endpoint (`http://127.0.0.1:8080/json` → `SharedJSContext` →
     `SteamClient.Apps.SetAppLaunchOptions`). The original options are kept

@@ -76,11 +76,13 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     SLOT(overlay, kIVROverlayMethods, SetOverlayMouseScale);
     SLOT(overlay, kIVROverlayMethods, SetOverlayFlag);
     SLOT(overlay, kIVROverlayMethods, SetOverlayWidthInMeters);
+    SLOT(overlay, kIVROverlayMethods, HideOverlay);
     SLOT(overlay, kIVROverlayMethods, IsOverlayVisible);
     SLOT(overlay, kIVROverlayMethods, PollNextOverlayEvent);
     SLOT(overlay, kIVROverlayMethods, GetOverlayErrorNameFromEnum);
     SLOT(apps, kIVRApplicationsMethods, AddApplicationManifest);
     SLOT(apps, kIVRApplicationsMethods, RemoveApplicationManifest);
+    SLOT(apps, kIVRApplicationsMethods, LaunchApplication);
     SLOT(apps, kIVRApplicationsMethods, IdentifyApplication);
     SLOT(apps, kIVRApplicationsMethods, SetApplicationAutoLaunch);
     SLOT(apps, kIVRApplicationsMethods, GetCurrentSceneProcessId);
@@ -149,6 +151,31 @@ uint32_t OpenVrRuntime::activeSceneAppId() {
     char key[ovr::k_unMaxApplicationKeyLength] = {};
     if (fn.GetApplicationKeyByProcessId(pid, key, sizeof(key)) != ovr::VRApplicationError_None) return 0;
     return appIdFromAppKey(key);
+}
+
+uint32_t OpenVrRuntime::activeScenePid() {
+    if (!initialized_ || !fn.GetCurrentSceneProcessId) return 0;
+    return fn.GetCurrentSceneProcessId();
+}
+
+bool OpenVrRuntime::launchApp(uint32_t appid, std::string& err) {
+    if (!initialized_ || !fn.LaunchApplication) {
+        err = "SteamVR not connected";
+        return false;
+    }
+    std::string appKey = strfmt("steam.app.%u", appid);
+    ovr::EVRApplicationError ae = fn.LaunchApplication(appKey.c_str());
+    if (ae != ovr::VRApplicationError_None) {
+        err = strfmt("IVRApplications::LaunchApplication(%s) error=%d", appKey.c_str(), static_cast<int>(ae));
+        return false;
+    }
+    return true;
+}
+
+void OpenVrRuntime::hideDashboardOverlay() {
+    if (initialized_ && mainOverlay_ && fn.HideOverlay) {
+        fn.HideOverlay(mainOverlay_);
+    }
 }
 
 bool OpenVrRuntime::sampleCompositor(CompositorSample& out) {

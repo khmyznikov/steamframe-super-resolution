@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <sched.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "util.h"
 
@@ -44,7 +46,7 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 }
 
 static bool isKnownExtraKey(const std::string& k) {
-    return k == "alphass" || k == "fxaa" || k == "farsmooth" || k == "hold" ||
+    return k == "alphass" || k == "fxaa" || k == "farsmooth" || k == "hold" || k == "affinity" ||
            k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
@@ -156,10 +158,19 @@ bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c
         chmod(dir.c_str(), 01777);
     }
     LiveConfig appCfg = c;
-    if (appid && appCfg.extra.empty()) {
+    if (appid) {
         std::string existing;
         if (readFile(paths.liveHost(appid), existing)) {
-            appCfg.extra = parseLiveIni(existing).extra;
+            for (const auto& kv : parseLiveIni(existing).extra) {
+                bool present = false;
+                for (const auto& cur : appCfg.extra) {
+                    if (cur.first == kv.first) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) appCfg.extra.push_back(kv);
+            }
         }
     }
     std::string body = formatLiveIni(appCfg);
@@ -364,6 +375,339 @@ std::string ProfilesDb::recordDisabled(uint32_t appid) {
     return orig;
 }
 
+bool ProfilesDb::hasCpuAffinity(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).has("cpu_affinity");
+}
+
+bool ProfilesDb::cpuAffinity(uint32_t appid, bool defaultVal) const {
+    const Json& r = db_.get(strfmt("%u", appid));
+    return r.has("cpu_affinity") ? r.get("cpu_affinity").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setCpuAffinity(uint32_t appid, bool on) {
+    rec(appid).set("cpu_affinity", Json::boolean(on));
+}
+
+bool ProfilesDb::hasGameBoost(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).has("game_boost");
+}
+
+bool ProfilesDb::gameBoost(uint32_t appid, bool defaultVal) const {
+    const Json& r = db_.get(strfmt("%u", appid));
+    return r.has("game_boost") ? r.get("game_boost").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setGameBoost(uint32_t appid, bool on) {
+    rec(appid).set("game_boost", Json::boolean(on));
+}
+
+std::string findSourceBoostCfgDir(const std::string& installDir) {
+    if (installDir.empty()) return "";
+    for (const char* mod : {"hlvr/cfg", "episodic/cfg", "ep2/cfg"}) {
+        std::string cand = joinPath(installDir, mod);
+        if (isDir(cand)) return cand;
+    }
+    return "";
+}
+
+bool isGameBoostAppliedOnDisk(const std::string& installDir) {
+    std::string cfgDir = findSourceBoostCfgDir(installDir);
+    return !cfgDir.empty() && isFile(joinPath(cfgDir, "sf_vr_boost.cfg"));
+}
+
+namespace {
+
+constexpr const char* kSfVrBoostCfgBody =
+    "// Steam Frame 90 Hz Max-FPS Minimal Boost + Adreno LRZ (managed by sf_vr_hud)\n"
+    "hlvr_msaa 0\n"
+    "mat_antialias 0\n"
+    "mat_aaquality 0\n"
+    "mat_alphacoverage 1\n"
+    "mat_forceaniso 4\n\n"
+    "sv_alternateticks 1\n"
+    "cl_threaded_bone_setup 1\n"
+    "r_threaded_particles 1\n"
+    "r_queued_ropes 1\n"
+    "r_queued_decals 1\n"
+    "mat_queue_mode 2\n"
+    "mat_forcehardwaresync 0\n"
+    "r_fastzreject 0\n\n"
+    "hlvr_cheaper_sky 1\n"
+    "hlvr_shared_sky 1\n"
+    "hlvr_shared_sky_res_scale 0.5\n"
+    "hlvr_enable_foveated_rendering 1\n"
+    "hlvr_enable_eye_tracking 1\n"
+    "hlvr_foveation_radius1 0.50\n"
+    "hlvr_foveation_radius2 0.75\n"
+    "hlvr_foveation_radius3 0.88\n\n"
+    "r_waterdrawreflection 0\n"
+    "r_WaterDrawRefraction 0\n"
+    "r_waterforceexpensive 0\n"
+    "r_waterforcereflectentities 0\n"
+    "r_cheapwaterstart 0\n"
+    "r_cheapwaterend 0.1\n\n"
+    "mat_disable_bloom 1\n"
+    "mat_colorcorrection 0\n"
+    "r_dynamic 0\n"
+    "muzzleflash_light 0\n"
+    "r_shadows 0\n"
+    "r_shadowrendertotexture 0\n"
+    "cl_ejectbrass 0\n"
+    "r_drawflecks 0\n"
+    "r_drawdetailprops 0\n"
+    "cl_detaildist 400\n";
+
+std::string stripBoostExecLines(const std::string& text) {
+    std::string out;
+    for (const std::string& raw : split(text, '\n')) {
+        std::string t = trim(raw);
+        if (t == "exec sf_vr_boost.cfg" || t.find("sf_vr_boost.cfg") != std::string::npos ||
+            t.find("Apply Steam Frame") != std::string::npos) {
+            continue;
+        }
+        out += raw + "\n";
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    if (!out.empty()) out += "\n";
+    return out;
+}
+
+bool updateHookCfgFile(const std::string& path, bool enable, std::string* err) {
+    std::string cur;
+    bool existed = readFile(path, cur);
+    std::string cleaned = existed ? stripBoostExecLines(cur) : std::string();
+    if (enable) {
+        std::string body = cleaned.empty() ? std::string("exec sf_vr_boost.cfg\n")
+                                           : (cleaned + "\nexec sf_vr_boost.cfg\n");
+        return writeFileAtomic(path, body, 0644, err);
+    }
+    if (!existed) return true;
+    if (trim(cleaned).empty()) {
+        unlink(path.c_str());
+        return true;
+    }
+    return writeFileAtomic(path, cleaned, 0644, err);
+}
+
+bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr, uint64_t& ticks) {
+    size_t lp = statText.find('(');
+    size_t rp = statText.rfind(')');
+    if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return false;
+    comm = statText.substr(lp + 1, rp - lp - 1);
+    if (rp + 2 >= statText.size()) return false;
+    std::vector<std::string> f = split(trim(statText.substr(rp + 2)), ' ');
+    if (f.size() <= 36) return false;
+    char* end = nullptr;
+    uint64_t utime = std::strtoull(f[11].c_str(), &end, 10);
+    uint64_t stime = std::strtoull(f[12].c_str(), &end, 10);
+    long cpu = std::strtol(f[36].c_str(), &end, 10);
+    ticks = utime + stime;
+    psr = static_cast<int>(cpu);
+    return true;
+}
+
+}  // namespace
+
+bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err) {
+    std::string cfgDir = findSourceBoostCfgDir(installDir);
+    if (cfgDir.empty()) {
+        if (err) *err = "no Source VR mod cfg directory found in " + installDir;
+        return false;
+    }
+    std::string boostPath = joinPath(cfgDir, "sf_vr_boost.cfg");
+    std::string autoexecPath = joinPath(cfgDir, "autoexec.cfg");
+    std::string gameCfgPath = joinPath(cfgDir, "game.cfg");
+    std::string mobilePath = joinPath(cfgDir, "mobile.cfg");
+    std::string mobileOrigPath = joinPath(cfgDir, "mobile.cfg.orig");
+    std::string configPath = joinPath(cfgDir, "config.cfg");
+
+    if (enable) {
+        if (!writeFileAtomic(boostPath, kSfVrBoostCfgBody, 0644, err)) return false;
+        if (!updateHookCfgFile(autoexecPath, true, err)) return false;
+        if (!updateHookCfgFile(gameCfgPath, true, err)) return false;
+        if (isFile(mobilePath)) {
+            std::string mobCur;
+            if (readFile(mobilePath, mobCur)) {
+                if (!isFile(mobileOrigPath)) {
+                    std::string cleanOrig = stripBoostExecLines(mobCur);
+                    if (!writeFileAtomic(mobileOrigPath, cleanOrig, 0644, err)) return false;
+                }
+                std::string origBase;
+                if (!readFile(mobileOrigPath, origBase)) origBase = stripBoostExecLines(mobCur);
+                std::string patched = stripBoostExecLines(origBase) +
+                                      "\n// Apply Steam Frame 90 Hz overrides after server.dll exec mobile.cfg\n"
+                                      "exec sf_vr_boost.cfg\n";
+                if (!writeFileAtomic(mobilePath, patched, 0755, err)) return false;
+            }
+        }
+        std::string cfgText;
+        if (readFile(configPath, cfgText)) {
+            size_t pos = cfgText.find("muzzleflash_light \"1\"");
+            if (pos != std::string::npos) {
+                cfgText.replace(pos, 21, "muzzleflash_light \"0\"");
+                writeFileAtomic(configPath, cfgText, 0644);
+            }
+        }
+        return true;
+    }
+
+    unlink(boostPath.c_str());
+    if (!updateHookCfgFile(autoexecPath, false, err)) return false;
+    if (!updateHookCfgFile(gameCfgPath, false, err)) return false;
+    if (isFile(mobileOrigPath)) {
+        std::string origBase;
+        if (readFile(mobileOrigPath, origBase)) {
+            if (!writeFileAtomic(mobilePath, origBase, 0755, err)) return false;
+        }
+        unlink(mobileOrigPath.c_str());
+    } else if (isFile(mobilePath)) {
+        std::string mobCur;
+        if (readFile(mobilePath, mobCur) && mobCur.find("sf_vr_boost.cfg") != std::string::npos) {
+            if (!writeFileAtomic(mobilePath, stripBoostExecLines(mobCur), 0755, err)) return false;
+        }
+    }
+    std::string cfgText;
+    if (readFile(configPath, cfgText)) {
+        size_t pos = cfgText.find("muzzleflash_light \"0\"");
+        if (pos != std::string::npos) {
+            cfgText.replace(pos, 21, "muzzleflash_light \"1\"");
+            writeFileAtomic(configPath, cfgText, 0644);
+        }
+    }
+    return true;
+}
+
+std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, bool enable, const std::string& procRoot) {
+    std::map<uint32_t, std::vector<int>> plan;
+    if (!pid) return plan;
+    std::string taskDir = joinPath(procRoot, strfmt("%u/task", pid));
+    if (!isDir(taskDir)) return plan;
+
+    if (!enable) {
+        std::vector<int> allCores{0, 1, 2, 3, 4, 5, 6, 7};
+        for (const std::string& entry : listDir(taskDir)) {
+            long tid = 0;
+            if (parseInt(entry, tid) && tid > 0) plan[static_cast<uint32_t>(tid)] = allCores;
+        }
+        return plan;
+    }
+
+    // 1. Detect if softapmanager has a busy Main thread occupying one of the 3.15 GHz A720 cores {2, 3, 4}.
+    int softapCore = -1;
+    for (const std::string& pEntry : listDir(procRoot)) {
+        long p = 0;
+        if (!parseInt(pEntry, p) || p <= 0) continue;
+        std::string pComm;
+        if (!readFile(joinPath(procRoot, pEntry + "/comm"), pComm)) continue;
+        pComm = trim(pComm);
+        if (pComm != "softapmanager" && pComm != "Main") continue;
+        std::string cmdline;
+        readFile(joinPath(procRoot, pEntry + "/cmdline"), cmdline);
+        if (pComm != "softapmanager" && cmdline.find("softapmanager") == std::string::npos) continue;
+
+        uint64_t bestTicks = 0;
+        for (const std::string& tEntry : listDir(joinPath(procRoot, pEntry + "/task"))) {
+            std::string st;
+            std::string tc;
+            int psr = -1;
+            uint64_t ticks = 0;
+            if (readFile(joinPath(procRoot, pEntry + "/task/" + tEntry + "/stat"), st) &&
+                parseProcStatLine(st, tc, psr, ticks) && ticks >= bestTicks && (psr >= 2 && psr <= 4)) {
+                bestTicks = ticks;
+                softapCore = psr;
+            }
+        }
+        break;
+    }
+
+    std::vector<int> freeHiA720;
+    for (int c : {2, 3, 4})
+        if (c != softapCore) freeHiA720.push_back(c);
+    while (freeHiA720.size() < 2) freeHiA720.push_back(3);
+
+    // 2. Inspect target process threads and assign Prime (CPU 7), two 3.15 GHz A720 cores, and 2.96 GHz A720 pair (5-6).
+    struct ThreadRec {
+        uint32_t tid = 0;
+        std::string comm;
+        uint64_t ticks = 0;
+    };
+    std::vector<ThreadRec> threads;
+    std::string mainComm;
+    for (const std::string& entry : listDir(taskDir)) {
+        long tid = 0;
+        if (!parseInt(entry, tid) || tid <= 0) continue;
+        std::string st;
+        std::string tc;
+        int psr = 0;
+        uint64_t ticks = 0;
+        if (!readFile(joinPath(taskDir, entry + "/stat"), st) || !parseProcStatLine(st, tc, psr, ticks)) {
+            if (readFile(joinPath(taskDir, entry + "/comm"), tc)) tc = trim(tc);
+        }
+        ThreadRec rec{static_cast<uint32_t>(tid), tc, ticks};
+        if (rec.tid == pid) mainComm = rec.comm;
+        threads.push_back(std::move(rec));
+    }
+
+    uint32_t renderTid = 0;
+    uint64_t bestWorkerTicks = 0;
+    for (const ThreadRec& tr : threads) {
+        if (tr.tid == pid || tr.comm == "dxvk-cs" || tr.comm == "vkd3d_queue") continue;
+        bool renderCand = (!mainComm.empty() && tr.comm == mainComm) || startsWith(tr.comm, "RenderThread") ||
+                          startsWith(tr.comm, "UnityGfx");
+        if (renderCand && tr.ticks >= bestWorkerTicks) {
+            bestWorkerTicks = tr.ticks;
+            renderTid = tr.tid;
+        }
+    }
+
+    for (const ThreadRec& tr : threads) {
+        if (tr.tid == pid) {
+            plan[tr.tid] = {7};
+        } else if (tr.tid == renderTid && renderTid != 0) {
+            plan[tr.tid] = {freeHiA720[0]};
+        } else if (tr.comm == "dxvk-cs" || tr.comm == "vkd3d_queue") {
+            plan[tr.tid] = {freeHiA720[1]};
+        } else {
+            plan[tr.tid] = {5, 6};
+        }
+    }
+    return plan;
+}
+
+bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& procRoot, std::string* summary) {
+    auto plan = computeThreadAffinityPlan(pid, enable, procRoot);
+    if (plan.empty()) return false;
+    if (procRoot == "/proc" && sysconf(_SC_NPROCESSORS_CONF) >= 8) {
+        for (const auto& kv : plan) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int c : kv.second) CPU_SET(c, &set);
+            sched_setaffinity(static_cast<pid_t>(kv.first), sizeof(set), &set);
+        }
+        // Keep wineserver off CPU 7 and the two dedicated 3.15 GHz A720 render/DXVK cores when enabled.
+        for (const std::string& pEntry : listDir(procRoot)) {
+            long p = 0;
+            if (!parseInt(pEntry, p) || p <= 0) continue;
+            std::string pComm;
+            if (!readFile(joinPath(procRoot, pEntry + "/comm"), pComm) || trim(pComm) != "wineserver") continue;
+            cpu_set_t wsSet;
+            CPU_ZERO(&wsSet);
+            if (enable) {
+                CPU_SET(5, &wsSet);
+                CPU_SET(6, &wsSet);
+            } else {
+                for (int c = 0; c < 8; ++c) CPU_SET(c, &wsSet);
+            }
+            sched_setaffinity(static_cast<pid_t>(p), sizeof(wsSet), &wsSet);
+        }
+    }
+    if (summary) {
+        *summary = enable ? strfmt("Pinned %zu threads on PID %u (Prime CPU 7 + dedicated A720 cores)", plan.size(), pid)
+                          : strfmt("Restored default 0-7 CPU affinity on PID %u (%zu threads)", pid, plan.size());
+    }
+    return true;
+}
+
 std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db) {
     std::vector<GameInfo> games;
     for (const std::string& lib : steamLibraryRoots(paths.steamRoot)) {
@@ -387,6 +731,9 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.runtime = detectRuntime(idir);
             g.launchOptions = db.lastKnownLaunchOptions(acf.appid);
             g.enabled = launchOptionsEnabled(g.launchOptions);
+            g.cpuAffinity = db.cpuAffinity(acf.appid, g.runtime != GameRuntime::LeptonAndroid);
+            g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
+            g.gameBoost = g.supportsBoostCfg && db.gameBoost(acf.appid, isGameBoostAppliedOnDisk(idir));
             readDiskSteamVrVideo(paths, acf.appid, g.targetPx, g.hz);
             games.push_back(std::move(g));
         }
@@ -397,7 +744,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
     return games;
 }
 
-std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime) {
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {
     if (runtime == GameRuntime::LeptonAndroid) {
         return strfmt(
             "VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -405,17 +752,24 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
             "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %%command%%",
             paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
     }
+    const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
+    const char* boostSuffix = gameBoost ? " +exec sf_vr_boost.cfg" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s taskset -c 2-7 %%command%%",
+            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
             paths.openvrShimHost().c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(),
-            paths.telemetryHost(appid).c_str());
+            paths.telemetryHost(appid).c_str(), tasksetPrefix, boostSuffix);
     }
     return strfmt(
         "ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
-        "SF_VR_TELEMETRY_FILE=%s taskset -c 2-7 %%command%%",
-        paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str());
+        "SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
+        paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
+        boostSuffix);
+}
+
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime) {
+    return buildLaunchOptions(paths, appid, runtime, /*cpuAffinity=*/true, /*gameBoost=*/false);
 }
 
 bool launchOptionsEnabled(const std::string& opts) { return opts.find(kEnableMarker) != std::string::npos; }

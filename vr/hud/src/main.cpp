@@ -337,6 +337,7 @@ int runVr(const Options& o, char** argv) {
             }
         }
         if (main) {
+            vr.setMainOverlayHandle(main);
             if (thumb && isFile(iconPath)) vr.fn.SetOverlayFromFile(thumb, iconPath.c_str());
             vr.fn.SetOverlayWidthInMeters(main, 2.0f);
             vr.fn.SetOverlayInputMethod(main, ovr::VROverlayInputMethod_Mouse);
@@ -385,6 +386,8 @@ int runVr(const Options& o, char** argv) {
                     if (ev.eventType == ovr::VREvent_Quit || ev.eventType == ovr::VREvent_DriverRequestedQuit) {
                         if (vr.fn.AcknowledgeQuit_Exiting) vr.fn.AcknowledgeQuit_Exiting();
                         running = false;
+                    } else if (ev.eventType == ovr::VREvent_SceneApplicationChanged) {
+                        app.onSceneChanged(now);
                     }
                 }
                 bool inputChanged = false;
@@ -441,6 +444,8 @@ int runVr(const Options& o, char** argv) {
                         app.flushLive();
                         app.tick(now, false);
                         in = UiInput{};
+                    } else {
+                        app.pollBackgroundAffinity(now);
                     }
                     wasVisible = false;
                     usleep(static_cast<useconds_t>(o.hiddenPollMs * 1000.0));
@@ -666,6 +671,9 @@ int main(int argc, char** argv) {
             j.set("name", Json::string(g.name));
             j.set("runtime", Json::string(runtimeLabel(g.runtime)));
             j.set("enabled", Json::boolean(g.enabled));
+            j.set("cpu_affinity", Json::boolean(g.cpuAffinity));
+            j.set("supports_boost_cfg", Json::boolean(g.supportsBoostCfg));
+            j.set("game_boost", Json::boolean(g.gameBoost));
             j.set("target_px", Json::number(g.targetPx));
             j.set("hz", Json::number(g.hz));
             LiveConfig c = readLiveConfig(o.paths, g.appid);

@@ -32,9 +32,13 @@ public:
     bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) override;
     bool getAppInt(uint32_t appid, const char* key, int& value) override;
     uint32_t activeSceneAppId() override;
+    uint32_t activeScenePid() override;
+    bool launchApp(uint32_t appid, std::string& err) override;
+    void hideDashboardOverlay() override;
     bool sampleCompositor(CompositorSample& out) override;
     float displayHz() override;
 
+    void setMainOverlayHandle(ovr::VROverlayHandle_t h) { mainOverlay_ = h; }
     std::vector<std::string> vulkanInstanceExtensions();
     std::vector<std::string> vulkanDeviceExtensions(VkPhysicalDevice phys);
     VkPhysicalDevice outputDevice(VkInstance instance);
@@ -49,11 +53,13 @@ public:
         ovr::fn::SetOverlayMouseScale SetOverlayMouseScale = nullptr;
         ovr::fn::SetOverlayFlag SetOverlayFlag = nullptr;
         ovr::fn::SetOverlayWidthInMeters SetOverlayWidthInMeters = nullptr;
+        ovr::fn::HideOverlay HideOverlay = nullptr;
         ovr::fn::IsOverlayVisible IsOverlayVisible = nullptr;
         ovr::fn::PollNextOverlayEvent PollNextOverlayEvent = nullptr;
         ovr::fn::GetOverlayErrorNameFromEnum GetOverlayErrorNameFromEnum = nullptr;
         ovr::fn::AddApplicationManifest AddApplicationManifest = nullptr;
         ovr::fn::RemoveApplicationManifest RemoveApplicationManifest = nullptr;
+        ovr::fn::LaunchApplication LaunchApplication = nullptr;
         ovr::fn::IdentifyApplication IdentifyApplication = nullptr;
         ovr::fn::SetApplicationAutoLaunch SetApplicationAutoLaunch = nullptr;
         ovr::fn::GetCurrentSceneProcessId GetCurrentSceneProcessId = nullptr;
@@ -78,6 +84,7 @@ private:
     ovr::fn::VR_ShutdownInternal shutdownInternal_ = nullptr;
     ovr::fn::VR_GetGenericInterface getGenericInterface_ = nullptr;
     ovr::fn::VR_IsInterfaceVersionValid isInterfaceVersionValid_ = nullptr;
+    ovr::VROverlayHandle_t mainOverlay_ = 0;
     bool initialized_ = false;
 };
 

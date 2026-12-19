@@ -537,6 +537,8 @@ static void testCdp() {
 struct FakeBridge : SteamVrBridge {
     std::map<std::string, int> settings;
     uint32_t active = 0;
+    uint32_t launchedAppId = 0;
+    bool overlayHidden = false;
     int setCalls = 0;
     bool connected() const override { return true; }
     bool setAppInt(uint32_t appid, const char* key, int value, std::string&) override {
@@ -551,6 +553,11 @@ struct FakeBridge : SteamVrBridge {
         return true;
     }
     uint32_t activeSceneAppId() override { return active; }
+    bool launchApp(uint32_t appid, std::string&) override {
+        launchedAppId = appid;
+        return true;
+    }
+    void hideDashboardOverlay() override { overlayHidden = true; }
     bool sampleCompositor(CompositorSample& s) override {
         s.valid = true;
         s.pid = 99;
@@ -753,6 +760,81 @@ static void testHudApp() {
     CHECK(app.status().kind == StatusLine::Ok);
     CHECK(lo.opts[450390].find("LD_PRELOAD=") != std::string::npos);
     CHECK(lo.opts[450390].find("libsf_vr_openvr_upscale.so") != std::string::npos);
+    CHECK(lo.opts[450390].find("taskset -c 2-7 %command%") != std::string::npos);
+
+    // Toggle CPU Affinity OFF -> removes taskset -c 2-7 and sets affinity=0 in live_450390.ini; ON restores both.
+    CHECK(d.click("game.affinity"));
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[450390].find("taskset -c 2-7") == std::string::npos);
+    CHECK(slurp(p.liveHost(450390)).find("affinity=0\n") != std::string::npos);
+    CHECK(d.click("game.affinity"));
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[450390].find("taskset -c 2-7 %command%") != std::string::npos);
+    CHECK(slurp(p.liveHost(450390)).find("affinity=1\n") != std::string::npos);
+
+    // Add Source VR hlvr/cfg directory, refresh library, toggle Boost Config ON/OFF, and click Launch!
+    std::string labCfg = p.steamRoot + "/steamapps/common/The Lab/hlvr/cfg";
+    mkdirs(labCfg);
+    put(labCfg + "/mobile.cfg", "mat_forceaniso 8\nr_waterdrawreflection 0\n");
+    put(labCfg + "/config.cfg", "muzzleflash_light \"1\"\n");
+    CHECK(d.click("library.refresh"));
+    app.waitJobs();
+    d.frame();
+    CHECK(d.click("game.boost"));
+    app.waitJobs();
+    d.frame();
+    CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
+    CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
+    CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
+    CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
+    CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") != std::string::npos);
+
+    // Launch directly from HUD with Affinity ON + Boost ON
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(vr.launchedAppId, 450390u);
+    CHECK(vr.overlayHidden);
+
+    // Toggle Boost Config OFF -> restores stock mobile.cfg & config.cfg and removes +exec sf_vr_boost.cfg
+    CHECK(d.click("game.boost"));
+    app.waitJobs();
+    d.frame();
+    CHECK(!fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(!fileExists(labCfg + "/mobile.cfg.orig"));
+    CHECK_EQ(slurp(labCfg + "/mobile.cfg"), std::string("mat_forceaniso 8\nr_waterdrawreflection 0\n"));
+    CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"1\"") != std::string::npos);
+    CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") == std::string::npos);
+
+    // Verify Snapdragon 8 Gen 3 thread-affinity planner steers around softapmanager on CPU 4
+    {
+        auto mkStat = [](int tid, const char* comm, uint64_t ut, uint64_t st, int psr) {
+            std::string s = strfmt("%d (%s) R 1 1 1 0 -1 0 0 0 0 0 %llu %llu", tid, comm,
+                                   static_cast<unsigned long long>(ut), static_cast<unsigned long long>(st));
+            for (int i = 16; i <= 38; ++i) s += " 0";
+            s += strfmt(" %d 0 0 0\n", psr);
+            return s;
+        };
+        std::string fproc = root + "/fakeproc";
+        put(fproc + "/1631/comm", "Main\n");
+        put(fproc + "/1631/cmdline", "/usr/bin/softapmanager\0");
+        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 9000, 500, 4));
+        put(fproc + "/5000/task/5000/stat", mkStat(5000, "hl2.exe", 5000, 200, 7));
+        put(fproc + "/5000/task/5002/stat", mkStat(5002, "hl2.exe", 3500, 100, 7));
+        put(fproc + "/5000/task/5003/stat", mkStat(5003, "dxvk-cs", 2400, 100, 5));
+        put(fproc + "/5000/task/5004/stat", mkStat(5004, "dxvk-submit", 400, 50, 5));
+        auto planOn = computeThreadAffinityPlan(5000, true, fproc);
+        CHECK(planOn[5000] == std::vector<int>({7}));
+        CHECK(planOn[5002] == std::vector<int>({2}));
+        CHECK(planOn[5003] == std::vector<int>({3}));
+        CHECK(planOn[5004] == std::vector<int>({5, 6}));
+        auto planOff = computeThreadAffinityPlan(5000, false, fproc);
+        CHECK_EQ(planOff[5000].size(), size_t(8));
+    }
+
     CHECK(d.click("game.0"));
     CHECK_EQ(app.selectedAppId(), 0u);
     CHECK(d.click("preset.0"));

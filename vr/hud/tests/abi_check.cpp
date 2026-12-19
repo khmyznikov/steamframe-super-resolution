@@ -46,6 +46,7 @@ SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayInputMethod);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayMouseScale);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayFlag);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayWidthInMeters);
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, HideOverlay);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, IsOverlayVisible);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, PollNextOverlayEvent);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, DestroyOverlay);
@@ -56,6 +57,7 @@ SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, AddApplicationMan
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, RemoveApplicationManifest);
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, IsApplicationInstalled);
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, GetApplicationKeyByProcessId);
+SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, LaunchApplication);
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, IdentifyApplication);
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, SetApplicationAutoLaunch);
 SLOT(VR_IVRApplications_FnTable, ovr::kIVRApplicationsMethods, GetApplicationAutoLaunch);

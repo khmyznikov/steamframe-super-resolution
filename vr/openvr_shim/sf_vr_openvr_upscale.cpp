@@ -12,14 +12,17 @@
 #define _GNU_SOURCE
 #endif
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -511,6 +514,13 @@ struct OpenVrState {
     bool        fxaaOn = true;
     bool        farSmoothOn = false;
     bool        holdOn = true;
+    bool        affinityOn = true;
+    bool        affinityApplied = false;
+    bool        affinityPinnedSubmit = false;
+    uint32_t    affinityScanCount = 0;
+    double      lastAffinityScanMs = 0.0;
+    int32_t     mainTid = 0;
+    int32_t     submitTid = 0;
     int32_t     roiLowPx = 616;
     float       sharpness = 0.45f;
     char        liveFilePath[256] = {};
@@ -726,6 +736,9 @@ static void loadInitialPathsAndTarget() {
         int px = atoi(ep);
         if (px >= 256 && px <= 2560) gSt.renderPx = static_cast<uint32_t>((px / 4) * 4);
     }
+    if (const char* ea = getenv("SF_VR_AFFINITY"); ea && ea[0]) {
+        gSt.affinityOn = (atoi(ea) != 0);
+    }
     if (gSt.liveFilePath[0]) {
         int fd = open(gSt.liveFilePath, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
@@ -761,6 +774,8 @@ static void loadInitialPathsAndTarget() {
                         gSt.farSmoothOn = (atoi(p + 10) != 0);
                     } else if (strncmp(p, "hold=", 5) == 0) {
                         gSt.holdOn = (atoi(p + 5) != 0);
+                    } else if (strncmp(p, "affinity=", 9) == 0) {
+                        gSt.affinityOn = (atoi(p + 9) != 0);
                     } else if (strncmp(p, "sharpness=", 10) == 0) {
                         float sh = parseFloatSimple(p + 10);
                         if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -811,6 +826,16 @@ static void pollLiveConfig(double now) {
             gSt.farSmoothOn = (atoi(p + 10) != 0);
         } else if (strncmp(p, "hold=", 5) == 0) {
             gSt.holdOn = (atoi(p + 5) != 0);
+        } else if (strncmp(p, "affinity=", 9) == 0) {
+            bool want = (atoi(p + 9) != 0);
+            if (want != gSt.affinityOn) {
+                gSt.affinityOn = want;
+                if (want) {
+                    gSt.affinityApplied = false;
+                    gSt.affinityPinnedSubmit = false;
+                    gSt.affinityScanCount = 0;
+                }
+            }
         } else if (strncmp(p, "sharpness=", 10) == 0) {
             float sh = parseFloatSimple(p + 10);
             if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -1783,6 +1808,145 @@ static void hook_SysGetProjectionRaw(void* self, int eEye, float* pfLeft, float*
     orig(self, eEye, pfLeft, pfRight, pfTop, pfBottom);
 }
 
+static int detectSoftapCore() {
+    DIR* pd = opendir("/proc");
+    if (!pd) return -1;
+    int softapCore = -1;
+    while (dirent* pe = readdir(pd)) {
+        if (pe->d_name[0] < '1' || pe->d_name[0] > '9') continue;
+        char cpath[96] = {};
+        snprintf(cpath, sizeof(cpath), "/proc/%s/comm", pe->d_name);
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char comm[32] = {};
+        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+        if (strcmp(comm, "softapmanager") != 0 && strcmp(comm, "Main") != 0) continue;
+        if (strcmp(comm, "Main") == 0) {
+            char cmdp[96] = {};
+            snprintf(cmdp, sizeof(cmdp), "/proc/%s/cmdline", pe->d_name);
+            int cfd = open(cmdp, O_RDONLY | O_CLOEXEC);
+            if (cfd < 0) continue;
+            char cmd[128] = {};
+            ssize_t cn = read(cfd, cmd, sizeof(cmd) - 1);
+            close(cfd);
+            if (cn <= 0 || strstr(cmd, "softapmanager") == nullptr) continue;
+        }
+        char tdir[96] = {};
+        snprintf(tdir, sizeof(tdir), "/proc/%s/task", pe->d_name);
+        DIR* td = opendir(tdir);
+        if (!td) break;
+        unsigned long long bestTicks = 0;
+        while (dirent* te = readdir(td)) {
+            if (te->d_name[0] < '1' || te->d_name[0] > '9') continue;
+            char spath[128] = {};
+            snprintf(spath, sizeof(spath), "/proc/%s/task/%s/stat", pe->d_name, te->d_name);
+            int sfd = open(spath, O_RDONLY | O_CLOEXEC);
+            if (sfd < 0) continue;
+            char sbuf[512] = {};
+            ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+            close(sfd);
+            if (sn <= 0) continue;
+            const char* rp = strrchr(sbuf, ')');
+            if (!rp || !rp[1]) continue;
+            const char* q = rp + 2;
+            unsigned long long ut = 0, st = 0;
+            int psr = -1;
+            for (int fi = 0; fi <= 36 && *q; fi++) {
+                while (*q == ' ') q++;
+                if (!*q) break;
+                if (fi == 11) ut = strtoull(q, nullptr, 10);
+                else if (fi == 12) st = strtoull(q, nullptr, 10);
+                else if (fi == 36) psr = atoi(q);
+                while (*q && *q != ' ') q++;
+            }
+            if ((ut + st) >= bestTicks && psr >= 2 && psr <= 4) {
+                bestTicks = ut + st;
+                softapCore = psr;
+            }
+        }
+        closedir(td);
+        break;
+    }
+    closedir(pd);
+    return softapCore;
+}
+
+static void syncThreadAffinitiesLocked(double now) {
+    if (sysconf(_SC_NPROCESSORS_CONF) < 8) return;
+    if (!gSt.affinityOn) {
+        if (!gSt.affinityApplied) return;
+        DIR* td = opendir("/proc/self/task");
+        if (td) {
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            for (int c = 0; c < 8; c++) CPU_SET(c, &all);
+            while (dirent* te = readdir(td)) {
+                int tid = atoi(te->d_name);
+                if (tid > 0) sched_setaffinity(tid, sizeof(all), &all);
+            }
+            closedir(td);
+        }
+        gSt.affinityApplied = false;
+        gSt.affinityPinnedSubmit = false;
+        logMsg("CPU affinity disabled -> restored cores 0-7");
+        return;
+    }
+
+    bool needSubmitPin = (gSt.submitTid > 0 && !gSt.affinityPinnedSubmit);
+    if (gSt.affinityApplied && !needSubmitPin &&
+        (gSt.affinityScanCount >= 6u || (now - gSt.lastAffinityScanMs) < 3000.0)) {
+        return;
+    }
+    gSt.lastAffinityScanMs = now;
+    gSt.affinityScanCount++;
+
+    int softapCore = detectSoftapCore();
+    int hiA = 2, hiB = 3;
+    if (softapCore == 2)      { hiA = 3; hiB = 4; }
+    else if (softapCore == 3) { hiA = 2; hiB = 4; }
+    else if (softapCore == 4) { hiA = 2; hiB = 3; }
+
+    int32_t mainT = (gSt.mainTid > 0) ? gSt.mainTid : static_cast<int32_t>(getpid());
+    DIR* td = opendir("/proc/self/task");
+    if (!td) return;
+    while (dirent* te = readdir(td)) {
+        int32_t tid = atoi(te->d_name);
+        if (tid <= 0) continue;
+        char cpath[64] = {};
+        snprintf(cpath, sizeof(cpath), "/proc/self/task/%d/comm", tid);
+        char comm[32] = {};
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t n = read(fd, comm, sizeof(comm) - 1);
+            close(fd);
+            while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (tid == mainT) {
+            CPU_SET(7, &set);
+        } else if (gSt.submitTid > 0 && tid == gSt.submitTid) {
+            CPU_SET(hiA, &set);
+            gSt.affinityPinnedSubmit = true;
+        } else if (strcmp(comm, "dxvk-cs") == 0 || strcmp(comm, "vkd3d_queue") == 0) {
+            CPU_SET(hiB, &set);
+        } else {
+            CPU_SET(5, &set);
+            CPU_SET(6, &set);
+        }
+        sched_setaffinity(tid, sizeof(set), &set);
+    }
+    closedir(td);
+    if (!gSt.affinityApplied) {
+        logMsg("CPU affinity pinned: main=%d->CPU7 submit=%d->CPU%d dxvk-cs->CPU%d helpers->5-6 (softap=%d)",
+               mainT, gSt.submitTid, hiA, hiB, softapCore);
+    }
+    gSt.affinityApplied = true;
+}
+
 static int hook_CompositorWaitGetPoses(
     void* self, TrackedDevicePose_t* pRenderPoseArray, uint32_t unRenderPoseArrayCount,
     TrackedDevicePose_t* pGamePoseArray, uint32_t unGamePoseArrayCount
@@ -1794,6 +1958,7 @@ static int hook_CompositorWaitGetPoses(
     bool hasGamePtr   = (pGamePoseArray && unGamePoseArrayCount > 0);
     if (rc == 0 && gSt.sceneActive && (hasRenderPtr || hasGamePtr)) {
         SpinGuard lk;
+        if (gSt.mainTid == 0) gSt.mainTid = static_cast<int32_t>(syscall(SYS_gettid));
         gSt.waitPoseCalls++;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
             isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
@@ -1989,8 +2154,11 @@ static int hook_CompositorSubmit(
     uint32_t outW = 0, outH = 0;
     {
         SpinGuard lk;
+        int32_t curTid = static_cast<int32_t>(syscall(SYS_gettid));
+        if (gSt.mainTid != 0 && curTid != gSt.mainTid) gSt.submitTid = curTid;
         loadInitialPathsAndTarget();
         pollLiveConfig(tCall0);
+        syncThreadAffinitiesLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
 
         if (gSt.scaledRecW > 0 && eyeInW == gSt.scaledRecW && eyeInH == gSt.scaledRecH && gSt.origRecW > 0) {

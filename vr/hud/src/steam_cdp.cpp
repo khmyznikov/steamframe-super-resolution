@@ -412,4 +412,10 @@ bool SteamCdpClient::set(uint32_t appid, const std::string& options, std::string
     return true;
 }
 
+bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
+    Json v;
+    std::string expr = strfmt("(async () => { SteamClient.Apps.RunGame(\"%u\", \"\", -1, 100); return true; })()", appid);
+    return evaluate(expr, v, err);
+}
+
 }  // namespace sfhud

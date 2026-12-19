@@ -18,6 +18,11 @@ public:
     virtual bool get(uint32_t appid, std::string& out, std::string& err) = 0;
     // Sets options and returns the value Steam reports back afterwards in `verified`.
     virtual bool set(uint32_t appid, const std::string& options, std::string& verified, std::string& err) = 0;
+    virtual bool launchGame(uint32_t appid, std::string& err) {
+        (void)appid;
+        err = "Steam CEF launch not supported";
+        return false;
+    }
 };
 
 class SteamCdpClient : public LaunchOptionsClient {
@@ -27,6 +32,7 @@ public:
     bool getBatch(const std::vector<uint32_t>& appids, std::map<uint32_t, std::string>& out, std::string& err) override;
     bool get(uint32_t appid, std::string& out, std::string& err) override;
     bool set(uint32_t appid, const std::string& options, std::string& verified, std::string& err) override;
+    bool launchGame(uint32_t appid, std::string& err) override;
 
 private:
     std::string url_;

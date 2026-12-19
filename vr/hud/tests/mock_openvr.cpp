@@ -170,6 +170,15 @@ EVRApplicationError RemoveApplicationManifest(const char* path) {
     logf("remove-manifest %s", path);
     return VRApplicationError_None;
 }
+EVRApplicationError LaunchApplication(const char* key) {
+    logf("launch %s", key ? key : "");
+    return VRApplicationError_None;
+}
+EVROverlayError HideOverlay(VROverlayHandle_t h) {
+    gVisible = false;
+    logf("hide-overlay %llx", static_cast<unsigned long long>(h));
+    return VROverlayError_None;
+}
 EVRApplicationError IdentifyApplication(uint32_t pid, const char* key) {
     logf("identify pid=%u key=%s", pid, key);
     return VRApplicationError_None;
@@ -301,11 +310,13 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     gOverlay.set("SetOverlayMouseScale", &SetOverlayMouseScale);
     gOverlay.set("SetOverlayFlag", &SetOverlayFlag);
     gOverlay.set("SetOverlayWidthInMeters", &SetOverlayWidthInMeters);
+    gOverlay.set("HideOverlay", &HideOverlay);
     gOverlay.set("IsOverlayVisible", &IsOverlayVisible);
     gOverlay.set("PollNextOverlayEvent", &PollNextOverlayEvent);
     gOverlay.set("GetOverlayErrorNameFromEnum", &GetOverlayErrorNameFromEnum);
     gApps.set("AddApplicationManifest", &AddApplicationManifest);
     gApps.set("RemoveApplicationManifest", &RemoveApplicationManifest);
+    gApps.set("LaunchApplication", &LaunchApplication);
     gApps.set("IdentifyApplication", &IdentifyApplication);
     gApps.set("SetApplicationAutoLaunch", &SetApplicationAutoLaunch);
     gApps.set("GetCurrentSceneProcessId", &GetCurrentSceneProcessId);

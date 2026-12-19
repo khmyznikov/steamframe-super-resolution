@@ -42,6 +42,16 @@ struct LiveConfig {
     double sharpness = 0.45;
     std::vector<std::pair<std::string, std::string>> extra;
 
+    void setExtra(const std::string& k, const std::string& v) {
+        for (auto& kv : extra) {
+            if (kv.first == k) {
+                kv.second = v;
+                return;
+            }
+        }
+        extra.emplace_back(k, v);
+    }
+
     bool operator==(const LiveConfig& o) const {
         return mode == o.mode && compare == o.compare && roi == o.roi && hud == o.hud && renderPx == o.renderPx &&
                std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3 && extra == o.extra;
@@ -120,6 +130,9 @@ struct GameInfo {
     std::string launchOptions;
     int targetPx = 3024;
     int hz = 90;
+    bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
+    bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)
+    bool gameBoost = false;        // sf_vr_boost.cfg enabled
     bool supported() const { return true; }
 };
 
@@ -146,6 +159,12 @@ public:
     std::string origLaunchOptions(uint32_t appid) const;
     void recordEnabled(uint32_t appid, const std::string& currentOptions, const std::string& newOptions);
     std::string recordDisabled(uint32_t appid);  // returns the restored launch options
+    bool hasCpuAffinity(uint32_t appid) const;
+    bool cpuAffinity(uint32_t appid, bool defaultVal = true) const;
+    void setCpuAffinity(uint32_t appid, bool on);
+    bool hasGameBoost(uint32_t appid) const;
+    bool gameBoost(uint32_t appid, bool defaultVal = false) const;
+    void setGameBoost(uint32_t appid, bool on);
     const Json& json() const { return db_; }
 
 private:
@@ -157,7 +176,20 @@ private:
 std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db);
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime);
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost);
 bool launchOptionsEnabled(const std::string& opts);
+
+// Source VR mod boost config management (e.g. Half-Life 2: VR Mod hlvr/cfg/sf_vr_boost.cfg).
+std::string findSourceBoostCfgDir(const std::string& installDir);
+bool isGameBoostAppliedOnDisk(const std::string& installDir);
+bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err = nullptr);
+
+// Per-thread Snapdragon 8 Gen 3 CPU affinity planner & applier (Main -> CPU 7 Prime, Render & dxvk-cs -> free
+// 3.15 GHz A720 cores avoiding softapmanager, helpers -> CPU 5-6; or 0-7 when disabled).
+std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, bool enable,
+                                                               const std::string& procRoot = "/proc");
+bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& procRoot = "/proc",
+                                std::string* summary = nullptr);
 
 struct StageResult {
     bool androidBionic = false;

@@ -239,6 +239,7 @@ typedef EVROverlayError (*SetOverlayInputMethod)(VROverlayHandle_t, EVROverlayIn
 typedef EVROverlayError (*SetOverlayMouseScale)(VROverlayHandle_t, const HmdVector2_t*);
 typedef EVROverlayError (*SetOverlayFlag)(VROverlayHandle_t, EVROverlayFlags, bool);
 typedef EVROverlayError (*SetOverlayWidthInMeters)(VROverlayHandle_t, float);
+typedef EVROverlayError (*HideOverlay)(VROverlayHandle_t);
 typedef bool (*IsOverlayVisible)(VROverlayHandle_t);
 typedef bool (*PollNextOverlayEvent)(VROverlayHandle_t, VREvent_t*, uint32_t);
 typedef const char* (*GetOverlayErrorNameFromEnum)(EVROverlayError);
@@ -247,6 +248,7 @@ typedef EVRApplicationError (*AddApplicationManifest)(const char*, bool);
 typedef EVRApplicationError (*RemoveApplicationManifest)(const char*);
 typedef bool (*IsApplicationInstalled)(const char*);
 typedef EVRApplicationError (*GetApplicationKeyByProcessId)(uint32_t, char*, uint32_t);
+typedef EVRApplicationError (*LaunchApplication)(const char*);
 typedef EVRApplicationError (*IdentifyApplication)(uint32_t, const char*);
 typedef EVRApplicationError (*SetApplicationAutoLaunch)(const char*, bool);
 typedef bool (*GetApplicationAutoLaunch)(const char*);

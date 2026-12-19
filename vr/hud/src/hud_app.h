@@ -25,6 +25,13 @@ public:
     virtual bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) = 0;
     virtual bool getAppInt(uint32_t appid, const char* key, int& value) = 0;
     virtual uint32_t activeSceneAppId() = 0;
+    virtual uint32_t activeScenePid() { return 0; }
+    virtual bool launchApp(uint32_t appid, std::string& err) {
+        (void)appid;
+        err = "SteamVR not connected";
+        return false;
+    }
+    virtual void hideDashboardOverlay() {}
     virtual bool sampleCompositor(CompositorSample& out) = 0;
     virtual float displayHz() = 0;
 };
@@ -73,6 +80,11 @@ public:
     void setTargetPx(int px);
     void setHz(int hz);
     void setEnabled(bool enable);
+    void setCpuAffinity(bool enable);
+    void setGameBoost(bool enable);
+    void launchSelected();
+    void onSceneChanged(double nowMs);
+    void pollBackgroundAffinity(double nowMs);
     void waitJobs() { jobs_.waitIdle(); drainResults(); }
     // Writes any throttled live change immediately (hide / quit / shutdown).
     void flushLive() {
@@ -141,9 +153,13 @@ private:
     int targetPx_ = 3024;
     int hz_ = 90;
     bool enableBusy_ = false;
+    bool launchBusy_ = false;
     bool liveDirty_ = false;
     double lastLiveWriteMs_ = -1e9;
     double nowMs_ = 0.0;
+    uint32_t affinityTrackAppId_ = 0;
+    double affinityTrackStartMs_ = -1e9;
+    double affinityTrackNextMs_ = -1e9;
 
     double listScroll_ = 0.0;
     double listScrollTarget_ = 0.0;

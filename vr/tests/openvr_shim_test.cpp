@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "sf_vr_shared_gaze.h"
+
 namespace {
 
 struct VRTextureBounds_t {
@@ -177,6 +179,23 @@ static void* gMockSysVtable[72] = {
 };
 static void** gMockSysObj = gMockSysVtable;
 
+struct MockVec2 { float x, y; };
+static bool  gMockGazeValid = false;
+static float gMockGazeLX = 0.0f, gMockGazeLY = 0.0f;
+static float gMockGazeRX = 0.0f, gMockGazeRY = 0.0f;
+
+static bool mockSys026GetEyeTrackedFoveationCenter(void*, MockVec2* pL, MockVec2* pR) {
+    if (pL) { pL->x = gMockGazeLX; pL->y = gMockGazeLY; }
+    if (pR) { pR->x = gMockGazeRX; pR->y = gMockGazeRY; }
+    return gMockGazeValid;
+}
+
+extern "C" __attribute__((visibility("default"))) void sfMockSetGaze(bool valid, float lx, float ly, float rx, float ry) {
+    gMockGazeValid = valid;
+    gMockGazeLX = lx; gMockGazeLY = ly;
+    gMockGazeRX = rx; gMockGazeRY = ry;
+}
+
 static void* gMockSys026Vtable[72] = {
     reinterpret_cast<void*>(&mockSysGetRecommendedRenderTargetSize), // [0]
     reinterpret_cast<void*>(&mockSysGetProjectionMatrix),            // [1] GetProjectionMatrix
@@ -184,6 +203,23 @@ static void* gMockSys026Vtable[72] = {
     reinterpret_cast<void*>(&mockNoop),                              // [3] ComputeDistortion
     reinterpret_cast<void*>(&mockCompWrongSlot),                     // [4] ComputeDistortionSet (poisoned!)
     reinterpret_cast<void*>(&mockSysEyeMat),                         // [5] GetEyeToHeadTransform (>=026!)
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [6..7]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [8..9]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [10..11]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [12..13]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [14..15]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [16..17]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [18..19]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [20..21]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [22..23]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [24..25]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [26..27]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [28..29]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [30..31]
+    reinterpret_cast<void*>(&mockCompWrongSlot), reinterpret_cast<void*>(&mockCompWrongSlot), // [32..33]
+    reinterpret_cast<void*>(&mockCompWrongSlot),                                              // [34] Poisoned!
+    reinterpret_cast<void*>(&mockSys026GetEyeTrackedFoveationCenter),                         // [35] GetEyeTrackedFoveationCenter!
+    reinterpret_cast<void*>(&mockCompWrongSlot),                                              // [36] Poisoned!
 };
 static void** gMockSys026Obj = gMockSys026Vtable;
 
@@ -279,7 +315,7 @@ extern "C" __attribute__((visibility("default"))) void sfMockSetInput(float move
     gMockMoveY = moveY;
     gMockTrigX = trigX;
 }
-static void* gMockInput011Vtable[32] = {
+static void* gMockInput011Vtable[72] = {
     reinterpret_cast<void*>(&mockInputNoop),            // [0] SetActionManifestPath
     reinterpret_cast<void*>(&mockInputNoop),            // [1] GetActionSetHandle
     reinterpret_cast<void*>(&mockInputGetActionHandle), // [2] GetActionHandle
@@ -379,9 +415,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     void* hRaw = dlopen(mockSoPath, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
     unsetenv("DISABLE_SF_VR_UPSCALE");
     using SetInputFn = void (*)(float, float, float);
+    using SetGazeFn  = void (*)(bool, float, float, float, float);
     auto getCap = reinterpret_cast<GetCapFn>(dlsym(hRaw ? hRaw : h, "sfMockGetCapture"));
     auto setMockInput = reinterpret_cast<SetInputFn>(dlsym(hRaw ? hRaw : h, "sfMockSetInput"));
-    CHECK(factory != nullptr && getCap != nullptr && setMockInput != nullptr);
+    auto setMockGaze  = reinterpret_cast<SetGazeFn>(dlsym(hRaw ? hRaw : h, "sfMockSetGaze"));
+    CHECK(factory != nullptr && getCap != nullptr && setMockInput != nullptr && setMockGaze != nullptr);
 
     int rc = -1;
     void** core = reinterpret_cast<void**>(factory("IVRClientCore_003", &rc));
@@ -1106,6 +1144,75 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(cap->lastW == 3024 && cap->lastH == 3024);
         CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
         std::printf("Phase 1 IVRSystem_026 slot-5 GetEyeToHeadTransform check passed!\n");
+    }
+
+    // 5d. Phase 2 checks:
+    //   (1) IVRSystem_026 slot 35 GetEyeTrackedFoveationCenter steers upscale_foveated.frag ROI on GPU
+    //   (2) SfVrSharedGazeState publishes vFlipped-exact VkImage UV [0.75, 0.70] via SF_VR_GAZE_ADDR
+    //   (3) 18-frame blink hold preserves gaze during transient eye-tracker dropout
+    {
+        const char* gazeAddrStr = getenv("SF_VR_GAZE_ADDR");
+        CHECK(gazeAddrStr != nullptr && gazeAddrStr[0] != '\0');
+        const auto* sharedGaze = reinterpret_cast<const SfVrSharedGazeState*>(
+            static_cast<uintptr_t>(std::strtoull(gazeAddrStr, nullptr, 0)));
+        CHECK(sharedGaze != nullptr && sharedGaze->magic == kSfVrSharedGazeMagic);
+
+        setMockGaze(true, 0.50f, 0.40f, 0.50f, 0.40f);
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=384\nhud=1\nscale=0.5714\nrender_px=1728\nsharpness=0.45\nhold=0\neyetrack=1\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+        }
+        TrackedDevicePose_t gp0 = {}, gp1 = {};
+        CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        uint64_t gazeOutImg = cap->lastImage;
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+
+        CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 1u);
+        // leftBounds has vFlipped=true ({0,1,0.5,0}), so ndc=(+0.50, +0.40) -> srcUv=(0.75, 0.70)!
+        CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
+        CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
+
+        // Read back GPU-rendered 3024x3024 image along row y = 2117 (0.70 * 3024) and verify cyan HUD ROI ring
+        // is centered around x = 2268 (0.75 * 3024) instead of optical center 1512!
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &cbbi);
+        VkBufferImageCopy rbic = {};
+        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rbic.imageExtent = {3024, 3024, 1};
+        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(gazeOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+        vkEndCommandBuffer(cb);
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        vkQueueWaitIdle(queue);
+        uint8_t* rb = nullptr;
+        CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+        int ringHitsShifted = 0;
+        for (int ox = 1550; ox <= 2990; ox++) {
+            const uint8_t* px = rb + (2117ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull;
+            // BGRA8_SRGB: cyan HUD ring is rgb(0.15, 0.85, 1.00) -> B>=240, G>=200, R<=65
+            if (px[0] >= 240 && px[1] >= 200 && px[2] <= 65) {
+                ringHitsShifted++;
+            }
+        }
+        vkUnmapMemory(dev, rbMem);
+        std::printf("Phase 2 GPU gaze-steered ROI ring hits along y=2117: %d (srcUv=[%.2f, %.2f])\n",
+                    ringHitsShifted, sharedGaze->srcUvX[0], sharedGaze->srcUvY[0]);
+        CHECK(ringHitsShifted >= 2); // Left + right arcs of the gaze-steered foveal circle!
+
+        // Simulate 5-frame blink (hwValid=false): 18-frame blink hold must keep eyeTrackActive=1!
+        setMockGaze(false, 0.0f, 0.0f, 0.0f, 0.0f);
+        for (int b = 0; b < 5; b++) {
+            CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 0u);
+        std::printf("Phase 2 blink-hold check passed!\n");
     }
 
     // 6. Cleanup tears down Vulkan resources cleanly before vkDestroyDevice

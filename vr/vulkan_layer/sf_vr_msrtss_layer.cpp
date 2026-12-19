@@ -23,6 +23,8 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "sf_vr_shared_gaze.h"
+
 namespace {
 
 struct SpinLock {
@@ -75,11 +77,13 @@ struct InstanceSlot {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 GetImgFmtProps2 = nullptr;
 };
 
-static constexpr uint32_t kMaxInstances = 8u;
-static constexpr uint32_t kMaxDevices   = 8u;
-static constexpr uint32_t kImgTableCap  = 4096u;  // power of 2
-static constexpr uint32_t kViewTableCap = 8192u;  // power of 2
-static constexpr uint32_t kCbTableCap   = 1024u;  // power of 2
+static constexpr uint32_t kMaxInstances   = 8u;
+static constexpr uint32_t kMaxDevices     = 8u;
+static constexpr uint32_t kImgTableCap    = 4096u;  // power of 2
+static constexpr uint32_t kViewTableCap   = 8192u;  // power of 2
+static constexpr uint32_t kLayoutTableCap = 4096u;  // power of 2
+static constexpr uint32_t kCbTableCap     = 1024u;  // power of 2
+static constexpr uint32_t kGazePushOffset = 192u;   // [192..208) vec4(gazeX, gazeY, radSq, active)
 
 static constexpr uint64_t kEmptyKey     = 0ull;
 static constexpr uint64_t kTombstoneKey = ~0ull;
@@ -95,10 +99,25 @@ struct ViewEntry {
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
 
+struct LayoutEntry {
+    uint64_t           handle = kEmptyKey;
+    VkShaderStageFlags gazeStages = 0;
+};
+
 struct CbEntry {
     void*                 cb = nullptr; // nullptr = empty, (void*)1 = tombstone
     bool                  inMsrtss = false;
     bool                  inConserv = false;
+    bool                  inVr3dPass = false;
+    uint32_t              passEyeIdx = 0;
+    int32_t               renderX = 0, renderY = 0;
+    uint32_t              renderW = 0, renderH = 0;
+    bool                  hasVp = false;
+    float                 vpX = 0.0f, vpY = 0.0f, vpW = 0.0f, vpH = 0.0f;
+    VkPipelineLayout      curLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags    curGazeStages = 0;
+    VkPipelineLayout      lastPushedLayout = VK_NULL_HANDLE;
+    float                 lastPushedGaze[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     VkSampleCountFlagBits activeSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlagBits appSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleMask          appMask = 0x1u;
@@ -111,12 +130,16 @@ struct DeviceSlot {
     VkDevice                          device = VK_NULL_HANDLE;
     VkPhysicalDevice                  physDev = VK_NULL_HANDLE;
     InstanceSlot*                     inst = nullptr;
+    bool                              isGameDev = false;
     bool                              active = false;
     bool                              conservActive = false;
+    uint32_t                          nextEyeToggle = 0;
 
     PFN_vkGetDeviceProcAddr           gdpa = nullptr;
     PFN_vkDestroyDevice               DestroyDevice = nullptr;
     PFN_vkCreateShaderModule          CreateShaderModule = nullptr;
+    PFN_vkCreatePipelineLayout        CreatePipelineLayout = nullptr;
+    PFN_vkDestroyPipelineLayout       DestroyPipelineLayout = nullptr;
     PFN_vkCreateGraphicsPipelines     CreateGraphicsPipelines = nullptr;
     PFN_vkCreateImage                 CreateImage = nullptr;
     PFN_vkDestroyImage                DestroyImage = nullptr;
@@ -127,6 +150,10 @@ struct DeviceSlot {
     PFN_vkBeginCommandBuffer          BeginCommandBuffer = nullptr;
     PFN_vkCmdBeginRendering           CmdBeginRendering = nullptr;
     PFN_vkCmdEndRendering             CmdEndRendering = nullptr;
+    PFN_vkCmdSetViewport              CmdSetViewport = nullptr;
+    PFN_vkCmdSetViewportWithCount     CmdSetViewportWithCount = nullptr;
+    PFN_vkCmdPushConstants            CmdPushConstants = nullptr;
+    PFN_vkCmdBindDescriptorSets       CmdBindDescriptorSets = nullptr;
     PFN_vkCmdSetRasterizationSamplesEXT CmdSetRasterizationSamples = nullptr;
     PFN_vkCmdSetSampleMaskEXT         CmdSetSampleMask = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT       CmdSetConservMode = nullptr;
@@ -134,6 +161,7 @@ struct DeviceSlot {
 
     ImgEntry                          imgs[kImgTableCap] = {};
     ViewEntry                         views[kViewTableCap] = {};
+    LayoutEntry                       layouts[kLayoutTableCap] = {};
     CbEntry                           cbs[kCbTableCap] = {};
 
     uint64_t                          upgradedPasses = 0;
@@ -146,9 +174,11 @@ static SpinLock     gLock;
 static InstanceSlot gInstances[kMaxInstances] = {};
 static DeviceSlot   gDevices[kMaxDevices] = {};
 
-static int32_t      gTargetMsrtss = 0;  // 0, 2, or 4 (Adreno 750 framebufferColorSampleCounts = 0x7)
-static int32_t      gTargetConserv = 0; // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)
-static int32_t      gTargetAlphaSs = 1; // Default ON: SPIR-V 8-Rook $alphatest supersampling + footprint suppression
+static int32_t      gTargetMsrtss = 0;    // 0, 2, or 4 (Adreno 750 framebufferColorSampleCounts = 0x7)
+static int32_t      gTargetConserv = 0;   // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)
+static int32_t      gTargetAlphaSs = 1;   // Default ON: SPIR-V 8-Rook $alphatest supersampling + footprint suppression
+static int32_t      gTargetAlphaGaze = 0; // 0 or 1: gate 8-Rook taps to live eye-tracked gaze cone (1-tap outside)
+static const SfVrSharedGazeState* gSharedGazePtr = nullptr;
 static double       gLastLivePollMs = 0.0;
 static char         gLivePath[256] = {};
 static bool         gLiveInit = false;
@@ -159,7 +189,20 @@ static int parseMsrtssSamples(int v) {
     return 0;
 }
 
+static void resolveSharedGazeLocked() {
+    if (gSharedGazePtr != nullptr) return;
+    const char* s = getenv("SF_VR_GAZE_ADDR");
+    if (!s || !s[0]) return;
+    unsigned long long raw = strtoull(s, nullptr, 0);
+    if (raw == 0ull) return;
+    const auto* cand = reinterpret_cast<const SfVrSharedGazeState*>(static_cast<uintptr_t>(raw));
+    if (cand->magic == kSfVrSharedGazeMagic) {
+        gSharedGazePtr = cand;
+    }
+}
+
 static void refreshConfigLocked(double now) {
+    resolveSharedGazeLocked();
     if (!gLiveInit) {
         gLiveInit = true;
         const char* envM = getenv("SF_VR_MSRTSS");
@@ -168,6 +211,8 @@ static void refreshConfigLocked(double now) {
         gTargetConserv = (envC && atoi(envC) != 0) ? 1 : 0;
         const char* envA = getenv("SF_VR_ALPHASS");
         gTargetAlphaSs = envA ? ((atoi(envA) != 0) ? 1 : 0) : 1;
+        const char* envG = getenv("SF_VR_ALPHAGAZE");
+        gTargetAlphaGaze = (envG && atoi(envG) != 0) ? 1 : 0;
         const char* lf = getenv("SF_VR_LIVE_FILE");
         if (lf && lf[0]) {
             strncpy(gLivePath, lf, sizeof(gLivePath) - 1);
@@ -205,6 +250,12 @@ static void refreshConfigLocked(double now) {
             if (nextA != gTargetAlphaSs) {
                 gTargetAlphaSs = nextA;
                 logMsg("Alpha-test SPIR-V supersampling updated -> %d", gTargetAlphaSs);
+            }
+        } else if (strncmp(p, "alphagaze=", 10) == 0) {
+            int nextG = (atoi(p + 10) != 0) ? 1 : 0;
+            if (nextG != gTargetAlphaGaze) {
+                gTargetAlphaGaze = nextG;
+                logMsg("Alpha-test gaze-cone gating updated -> %d", gTargetAlphaGaze);
             }
         }
         p = (*end) ? (end + 1) : end;
@@ -316,6 +367,103 @@ static void delViewLocked(DeviceSlot& d, uint64_t h) {
         if (cur == h) { d.views[slot] = {kTombstoneKey, 0, VK_FORMAT_UNDEFINED}; return; }
         if (cur == kEmptyKey) return;
     }
+}
+
+static void putLayoutLocked(DeviceSlot& d, uint64_t h, VkShaderStageFlags stages) {
+    if (h == kEmptyKey || h == kTombstoneKey) return;
+    uint32_t idx = hash64(h) & (kLayoutTableCap - 1u);
+    int32_t firstTomb = -1;
+    for (uint32_t probe = 0; probe < kLayoutTableCap; probe++) {
+        uint32_t slot = (idx + probe) & (kLayoutTableCap - 1u);
+        uint64_t cur = d.layouts[slot].handle;
+        if (cur == h) { d.layouts[slot].gazeStages = stages; return; }
+        if (cur == kTombstoneKey && firstTomb < 0) firstTomb = static_cast<int32_t>(slot);
+        if (cur == kEmptyKey) {
+            uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : slot;
+            d.layouts[dst] = {h, stages};
+            return;
+        }
+    }
+    if (firstTomb >= 0) d.layouts[firstTomb] = {h, stages};
+}
+
+static VkShaderStageFlags getLayoutStagesLocked(const DeviceSlot& d, uint64_t h) {
+    if (h == kEmptyKey || h == kTombstoneKey) return 0;
+    uint32_t idx = hash64(h) & (kLayoutTableCap - 1u);
+    for (uint32_t probe = 0; probe < kLayoutTableCap; probe++) {
+        uint32_t slot = (idx + probe) & (kLayoutTableCap - 1u);
+        uint64_t cur = d.layouts[slot].handle;
+        if (cur == h) return d.layouts[slot].gazeStages;
+        if (cur == kEmptyKey) return 0;
+    }
+    return 0;
+}
+
+static void delLayoutLocked(DeviceSlot& d, uint64_t h) {
+    if (h == kEmptyKey || h == kTombstoneKey) return;
+    uint32_t idx = hash64(h) & (kLayoutTableCap - 1u);
+    for (uint32_t probe = 0; probe < kLayoutTableCap; probe++) {
+        uint32_t slot = (idx + probe) & (kLayoutTableCap - 1u);
+        uint64_t cur = d.layouts[slot].handle;
+        if (cur == h) { d.layouts[slot] = {kTombstoneKey, 0}; return; }
+        if (cur == kEmptyKey) return;
+    }
+}
+
+static inline float absF(float v) { return (v < 0.0f) ? -v : v; }
+
+static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayout& outLayout, VkShaderStageFlags& outStages, PFN_vkCmdPushConstants& outPfn, DeviceSlot& d) {
+    if (!cbe.inVr3dPass || cbe.curLayout == VK_NULL_HANDLE || cbe.curGazeStages == 0 || !d.CmdPushConstants) {
+        return false;
+    }
+    float g[4] = {0.0f, 0.0f, 1e16f, 0.0f};
+    if (gTargetAlphaGaze != 0) {
+        float vpMinX = static_cast<float>(cbe.renderX);
+        float vpMinY = static_cast<float>(cbe.renderY);
+        float vpW    = static_cast<float>(cbe.renderW);
+        float vpH    = static_cast<float>(cbe.renderH);
+        if (cbe.hasVp && cbe.vpW > 64.0f && absF(cbe.vpH) > 64.0f) {
+            vpMinX = cbe.vpX;
+            vpW    = cbe.vpW;
+            vpMinY = (cbe.vpH < 0.0f) ? (cbe.vpY + cbe.vpH) : cbe.vpY;
+            vpH    = absF(cbe.vpH);
+        }
+        uint32_t eye = cbe.passEyeIdx & 1u;
+        if (cbe.renderW >= static_cast<uint32_t>(vpW * 1.75f)) {
+            eye = (vpMinX >= static_cast<float>(cbe.renderW) * 0.40f) ? 1u : 0u;
+        }
+        float uvX = 0.5f, uvY = 0.5f, radFrac = 0.28f;
+        resolveSharedGazeLocked();
+        if (gSharedGazePtr != nullptr) {
+            for (int spin = 0; spin < 4; spin++) {
+                uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
+                if (s0 & 1u) continue;
+                float rx = gSharedGazePtr->srcUvX[eye];
+                float ry = gSharedGazePtr->srcUvY[eye];
+                float rf = gSharedGazePtr->roiRadiusFrac;
+                uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
+                if (s0 == s1) {
+                    uvX = rx; uvY = ry; radFrac = rf;
+                    break;
+                }
+            }
+        }
+        float rPx = radFrac * vpW;
+        g[0] = vpMinX + uvX * vpW;
+        g[1] = vpMinY + uvY * vpH;
+        g[2] = rPx * rPx;
+        g[3] = 1.0f;
+    }
+    if (cbe.lastPushedLayout == cbe.curLayout && memcmp(cbe.lastPushedGaze, g, sizeof(g)) == 0) {
+        return false;
+    }
+    memcpy(cbe.lastPushedGaze, g, sizeof(g));
+    cbe.lastPushedLayout = cbe.curLayout;
+    memcpy(outGaze, g, sizeof(g));
+    outLayout = cbe.curLayout;
+    outStages = cbe.curGazeStages;
+    outPfn    = d.CmdPushConstants;
+    return true;
 }
 
 static CbEntry* getOrCreateCbLocked(DeviceSlot& d, VkCommandBuffer cb, bool create) {
@@ -444,9 +592,20 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
     uint32_t demoteCount = 0;
     uint32_t specId12 = 0, specId1 = 0;
     uint32_t tBool = 0, tUint = 0, tInt = 0, tV2Int = 0, tFloat = 0, tV2Float = 0, tV4Float = 0;
-    uint32_t ptrUboUint = 0, ptrPushUint = 0, ptrPushFloat = 0;
+    size_t   tFloatWi = 0;
+    uint32_t ptrUboUint = 0, ptrPushUint = 0, ptrPushFloat = 0, ptrInputV4Float = 0;
     uint32_t specStateVar = 0, alphaFuncId = 0;
     uint32_t renderStateVar = 0, renderStateStruct = 0, alphaRefType = 0;
+    uint32_t builtInFragCoordId = 0, fragCoordVar = 0;
+    size_t   fragEntryWi = 0, firstTypeWi = 0;
+    uint32_t fragEntryCount = 0;
+    uint32_t pushVar = 0, pushVarPtrType = 0, pushVarCount = 0;
+    struct StructMeta { uint32_t id; size_t wi; uint32_t members; };
+    struct PtrMeta    { uint32_t ptrId; uint32_t pointeeId; };
+    struct OffMeta    { uint32_t structId; uint32_t byteOff; };
+    StructMeta structs[32] = {}; uint32_t nStructs = 0;
+    PtrMeta    pushPtrs[16] = {}; uint32_t nPushPtrs = 0;
+    OffMeta    memOffs[128] = {}; uint32_t nMemOffs = 0;
     uint32_t t0Vars[8] = {};
     uint32_t nT0Vars = 0;
     size_t   firstFuncIdx = 0;
@@ -458,10 +617,13 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
         if (wc == 0 || wi + wc > wordCount) return nullptr;
         if (op == 54 && firstFuncIdx == 0) firstFuncIdx = wi; // OpFunction
         if (firstFuncIdx == 0) {
+            if (firstTypeWi == 0 && op >= 19 && op <= 59) firstTypeWi = wi;
             if (op == 17 && wc >= 2 && words[wi + 1] == 50) { // OpCapability ImageQuery = 50
                 hasImgQueryCap = true;
-            } else if (op == 15 && wc >= 2 && words[wi + 1] == 4) {
+            } else if (op == 15 && wc >= 4 && words[wi + 1] == 4) {
                 isFrag = true;
+                fragEntryWi = wi;
+                fragEntryCount++;
             } else if (op == 11 && wc >= 3) {
                 const char* s = reinterpret_cast<const char*>(&words[wi + 2]);
                 if (strncmp(s, "GLSL.std.450", 12) == 0) glslExt = words[wi + 1];
@@ -481,6 +643,10 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
             } else if (op == 71 && wc >= 4 && words[wi + 2] == 1) { // SpecId
                 if (words[wi + 3] == 12) specId12 = words[wi + 1];
                 else if (words[wi + 3] == 1) specId1 = words[wi + 1];
+            } else if (op == 71 && wc >= 4 && words[wi + 2] == 11 && words[wi + 3] == 15) { // BuiltIn FragCoord
+                builtInFragCoordId = words[wi + 1];
+            } else if (op == 72 && wc >= 5 && words[wi + 3] == 35) { // OpMemberDecorate Offset
+                if (nMemOffs < 128) memOffs[nMemOffs++] = {words[wi + 1], words[wi + 4]};
             } else if (op == 20 && wc >= 2) {
                 tBool = words[wi + 1];
             } else if (op == 21 && wc >= 4 && words[wi + 2] == 32 && words[wi + 3] == 0) {
@@ -489,20 +655,35 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
                 tInt = words[wi + 1];
             } else if (op == 22 && wc >= 3 && words[wi + 2] == 32) {
                 tFloat = words[wi + 1];
+                tFloatWi = wi;
             } else if (op == 23 && wc >= 4 && words[wi + 2] == tInt && words[wi + 3] == 2) {
                 tV2Int = words[wi + 1];
             } else if (op == 23 && wc >= 4 && words[wi + 2] == tFloat && words[wi + 3] == 2) {
                 tV2Float = words[wi + 1];
             } else if (op == 23 && wc >= 4 && words[wi + 2] == tFloat && words[wi + 3] == 4) {
                 tV4Float = words[wi + 1];
-            } else if (op == 30 && wc >= 7 && renderStateStruct != 0 && words[wi + 1] == renderStateStruct) {
-                alphaRefType = words[wi + 6]; // Member 4 ("alpha_ref") type ID
+            } else if (op == 30 && wc >= 2) {
+                if (nStructs < 32) structs[nStructs++] = {words[wi + 1], wi, wc - 2u};
+                if (wc >= 7 && renderStateStruct != 0 && words[wi + 1] == renderStateStruct) {
+                    alphaRefType = words[wi + 6]; // Member 4 ("alpha_ref") type ID
+                }
+            } else if (op == 32 && wc >= 4 && words[wi + 2] == 1 && tV4Float != 0 && words[wi + 3] == tV4Float) {
+                ptrInputV4Float = words[wi + 1];
             } else if (op == 32 && wc >= 4 && words[wi + 2] == 2 && words[wi + 3] == tUint) {
                 ptrUboUint = words[wi + 1];
-            } else if (op == 32 && wc >= 4 && words[wi + 2] == 9 && words[wi + 3] == tUint) { // PushConstant=9
-                ptrPushUint = words[wi + 1];
-            } else if (op == 32 && wc >= 4 && words[wi + 2] == 9 && words[wi + 3] == tFloat) {
-                ptrPushFloat = words[wi + 1];
+            } else if (op == 32 && wc >= 4 && words[wi + 2] == 9) { // PushConstant=9
+                if (tUint != 0 && words[wi + 3] == tUint) ptrPushUint = words[wi + 1];
+                else if (tFloat != 0 && words[wi + 3] == tFloat) ptrPushFloat = words[wi + 1];
+                if (nPushPtrs < 16) pushPtrs[nPushPtrs++] = {words[wi + 1], words[wi + 3]};
+            } else if (op == 59 && wc >= 4 && words[wi + 3] == 1) { // Input variable
+                if (builtInFragCoordId != 0 && words[wi + 2] == builtInFragCoordId &&
+                    ptrInputV4Float != 0 && words[wi + 1] == ptrInputV4Float) {
+                    fragCoordVar = words[wi + 2];
+                }
+            } else if (op == 59 && wc >= 4 && words[wi + 3] == 9) { // PushConstant variable
+                pushVar = words[wi + 2];
+                pushVarPtrType = words[wi + 1];
+                pushVarCount++;
             }
         } else {
             if (op == 252 || op == 5380 || op == 4416) demoteCount++;
@@ -626,6 +807,74 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
         globals.emit3(32, ptrPushFloat, 9u, tFloat);
     }
 
+    // Gaze-cone gate setup: 4 floats at PushConstant offset [192..208) + BuiltIn FragCoord
+    bool     canGazeGate     = (fragEntryCount == 1 && fragEntryWi != 0 && firstTypeWi != 0 && pushVarCount <= 1);
+    bool     needNewFragCoord= false;
+    bool     needNewPushBlock= false;
+    uint32_t pushStructType  = 0;
+    size_t   pushStructWi    = 0;
+    uint32_t gazeMemberBase  = 0;
+    if (canGazeGate && builtInFragCoordId != 0 && fragCoordVar == 0) {
+        canGazeGate = false;
+    }
+    if (canGazeGate) {
+        if (pushVarCount == 1) {
+            for (uint32_t i = 0; i < nPushPtrs; i++) {
+                if (pushPtrs[i].ptrId == pushVarPtrType) { pushStructType = pushPtrs[i].pointeeId; break; }
+            }
+            uint32_t origMembers = 0;
+            for (uint32_t i = 0; i < nStructs; i++) {
+                if (structs[i].id == pushStructType) {
+                    pushStructWi = structs[i].wi;
+                    origMembers  = structs[i].members;
+                    break;
+                }
+            }
+            uint32_t maxOff = 0;
+            for (uint32_t i = 0; i < nMemOffs; i++) {
+                if (memOffs[i].structId == pushStructType && memOffs[i].byteOff > maxOff) {
+                    maxOff = memOffs[i].byteOff;
+                }
+            }
+            if (pushStructType == 0 || pushStructWi == 0 || tFloatWi == 0 || tFloatWi >= pushStructWi || maxOff > 160u) {
+                canGazeGate = false;
+            } else {
+                gazeMemberBase = origMembers;
+            }
+        } else {
+            needNewPushBlock = true;
+            gazeMemberBase = 0;
+        }
+    }
+    uint32_t cGazeM[4] = {};
+    if (canGazeGate) {
+        if (ptrPushFloat == 0) {
+            ptrPushFloat = allocId();
+            globals.emit3(32, ptrPushFloat, 9u, tFloat);
+        }
+        if (fragCoordVar == 0) {
+            needNewFragCoord = true;
+            if (ptrInputV4Float == 0) {
+                ptrInputV4Float = allocId();
+                globals.emit3(32, ptrInputV4Float, 1u, tV4Float);
+            }
+            fragCoordVar = allocId();
+            globals.emit3(59, ptrInputV4Float, fragCoordVar, 1u);
+        }
+        if (needNewPushBlock) {
+            pushStructType = allocId();
+            globals.emit5(30, pushStructType, tFloat, tFloat, tFloat, tFloat);
+            uint32_t newPushPtr = allocId();
+            globals.emit3(32, newPushPtr, 9u, pushStructType);
+            pushVar = allocId();
+            globals.emit3(59, newPushPtr, pushVar, 9u);
+        }
+        for (uint32_t k = 0; k < 4u; k++) {
+            cGazeM[k] = allocId();
+            globals.emit3(43, tUint, cGazeM[k], gazeMemberBase + k);
+        }
+    }
+
     uint32_t cU0  = allocId(); globals.emit3(43, tUint, cU0,  0u);
     uint32_t cU1  = allocId(); globals.emit3(43, tUint, cU1,  1u);
     uint32_t cU3  = allocId(); globals.emit3(43, tUint, cU3,  3u);
@@ -657,6 +906,7 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
     uint32_t cScaleMesh  = addFConst(0.50f);             // 2^(-1.00) near mesh mip scale
     uint32_t cEps        = addFConst(0.001f);
     uint32_t c0          = addFConst(0.0f);
+    uint32_t cHalf       = addFConst(0.5f);
     uint32_t c1          = addFConst(1.0f);
     uint32_t c0125       = addFConst(0.125f);
     uint32_t c088        = addFConst(0.88f);
@@ -686,12 +936,57 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
     uint32_t remapOldSi = 0, remapNewSi = 0;
 
     wi = 5;
+    bool spv14Plus = (words[1] >= 0x00010400u);
     while (wi < wordCount) {
+        if (canGazeGate && wi == firstTypeWi) {
+            if (needNewFragCoord) {
+                out.emit3(71, fragCoordVar, 11u, 15u); // OpDecorate BuiltIn FragCoord
+            }
+            if (needNewPushBlock) {
+                out.emit2(71, pushStructType, 2u);     // OpDecorate Block
+            }
+            for (uint32_t k = 0; k < 4u; k++) {
+                out.emit4(72, pushStructType, gazeMemberBase + k, 35u, kGazePushOffset + 4u * k);
+            }
+        }
         if (wi == firstFuncIdx) {
             out.appendWords(globals.data, globals.len);
         }
         uint32_t wc = words[wi] >> 16;
         uint16_t op = static_cast<uint16_t>(words[wi] & 0xFFFFu);
+        if (canGazeGate && wi == fragEntryWi) {
+            size_t nw = 0;
+            while (3u + nw < wc) {
+                uint32_t w = words[wi + 3u + nw];
+                nw++;
+                if ((w & 0xFFu) == 0 || ((w >> 8) & 0xFFu) == 0 || ((w >> 16) & 0xFFu) == 0 || ((w >> 24) & 0xFFu) == 0) {
+                    break;
+                }
+            }
+            bool hasFc = false, hasPv = false;
+            for (size_t j = 3u + nw; j < wc; j++) {
+                if (words[wi + j] == fragCoordVar) hasFc = true;
+                if (words[wi + j] == pushVar)      hasPv = true;
+            }
+            uint32_t extraIds[2] = {};
+            uint32_t nExtra = 0;
+            if (!hasFc) extraIds[nExtra++] = fragCoordVar;
+            if (spv14Plus && !hasPv) extraIds[nExtra++] = pushVar;
+            if (!out.reserve(out.len + wc + nExtra)) break;
+            out.data[out.len++] = ((wc + nExtra) << 16) | op;
+            for (uint32_t j = 1; j < wc; j++) out.data[out.len++] = words[wi + j];
+            for (uint32_t j = 0; j < nExtra; j++) out.data[out.len++] = extraIds[j];
+            wi += wc;
+            continue;
+        }
+        if (canGazeGate && !needNewPushBlock && wi == pushStructWi) {
+            if (!out.reserve(out.len + wc + 4u)) break;
+            out.data[out.len++] = ((wc + 4u) << 16) | op;
+            for (uint32_t j = 1; j < wc; j++) out.data[out.len++] = words[wi + j];
+            for (uint32_t k = 0; k < 4u; k++) out.data[out.len++] = tFloat;
+            wi += wc;
+            continue;
+        }
         if (op == 54) {
             activeFunc = wi;
             phiOldLbl = phiNewLbl = 0;
@@ -817,14 +1112,56 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
 
             // Structural rails / towers (exact Exp 7: 8-Rook @ -1.75 via explicit Grad, 0.88*maxA) + resolved near mesh!
             out.emit1(248, rookLbl);
-            uint32_t siRook = hasSi ? allocId() : sid;
-            if (hasSi) out.emit4(86, siType[sid], siRook, siImg[sid], siSamp[sid]);
-
             uint32_t oneMinusFade = allocId(); out.emit4(131, tFloat,   oneMinusFade, c1, fadeVal);
             uint32_t meshScale    = allocId(); out.emit7(12,  tFloat,   meshScale, glslExt, 46u, cScaleMesh, c1, fadeVal); // FMix(0.5, 1.0, fade)
             uint32_t effScale     = allocId(); out.emit5(169, tFloat,   effScale, isMeshCand, meshScale, cScaleStruct);
             uint32_t gradX        = allocId(); out.emit4(142, tV2Float, gradX, dx2, effScale); // OpVectorTimesScalar
             uint32_t gradY        = allocId(); out.emit4(142, tV2Float, gradY, dy2, effScale);
+
+            uint32_t periphLbl    = canGazeGate ? allocId() : 0u;
+            uint32_t foveaRookLbl = canGazeGate ? allocId() : rookLbl;
+            uint32_t gazeMergeLbl = canGazeGate ? allocId() : rookLbl;
+            uint32_t periphVal    = 0u;
+            if (canGazeGate) {
+                uint32_t pGx  = allocId(); out.emit4(65, ptrPushFloat, pGx,  pushVar, cGazeM[0]);
+                uint32_t pGy  = allocId(); out.emit4(65, ptrPushFloat, pGy,  pushVar, cGazeM[1]);
+                uint32_t pGr2 = allocId(); out.emit4(65, ptrPushFloat, pGr2, pushVar, cGazeM[2]);
+                uint32_t pGa  = allocId(); out.emit4(65, ptrPushFloat, pGa,  pushVar, cGazeM[3]);
+                uint32_t gxV  = allocId(); out.emit3(61, tFloat, gxV,  pGx);
+                uint32_t gyV  = allocId(); out.emit3(61, tFloat, gyV,  pGy);
+                uint32_t gr2V = allocId(); out.emit3(61, tFloat, gr2V, pGr2);
+                uint32_t gaV  = allocId(); out.emit3(61, tFloat, gaV,  pGa);
+                uint32_t fcV  = allocId(); out.emit3(61, tV4Float, fcV, fragCoordVar);
+                uint32_t fcx  = allocId(); out.emit4(81, tFloat, fcx, fcV, 0u);
+                uint32_t fcy  = allocId(); out.emit4(81, tFloat, fcy, fcV, 1u);
+                uint32_t dfx  = allocId(); out.emit4(131, tFloat, dfx, fcx, gxV);
+                uint32_t dfy  = allocId(); out.emit4(131, tFloat, dfy, fcy, gyV);
+                uint32_t dx2s = allocId(); out.emit4(133, tFloat, dx2s, dfx, dfx);
+                uint32_t dy2s = allocId(); out.emit4(133, tFloat, dy2s, dfy, dfy);
+                uint32_t dSq  = allocId(); out.emit4(129, tFloat, dSq, dx2s, dy2s);
+                uint32_t gOn  = allocId(); out.emit4(186, tBool, gOn, gaV, cHalf);
+                uint32_t outR = allocId(); out.emit4(186, tBool, outR, dSq, gr2V);
+                uint32_t skipRook = allocId(); out.emit4(167, tBool, skipRook, gOn, outR);
+
+                out.emit2(247, gazeMergeLbl, 0u);
+                out.emit3(250, skipRook, periphLbl, foveaRookLbl);
+
+                // Outside live eye-gaze cone: 1-tap explicit Grad (-87.5% texture fetches) + full mesh suppression
+                out.emit1(248, periphLbl);
+                uint32_t si1 = hasSi ? allocId() : sid;
+                if (hasSi) out.emit4(86, siType[sid], si1, siImg[sid], siSamp[sid]);
+                uint32_t sv1 = allocId(); out.emit7(88,  tV4Float, sv1, si1, coordId, 0x4u, gradX, gradY);
+                uint32_t a1  = allocId(); out.emit4(81,  tFloat,   a1,  sv1, 3u);
+                uint32_t ma1 = allocId(); out.emit4(133, tFloat,   ma1, a1,  oneMinusFade);
+                uint32_t fa1 = allocId(); out.emit5(169, tFloat,   fa1, isMeshCand, ma1, a1);
+                periphVal    = allocId(); out.emit5(82,  tV4Float, periphVal, fa1, sv1, 3u);
+                out.emit1(249, gazeMergeLbl);
+
+                out.emit1(248, foveaRookLbl);
+            }
+
+            uint32_t siRook = hasSi ? allocId() : sid;
+            if (hasSi) out.emit4(86, siType[sid], siRook, siImg[sid], siSamp[sid]);
 
             uint32_t accV = 0, accW = 0, sumA = 0, maxA = 0;
             for (int r = 0; r < 8; r++) {
@@ -853,11 +1190,19 @@ static uint32_t* patchAlphaTestSpirv(const uint32_t* words, size_t wordCount, si
             uint32_t meshA   = allocId(); out.emit4(133, tFloat,   meshA,   structA, oneMinusFade);
             uint32_t finA    = allocId(); out.emit5(169, tFloat,   finA,    isMeshCand, meshA, structA);
             uint32_t rookVal = allocId(); out.emit5(82,  tV4Float, rookVal, finA, rgbV, 3u);
+
+            uint32_t mergedRookVal = rookVal;
+            if (canGazeGate) {
+                out.emit1(249, gazeMergeLbl);
+                out.emit1(248, gazeMergeLbl);
+                mergedRookVal = allocId();
+                out.emit6(245, tV4Float, mergedRookVal, periphVal, periphLbl, rookVal, foveaRookLbl);
+            }
             out.emit1(249, ssMergeLbl);
 
             out.emit1(248, ssMergeLbl);
             uint32_t ssVal = allocId();
-            out.emit6(245, tV4Float, ssVal, v4Zero, supLbl, rookVal, rookLbl);
+            out.emit6(245, tV4Float, ssVal, v4Zero, supLbl, mergedRookVal, gazeMergeLbl);
             out.emit1(249, contLbl);
 
             // Continuation block: OpPhi first (predecessor from ss arm is ssMergeLbl!), then OpSampledImage if needed
@@ -1125,12 +1470,113 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_ResetCommandBuffer(VkCommandBuffer c
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, false);
             if (cbe) {
                 cbe->inMsrtss = false;
+                cbe->inConserv = false;
+                cbe->inVr3dPass = false;
+                cbe->hasVp = false;
+                cbe->curLayout = VK_NULL_HANDLE;
+                cbe->curGazeStages = 0;
+                cbe->lastPushedLayout = VK_NULL_HANDLE;
                 cbe->hasAppSamples = false;
                 cbe->hasAppMask = false;
             }
         }
     }
     return pfn ? pfn(commandBuffer, flags) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL layer_CreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout
+) {
+    PFN_vkCreatePipelineLayout pfn = nullptr;
+    bool extendForGaze = false;
+    {
+        LockGuard lk(gLock);
+        refreshConfigLocked(nowMs());
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            pfn = d->CreatePipelineLayout;
+            extendForGaze = d->isGameDev && (gTargetAlphaSs != 0);
+        }
+    }
+    if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!extendForGaze || !pCreateInfo || !pPipelineLayout || pCreateInfo->pushConstantRangeCount > 8) {
+        return pfn(device, pCreateInfo, pAllocator, pPipelineLayout);
+    }
+
+    VkPipelineLayoutCreateInfo modCi = *pCreateInfo;
+    VkPushConstantRange modRanges[9] = {};
+    uint32_t modCnt = pCreateInfo->pushConstantRangeCount;
+    bool canCoverGaze = false;
+
+    if (modCnt == 0 || pCreateInfo->pPushConstantRanges == nullptr) {
+        modRanges[0] = {VK_SHADER_STAGE_FRAGMENT_BIT, kGazePushOffset, 16u};
+        modCnt = 1u;
+        canCoverGaze = true;
+    } else {
+        int32_t fragIdx = -1;
+        for (uint32_t i = 0; i < modCnt; i++) {
+            modRanges[i] = pCreateInfo->pPushConstantRanges[i];
+            if ((modRanges[i].stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) != 0) {
+                fragIdx = static_cast<int32_t>(i);
+            }
+        }
+        if (fragIdx >= 0) {
+            VkPushConstantRange& fr = modRanges[fragIdx];
+            if (fr.offset <= kGazePushOffset && (fr.offset + fr.size) <= kGazePushOffset) {
+                fr.size = (kGazePushOffset + 16u) - fr.offset;
+                canCoverGaze = true;
+            }
+        } else {
+            modRanges[modCnt++] = {VK_SHADER_STAGE_FRAGMENT_BIT, kGazePushOffset, 16u};
+            canCoverGaze = true;
+        }
+    }
+
+    VkShaderStageFlags overlapStages = 0;
+    if (canCoverGaze) {
+        for (uint32_t i = 0; i < modCnt; i++) {
+            uint32_t rLo = modRanges[i].offset;
+            uint32_t rHi = rLo + modRanges[i].size;
+            if (rLo < (kGazePushOffset + 16u) && rHi > kGazePushOffset) {
+                overlapStages |= modRanges[i].stageFlags;
+            }
+        }
+        modCi.pushConstantRangeCount = modCnt;
+        modCi.pPushConstantRanges = modRanges;
+    }
+
+    VkResult res = pfn(device, canCoverGaze ? &modCi : pCreateInfo, pAllocator, pPipelineLayout);
+    if (res != VK_SUCCESS && canCoverGaze) {
+        canCoverGaze = false;
+        overlapStages = 0;
+        res = pfn(device, pCreateInfo, pAllocator, pPipelineLayout);
+    }
+    if (res == VK_SUCCESS && canCoverGaze && overlapStages != 0) {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            putLayoutLocked(*d, reinterpret_cast<uint64_t>(*pPipelineLayout), overlapStages);
+        }
+    }
+    return res;
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_DestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator
+) {
+    PFN_vkDestroyPipelineLayout pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            pfn = d->DestroyPipelineLayout;
+            if (pipelineLayout != VK_NULL_HANDLE) {
+                delLayoutLocked(*d, reinterpret_cast<uint64_t>(pipelineLayout));
+            }
+        }
+    }
+    if (pfn) pfn(device, pipelineLayout, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
@@ -1282,6 +1728,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(VkCommandBuffer c
             if (cbe) {
                 cbe->inMsrtss = false;
                 cbe->inConserv = false;
+                cbe->inVr3dPass = false;
+                cbe->hasVp = false;
+                cbe->curLayout = VK_NULL_HANDLE;
+                cbe->curGazeStages = 0;
+                cbe->lastPushedLayout = VK_NULL_HANDLE;
                 cbe->activeSamples = VK_SAMPLE_COUNT_1_BIT;
                 cbe->appSamples = VK_SAMPLE_COUNT_1_BIT;
                 cbe->appMask = 0x1u;
@@ -1354,10 +1805,143 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdSetSampleMaskEXT(
     if (pfn) pfn(commandBuffer, effSamples, effPtr);
 }
 
+static VKAPI_ATTR void VKAPI_CALL layer_CmdSetViewport(
+    VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports
+) {
+    PFN_vkCmdSetViewport pfn = nullptr;
+    PFN_vkCmdPushConstants pfnPush = nullptr;
+    VkPipelineLayout pushLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags pushStages = 0;
+    float gazePush[4] = {};
+    bool doPush = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdSetViewport;
+            if (d->isGameDev && firstViewport == 0 && viewportCount > 0 && pViewports) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->hasVp = true;
+                    cbe->vpX = pViewports[0].x;
+                    cbe->vpY = pViewports[0].y;
+                    cbe->vpW = pViewports[0].width;
+                    cbe->vpH = pViewports[0].height;
+                    doPush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
+                }
+            }
+        }
+    }
+    if (pfn) pfn(commandBuffer, firstViewport, viewportCount, pViewports);
+    if (doPush && pfnPush) pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdSetViewportWithCount(
+    VkCommandBuffer commandBuffer, uint32_t viewportCount, const VkViewport* pViewports
+) {
+    PFN_vkCmdSetViewportWithCount pfn = nullptr;
+    PFN_vkCmdPushConstants pfnPush = nullptr;
+    VkPipelineLayout pushLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags pushStages = 0;
+    float gazePush[4] = {};
+    bool doPush = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdSetViewportWithCount;
+            if (d->isGameDev && viewportCount > 0 && pViewports) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->hasVp = true;
+                    cbe->vpX = pViewports[0].x;
+                    cbe->vpY = pViewports[0].y;
+                    cbe->vpW = pViewports[0].width;
+                    cbe->vpH = pViewports[0].height;
+                    doPush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
+                }
+            }
+        }
+    }
+    if (pfn) pfn(commandBuffer, viewportCount, pViewports);
+    if (doPush && pfnPush) pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdPushConstants(
+    VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
+    uint32_t offset, uint32_t size, const void* pValues
+) {
+    PFN_vkCmdPushConstants pfn = nullptr;
+    VkPipelineLayout pushLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags pushStages = 0;
+    float gazePush[4] = {};
+    bool doPush = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdPushConstants;
+            if (d->isGameDev && layout != VK_NULL_HANDLE) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->curLayout = layout;
+                    cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    if (offset < (kGazePushOffset + 16u) && (offset + size) > kGazePushOffset) {
+                        cbe->lastPushedLayout = VK_NULL_HANDLE;
+                    }
+                    doPush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfn, *d);
+                }
+            }
+        }
+    }
+    if (pfn) {
+        pfn(commandBuffer, layout, stageFlags, offset, size, pValues);
+        if (doPush) pfn(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
+    uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
+    uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets
+) {
+    PFN_vkCmdBindDescriptorSets pfn = nullptr;
+    PFN_vkCmdPushConstants pfnPush = nullptr;
+    VkPipelineLayout pushLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags pushStages = 0;
+    float gazePush[4] = {};
+    bool doPush = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdBindDescriptorSets;
+            if (d->isGameDev && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && layout != VK_NULL_HANDLE) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->curLayout = layout;
+                    cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    doPush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
+                }
+            }
+        }
+    }
+    if (pfn) {
+        pfn(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount,
+            pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
+    }
+    if (doPush && pfnPush) pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+}
+
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo
 ) {
     PFN_vkCmdBeginRendering pfnBegin = nullptr;
+    PFN_vkCmdPushConstants pfnPush = nullptr;
+    VkPipelineLayout pushLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags pushStages = 0;
+    float gazePush[4] = {};
+    bool doGazePush = false;
     PFN_vkCmdSetRasterizationSamplesEXT pfnSamples = nullptr;
     PFN_vkCmdSetSampleMaskEXT pfnMask = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT pfnConserv = nullptr;
@@ -1393,6 +1977,25 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE &&
                 pRenderingInfo->renderArea.extent.width >= 1300 &&
                 pRenderingInfo->renderArea.extent.height >= 1000;
+
+            if (d->isGameDev) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->inVr3dPass = isVr3dColorPass;
+                    cbe->lastPushedLayout = VK_NULL_HANDLE;
+                    if (isVr3dColorPass) {
+                        cbe->renderX = pRenderingInfo->renderArea.offset.x;
+                        cbe->renderY = pRenderingInfo->renderArea.offset.y;
+                        cbe->renderW = pRenderingInfo->renderArea.extent.width;
+                        cbe->renderH = pRenderingInfo->renderArea.extent.height;
+                        if (cbe->renderW < (cbe->renderH * 3u) / 2u) {
+                            cbe->passEyeIdx = d->nextEyeToggle & 1u;
+                            d->nextEyeToggle ^= 1u;
+                        }
+                        doGazePush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
+                    }
+                }
+            }
 
             if (d->conservActive && gTargetConserv != 0 && isVr3dColorPass) {
                 enableConservThisPass = true;
@@ -1454,6 +2057,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     if (!pfnBegin) return;
     if (!upgrade) {
         pfnBegin(commandBuffer, pRenderingInfo);
+        if (doGazePush && pfnPush) {
+            pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+        }
         if (pfnConserv && pfnExtra) {
             pfnConserv(commandBuffer, enableConservThisPass
                                           ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
@@ -1494,6 +2100,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     modRi.pStencilAttachment = pSten;
 
     pfnBegin(commandBuffer, &modRi);
+    if (doGazePush && pfnPush) {
+        pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
+    }
     if (pfnSamples) pfnSamples(commandBuffer, chosenSamples);
     if (pfnMask)    pfnMask(commandBuffer, chosenSamples, &chosenMask);
     if (pfnConserv && pfnExtra) {
@@ -1523,6 +2132,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
             pfnConserv = d->CmdSetConservMode;
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, false);
             if (cbe) {
+                cbe->inVr3dPass = false;
                 if (cbe->inMsrtss) {
                     cbe->inMsrtss = false;
                     restoreMs = true;
@@ -1731,11 +2341,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             d.device = *pDevice;
             d.physDev = physicalDevice;
             d.inst = inst;
+            d.isGameDev = appHasEds3;
             d.active = wantMsrtss;
             d.conservActive = wantConserv;
             d.gdpa = nextGdpa;
             d.DestroyDevice              = reinterpret_cast<PFN_vkDestroyDevice>(nextGdpa(*pDevice, "vkDestroyDevice"));
             d.CreateShaderModule         = reinterpret_cast<PFN_vkCreateShaderModule>(nextGdpa(*pDevice, "vkCreateShaderModule"));
+            d.CreatePipelineLayout       = reinterpret_cast<PFN_vkCreatePipelineLayout>(nextGdpa(*pDevice, "vkCreatePipelineLayout"));
+            d.DestroyPipelineLayout      = reinterpret_cast<PFN_vkDestroyPipelineLayout>(nextGdpa(*pDevice, "vkDestroyPipelineLayout"));
             d.CreateGraphicsPipelines    = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(nextGdpa(*pDevice, "vkCreateGraphicsPipelines"));
             d.CreateImage                = reinterpret_cast<PFN_vkCreateImage>(nextGdpa(*pDevice, "vkCreateImage"));
             d.DestroyImage               = reinterpret_cast<PFN_vkDestroyImage>(nextGdpa(*pDevice, "vkDestroyImage"));
@@ -1752,6 +2365,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             if (!d.CmdEndRendering) {
                 d.CmdEndRendering        = reinterpret_cast<PFN_vkCmdEndRendering>(nextGdpa(*pDevice, "vkCmdEndRenderingKHR"));
             }
+            d.CmdSetViewport             = reinterpret_cast<PFN_vkCmdSetViewport>(nextGdpa(*pDevice, "vkCmdSetViewport"));
+            d.CmdSetViewportWithCount    = reinterpret_cast<PFN_vkCmdSetViewportWithCount>(nextGdpa(*pDevice, "vkCmdSetViewportWithCount"));
+            if (!d.CmdSetViewportWithCount) {
+                d.CmdSetViewportWithCount= reinterpret_cast<PFN_vkCmdSetViewportWithCount>(nextGdpa(*pDevice, "vkCmdSetViewportWithCountEXT"));
+            }
+            d.CmdPushConstants           = reinterpret_cast<PFN_vkCmdPushConstants>(nextGdpa(*pDevice, "vkCmdPushConstants"));
+            d.CmdBindDescriptorSets      = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(nextGdpa(*pDevice, "vkCmdBindDescriptorSets"));
             d.CmdSetRasterizationSamples = reinterpret_cast<PFN_vkCmdSetRasterizationSamplesEXT>(nextGdpa(*pDevice, "vkCmdSetRasterizationSamplesEXT"));
             d.CmdSetSampleMask           = reinterpret_cast<PFN_vkCmdSetSampleMaskEXT>(nextGdpa(*pDevice, "vkCmdSetSampleMaskEXT"));
             d.CmdSetConservMode          = reinterpret_cast<PFN_vkCmdSetConservativeRasterizationModeEXT>(nextGdpa(*pDevice, "vkCmdSetConservativeRasterizationModeEXT"));
@@ -1857,6 +2477,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetDeviceProcAddr(VkDevice de
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)            return reinterpret_cast<PFN_vkVoidFunction>(&sf_msrtss_GetDeviceProcAddr);
     if (strcmp(pName, "vkDestroyDevice") == 0)                return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyDevice);
     if (strcmp(pName, "vkCreateShaderModule") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateShaderModule);
+    if (strcmp(pName, "vkCreatePipelineLayout") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreatePipelineLayout);
+    if (strcmp(pName, "vkDestroyPipelineLayout") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyPipelineLayout);
     if (strcmp(pName, "vkCreateGraphicsPipelines") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateGraphicsPipelines);
     if (strcmp(pName, "vkCreateImage") == 0)                  return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateImage);
     if (strcmp(pName, "vkDestroyImage") == 0)                 return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyImage);
@@ -1869,6 +2491,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetDeviceProcAddr(VkDevice de
         strcmp(pName, "vkCmdBeginRenderingKHR") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBeginRendering);
     if (strcmp(pName, "vkCmdEndRendering") == 0 ||
         strcmp(pName, "vkCmdEndRenderingKHR") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdEndRendering);
+    if (strcmp(pName, "vkCmdSetViewport") == 0)               return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetViewport);
+    if (strcmp(pName, "vkCmdSetViewportWithCount") == 0 ||
+        strcmp(pName, "vkCmdSetViewportWithCountEXT") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetViewportWithCount);
+    if (strcmp(pName, "vkCmdPushConstants") == 0)             return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdPushConstants);
+    if (strcmp(pName, "vkCmdBindDescriptorSets") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBindDescriptorSets);
     if (strcmp(pName, "vkCmdSetRasterizationSamplesEXT") == 0)return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetRasterizationSamplesEXT);
     if (strcmp(pName, "vkCmdSetSampleMaskEXT") == 0)          return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetSampleMaskEXT);
 
@@ -1897,6 +2524,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetInstanceProcAddr(VkInstanc
     // Device-level intercepts queried via vkGetInstanceProcAddr
     if (strcmp(pName, "vkDestroyDevice") == 0 ||
         strcmp(pName, "vkCreateShaderModule") == 0 ||
+        strcmp(pName, "vkCreatePipelineLayout") == 0 ||
+        strcmp(pName, "vkDestroyPipelineLayout") == 0 ||
         strcmp(pName, "vkCreateGraphicsPipelines") == 0 ||
         strcmp(pName, "vkCreateImage") == 0 ||
         strcmp(pName, "vkDestroyImage") == 0 ||
@@ -1909,6 +2538,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetInstanceProcAddr(VkInstanc
         strcmp(pName, "vkCmdBeginRenderingKHR") == 0 ||
         strcmp(pName, "vkCmdEndRendering") == 0 ||
         strcmp(pName, "vkCmdEndRenderingKHR") == 0 ||
+        strcmp(pName, "vkCmdSetViewport") == 0 ||
+        strcmp(pName, "vkCmdSetViewportWithCount") == 0 ||
+        strcmp(pName, "vkCmdSetViewportWithCountEXT") == 0 ||
+        strcmp(pName, "vkCmdPushConstants") == 0 ||
+        strcmp(pName, "vkCmdBindDescriptorSets") == 0 ||
         strcmp(pName, "vkCmdSetRasterizationSamplesEXT") == 0 ||
         strcmp(pName, "vkCmdSetSampleMaskEXT") == 0) {
         return sf_msrtss_GetDeviceProcAddr(VK_NULL_HANDLE, pName);

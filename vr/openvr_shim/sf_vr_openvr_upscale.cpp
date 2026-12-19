@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "sf_vr_shared_gaze.h"
 #include "sgsr1_hold_frag_spv.h"
 #include "sgsr2_convert_frag_spv.h"
 #include "sgsr2_upscale_frag_spv.h"
@@ -215,8 +216,8 @@ struct PushUnpack {
     int32_t roiOutY;
     int32_t roiOutW;
     int32_t roiOutH;
-    int32_t bpr;
-    int32_t npuActive;
+    float   gazeHeadTanX;
+    float   gazeHeadTanY;
     int32_t featherPx;
     int32_t modeFlags;
     float   tanL;
@@ -538,6 +539,22 @@ struct OpenVrState {
     bool        sgsr2JitterActive = false;
     bool        loggedDepthInfo = false;
 
+    struct HmdVector2 { float v[2]; };
+
+    int32_t     eyeTrackMode = 0;       // 0 = off, 1 = live IVRSystem_026 slot 35, 2 = synthetic override
+    float       synthGazeX = 0.0f;      // [-1..1] clip NDC override when eyetrack=2
+    float       synthGazeY = 0.0f;
+    bool        eyeTrackHwValid = false;
+    bool        eyeTrackActive = false;
+    int32_t     eyeBlinkHoldFrames = 0;
+    HmdVector2  gazeNdc[2] = {{{0.0f, 0.0f}}, {{0.0f, 0.0f}}};
+    float       curGazeHeadTanX[2] = {0.0f, 0.0f};
+    float       curGazeHeadTanY[2] = {0.0f, 0.0f};
+    void*       sys026Obj = nullptr;
+    void*       sys026EyeTrackFn = nullptr;
+    bool        triedSys026 = false;
+    uint64_t    lastGazeWaitSeq = 0;
+
     void*       coreObj = nullptr;
     void*       origCoreVtbl[kMaxVtblSlots] = {};
     void*       hookCoreVtbl[kMaxVtblSlots] = {};
@@ -674,6 +691,17 @@ struct OpenVrState {
 };
 
 static OpenVrState gSt = {};
+static SfVrSharedGazeState gSharedGaze = {
+    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f, 0u, 0u, {0u, 0u}
+};
+
+__attribute__((constructor))
+static void initSharedGazeEnv() {
+    char addrBuf[32] = {};
+    snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gSharedGaze)));
+    setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+}
 
 static void parseMode(const char* val) {
     if (strncmp(val, "off", 3) == 0)               gSt.dispMode = DISP_OFF;
@@ -782,6 +810,15 @@ static void loadInitialPathsAndTarget() {
                         gSt.holdOn = (atoi(p + 5) != 0);
                     } else if (strncmp(p, "affinity=", 9) == 0) {
                         gSt.affinityOn = (atoi(p + 9) != 0);
+                    } else if (strncmp(p, "eyetrack=", 9) == 0) {
+                        int et = atoi(p + 9);
+                        gSt.eyeTrackMode = (et < 0) ? 0 : ((et > 2) ? 2 : et);
+                    } else if (strncmp(p, "gaze_x=", 7) == 0) {
+                        float gx = parseFloatSimple(p + 7);
+                        if (gx >= -1.0f && gx <= 1.0f) gSt.synthGazeX = gx;
+                    } else if (strncmp(p, "gaze_y=", 7) == 0) {
+                        float gy = parseFloatSimple(p + 7);
+                        if (gy >= -1.0f && gy <= 1.0f) gSt.synthGazeY = gy;
                     } else if (strncmp(p, "sharpness=", 10) == 0) {
                         float sh = parseFloatSimple(p + 10);
                         if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -842,6 +879,19 @@ static void pollLiveConfig(double now) {
                     gSt.affinityScanCount = 0;
                 }
             }
+        } else if (strncmp(p, "eyetrack=", 9) == 0) {
+            int et = atoi(p + 9);
+            et = (et < 0) ? 0 : ((et > 2) ? 2 : et);
+            if (et != gSt.eyeTrackMode) {
+                gSt.eyeTrackMode = et;
+                gSt.lastGazeWaitSeq = ~0ull;
+            }
+        } else if (strncmp(p, "gaze_x=", 7) == 0) {
+            float gx = parseFloatSimple(p + 7);
+            if (gx >= -1.0f && gx <= 1.0f) gSt.synthGazeX = gx;
+        } else if (strncmp(p, "gaze_y=", 7) == 0) {
+            float gy = parseFloatSimple(p + 7);
+            if (gy >= -1.0f && gy <= 1.0f) gSt.synthGazeY = gy;
         } else if (strncmp(p, "sharpness=", 10) == 0) {
             float sh = parseFloatSimple(p + 10);
             if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -885,6 +935,9 @@ static void flushTelemetry(double now) {
         "  \"openvr\": true,\n"
         "  \"sgsr2_depth\": %s,\n"
         "  \"sgsr2_jitter\": %s,\n"
+        "  \"eyetrack_mode\": %d,\n"
+        "  \"eyetrack_active\": %s,\n"
+        "  \"eyetrack_hw\": %s,\n"
         "  \"jit_exact\": %llu,\n"
         "  \"jit_miss\": %llu,\n"
         "  \"jit_held\": %llu,\n"
@@ -909,6 +962,9 @@ static void flushTelemetry(double now) {
         gSt.hudOn ? "true" : "false",
         gSt.sgsr2DepthActive ? "true" : "false",
         gSt.sgsr2JitterActive ? "true" : "false",
+        static_cast<int>(gSt.eyeTrackMode),
+        gSt.eyeTrackActive ? "true" : "false",
+        gSt.eyeTrackHwValid ? "true" : "false",
         static_cast<unsigned long long>(gSt.jitExactMatches),
         static_cast<unsigned long long>(gSt.jitMisses),
         static_cast<unsigned long long>(gSt.jitHeldWaits),
@@ -1567,6 +1623,127 @@ static void refreshEyeGeometryIfNeeded(int eye) {
     g.valid = true;
 }
 
+static void pollEyeGazeLocked() {
+    if (gSt.eyeTrackMode == 0) {
+        gSt.eyeTrackHwValid = false;
+        gSt.eyeTrackActive = false;
+        gSt.eyeBlinkHoldFrames = 0;
+        gSt.curGazeHeadTanX[0] = gSt.curGazeHeadTanX[1] = 0.0f;
+        gSt.curGazeHeadTanY[0] = gSt.curGazeHeadTanY[1] = 0.0f;
+        return;
+    }
+    if (gSt.eyeTrackMode == 2) {
+        gSt.eyeTrackHwValid = false;
+        gSt.eyeTrackActive = true;
+        gSt.gazeNdc[0] = {{gSt.synthGazeX, gSt.synthGazeY}};
+        gSt.gazeNdc[1] = {{gSt.synthGazeX, gSt.synthGazeY}};
+        return;
+    }
+
+    // Live hardware gaze via IVRSystem_026 slot 35:
+    // bool GetEyeTrackedFoveationCenter(void* self, HmdVector2_t* pLeftNdc, HmdVector2_t* pRightNdc)
+    void* targetObj = nullptr;
+    void* targetFn  = nullptr;
+    if (gSt.sysVer >= 26 && gSt.sysObj && gSt.origSysVtbl[35]) {
+        targetObj = gSt.sysObj;
+        targetFn  = gSt.origSysVtbl[35];
+    } else {
+        if (!gSt.triedSys026 && gSt.coreObj && gSt.origCoreVtbl[3]) {
+            gSt.triedSys026 = true;
+            using PFN_GetGen = void* (*)(void*, const char*, int*);
+            int err = 0;
+            void* s26 = reinterpret_cast<PFN_GetGen>(gSt.origCoreVtbl[3])(gSt.coreObj, "IVRSystem_026", &err);
+            if (s26 && err == 0) {
+                void** vt26 = *reinterpret_cast<void***>(s26);
+                if (vt26) {
+                    gSt.sys026Obj = s26;
+                    gSt.sys026EyeTrackFn = (vt26 == gSt.hookSysVtbl) ? gSt.origSysVtbl[35] : vt26[35];
+                }
+            }
+        }
+        targetObj = gSt.sys026Obj;
+        targetFn  = gSt.sys026EyeTrackFn;
+    }
+
+    bool hwOk = false;
+    OpenVrState::HmdVector2 lNdc = {{0.0f, 0.0f}}, rNdc = {{0.0f, 0.0f}};
+    if (targetObj && targetFn) {
+        using PFN_GetEyeFovCenter = bool (*)(void*, OpenVrState::HmdVector2*, OpenVrState::HmdVector2*);
+        hwOk = reinterpret_cast<PFN_GetEyeFovCenter>(targetFn)(targetObj, &lNdc, &rNdc);
+        if (hwOk) {
+            if (!isfinite(lNdc.v[0]) || !isfinite(lNdc.v[1]) || !isfinite(rNdc.v[0]) || !isfinite(rNdc.v[1]) ||
+                fabsf(lNdc.v[0]) > 1.5f || fabsf(lNdc.v[1]) > 1.5f ||
+                fabsf(rNdc.v[0]) > 1.5f || fabsf(rNdc.v[1]) > 1.5f) {
+                hwOk = false;
+            }
+        }
+    }
+
+    gSt.eyeTrackHwValid = hwOk;
+    if (hwOk) {
+        gSt.gazeNdc[0] = lNdc;
+        gSt.gazeNdc[1] = rNdc;
+        gSt.eyeTrackActive = true;
+        gSt.eyeBlinkHoldFrames = 18;
+    } else if (gSt.eyeBlinkHoldFrames > 0) {
+        gSt.eyeBlinkHoldFrames--;
+        gSt.eyeTrackActive = true;
+    } else {
+        gSt.eyeTrackActive = false;
+    }
+}
+
+static void updateEyeGazeAndPublishLocked(
+    int eEye, uint32_t eyeInW, bool uFlipped, bool vFlipped,
+    float& outGazeHeadTanX, float& outGazeHeadTanY
+) {
+    const EyeGeometry& eg = gSt.eyeGeom[eEye];
+    float spanX = (eg.tanR - eg.tanL > 1e-3f) ? (eg.tanR - eg.tanL) : 2.0f;
+    float spanY = (eg.tanU - eg.tanD > 1e-3f) ? (eg.tanU - eg.tanD) : 2.0f;
+    float ndcOptX = -(eg.tanR + eg.tanL) / spanX;
+    float ndcOptY = -(eg.tanU + eg.tanD) / spanY;
+
+    float nx = ndcOptX;
+    float ny = ndcOptY;
+    if (gSt.eyeTrackActive) {
+        nx = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[eEye].v[0]));
+        ny = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[eEye].v[1]));
+        float gx = 0.5f * (eg.tanL + eg.tanR) + 0.5f * nx * spanX;
+        float gy = 0.5f * (eg.tanD + eg.tanU) + 0.5f * ny * spanY;
+        float gz = -1.0f;
+        float hx = eg.R[0] * gx + eg.R[1] * gy + eg.R[2] * gz;
+        float hy = eg.R[3] * gx + eg.R[4] * gy + eg.R[5] * gz;
+        float hz = eg.R[6] * gx + eg.R[7] * gy + eg.R[8] * gz;
+        float denom = (-hz > 1e-4f) ? (-hz) : 1e-4f;
+        gSt.curGazeHeadTanX[eEye] = hx / denom;
+        gSt.curGazeHeadTanY[eEye] = hy / denom;
+    } else {
+        gSt.curGazeHeadTanX[eEye] *= (gSt.eyeTrackMode == 0) ? 0.0f : 0.88f;
+        gSt.curGazeHeadTanY[eEye] *= (gSt.eyeTrackMode == 0) ? 0.0f : 0.88f;
+        if (fabsf(gSt.curGazeHeadTanX[eEye]) < 1e-4f) gSt.curGazeHeadTanX[eEye] = 0.0f;
+        if (fabsf(gSt.curGazeHeadTanY[eEye]) < 1e-4f) gSt.curGazeHeadTanY[eEye] = 0.0f;
+    }
+    outGazeHeadTanX = gSt.curGazeHeadTanX[eEye];
+    outGazeHeadTanY = gSt.curGazeHeadTanY[eEye];
+
+    float uvX = uFlipped ? (0.5f - 0.5f * nx) : (0.5f + 0.5f * nx);
+    float uvY = vFlipped ? (0.5f + 0.5f * ny) : (0.5f - 0.5f * ny);
+    uvX = fmaxf(0.0f, fminf(1.0f, uvX));
+    uvY = fmaxf(0.0f, fminf(1.0f, uvY));
+
+    float effInW = (eyeInW >= 128u) ? static_cast<float>(eyeInW) : 1536.0f;
+    float radFrac = (0.5f * static_cast<float>(gSt.roiLowPx) * 1.25f) / effInW;
+    radFrac = fmaxf(0.12f, fminf(0.75f, radFrac));
+
+    __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    gSharedGaze.srcUvX[eEye]    = uvX;
+    gSharedGaze.srcUvY[eEye]    = uvY;
+    gSharedGaze.roiRadiusFrac   = radFrac;
+    gSharedGaze.eyeTrackActive  = gSt.eyeTrackActive ? 1u : 0u;
+    gSharedGaze.eyeTrackHwValid = gSt.eyeTrackHwValid ? 1u : 0u;
+    __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+}
+
 static float haltonSeq(uint32_t idx, uint32_t base) {
     float f = 1.0f;
     float r = 0.0f;
@@ -1970,7 +2147,11 @@ static int hook_CompositorWaitGetPoses(
     if (rc == 0 && gSt.sceneActive && (hasRenderPtr || hasGamePtr)) {
         SpinGuard lk;
         if (gSt.mainTid == 0) gSt.mainTid = static_cast<int32_t>(syscall(SYS_gettid));
+        loadInitialPathsAndTarget();
+        pollLiveConfig(nowMs());
         gSt.waitPoseCalls++;
+        pollEyeGazeLocked();
+        gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
             isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
             gSt.lastWaitHmdPose = pRenderPoseArray[0].mDeviceToAbsoluteTracking;
@@ -2163,6 +2344,7 @@ static int hook_CompositorSubmit(
 
     VkImage outVkImg = VK_NULL_HANDLE;
     uint32_t outW = 0, outH = 0;
+    float eyeGazeTanX = 0.0f, eyeGazeTanY = 0.0f;
     {
         SpinGuard lk;
         int32_t curTid = static_cast<int32_t>(syscall(SYS_gettid));
@@ -2171,6 +2353,11 @@ static int hook_CompositorSubmit(
         pollLiveConfig(tCall0);
         syncThreadAffinitiesLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
+        if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
+            pollEyeGazeLocked();
+            gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
+        }
+        updateEyeGazeAndPublishLocked(eEye, eyeInW, uFlipped, vFlipped, eyeGazeTanX, eyeGazeTanY);
 
         if (gSt.scaledRecW > 0 && eyeInW == gSt.scaledRecW && eyeInH == gSt.scaledRecH && gSt.origRecW > 0) {
             outW = gSt.origRecW;
@@ -2474,9 +2661,13 @@ static int hook_CompositorSubmit(
             pcHold.tangents[1] = tanX1;
             pcHold.tangents[2] = tanY0;
             pcHold.tangents[3] = tanY1;
-            pcHold.forwardRoi[0] = eg.R[6];
-            pcHold.forwardRoi[1] = eg.R[7];
-            pcHold.forwardRoi[2] = eg.R[8];
+            float egx = eg.R[0] * eyeGazeTanX + eg.R[3] * eyeGazeTanY - eg.R[6];
+            float egy = eg.R[1] * eyeGazeTanX + eg.R[4] * eyeGazeTanY - eg.R[7];
+            float egz = eg.R[2] * eyeGazeTanX + eg.R[5] * eyeGazeTanY - eg.R[8];
+            float invGazeLen = 1.0f / sqrtf(fmaxf(egx * egx + egy * egy + egz * egz, 1e-8f));
+            pcHold.forwardRoi[0] = -egx * invGazeLen;
+            pcHold.forwardRoi[1] = -egy * invGazeLen;
+            pcHold.forwardRoi[2] = -egz * invGazeLen;
             pcHold.forwardRoi[3] = roiHalfTan;
             pcHold.invZ0 = invZ0;
             pcHold.invZ1 = invZ1;
@@ -2767,7 +2958,7 @@ static int hook_CompositorSubmit(
                 shaderSubrect ? srcY : 0,
                 shaderSubrect ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(outW),
                 shaderSubrect ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(outH),
-                0, 0, 0, flags,
+                eyeGazeTanX, eyeGazeTanY, 0, flags,
                 tanX0, tanX1, tanY0, tanY1,
                 eg.R[0], eg.R[1], eg.R[2],
                 eg.R[3], eg.R[4], eg.R[5],
@@ -2861,6 +3052,12 @@ static void hook_CoreCleanup(void* self) {
         gSt.sceneActive = false;
         gSt.sysObj = nullptr;
         gSt.sysVer = 0;
+        gSt.sys026Obj = nullptr;
+        gSt.sys026EyeTrackFn = nullptr;
+        gSt.triedSys026 = false;
+        gSt.eyeTrackHwValid = false;
+        gSt.eyeTrackActive = false;
+        gSt.eyeBlinkHoldFrames = 0;
         gSt.compObj = nullptr;
         gSt.compVer = 0;
         gSt.inputObj = nullptr;

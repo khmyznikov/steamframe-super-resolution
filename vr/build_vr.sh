@@ -59,6 +59,7 @@ gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno
 
 # 3c. Compile freestanding Adreno GMEM Tile MSRTSS Vulkan layer (zero libstdc++ / zero link-time libvulkan)
 gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -I"$REPO_ROOT/vr/include" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_msrtss_layer.cpp" \
   -lpthread -o "$OUT_DIR/libVkLayer_SF_vr_msrtss.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_vr_msrtss.json"

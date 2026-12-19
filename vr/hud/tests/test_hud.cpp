@@ -683,6 +683,16 @@ static void testHudApp() {
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("passthru"));
     CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
+    CHECK(d.click("live.eyetrack"));
+    CHECK(d.click("live.alphagaze"));
+    live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.getExtraInt("eyetrack", 0), 1);
+    CHECK_EQ(live.getExtraInt("alphagaze", 0), 1);
+    CHECK(d.click("live.eyetrack"));
+    CHECK(d.click("live.alphagaze"));
+    live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.getExtraInt("eyetrack", 0), 0);
+    CHECK_EQ(live.getExtraInt("alphagaze", 0), 0);
     CHECK(d.click("live.advanced"));
     CHECK(!app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();

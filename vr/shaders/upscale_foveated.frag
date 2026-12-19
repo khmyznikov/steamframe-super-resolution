@@ -17,10 +17,10 @@ layout(push_constant) uniform PushConsts {
     int roiOutY;
     int roiOutW;
     int roiOutH;
-    int bpr;
-    int npuActive;
+    float gazeHeadTanX;
+    float gazeHeadTanY;
     int featherPx;
-    int modeFlags; // bits 0..3: dispMode | bit 4: hud | bits 7..8: compare | bit 10 (1024): unormInSrgbOut | bit 11 (2048): srgbInSrgbOut | bit 12 (4096): hasSrcSubrect
+    int modeFlags; // bits 0..3: dispMode | bit 4: hud | bits 7..8: compare | bit 10 (1024): unormInSrgbOut | bit 11 (2048): srgbInSrgbOut | bit 12 (4096): hasSrcSubrect | bit 13 (8192): fxaa
     float tanL;
     float tanR;
     float tanY0;
@@ -303,7 +303,7 @@ void main() {
         dot(vec3(pc.r20, pc.r21, pc.r22), dEye)
     );
     vec2 headTan = dHead.xy / max(-dHead.z, 1e-4);
-    float r = length(headTan);
+    float r = length(headTan - vec2(pc.gazeHeadTanX, pc.gazeHeadTanY));
     float rOuter = pc.roiHalfTan * 1.18;
 
     bool isSplit = (dispMode == 6 || dispMode == 8);

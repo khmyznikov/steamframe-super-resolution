@@ -1024,7 +1024,7 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
     }
 }
 
-float HudApp::liveCardHeight() const { return advanced_ ? 312.0f : 156.0f; }
+float HudApp::liveCardHeight() const { return advanced_ ? 368.0f : 156.0f; }
 
 void HudApp::drawLive(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
@@ -1127,6 +1127,27 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     if (toggle(ui, "live.hud", hudSw, live_.hud != 0, enabled)) {
         LiveConfig c = live_;
         c.hud = c.hud ? 0 : 1;
+        setLive(c, true);
+    }
+
+    y += rowH + 8;
+    rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Eye Track");
+    bool eyeTrackOn = live_.getExtraInt("eyetrack", 0) != 0;
+    Rect etSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+    if (toggle(ui, "live.eyetrack", etSw, eyeTrackOn, enabled)) {
+        LiveConfig c = live_;
+        c.setExtra("eyetrack", eyeTrackOn ? "0" : "1");
+        setLive(c, true);
+    }
+    ui.dl.textIn(ui.font, Rect{etSw.right() + 12, y, 180, rowH}, kSmall, eyeTrackOn ? t.good : t.dim,
+                 eyeTrackOn ? "Dynamic Gaze ROI" : "Fixed Lens Center", Align::Left, 0.2f);
+
+    bool alphaGazeOn = live_.getExtraInt("alphagaze", 0) != 0;
+    Rect agSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
+    ui.dl.textIn(ui.font, Rect{agSw.x - 178, y, 166, rowH}, kBody, t.dim, "Gaze AlphaSS", Align::Right, 0.15f);
+    if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
+        LiveConfig c = live_;
+        c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
         setLive(c, true);
     }
 

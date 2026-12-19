@@ -52,6 +52,13 @@ struct LiveConfig {
         extra.emplace_back(k, v);
     }
 
+    int getExtraInt(const std::string& k, int defVal = 0) const {
+        for (const auto& kv : extra) {
+            if (kv.first == k) return std::atoi(kv.second.c_str());
+        }
+        return defVal;
+    }
+
     bool operator==(const LiveConfig& o) const {
         return mode == o.mode && compare == o.compare && roi == o.roi && hud == o.hud && renderPx == o.renderPx &&
                std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3 && extra == o.extra;

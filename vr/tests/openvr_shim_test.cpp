@@ -876,17 +876,37 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         };
 
         HmdMatrix34_t fixedHmd = queuedGamePose.mDeviceToAbsoluteTracking;
-        // (1) Stationary wall texture across 10 Halton-jittered frames
+        // (1) Stationary wall texture across 16 Halton-jittered frames: verify both crisp contrast AND
+        //     rock-solid temporal stability across a full 8-phase Halton cycle (zero frame-to-frame vibration!)
         CHECK(uploadBrickPatch(0, false));
-        for (int f = 0; f < 10; ++f) {
+        int minProbeG = 255, maxProbeG = 0;
+        for (int f = 0; f < 16; ++f) {
             (void)getProjMat(sys, 0, 3.0f, 20000.0f);
             (void)getProjMat(sys, 1, 3.0f, 20000.0f);
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            if (f >= 8) {
+                vkResetCommandBuffer(cb, 0);
+                vkBeginCommandBuffer(cb, &cbbi);
+                VkBufferImageCopy rbic = {};
+                rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                rbic.imageExtent = {3024, 3024, 1};
+                vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+                vkEndCommandBuffer(cb);
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                uint8_t* rb = nullptr;
+                vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+                int pg = rb[(1582ull * 3024ull + 1512ull) * 4ull + 1];
+                vkUnmapMemory(dev, rbMem);
+                if (pg < minProbeG) minProbeG = pg;
+                if (pg > maxProbeG) maxProbeG = pg;
+            }
         }
         int staticSpan = measureOutBrickSpan(leftOutImg);
+        int staticJitterSwing = maxProbeG - minProbeG;
 
         // (2) Continuous sideways joystick strafe (+2 render px/frame with fixed HMD pose -> motion == 0)
         for (int f = 0; f < 10; ++f) {
@@ -899,9 +919,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
         }
         int strafeSpan = measureOutBrickSpan(leftOutImg);
-        std::printf("SGSR v2 wall-texture contrast (input=50): staticSpan=%d strafeSpan=%d\n", staticSpan, strafeSpan);
+        std::printf("SGSR v2 wall-texture (input=50): staticSpan=%d staticJitterSwing=%d strafeSpan=%d\n",
+                    staticSpan, staticJitterSwing, strafeSpan);
         CHECK(staticSpan >= 34);
-        CHECK(strafeSpan >= 26); // Previously collapsed to <12 ("oil painting" smudge)!
+        CHECK(staticJitterSwing <= 4); // Zero 8-phase Halton shake!
+        CHECK(strafeSpan >= 28);       // Crisp strafing texture (no oil-paint wash)!
 
         CHECK(uploadBrickPatch(0, true));
     }

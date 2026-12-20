@@ -101,7 +101,10 @@ vec3 sampleCalmSgsr1Lin(vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 
 
     vec4 left = gatherSceneGreenPercep(coord);
     float edgeVote = abs(left.z - left.y) + abs(colorPercep.g - left.y) + abs(colorPercep.g - left.z);
-    if (edgeVote <= (4.0 / 255.0)) {
+    // Smooth C1 fade from 3/255..14/255 eliminates frame-to-frame branch popping on subtle close-wall shading
+    // as vrcompositor's async IMU reprojection drifts inUv sub-texel every vsync!
+    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
+    if (edgeFade <= 0.0001) {
         return fromPercep(colorPercep);
     }
 
@@ -140,12 +143,13 @@ vec3 sampleCalmSgsr1Lin(vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 
     float maxY = max(max(left.y, left.z), max(right.x, right.w));
     float minY = min(min(left.y, left.z), min(right.x, right.w));
 
-    // Calm high-contrast silhouettes & thin wires while keeping full micro-contrast on surface detail
+    // Phase-linear edge-directed reconstruction: keeps sub-texel transition slope near 1.0 so continuous
+    // 80-120 Hz IMU async reprojection glides smoothly across physical panel pixels with zero texel-grid shake!
     float span = maxY - minY;
-    float highContrast = smoothstep(0.14, 0.42, span);
-    float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
-    float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
+    float highContrast = smoothstep(0.12, 0.38, span);
+    float gain = mix(baseGain, min(baseGain, 1.02), highContrast);
+    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
+    float limit = mix(12.0 / 255.0, 5.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
 
     return fromPercep(clamp(colorPercep + vec3(deltaY), 0.0, 1.0));
@@ -229,8 +233,11 @@ void main() {
     }
     uvHi = max(uvLo, uvHi);
 
-    float valveBase = (fb.edgeSharpness > 0.05) ? fb.edgeSharpness : 2.0;
-    float baseGain  = clamp(valveBase * kSharpMult, 0.8, 3.2);
+    // Keep fb.edgeSharpness live in FsharpBlock (+96) to match Turnip UBO push layout, while scaling down
+    // Valve's 2.0x gain to near-unity phase-linear reconstruction (1.12x default, 1.02x on silhouettes)
+    // so 80-120 Hz async IMU reprojection never stair-steps texels across physical panel pixels!
+    float valveBase = (fb.edgeSharpness > 0.05) ? min(fb.edgeSharpness, 2.0) : 2.0;
+    float baseGain  = clamp(0.56 * valveBase * kSharpMult, 1.00, 1.45);
 
     vec3 colLin = sampleCalmSgsr1Lin(inUv, texSize, invSize, uvLo, uvHi, baseGain);
 

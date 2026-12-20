@@ -802,6 +802,110 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     CHECK(checkEyeImg(leftOutImg,  220, 180, 40,  30,  110, 230, true));
     CHECK(checkEyeImg(rightOutImg, 60,  210, 90,  200, 50,  190, false));
 
+    // 5b. Joystick-strafe wall-texture anti-smudge + stationary crispness check on SGSR v2:
+    //   Keep HMD pose 100% stationary (motion == 0, reproducing joystick sideways strafe with head straight)
+    //   while sliding a medium-contrast 4-px brick/mortar texture (G in [102, 152], span=50) horizontally by
+    //   +2 render texels/frame across 10 frames, then verify output retains crisp texture contrast (no oil-paint wash!).
+    {
+        auto uploadBrickPatch = [&](int phaseShift, bool restoreClean) -> bool {
+            uint8_t* mp2 = nullptr;
+            if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+            uint32_t cx = recW / 2;
+            uint32_t cy = atlasH / 2 + 40;
+            for (uint32_t y = cy - 32; y < cy + 32; ++y) {
+                for (uint32_t x = cx - 32; x < cx + 32; ++x) {
+                    uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
+                    if (restoreClean) {
+                        p[0] = 30; p[1] = 110; p[2] = 230; p[3] = 255;
+                    } else {
+                        bool brick = (((static_cast<int>(x) + phaseShift) & 3) < 2);
+                        uint8_t g = brick ? 152u : 102u;
+                        p[0] = 70u; p[1] = g; p[2] = 180u; p[3] = 255u;
+                    }
+                }
+            }
+            vkUnmapMemory(dev, uploadMem);
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkImageMemoryBarrier bPre = {};
+            bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.image = srcImg;
+            bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            VkBufferImageCopy upBic = {};
+            upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            upBic.imageExtent = {atlasW, atlasH, 1};
+            vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+            bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            vkEndCommandBuffer(cb);
+            if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+            vkQueueWaitIdle(queue);
+            return true;
+        };
+
+        auto measureOutBrickSpan = [&](uint64_t imgH) -> int {
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkBufferImageCopy rbic = {};
+            rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rbic.imageExtent = {3024, 3024, 1};
+            vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(imgH), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+            vkEndCommandBuffer(cb);
+            vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(queue);
+            uint8_t* rb = nullptr;
+            vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+            // src y = atlasH/2 + 40 = 904 -> outY = 904 * 3024 / 1728 = 1582 (outBounds preserves vFlipped orientation)
+            int minG = 255, maxG = 0;
+            for (int ox = 1496; ox <= 1528; ++ox) {
+                int g = rb[(1582ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull + 1];
+                if (g < minG) minG = g;
+                if (g > maxG) maxG = g;
+            }
+            vkUnmapMemory(dev, rbMem);
+            return maxG - minG;
+        };
+
+        HmdMatrix34_t fixedHmd = queuedGamePose.mDeviceToAbsoluteTracking;
+        // (1) Stationary wall texture across 10 Halton-jittered frames
+        CHECK(uploadBrickPatch(0, false));
+        for (int f = 0; f < 10; ++f) {
+            (void)getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        int staticSpan = measureOutBrickSpan(leftOutImg);
+
+        // (2) Continuous sideways joystick strafe (+2 render px/frame with fixed HMD pose -> motion == 0)
+        for (int f = 0; f < 10; ++f) {
+            CHECK(uploadBrickPatch((f + 1) * 2, false));
+            (void)getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        int strafeSpan = measureOutBrickSpan(leftOutImg);
+        std::printf("SGSR v2 wall-texture contrast (input=50): staticSpan=%d strafeSpan=%d\n", staticSpan, strafeSpan);
+        CHECK(staticSpan >= 34);
+        CHECK(strafeSpan >= 26); // Previously collapsed to <12 ("oil painting" smudge)!
+
+        CHECK(uploadBrickPatch(0, true));
+    }
+
     // 5c. Phase 1 checks:
     //   (1) mode=passthru scales recommended target (1728x1728) yet forwards srcImg unscaled with original bounds/flags
     //   (2) IVRSystem_026 upgrades sysObj cleanly and calls GetEyeToHeadTransform at slot 5 (slot 4 is poisoned!)

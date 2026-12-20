@@ -68,6 +68,15 @@ vec3 spline3ZeroPhase(float u) {
     return (u >= 0.0) ? vec3(-s, wC, au - s) : vec3(au - s, wC, -s);
 }
 
+// Companion quadratic B-spline with identical DC=1 and first moment = u (0.000000 linear-ramp phase error):
+// splineColor - blurColor isolates pure second-derivative texture micro-contrast with zero Halton jitter wobble!
+vec3 bSpline3ZeroPhase(float u) {
+    u = clamp(u, -0.5, 0.5);
+    float m = 0.5 - u;
+    float p = 0.5 + u;
+    return vec3(0.5 * m * m, 0.75 - u * u, 0.5 * p * p);
+}
+
 void accumBoxMomentTap(
     vec3 sampleColor, vec2 baseOffset, float curveBias,
     inout vec3 rectMin, inout vec3 rectMax,
@@ -84,7 +93,8 @@ void accumBoxMomentTap(
 }
 
 // Exact 9-tap separable anti-ringing Catmull-Rom history sampler (weights sum identically to 1.0)
-vec3 sampleHistoryCatmullPercep(vec2 uv) {
+// Also returns 9-tap local perceptual contrast span at zero extra texture fetches to detect uncompensated-motion smudge.
+vec3 sampleHistoryCatmullPercep(vec2 uv, out float outHistContrast) {
     vec2 texSize = vec2(float(pc.outW), float(pc.outH));
     vec2 invSize = 1.0 / texSize;
     vec2 pos = uv * texSize;
@@ -114,6 +124,11 @@ vec3 sampleHistoryCatmullPercep(vec2 uv) {
 
     vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
+    vec3 cMin9 = min(cMin, min(min(c5, c6), min(c7, c8)));
+    vec3 cMax9 = max(cMax, max(max(c5, c6), max(c7, c8)));
+    vec3 span9 = cMax9 - cMin9;
+    outHistContrast = max(span9.r, max(span9.g, span9.b));
+
     vec3 sum = (c5 * w0.x + c0 * w12.x + c6 * w3.x) * w0.y
              + (c1 * w0.x + c2 * w12.x + c3 * w3.x) * w12.y
              + (c7 * w0.x + c4 * w12.x + c8 * w3.x) * w3.y;
@@ -202,8 +217,13 @@ vec3 sampleSgsr1Percep(vec2 eyeUv, float edgeSharpness) {
     float finalY = aWY.y / aWY.x;
     float maxY = max(max(left.y, left.z), max(right.x, right.w));
     float minY = min(min(left.y, left.z), min(right.x, right.w));
-    float sharpScale = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
-    float deltaY = clamp(clamp(sharpScale * finalY, minY, maxY) - cw, -23.0 / 255.0, 23.0 / 255.0);
+    float baseGain = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
+    float span = maxY - minY;
+    float highContrast = smoothstep(0.14, 0.42, span);
+    float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
+    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
+    float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
+    deltaY = clamp(deltaY, -limit, limit);
     return clamp(color + vec3(deltaY), 0.0, 1.0);
 }
 
@@ -315,31 +335,72 @@ void main() {
         rectCenter *= invRectW;
         rectVar = sqrt(abs(rectVar * invRectW - rectCenter * rectCenter));
 
+        vec3 inSpan3 = rectMax - rectMin;
+        float inSpan = max(inSpan3.r, max(inSpan3.g, inSpan3.b));
+        float isSilhouette = smoothstep(0.24, 0.50, inSpan);
+
         vec3 wx = spline3ZeroPhase(-deltaPos.x);
         vec3 wy = spline3ZeroPhase(-deltaPos.y);
         vec3 splineColor = (cTL * wx.x + cU * wx.y + cTR * wx.z) * wy.x
                          + (cL  * wx.x + c0 * wx.y + cR  * wx.z) * wy.y
                          + (cBL * wx.x + cD * wx.y + cBR * wx.z) * wy.z;
+
+        // Feedback-safe zero-phase RCAS micro-contrast on upsampled BEFORE temporal blend:
+        // Zero first-moment phase error (no Halton wobble on ramps) and bounded so history never compounds ringing!
         vec3 upsampled = clamp(splineColor, rectMin, rectMax);
+        if (pc.sharpness > 1e-3) {
+            vec3 bx = bSpline3ZeroPhase(-deltaPos.x);
+            vec3 by = bSpline3ZeroPhase(-deltaPos.y);
+            vec3 blurColor = (cTL * bx.x + cU * bx.y + cTR * bx.z) * by.x
+                           + (cL  * bx.x + c0 * bx.y + cR  * bx.z) * by.y
+                           + (cBL * bx.x + cD * bx.y + cBR * bx.z) * by.z;
+            vec3 headroom = clamp(4.0 * min(rectMin, vec3(1.0) - rectMax), vec3(0.0), vec3(1.0));
+            float sharpGain = (pc.sharpness / 0.45) * 1.25 * (1.0 - 0.80 * isSilhouette);
+            vec3 rcasPad = 0.035 * clamp(pc.sharpness - 0.30, 0.0, 1.0) * inSpan3 * (1.0 - isSilhouette);
+            vec3 loLim = max(rectMin - rcasPad, vec3(0.0));
+            vec3 hiLim = min(rectMax + rcasPad, vec3(1.0));
+            upsampled = clamp(splineColor + (splineColor - blurColor) * (sharpGain * headroom), loLim, hiLim);
+        }
 
         if (!prevInBounds || pc.reset > 0.5) {
             outPercep = upsampled;
         } else {
-            vec3 historyColor = sampleHistoryCatmullPercep(prevUv);
+            float histContrast = 0.0;
+            vec3 historyColor = sampleHistoryCatmullPercep(prevUv, histContrast);
 
             float prox = clamp(1.0 - 2.0 * d2c, 0.0, 1.0);
             float wConf = prox * prox;
 
-            // Qualcomm SGSR v2 variance box (scaleRatioY <= 2.0, tightened only on true parallax disocclusion)
-            float boxSize = mix(pc.scaleRatioY, 1.0, depthFactor);
+            // Uncompensated-motion anti-smudge (joystick strafing/sprinting, elevators, vehicles, moving props):
+            // 1) Normalized residual against local sigma when uncompensated slide shifts surface features across hruv
+            // 2) Scale-matched history contrast-loss detector if uPrevHistory starts averaging out texture grain
+            vec3 sigmaSafe = max(rectVar, vec3(0.012));
+            vec3 resid = min(abs(historyColor - clamp(splineColor, rectMin, rectMax)),
+                             mix(abs(historyColor - clamp(splineColor, rectMin, rectMax)),
+                                 abs(historyColor - rectCenter), isSilhouette));
+            float innovZ = max(resid.r / sigmaSafe.r, max(resid.g / sigmaSafe.g, resid.b / sigmaSafe.b));
+            float innov = smoothstep(0.60, 1.65, innovZ) * (1.0 - 0.65 * isSilhouette);
+
+            float expectedHistSpan = inSpan * clamp(1.5 / max(pc.scaleRatioX, 1.0), 0.45, 1.0);
+            float contrastRatio = histContrast / max(expectedHistSpan, 1e-4);
+            float texActive = smoothstep(0.020, 0.055, inSpan) * (1.0 - isSilhouette);
+            float smudgeLoss = (1.0 - smoothstep(0.42, 0.80, contrastRatio)) * texActive;
+
+            float antiSmudge = max(innov, smudgeLoss);
+            float reactivity = max(depthFactor, antiSmudge);
+
+            // Surface textures use tight 0.85 sigma (tightening to 0.30 sigma on uncompensated strafe),
+            // while high-contrast sub-pixel silhouettes keep up to 1.65 sigma for smooth 8-phase TAAU edges.
+            float baseBox = mix(0.85, min(pc.scaleRatioY, 1.65), isSilhouette);
+            float boxSize = mix(baseBox, 0.30, reactivity);
             vec3 sboxVar = rectVar * boxSize;
             vec3 clampMin = max(rectMin, rectCenter - sboxVar);
             vec3 clampMax = min(rectMax, rectCenter + sboxVar);
             vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
 
-            // Motion-invariant 8-phase Halton blend weight (0.125 floor + sample-center confidence + disocclusion)
-            float baseAlpha = max(0.125, wConf * 0.30);
-            float alpha = clamp(mix(baseAlpha, 1.0, depthFactor), 0.125, 1.0);
+            float baseAlpha = max(0.14, wConf * 0.36);
+            float reactiveAlpha = max(depthFactor, 0.70 * antiSmudge);
+            float alpha = clamp(max(baseAlpha, reactiveAlpha), 0.14, 1.0);
             outPercep = mix(clampedHist, upsampled, alpha);
         }
     } else {

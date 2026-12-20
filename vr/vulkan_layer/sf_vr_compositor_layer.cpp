@@ -177,8 +177,8 @@ struct ShaderByteCache {
 
 struct FsharpPipeEntry {
     VkPipeline orig = VK_NULL_HANDLE;
-    // [fxaa: 0..1][hud: 0..1]
-    VkPipeline variants[2][2] = {};
+    // [fxaa: 0..1][hud: 0..1][sharpTier: 0..2]
+    VkPipeline variants[2][2][3] = {};
 };
 
 struct DeviceSlot {
@@ -274,6 +274,7 @@ static void pollLiveConfigLocked(double now, bool force = false) {
 
     bool compFuse = false;
     bool fxaa = true;
+    bool isPassthru = false;
     bool hud = false;
     float sharp = 0.45f;
 
@@ -284,7 +285,11 @@ static void pollLiveConfigLocked(double now, bool force = false) {
         const char* end = p;
         while (*end && *end != '\n' && *end != '\r') ++end;
 
-        if (strncmp(p, "compfuse=", 9) == 0) {
+        if (strncmp(p, "mode=", 5) == 0) {
+            const char* m = p + 5;
+            while (*m == ' ' || *m == '\t') ++m;
+            isPassthru = (strncmp(m, "passthru", 8) == 0);
+        } else if (strncmp(p, "compfuse=", 9) == 0) {
             compFuse = (atoi(p + 9) != 0);
         } else if (strncmp(p, "fxaa=", 5) == 0) {
             fxaa = (atoi(p + 5) != 0);
@@ -297,9 +302,11 @@ static void pollLiveConfigLocked(double now, bool force = false) {
     }
 
     gCfg.compFuseOn = compFuse;
-    gCfg.fxaaOn = fxaa;
+    // Run compositor Ridge FXAA ONLY in mode=passthru (raw un-AA'd game buffers);
+    // skip double-FXAA texture softening when SGSR 1 or SGSR 2 already anti-aliased the eye image!
+    gCfg.fxaaOn = fxaa && isPassthru;
     gCfg.hudOn = hud;
-    gCfg.sharpTier = (sharp < 0.25f) ? 0 : ((sharp > 0.65f) ? 2 : 1);
+    gCfg.sharpTier = (sharp < 0.28f) ? 0 : ((sharp > 0.62f) ? 2 : 1);
 }
 
 static InstanceSlot* findInstance(const void* obj) {
@@ -459,8 +466,9 @@ struct AsyncPipeBuildJob {
 static void* asyncCompileVariantsThread(void* arg) {
     auto* job = static_cast<AsyncPipeBuildJob*>(arg);
 
-    VkPipeline built[2][2] = {};
+    VkPipeline built[2][2][3] = {};
     uint32_t builtCount = 0;
+    static constexpr float kSharpTiers[3] = {0.65f, 1.00f, 1.40f};
 
     struct SpecData {
         int32_t enableFxaa;
@@ -503,15 +511,17 @@ static void* asyncCompileVariantsThread(void* arg) {
 
     for (int fx = 0; fx < 2; ++fx) {
         for (int hd = 0; hd < 2; ++hd) {
-            SpecData sd = {fx, hd, 1.00f};
-            VkSpecializationInfo specInfo = {3u, mapEntries, sizeof(sd), &sd};
-            stages[1].pSpecializationInfo = &specInfo;
+            for (int st = 0; st < 3; ++st) {
+                SpecData sd = {fx, hd, kSharpTiers[st]};
+                VkSpecializationInfo specInfo = {3u, mapEntries, sizeof(sd), &sd};
+                stages[1].pSpecializationInfo = &specInfo;
 
-            VkPipeline vp = VK_NULL_HANDLE;
-            if (job->CreateGraphicsPipelines(job->device, VK_NULL_HANDLE, 1u, &modCi, nullptr, &vp) == VK_SUCCESS &&
-                vp != VK_NULL_HANDLE) {
-                built[fx][hd] = vp;
-                ++builtCount;
+                VkPipeline vp = VK_NULL_HANDLE;
+                if (job->CreateGraphicsPipelines(job->device, VK_NULL_HANDLE, 1u, &modCi, nullptr, &vp) == VK_SUCCESS &&
+                    vp != VK_NULL_HANDLE) {
+                    built[fx][hd][st] = vp;
+                    ++builtCount;
+                }
             }
         }
     }
@@ -529,8 +539,9 @@ static void* asyncCompileVariantsThread(void* arg) {
                 if (ds->pipes[k].orig == job->origPipe) {
                     for (int fx = 0; fx < 2; ++fx)
                         for (int hd = 0; hd < 2; ++hd)
-                            if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE)
-                                ds->DestroyPipeline(job->device, ds->pipes[k].variants[fx][hd], nullptr);
+                            for (int st = 0; st < 3; ++st)
+                                if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE)
+                                    ds->DestroyPipeline(job->device, ds->pipes[k].variants[fx][hd][st], nullptr);
                     memcpy(ds->pipes[k].variants, built, sizeof(built));
                     gCfg.pipelinesReady = builtCount;
                     pollLiveConfigLocked(nowMs(), true);
@@ -543,8 +554,9 @@ static void* asyncCompileVariantsThread(void* arg) {
         if (!stored && ds && ds->DestroyPipeline) {
             for (int fx = 0; fx < 2; ++fx)
                 for (int hd = 0; hd < 2; ++hd)
-                    if (built[fx][hd] != VK_NULL_HANDLE)
-                        ds->DestroyPipeline(job->device, built[fx][hd], nullptr);
+                    for (int st = 0; st < 3; ++st)
+                        if (built[fx][hd][st] != VK_NULL_HANDLE)
+                            ds->DestroyPipeline(job->device, built[fx][hd][st], nullptr);
         }
     }
 
@@ -620,10 +632,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
                 if (ds->pipes[k].orig == VK_NULL_HANDLE || ds->pipes[k].orig == pPipelines[i]) {
                     for (int fx = 0; fx < 2; ++fx)
                         for (int hd = 0; hd < 2; ++hd)
-                            if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE) {
-                                ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd], nullptr);
-                                ds->pipes[k].variants[fx][hd] = VK_NULL_HANDLE;
-                            }
+                            for (int st = 0; st < 3; ++st)
+                                if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE) {
+                                    ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd][st], nullptr);
+                                    ds->pipes[k].variants[fx][hd][st] = VK_NULL_HANDLE;
+                                }
                     ds->pipes[k].orig = pPipelines[i];
                     break;
                 }
@@ -760,7 +773,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyPipeline(
     VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator
 ) {
     PFN_vkDestroyPipeline nextFn = nullptr;
-    VkPipeline toDestroy[4] = {};
+    VkPipeline toDestroy[12] = {};
     uint32_t destroyCount = 0;
     {
         LockGuard lk(gLock);
@@ -773,9 +786,11 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyPipeline(
                         ds->pipes[k].orig = VK_NULL_HANDLE;
                         for (int fx = 0; fx < 2; ++fx) {
                             for (int hd = 0; hd < 2; ++hd) {
-                                if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE) {
-                                    toDestroy[destroyCount++] = ds->pipes[k].variants[fx][hd];
-                                    ds->pipes[k].variants[fx][hd] = VK_NULL_HANDLE;
+                                for (int st = 0; st < 3; ++st) {
+                                    if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE) {
+                                        toDestroy[destroyCount++] = ds->pipes[k].variants[fx][hd][st];
+                                        ds->pipes[k].variants[fx][hd][st] = VK_NULL_HANDLE;
+                                    }
                                 }
                             }
                         }
@@ -809,7 +824,8 @@ static VKAPI_ATTR void VKAPI_CALL hook_CmdBindPipeline(
                         if (gCfg.compFuseOn) {
                             int fx = gCfg.fxaaOn ? 1 : 0;
                             int hd = gCfg.hudOn  ? 1 : 0;
-                            VkPipeline cand = ds->pipes[k].variants[fx][hd];
+                            int st = gCfg.sharpTier;
+                            VkPipeline cand = ds->pipes[k].variants[fx][hd][st];
                             if (cand != VK_NULL_HANDLE) {
                                 bindPipe = cand;
                                 ++gCfg.fusedBinds;
@@ -959,8 +975,10 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAl
             for (int k = 0; k < 8; ++k) {
                 for (int fx = 0; fx < 2; ++fx) {
                     for (int hd = 0; hd < 2; ++hd) {
-                        if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE && ds->DestroyPipeline) {
-                            ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd], nullptr);
+                        for (int st = 0; st < 3; ++st) {
+                            if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE && ds->DestroyPipeline) {
+                                ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd][st], nullptr);
+                            }
                         }
                     }
                 }

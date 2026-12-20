@@ -103,18 +103,18 @@ int main(int argc, char** argv) {
 
     // --- 2. Compositor mode (SF_VR_COMP_FORCE=1): negative checks + full pipeline & live swap test ---
     setenv("SF_VR_COMP_FORCE", "1", 1);
-    auto writeLive = [&](int compfuse, int fxaa, int hud, float sharp) {
+    auto writeLive = [&](const char* modeStr, int compfuse, int fxaa, int hud, float sharp) {
         FILE* f = std::fopen(livePath, "wb");
         if (f) {
-            std::fprintf(f, "mode=passthru\ncompare=fgpu\nroi=448\nhud=%d\nscale=0.5079\nrender_px=1536\n"
+            std::fprintf(f, "mode=%s\ncompare=fgpu\nroi=448\nhud=%d\nscale=0.5079\nrender_px=1536\n"
                             "sharpness=%.2f\ncompfuse=%d\nfxaa=%d\n",
-                         hud, sharp, compfuse, fxaa);
+                         modeStr, hud, sharp, compfuse, fxaa);
             std::fclose(f);
         }
         timespec ts = {0, 230000000};
         nanosleep(&ts, nullptr);
     };
-    writeLive(0, 1, 0, 0.45f);
+    writeLive("passthru", 0, 1, 0, 0.45f);
 
     const char* layerName = "VK_LAYER_SF_vr_compositor";
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "comp_test", 1, "comp_test", 1, VK_API_VERSION_1_2};
@@ -243,16 +243,16 @@ int main(int argc, char** argv) {
     VkPipeline pipe = VK_NULL_HANDLE;
     CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpCi, nullptr, &pipe) == VK_SUCCESS);
 
-    // Wait briefly for the async SCHED_OTHER background worker thread to finish compiling the 4 variants
+    // Wait briefly for the async SCHED_OTHER background worker thread to finish compiling the 12 variants
     std::string stAfterPipe;
-    for (int waitIter = 0; waitIter < 50; ++waitIter) {
+    for (int waitIter = 0; waitIter < 80; ++waitIter) {
         stAfterPipe = readTextFile(statusPath);
-        if (stAfterPipe.find("\"pipelines_ready\": 4") != std::string::npos) break;
+        if (stAfterPipe.find("\"pipelines_ready\": 12") != std::string::npos) break;
         timespec tsWait = {0, 20000000};
         nanosleep(&tsWait, nullptr);
     }
     std::printf("Compositor status after pipeline build:\n%s", stAfterPipe.c_str());
-    CHECK(stAfterPipe.find("\"pipelines_ready\": 4") != std::string::npos);
+    CHECK(stAfterPipe.find("\"pipelines_ready\": 12") != std::string::npos);
 
     // Create 32x32 SRGB input texture (with a diagonal high-contrast wire + mid-contrast step) and 128x128 SRGB output target
     auto makeImg = [&](uint32_t w, uint32_t h, VkImageUsageFlags usage, VkImage& img, VkDeviceMemory& mem, VkImageView& view) -> bool {
@@ -426,11 +426,11 @@ int main(int argc, char** argv) {
 
     // Pass A: compfuse=0 -> stock Valve fsharp_vr_ps.spv
     auto stockImg = renderOnce();
-    // Pass B: compfuse=1, fxaa=1, hud=0 -> live swap to Calm SGSR v1 + Ridge FXAA without recreating pipeline!
-    writeLive(1, 1, 0, 0.45f);
+    // Pass B: mode=passthru, compfuse=1, fxaa=1, hud=0 -> live swap to Calm SGSR v1 + Ridge FXAA!
+    writeLive("passthru", 1, 1, 0, 0.45f);
     auto fusedImg = renderOnce();
-    // Pass C: compfuse=1, fxaa=1, hud=1 -> live swap to Debug Foveal Contour variant!
-    writeLive(1, 1, 1, 0.45f);
+    // Pass C: mode=passthru, compfuse=1, fxaa=1, hud=1 -> live swap to Debug Foveal Contour variant!
+    writeLive("passthru", 1, 1, 1, 0.45f);
     timespec waitStat = {1, 50000000};
     nanosleep(&waitStat, nullptr);
     auto hudImg = renderOnce();
@@ -439,6 +439,15 @@ int main(int argc, char** argv) {
     std::printf("Compositor status after live swaps:\n%s", stFinal.c_str());
     CHECK(stFinal.find("\"orig_binds\": 1") != std::string::npos);
     CHECK(stFinal.find("\"fused_binds\": 2") != std::string::npos);
+    CHECK(stFinal.find("\"fxaa_on\": true") != std::string::npos);
+
+    // Pass D: mode=sgsr2 with fxaa=1 -> compositor MUST auto-disable redundant second FXAA pass!
+    writeLive("sgsr2", 1, 1, 0, 0.75f);
+    nanosleep(&waitStat, nullptr);
+    (void)renderOnce();
+    std::string stSgsr2 = readTextFile(statusPath);
+    CHECK(stSgsr2.find("\"fxaa_on\": false") != std::string::npos);
+    CHECK(stSgsr2.find("\"sharp_tier\": 2") != std::string::npos);
 
     // Check sky flat region (x=96, y=32, inAlpha=1.0 at center/interior): exact brightness preservation
     int stockSkyG = stockImg[(32 * 128 + 96) * 4 + 1];

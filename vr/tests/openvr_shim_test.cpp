@@ -1299,7 +1299,9 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         int prevGs = cap->getSubmitTexCalls;
         uint64_t lastZcLeft = 0, lastZcRight = 0;
         TrackedDevicePose_t zp0 = {}, zp1 = {};
-        for (int f = 0; f < 4; f++) {
+        // First 4 stereo frames warm up vrclient.so's 3-ring dmabuf IPC slots via Submit (0x242940),
+        // then frames 4..7 execute 100% Zero-Copy GetSubmitTexture across all 3 ring slots!
+        for (int f = 0; f < 8; f++) {
             CHECK(waitGetPoses(comp, &zp0, 1, &zp1, 1) == 0);
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             lastZcLeft = cap->lastImage;

@@ -709,6 +709,7 @@ struct OpenVrState {
     uint32_t              zcCacheNext = 0;
     uint64_t              lastEyeZcImg[2] = {0, 0};
     bool                  zcIsStereoArray = false;
+    uint32_t              zcWarmupFrames = 4;
     bool                  internalOutReady = false;
 };
 
@@ -901,6 +902,7 @@ static void pollLiveConfig(double now) {
             if (wantZc != gSt.zeroCopyOn) {
                 gSt.zeroCopyOn = wantZc;
                 gSt.loggedZeroCopy = false;
+                if (wantZc) gSt.zcWarmupFrames = 4;
             }
         } else if (strncmp(p, "affinity=", 9) == 0) {
             bool want = (atoi(p + 9) != 0);
@@ -1091,6 +1093,7 @@ static void destroyVulkanState() {
     }
     gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
     gSt.zcIsStereoArray = false;
+    gSt.zcWarmupFrames = 4;
     gSt.internalOutReady = false;
     for (int e = 0; e < 2; e++) {
         if (gSt.msaaResView[e]) v.DestroyImageView(gSt.vkDevice, gSt.msaaResView[e], nullptr);
@@ -2503,7 +2506,8 @@ static int hook_CompositorSubmit(
         }
         gSt.submittedW = (outW > 0) ? outW : eyeInW;
         gSt.submittedH = (outW > 0) ? outH : eyeInH;
-        if (outW > 0 && gSt.zeroCopyOn && gSt.compVer >= 29 && self == gSt.compObj &&
+        if (outW > 0 && gSt.zeroCopyOn && gSt.zcWarmupFrames == 0 &&
+            gSt.compVer >= 29 && self == gSt.compObj &&
             gSt.origCompVtbl[5] != nullptr &&
             gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT && !gSt.holdOn) {
             getSubmitTexPtr = gSt.origCompVtbl[5];
@@ -2511,17 +2515,22 @@ static int hook_CompositorSubmit(
     }
     if (outW == 0) {
         int rcPassthru = origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
-        if (eEye == 1) {
-            double tNow = nowMs();
+        {
             SpinGuard lk;
-            gSt.frames++;
-            gSt.sgsr2DepthActive = false;
-            gSt.sgsr2JitterActive = false;
-            gSt.zeroCopyActive = false;
-            gSt.lastUnpackMs = 0.0;
-            gSt.eyeDrawMsAcc = 0.0;
-            gSt.lastEndframeMs = tNow - tCall0;
-            flushTelemetry(tNow);
+            gSt.zcWarmupFrames = 4;
+            gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
+            gSt.zcIsStereoArray = false;
+            if (eEye == 1) {
+                double tNow = nowMs();
+                gSt.frames++;
+                gSt.sgsr2DepthActive = false;
+                gSt.sgsr2JitterActive = false;
+                gSt.zeroCopyActive = false;
+                gSt.lastUnpackMs = 0.0;
+                gSt.eyeDrawMsAcc = 0.0;
+                gSt.lastEndframeMs = tNow - tCall0;
+                flushTelemetry(tNow);
+            }
         }
         return rcPassthru;
     }
@@ -2667,6 +2676,13 @@ static int hook_CompositorSubmit(
             }
         }
         if (!useZeroCopy) {
+            if (useHold || useSgsr2 || !gSt.zeroCopyOn) {
+                gSt.zcWarmupFrames = 4;
+                gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
+                gSt.zcIsStereoArray = false;
+            } else if (eEye == 1 && gSt.zcWarmupFrames > 0) {
+                gSt.zcWarmupFrames--;
+            }
             if (!ensureInternalOutImages()) {
                 return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
             }

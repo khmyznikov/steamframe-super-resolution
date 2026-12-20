@@ -3134,7 +3134,8 @@ static int hook_CompositorSubmit(
                             ((gSt.compareMode & 3) << 7) |
                             (isSrgb ? 2048 : 0) |
                             (shaderSubrect ? 4096 : 0) |
-                            (gSt.fxaaOn ? 8192 : 0);
+                            (gSt.fxaaOn ? 8192 : 0) |
+                            (gSt.eyeTrackActive ? 16384 : 0);
             PushUnpack pc = {
                 shaderInW, shaderInH,
                 static_cast<int32_t>(outW), static_cast<int32_t>(outH),

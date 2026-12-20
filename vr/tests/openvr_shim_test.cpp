@@ -506,9 +506,12 @@ int runTest(const char* mockSoPath, const char* telemPath) {
 
     float qPrio = 1.0f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &qPrio};
-    VkPhysicalDeviceShaderFloat16Int8Features f16 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDeviceShaderFloat16Int8Features f16 = {};
+    f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
     f16.shaderFloat16 = VK_TRUE;
-    VkPhysicalDevice16BitStorageFeatures s16 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &f16};
+    VkPhysicalDevice16BitStorageFeatures s16 = {};
+    s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    s16.pNext = &f16;
     s16.storageBuffer16BitAccess = VK_TRUE;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &s16, 0, 1, &qci, 0, nullptr, 0, nullptr, nullptr};
     VkDevice dev = VK_NULL_HANDLE;
@@ -779,6 +782,8 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(std::fabs(pm0World.m[0][2]) > 1e-5f && std::fabs(pm1World.m[0][2]) > 1e-5f);
             CHECK(std::fabs(pm0Sky.m[0][2] - pm0World.m[0][2]) < 1e-7f);
             CHECK(std::fabs(pm0Sky.m[1][2] - pm0World.m[1][2]) < 1e-7f);
+            CHECK(std::fabs(pm1Sky.m[0][2] - pm1World.m[0][2]) < 1e-7f);
+            CHECK(std::fabs(pm1Sky.m[1][2] - pm1World.m[1][2]) < 1e-7f);
         }
         tpd2.pose.mDeviceToAbsoluteTracking = queuedGamePose.mDeviceToAbsoluteTracking;
         queuedGamePose = nextGamePose;
@@ -807,7 +812,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     //   while sliding a medium-contrast 4-px brick/mortar texture (G in [102, 152], span=50) horizontally by
     //   +2 render texels/frame across 10 frames, then verify output retains crisp texture contrast (no oil-paint wash!).
     {
-        auto uploadBrickPatch = [&](int phaseShift, bool restoreClean) -> bool {
+        auto uploadBrickPatch = [&](float shiftX, float shiftY, bool restoreClean) -> bool {
             uint8_t* mp2 = nullptr;
             if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
             uint32_t cx = recW / 2;
@@ -818,8 +823,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                     if (restoreClean) {
                         p[0] = 30; p[1] = 110; p[2] = 230; p[3] = 255;
                     } else {
-                        bool brick = (((static_cast<int>(x) + phaseShift) & 3) < 2);
-                        uint8_t g = brick ? 152u : 102u;
+                        // Continuous 4-px brick/mortar profile (G in [102, 152], span=50) shifted by projection jitter
+                        float wx = (static_cast<float>(x) + 0.5f - shiftX);
+                        float wave = std::fmin(std::fmax(0.5f + 1.5f * std::cos((wx - 0.5f) * (3.14159265f * 0.5f)), 0.0f), 1.0f);
+                        (void)shiftY;
+                        uint8_t g = static_cast<uint8_t>(102.0f + 50.0f * wave + 0.5f);
                         p[0] = 70u; p[1] = g; p[2] = 180u; p[3] = 255u;
                     }
                 }
@@ -878,11 +886,15 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         HmdMatrix34_t fixedHmd = queuedGamePose.mDeviceToAbsoluteTracking;
         // (1) Stationary wall texture across 16 Halton-jittered frames: verify both crisp contrast AND
         //     rock-solid temporal stability across a full 8-phase Halton cycle (zero frame-to-frame vibration!)
-        CHECK(uploadBrickPatch(0, false));
         int minProbeG = 255, maxProbeG = 0;
         for (int f = 0; f < 16; ++f) {
-            (void)getProjMat(sys, 0, 3.0f, 20000.0f);
+            TrackedDevicePose_t rpB = {}, gpB = {};
+            CHECK(waitGetPoses(comp, &rpB, 1, &gpB, 1) == 0);
+            HmdMatrix44_t pmB = getProjMat(sys, 0, 3.0f, 20000.0f);
             (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            float jxB = -0.5f * pmB.m[0][2] * static_cast<float>(recW);
+            float jyB =  0.5f * pmB.m[1][2] * static_cast<float>(recH);
+            CHECK(uploadBrickPatch(jxB, jyB, false));
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
@@ -910,9 +922,13 @@ int runTest(const char* mockSoPath, const char* telemPath) {
 
         // (2) Continuous sideways joystick strafe (+2 render px/frame with fixed HMD pose -> motion == 0)
         for (int f = 0; f < 10; ++f) {
-            CHECK(uploadBrickPatch((f + 1) * 2, false));
-            (void)getProjMat(sys, 0, 3.0f, 20000.0f);
+            TrackedDevicePose_t rpS = {}, gpS = {};
+            CHECK(waitGetPoses(comp, &rpS, 1, &gpS, 1) == 0);
+            HmdMatrix44_t pmS = getProjMat(sys, 0, 3.0f, 20000.0f);
             (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            float jxS = -0.5f * pmS.m[0][2] * static_cast<float>(recW);
+            float jyS =  0.5f * pmS.m[1][2] * static_cast<float>(recH);
+            CHECK(uploadBrickPatch(static_cast<float>((f + 1) * 2) + jxS, jyS, false));
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
@@ -925,7 +941,106 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(staticJitterSwing <= 4); // Zero 8-phase Halton shake!
         CHECK(strafeSpan >= 28);       // Crisp strafing texture (no oil-paint wash)!
 
-        CHECK(uploadBrickPatch(0, true));
+        // (3) Async dxvk-submit pipeline ordering test (reproducing HL2VR dxvk_d3d9.dll 0x1006a942):
+        //     WaitGetPoses(K+1) executes BEFORE GetProjectionMatrix(K), while Submit(K) carries gamePose_K!
+        //     Shift a diagonal edge in srcImg by the EXACT (m[0][2], m[1][2]) jitter returned by GetProjectionMatrix(K)
+        //     and verify SGSR 2 cancels 100% of the diagonal Halton shift (old poseRing shifted by 1 frame and shook!).
+        auto uploadShiftedDiag = [&](float jxPx, float jyPx) -> bool {
+            uint8_t* mp2 = nullptr;
+            if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+            uint32_t cx = recW / 2;
+            uint32_t cy = atlasH / 2 + 40;
+            // Top-down / vFlipped=true test bounds: u_rendered = u_0 + jx/w, v_rendered = v_0 - jy/h
+            for (uint32_t y = cy - 32; y < cy + 32; ++y) {
+                for (uint32_t x = cx - 32; x < cx + 32; ++x) {
+                    float wx = (static_cast<float>(x) + 0.5f - jxPx) - static_cast<float>(cx);
+                    float wy = (static_cast<float>(y) + 0.5f + jyPx) - static_cast<float>(cy);
+                    float sd = (wx + wy) * 0.70710678f; // 45-degree diagonal ramp (top-left <-> bottom-right normal!)
+                    float cov = std::fmin(std::fmax(0.5f + sd * 0.35f, 0.0f), 1.0f);
+                    uint8_t g = static_cast<uint8_t>(60.0f + 160.0f * cov + 0.5f);
+                    uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
+                    p[0] = g; p[1] = g; p[2] = g; p[3] = 255u;
+                }
+            }
+            vkUnmapMemory(dev, uploadMem);
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkImageMemoryBarrier bPre = {};
+            bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.image = srcImg;
+            bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            VkBufferImageCopy upBic = {};
+            upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            upBic.imageExtent = {atlasW, atlasH, 1};
+            vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+            bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            vkEndCommandBuffer(cb);
+            if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+            vkQueueWaitIdle(queue);
+            return true;
+        };
+
+        HmdMatrix44_t basePm = getProjMat(sys, 0, 3.0f, 20000.0f);
+        (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+        // Drain that probe frame first
+        tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        // Measure unjittered baseline P02/P12 from raw mock (0.0f, 0.0f in mockSys022GetProjectionMatrix!)
+        (void)basePm;
+
+        int minDiagG = 255, maxDiagG = 0;
+        TrackedDevicePose_t asyncRp = {}, asyncGp = {};
+        CHECK(waitGetPoses(comp, &asyncRp, 1, &asyncGp, 1) == 0);
+        for (int f = 0; f < 16; ++f) {
+            // Exact HL2VR dxvk-submit async order: WaitGetPoses(K+1) runs BEFORE Main-thread GetProjectionMatrix(K)!
+            TrackedDevicePose_t aheadRp = {}, aheadGp = {};
+            CHECK(waitGetPoses(comp, &aheadRp, 1, &aheadGp, 1) == 0);
+            HmdMatrix44_t pmK = getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            // Recover exact pixel jitter injected into pmK (mock base m[0][2]==0, m[1][2]==0, m[3][2]==-1):
+            float jxApplied = -0.5f * pmK.m[0][2] * static_cast<float>(recW);
+            float jyApplied =  0.5f * pmK.m[1][2] * static_cast<float>(recH);
+            CHECK(uploadShiftedDiag(jxApplied, jyApplied));
+            // Keep HMD pose stationary so we isolate pure Halton projection-jitter cancellation on the diagonal!
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            if (f >= 8) {
+                vkResetCommandBuffer(cb, 0);
+                vkBeginCommandBuffer(cb, &cbbi);
+                VkBufferImageCopy rbic = {};
+                rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                rbic.imageExtent = {3024, 3024, 1};
+                vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+                vkEndCommandBuffer(cb);
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                uint8_t* rb = nullptr;
+                vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+                int dg = rb[(1582ull * 3024ull + 1512ull) * 4ull + 1];
+                vkUnmapMemory(dev, rbMem);
+                if (dg < minDiagG) minDiagG = dg;
+                if (dg > maxDiagG) maxDiagG = dg;
+            }
+        }
+        int asyncDiagSwing = maxDiagG - minDiagG;
+        std::printf("SGSR v2 async dxvk-submit diagonal jitter check: minG=%d maxG=%d swing=%d\n",
+                    minDiagG, maxDiagG, asyncDiagSwing);
+        CHECK(asyncDiagSwing <= 3);
+
+        CHECK(uploadBrickPatch(0.0f, 0.0f, true));
     }
 
     // 5c. Phase 1 checks:

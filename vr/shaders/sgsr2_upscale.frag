@@ -278,13 +278,6 @@ void main() {
         return;
     }
 
-    // Periphery outside eye-tracked ROI: pure 1-tap spatial bilinear (zero temporal history blur or stillness snap)
-    vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
-    if (r >= rOuter) {
-        outSceneColor = vec4(fromPercep(periphPercep), 1.0);
-        return;
-    }
-
     vec3 mda = textureLod(uMotionDepthClip, jitterUv, 0.0).xyz;
     vec2 motion = mda.xy;
     float depthFactor = mda.z;
@@ -293,8 +286,29 @@ void main() {
     bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
     prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
 
-    vec3 outPercep;
     bool hasJit = (abs(pc.jitterX) + abs(pc.jitterY) > 1e-4);
+
+    // Periphery outside eye-tracked ROI: motion-invariant 5-tap neighborhood-clamped TAA (eliminates 0xMSAA
+    // Halton projection-jitter popping outside roi=448 with zero stillness snap and zero ghosting!)
+    vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
+    if (hasJit && prevInBounds && pc.reset <= 0.5) {
+        ivec2 pPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
+        vec3 p0 = fetchEyePercep(pPos);
+        vec3 pL = fetchEyePercep(pPos + ivec2(-1,  0));
+        vec3 pR = fetchEyePercep(pPos + ivec2( 1,  0));
+        vec3 pU = fetchEyePercep(pPos + ivec2( 0, -1));
+        vec3 pD = fetchEyePercep(pPos + ivec2( 0,  1));
+        vec3 pMin = min(periphPercep, min(p0, min(min(pL, pR), min(pU, pD))));
+        vec3 pMax = max(periphPercep, max(p0, max(max(pL, pR), max(pU, pD))));
+        vec3 pHist = clamp(toPercep(textureLod(uPrevHistory, prevUv, 0.0).rgb), pMin, pMax);
+        periphPercep = mix(pHist, periphPercep, clamp(mix(0.20, 1.0, depthFactor), 0.20, 1.0));
+    }
+    if (r >= rOuter) {
+        outSceneColor = vec4(fromPercep(periphPercep), 1.0);
+        return;
+    }
+
+    vec3 outPercep;
 
     if (hasJit) {
         // Motion-invariant Qualcomm SGSR v2: 9-tap zero-phase spline + 9-tap Catmull-Rom history

@@ -543,13 +543,9 @@ struct OpenVrState {
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
 
-    struct PoseJitterEntry {
-        bool          valid = false;
-        HmdMatrix34_t renderPose = {};
-        bool          hasGamePose = false;
-        HmdMatrix34_t gamePose = {};
-        float         jx = 0.0f;
-        float         jy = 0.0f;
+    struct ProjJitterSlot {
+        float jx = 0.0f;
+        float jy = 0.0f;
     };
     EyeGeometry     eyeGeom[2] = {};
     HmdMatrix34_t   lastWaitHmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
@@ -560,12 +556,15 @@ struct OpenVrState {
     uint32_t        haltonPhaseIdx = 0;
     float           curFrameJx = 0.0f;
     float           curFrameJy = 0.0f;
-    bool            curJitterConsumed = true;
     float           jitterSignX = 1.0f;
     float           jitterSignY = 1.0f;
     int             jitterRingOff = 0;
-    PoseJitterEntry poseRing[32] = {};
-    uint32_t        poseRingNext = 0;
+    ProjJitterSlot  projFifo[32] = {};
+    uint64_t        projFifoWrite = 0;
+    uint64_t        projFifoRead = 0;
+    uint64_t        lastProjWaitSeq = ~0ull;
+    double          lastProjFrameMs = 0.0;
+    int             lastProjEye = -1;
     uint64_t        waitPoseCalls = 0;
     uint64_t        projMatCalls = 0;
     uint64_t        jitExactMatches = 0;
@@ -880,6 +879,10 @@ static void pollLiveConfig(double now) {
         gSt.loggedJitterStatus = false;
         gSt.prevEyeValid[0] = false;
         gSt.prevEyeValid[1] = false;
+        gSt.projFifoWrite = gSt.projFifoRead = 0;
+        gSt.lastProjWaitSeq = ~0ull;
+        gSt.lastProjFrameMs = 0.0;
+        gSt.lastProjEye = -1;
     }
 }
 
@@ -1973,17 +1976,6 @@ static bool shouldApplyJitter(int eEye, uint32_t& outW, uint32_t& outH) {
     return outW >= 64 && outH >= 64;
 }
 
-static float poseMaxDiff(const HmdMatrix34_t& a, const HmdMatrix34_t& b) {
-    float maxD = 0.0f;
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 4; c++) {
-            float d = fabsf(a.m[r][c] - b.m[r][c]);
-            if (d > maxD) maxD = d;
-        }
-    }
-    return maxD;
-}
-
 static HmdMatrix44_t hook_SysGetProjectionMatrix(void* self, int eEye, float fNearZ, float fFarZ) {
     using PFN_Orig = HmdMatrix44_t (*)(void*, int, float, float);
     auto orig = reinterpret_cast<PFN_Orig>(gSt.origSysVtbl[1]);
@@ -1996,12 +1988,33 @@ static HmdMatrix44_t hook_SysGetProjectionMatrix(void* self, int eEye, float fNe
     if (fFarZ > fNearZ)  gSt.appFarZ  = fFarZ;
     uint32_t w = 0, h = 0;
     if (shouldApplyJitter(eEye, w, h)) {
-        gSt.curJitterConsumed = true;
+        // Generate Halton jitter strictly at GetProjectionMatrix frame boundaries and push into projFifo:
+        // Immune to async dxvk-submit WaitGetPoses(K+1) running ahead of Main-thread GetProjectionMatrix(K)!
+        double now = nowMs();
+        bool fifoEmpty = (gSt.projFifoWrite == gSt.projFifoRead);
+        bool newFrame = false;
+        if (fifoEmpty && (gSt.lastProjEye < 0 || (eEye == 0 && gSt.lastProjEye == 1))) {
+            newFrame = true;
+        } else if (eEye == 0 && gSt.lastProjEye == 1 &&
+                   (gSt.waitPoseCalls != gSt.lastProjWaitSeq || (now - gSt.lastProjFrameMs) > 2.5)) {
+            newFrame = true;
+        }
+        if (newFrame) {
+            uint32_t phase = (gSt.haltonPhaseIdx++ & 7u) + 1u;
+            gSt.curFrameJx = haltonSeq(phase, 2u);
+            gSt.curFrameJy = haltonSeq(phase, 3u);
+            gSt.projFifo[gSt.projFifoWrite++ & 31u] = {gSt.curFrameJx, gSt.curFrameJy};
+            gSt.lastProjWaitSeq = gSt.waitPoseCalls;
+            gSt.lastProjFrameMs = now;
+        }
+        gSt.lastProjEye = eEye;
         float jx = gSt.curFrameJx * gSt.jitterSignX;
         float jy = gSt.curFrameJy * gSt.jitterSignY;
         float p32 = (fabsf(mat.m[3][2]) > 0.1f) ? mat.m[3][2] : -1.0f;
         mat.m[0][2] += p32 * (2.0f * jx) / static_cast<float>(w);
         mat.m[1][2] -= p32 * (2.0f * jy) / static_cast<float>(h);
+    } else {
+        gSt.lastProjEye = -1;
     }
     return mat;
 }
@@ -2177,34 +2190,6 @@ static int hook_CompositorWaitGetPoses(
             gSt.lastWaitHmdPose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
             gSt.hasWaitHmdPose = true;
         }
-
-        uint32_t w = 0, h = 0;
-        float jx = 0.0f, jy = 0.0f;
-        if (shouldApplyJitter(0, w, h)) {
-            if (!gSt.curJitterConsumed) {
-                jx = gSt.curFrameJx;
-                jy = gSt.curFrameJy;
-                gSt.jitHeldWaits++;
-            } else {
-                uint32_t phase = (gSt.haltonPhaseIdx++ & 7u) + 1u;
-                jx = haltonSeq(phase, 2u);
-                jy = haltonSeq(phase, 3u);
-                gSt.curJitterConsumed = false;
-            }
-        } else {
-            gSt.curJitterConsumed = true;
-        }
-        gSt.curFrameJx = jx;
-        gSt.curFrameJy = jy;
-        uint32_t idx = gSt.poseRingNext++ & 31u;
-        OpenVrState::PoseJitterEntry ent = {};
-        ent.valid = true;
-        ent.renderPose = hasRenderPtr ? pRenderPoseArray[0].mDeviceToAbsoluteTracking : pGamePoseArray[0].mDeviceToAbsoluteTracking;
-        ent.hasGamePose = hasGamePtr;
-        if (hasGamePtr) ent.gamePose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
-        ent.jx = jx;
-        ent.jy = jy;
-        gSt.poseRing[idx] = ent;
     }
     return rc;
 }
@@ -2322,6 +2307,8 @@ static int hook_CompositorSubmit(
                 gSt.sgsr2DepthActive = false;
                 gSt.sgsr2JitterActive = false;
                 gSt.zeroCopyActive = false;
+                gSt.projFifoWrite = gSt.projFifoRead = 0;
+                gSt.lastProjEye = -1;
                 gSt.lastUnpackMs = 0.0;
                 gSt.eyeDrawMsAcc = 0.0;
                 gSt.lastEndframeMs = tNow - tCall0;
@@ -2437,6 +2424,8 @@ static int hook_CompositorSubmit(
         if (!useSgsr2) {
             gSt.prevEyeValid[eEye] = false;
             gSt.sgsr2JitterActive = false;
+            gSt.projFifoWrite = gSt.projFifoRead = 0;
+            gSt.lastProjEye = -1;
         }
         gSt.sgsr2DepthActive = useSgsr2;
 
@@ -2600,63 +2589,47 @@ static int hook_CompositorSubmit(
                 hmdPose = gSt.lastWaitHmdPose;
             }
 
-            // Match submitted pTexture->mDeviceToAbsoluteTracking against BOTH renderPose and gamePose
-            // (Source Engine mat_queue_mode 2 submits pGamePoseArray[0], while immediate apps submit pRenderPoseArray[0]!)
+            // Pop exact per-frame Halton jitter pushed when GetProjectionMatrix recorded this frame into dxvk-cs!
             float jx = 0.0f, jy = 0.0f;
-            float bestPoseErr = 1e9f;
-            int bestRingIdx = -1;
-            bool matchedGame = false;
-            for (int step = 0; step < 32; step++) {
-                int i = (static_cast<int>(gSt.poseRingNext) - 1 - step) & 31;
-                if (!gSt.poseRing[i].valid) continue;
-                float errR = poseMaxDiff(hmdPose, gSt.poseRing[i].renderPose);
-                if (errR < bestPoseErr) {
-                    bestPoseErr = errR;
-                    bestRingIdx = i;
-                    matchedGame = false;
-                }
-                if (gSt.poseRing[i].hasGamePose) {
-                    float errG = poseMaxDiff(hmdPose, gSt.poseRing[i].gamePose);
-                    if (errG < bestPoseErr) {
-                        bestPoseErr = errG;
-                        bestRingIdx = i;
-                        matchedGame = true;
-                    }
-                }
+            bool fifoResync = false;
+            uint64_t inFlight = (gSt.projFifoWrite >= gSt.projFifoRead) ? (gSt.projFifoWrite - gSt.projFifoRead) : 0u;
+            if (inFlight > 4u) {
+                gSt.projFifoRead = gSt.projFifoWrite - 1u;
+                inFlight = 1u;
+                fifoResync = true;
+                gSt.jitHeldWaits++;
             }
-            if (bestRingIdx >= 0 && bestPoseErr < 1e-6f) {
-                int useIdx = (bestRingIdx + gSt.jitterRingOff) & 31;
-                if (!gSt.poseRing[useIdx].valid) useIdx = bestRingIdx;
-                jx = (uFlipped ? -1.0f : 1.0f) * gSt.poseRing[useIdx].jx * gSt.jitterSignX;
-                jy = (vFlipped ? -1.0f : 1.0f) * gSt.poseRing[useIdx].jy * gSt.jitterSignY;
+            if (inFlight > 0u) {
+                int64_t wantSlot = static_cast<int64_t>(gSt.projFifoRead) + static_cast<int64_t>(gSt.jitterRingOff);
+                if (wantSlot < 0) wantSlot = 0;
+                uint64_t readSlot = static_cast<uint64_t>(wantSlot);
+                if (readSlot >= gSt.projFifoWrite) readSlot = gSt.projFifoWrite - 1u;
+                const auto& js = gSt.projFifo[readSlot & 31u];
+                jx = (uFlipped ? -1.0f : 1.0f) * js.jx * gSt.jitterSignX;
+                jy = (vFlipped ? -1.0f : 1.0f) * js.jy * gSt.jitterSignY;
                 gSt.sgsr2JitterActive = (fabsf(jx) + fabsf(jy) > 1e-4f);
                 if (eEye == 0 && gSt.sgsr2Submits[0] >= 8) gSt.jitExactMatches++;
                 if (!gSt.loggedJitterStatus && gSt.sgsr2Submits[eEye] >= 14 &&
                     (gSt.sgsr2JitterActive || (gSt.jitterSignX == 0.0f && gSt.jitterSignY == 0.0f))) {
                     gSt.loggedJitterStatus = true;
-                    logMsg("SGSRv2 pose-matched jitter active: matchedGame=%d poseErr=%.6f ringOff=%d sx=%.0f sy=%.0f waitCalls=%llu projMatCalls=%llu submits=%llu held=%llu jx=%.3f jy=%.3f",
-                           matchedGame ? 1 : 0, bestPoseErr, gSt.jitterRingOff, gSt.jitterSignX, gSt.jitterSignY,
+                    logMsg("SGSRv2 FIFO jitter active: inFlight=%llu ringOff=%d sx=%.0f sy=%.0f waitCalls=%llu projMatCalls=%llu submits=%llu jx=%.3f jy=%.3f",
+                           static_cast<unsigned long long>(inFlight), gSt.jitterRingOff, gSt.jitterSignX, gSt.jitterSignY,
                            static_cast<unsigned long long>(gSt.waitPoseCalls),
                            static_cast<unsigned long long>(gSt.projMatCalls),
-                           static_cast<unsigned long long>(gSt.sgsr2Submits[0]),
-                           static_cast<unsigned long long>(gSt.jitHeldWaits), jx, jy);
+                           static_cast<unsigned long long>(gSt.sgsr2Submits[0]), jx, jy);
+                }
+                if (eEye == 1) {
+                    gSt.projFifoRead++;
                 }
             } else {
                 gSt.sgsr2JitterActive = false;
-                if (eEye == 0 && gSt.sgsr2Submits[0] >= 8) gSt.jitMisses++;
-                if (!gSt.loggedJitterStatus && gSt.sgsr2Submits[eEye] >= 14) {
-                    gSt.loggedJitterStatus = true;
-                    logMsg("SGSRv2 pose-match missed: bestPoseErr=%.6f waitCalls=%llu projMatCalls=%llu",
-                           bestPoseErr,
-                           static_cast<unsigned long long>(gSt.waitPoseCalls),
-                           static_cast<unsigned long long>(gSt.projMatCalls));
-                }
+                if (eEye == 0 && gSt.sgsr2Submits[0] >= 10) gSt.jitMisses++;
             }
             gSt.sgsr2Submits[eEye]++;
             gSt.activeJitterX[eEye] = jx;
             gSt.activeJitterY[eEye] = jy;
 
-            bool forceReset = ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
+            bool forceReset = fifoResync || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
             float uvCols[16] = {};
             bool revZ = false;
             float resetVal = 0.0f;
@@ -2883,6 +2856,8 @@ static void hook_CoreCleanup(void* self) {
         gSt.eyeBlinkHoldFrames = 0;
         gSt.compObj = nullptr;
         gSt.compVer = 0;
+        gSt.projFifoWrite = gSt.projFifoRead = 0;
+        gSt.lastProjEye = -1;
     }
     using PFN_Cleanup = void (*)(void*);
     auto orig = reinterpret_cast<PFN_Cleanup>(gSt.origCoreVtbl[1]);

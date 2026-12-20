@@ -23,7 +23,7 @@ layout(push_constant) uniform Sgsr2UpscalePush {
     float jitterX;       // Sub-pixel jitter [-0.5, +0.5] in render pixels (0 if static frustum)
     float jitterY;
     float scaleRatioX;   // float(outW) / float(subW)
-    float scaleRatioY;   // min(20.0, pow(outW*outH / (subW*subH), 3.0))
+    float scaleRatioY;   // min(2.0, pow(outW*outH / (subW*subH), 3.0))
     float gazeHeadTanX;  // Dynamic eye-tracked head-space gaze tangent X (0 if untracked)
     float reset;         // 1.0 on first frame / cut, 0.0 steady-state
     float sharpness;     // Post-temporal RCAS micro-contrast applied ONLY to outSceneColor (0..1.5)
@@ -228,16 +228,6 @@ void main() {
     vec2 jitterOff = vec2(pc.jitterX, pc.jitterY);
     vec2 jitterUv = clamp(hruv + jitterOff * renderSizeRcp, vec2(0.0), vec2(1.0));
 
-    vec3 mda = textureLod(uMotionDepthClip, jitterUv, 0.0).xyz;
-    vec2 motion = mda.xy;
-    float depthFactor = mda.z;
-
-    vec2 prevUv = -0.5 * motion + hruv;
-    bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
-    prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
-
-    // Actual output-space pixel displacement this frame (Motion = 2 * deltaUv, so 0.5 * |Motion * outputSize|)
-    float motionOutPx = 0.5 * length(motion * outputSize);
     bool hudOn   = (pc.modeFlags & 16) != 0;
     bool isSplit = (pc.modeFlags & 512) != 0;
     bool eyeTracked = (pc.modeFlags & 16384) != 0;
@@ -260,135 +250,106 @@ void main() {
         }
     }
 
-    // Left half in sgsr2_split: unjittered single-frame spatial SGSR v1 for aligned A/B comparison
+    // Left half in sgsr2_split: single-frame spatial SGSR v1 for aligned A/B comparison
     if (isSplit && headTan.x < 0.0) {
         vec3 sgsr1Left = (r < rOuter) ? sampleSgsr1Percep(jitterUv, pc.sharpness) : sampleEyeBilinearPercep(jitterUv);
         outSceneColor = vec4(fromPercep(sgsr1Left), 1.0);
         return;
     }
 
+    // Periphery outside eye-tracked ROI: pure 1-tap spatial bilinear (zero temporal history blur or stillness snap)
+    vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
+    if (r >= rOuter) {
+        outSceneColor = vec4(fromPercep(periphPercep), 1.0);
+        return;
+    }
+
+    vec3 mda = textureLod(uMotionDepthClip, jitterUv, 0.0).xyz;
+    vec2 motion = mda.xy;
+    float depthFactor = mda.z;
+
+    vec2 prevUv = -0.5 * motion + hruv;
+    bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
+    prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
+
     vec3 outPercep;
     bool hasJit = (abs(pc.jitterX) + abs(pc.jitterY) > 1e-4);
 
-    if (r >= rOuter) {
-        vec3 historyColor = toPercep(textureLod(uPrevHistory, prevUv, 0.0).rgb);
-        vec3 curPercep = sampleEyeBilinearPercep(jitterUv);
-        float pMove = max(depthFactor, smoothstep(0.6, 3.5, motionOutPx));
-        float pAlpha = (!prevInBounds || pc.reset > 0.5) ? 1.0 : mix(0.08, 0.45, pMove);
-        outPercep = mix(historyColor, curPercep, pAlpha);
-    } else {
-        if (hasJit) {
-            // Exact 9-tap separable spline3ZeroPhase + 9-tap separable Catmull-Rom history:
-            // - Exact DC=1 and exact 0.000000 linear-ramp phase error (zero wall/edge extrapolation wobble).
-            // - 9-tap Catmull-Rom history eliminates sub-pixel corner-omission shifting under head micro-motion.
-            ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
-            float curveBias = mix(-2.0, -3.0, clamp(motionOutPx * 0.04, 0.0, 1.0));
+    if (hasJit) {
+        // Motion-invariant Qualcomm SGSR v2: 9-tap zero-phase spline + 9-tap Catmull-Rom history
+        // strictly clamped to the 3x3 variance box, with zero head-speed stillness transitions.
+        ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
+        const float curveBias = -2.2;
 
-            vec2 srcPos = vec2(inputPos) + vec2(0.5) - jitterOff;
-            vec2 deltaPos = srcPos - hruv * renderSize;
+        vec2 srcPos = vec2(inputPos) + vec2(0.5) - jitterOff;
+        vec2 deltaPos = srcPos - hruv * renderSize;
 
-            vec3 cTL = fetchEyePercep(inputPos + ivec2(-1, -1));
-            vec3 cU  = fetchEyePercep(inputPos + ivec2( 0, -1));
-            vec3 cTR = fetchEyePercep(inputPos + ivec2( 1, -1));
-            vec3 cL  = fetchEyePercep(inputPos + ivec2(-1,  0));
-            vec3 c0  = fetchEyePercep(inputPos);
-            vec3 cR  = fetchEyePercep(inputPos + ivec2( 1,  0));
-            vec3 cBL = fetchEyePercep(inputPos + ivec2(-1,  1));
-            vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
-            vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
+        vec3 cTL = fetchEyePercep(inputPos + ivec2(-1, -1));
+        vec3 cU  = fetchEyePercep(inputPos + ivec2( 0, -1));
+        vec3 cTR = fetchEyePercep(inputPos + ivec2( 1, -1));
+        vec3 cL  = fetchEyePercep(inputPos + ivec2(-1,  0));
+        vec3 c0  = fetchEyePercep(inputPos);
+        vec3 cR  = fetchEyePercep(inputPos + ivec2( 1,  0));
+        vec3 cBL = fetchEyePercep(inputPos + ivec2(-1,  1));
+        vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
+        vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
 
-            float d2c = dot(deltaPos, deltaPos);
-            float bwc = fastNegExp(d2c * curveBias);
-            vec3 rectMin = c0;
-            vec3 rectMax = c0;
-            vec3 rectCenter = c0 * bwc;
-            vec3 rectVar = c0 * c0 * bwc;
-            float rectWeight = bwc;
+        float d2c = dot(deltaPos, deltaPos);
+        float bwc = fastNegExp(d2c * curveBias);
+        vec3 rectMin = c0;
+        vec3 rectMax = c0;
+        vec3 rectCenter = c0 * bwc;
+        vec3 rectVar = c0 * c0 * bwc;
+        float rectWeight = bwc;
 
-            accumBoxMomentTap(cD,  deltaPos + vec2( 0.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cU,  deltaPos + vec2( 0.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cL,  deltaPos + vec2(-1.0,  0.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cR,  deltaPos + vec2( 1.0,  0.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cBR, deltaPos + vec2( 1.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cBL, deltaPos + vec2(-1.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cTR, deltaPos + vec2( 1.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
-            accumBoxMomentTap(cTL, deltaPos + vec2(-1.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cD,  deltaPos + vec2( 0.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cU,  deltaPos + vec2( 0.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cL,  deltaPos + vec2(-1.0,  0.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cR,  deltaPos + vec2( 1.0,  0.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cBR, deltaPos + vec2( 1.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cBL, deltaPos + vec2(-1.0,  1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cTR, deltaPos + vec2( 1.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
+        accumBoxMomentTap(cTL, deltaPos + vec2(-1.0, -1.0), curveBias, rectMin, rectMax, rectCenter, rectVar, rectWeight);
 
-            float invRectW = 1.0 / max(rectWeight, 1e-5);
-            rectCenter *= invRectW;
-            rectVar = sqrt(abs(rectVar * invRectW - rectCenter * rectCenter));
+        float invRectW = 1.0 / max(rectWeight, 1e-5);
+        rectCenter *= invRectW;
+        rectVar = sqrt(abs(rectVar * invRectW - rectCenter * rectCenter));
 
-            vec3 wx = spline3ZeroPhase(-deltaPos.x);
-            vec3 wy = spline3ZeroPhase(-deltaPos.y);
-            vec3 splineColor = (cTL * wx.x + cU * wx.y + cTR * wx.z) * wy.x
-                             + (cL  * wx.x + c0 * wx.y + cR  * wx.z) * wy.y
-                             + (cBL * wx.x + cD * wx.y + cBR * wx.z) * wy.z;
-            vec3 upsampled = clamp(splineColor, rectMin, rectMax);
+        vec3 wx = spline3ZeroPhase(-deltaPos.x);
+        vec3 wy = spline3ZeroPhase(-deltaPos.y);
+        vec3 splineColor = (cTL * wx.x + cU * wx.y + cTR * wx.z) * wy.x
+                         + (cL  * wx.x + c0 * wx.y + cR  * wx.z) * wy.y
+                         + (cBL * wx.x + cD * wx.y + cBR * wx.z) * wy.z;
+        vec3 upsampled = clamp(splineColor, rectMin, rectMax);
 
-            if (!prevInBounds || pc.reset > 0.5) {
-                outPercep = upsampled;
-            } else {
-                vec3 historyColor = sampleHistoryCatmullPercep(prevUv);
-
-                float prox = clamp(1.0 - 2.0 * d2c, 0.0, 1.0);
-                float wConf = prox * prox;
-
-                float boxScale = max(depthFactor, smoothstep(0.6, 3.5, motionOutPx));
-                float boxSize = mix(pc.scaleRatioY, 1.0, boxScale);
-                vec3 sboxVar = rectVar * boxSize;
-                vec3 clampMin = max(rectMin, rectCenter - sboxVar);
-                vec3 clampMax = min(rectMax, rectCenter + sboxVar);
-                vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
-
-                float micro = smoothstep(0.05, 0.55, motionOutPx);
-                float histMass = mix(mix(8.5, 4.2, micro), 1.2, boxScale);
-                float motionAlphaFloor = 0.22 * smoothstep(0.8, 3.5, motionOutPx) + 0.65 * depthFactor;
-                float alpha = clamp(max(wConf / (histMass + wConf), motionAlphaFloor), 0.0, 1.0);
-                outPercep = mix(clampedHist, upsampled, alpha);
-            }
+        if (!prevInBounds || pc.reset > 0.5) {
+            outPercep = upsampled;
         } else {
-            // Unjittered fallback: smooth 12-tap SGSR v1 spatial input + bicubic variance-clamped temporal AA
-            float calmEdgeSharp = pc.sharpness * 0.40;
-            vec3 spatialSgsr1 = sampleSgsr1Percep(jitterUv, calmEdgeSharp);
-            float rInner = rOuter * 0.80;
-            if (r > rInner) {
-                spatialSgsr1 = mix(spatialSgsr1, sampleEyeBilinearPercep(jitterUv), smoothstep(rInner, rOuter, r));
-            }
-            if (!prevInBounds || pc.reset > 0.5) {
-                outPercep = spatialSgsr1;
-            } else {
-                vec3 historyColor = sampleHistoryCatmullPercep(prevUv);
-                ivec2 centerPos = ivec2(jitterUv * renderSize);
-                vec3 c0 = fetchEyePercep(centerPos);
-                vec3 c1 = fetchEyePercep(centerPos + ivec2( 1,  0));
-                vec3 c2 = fetchEyePercep(centerPos + ivec2(-1,  0));
-                vec3 c3 = fetchEyePercep(centerPos + ivec2( 0,  1));
-                vec3 c4 = fetchEyePercep(centerPos + ivec2( 0, -1));
-                vec3 c5 = fetchEyePercep(centerPos + ivec2( 1,  1));
-                vec3 c6 = fetchEyePercep(centerPos + ivec2(-1,  1));
-                vec3 c7 = fetchEyePercep(centerPos + ivec2( 1, -1));
-                vec3 c8 = fetchEyePercep(centerPos + ivec2(-1, -1));
+            vec3 historyColor = sampleHistoryCatmullPercep(prevUv);
 
-                vec3 boxMin = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(c6, min(c7, c8))));
-                vec3 boxMax = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(c6, max(c7, c8))));
-                boxMin = min(boxMin, spatialSgsr1);
-                boxMax = max(boxMax, spatialSgsr1);
+            float prox = clamp(1.0 - 2.0 * d2c, 0.0, 1.0);
+            float wConf = prox * prox;
 
-                vec3 m1 = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) * (1.0 / 9.0);
-                vec3 m2 = (c0*c0 + c1*c1 + c2*c2 + c3*c3 + c4*c4 + c5*c5 + c6*c6 + c7*c7 + c8*c8) * (1.0 / 9.0);
-                vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+            // Qualcomm SGSR v2 variance box (scaleRatioY <= 2.0, tightened only on true parallax disocclusion)
+            float boxSize = mix(pc.scaleRatioY, 1.0, depthFactor);
+            vec3 sboxVar = rectVar * boxSize;
+            vec3 clampMin = max(rectMin, rectCenter - sboxVar);
+            vec3 clampMax = min(rectMax, rectCenter + sboxVar);
+            vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
 
-                float motionFactor = max(depthFactor, clamp(motionOutPx * 0.12, 0.0, 1.0));
-                float gamma = mix(1.65, 0.80, motionFactor);
-                vec3 pad = vec3(mix(0.025, 0.0, motionFactor));
-                vec3 clampMin = max(boxMin - pad, m1 - gamma * sigma - pad);
-                vec3 clampMax = min(boxMax + pad, m1 + gamma * sigma + pad);
-                vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
-
-                float alpha = clamp(mix(0.10, 0.24, smoothstep(0.20, 2.50, motionOutPx)) + 0.76 * depthFactor, 0.10, 1.0);
-                outPercep = mix(clampedHist, spatialSgsr1, alpha);
-            }
+            // Motion-invariant 8-phase Halton blend weight (0.125 floor + sample-center confidence + disocclusion)
+            float baseAlpha = max(0.125, wConf * 0.30);
+            float alpha = clamp(mix(baseAlpha, 1.0, depthFactor), 0.125, 1.0);
+            outPercep = mix(clampedHist, upsampled, alpha);
         }
+    } else {
+        // Startup warm-up frames before Halton jitter begins (first 8 frames): spatial SGSR v1
+        outPercep = sampleSgsr1Percep(jitterUv, pc.sharpness);
+    }
+
+    float rInner = rOuter * 0.82;
+    if (r > rInner) {
+        outPercep = mix(outPercep, periphPercep, smoothstep(rInner, rOuter, r));
     }
 
     outSceneColor = vec4(fromPercep(outPercep), 1.0);

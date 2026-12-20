@@ -2721,7 +2721,7 @@ static int hook_CompositorSubmit(
             float areaScale = (static_cast<float>(outW) * static_cast<float>(outH)) /
                               (static_cast<float>(eyeInW) * static_cast<float>(eyeInH));
             float sy = powf(areaScale, 3.0f);
-            if (sy > 20.0f) sy = 20.0f;
+            if (sy > 2.0f) sy = 2.0f;
 
             Sgsr2UpscalePush pcUp = {
                 isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth),

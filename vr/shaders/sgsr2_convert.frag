@@ -62,33 +62,28 @@ void main() {
     float topRight4 = min(min(min(topRight.y, topRight.x), topRight.z), topRight.w);
     float nearestZ  = min(min(btmLeft4, btmRight4), min(topLeft4, topRight4));
 
+    float btmLeftMax  = max(max(btmLeft.y,  btmLeft.x),  max(btmLeft.z,  btmLeft.w));
+    float btmRightMax = max(max(btmRight.y, btmRight.x), max(btmRight.z, btmRight.w));
+    float topLeftMax  = max(max(topLeft.y,  topLeft.x),  max(topLeft.z,  topLeft.w));
+    float topRightMax = max(max(topRight.y, topRight.x), max(topRight.z, topRight.w));
+    float farthestZ   = max(max(btmLeftMax, btmRightMax), max(topLeftMax, topRightMax));
+
     // Reproject (eyeUv.x, eyeUv.y, nearestZ, 1.0) into previous frame's unjittered [0..1]^2 eyeUv
-    vec4 prevH = pc.uvToPrevUv0 * eyeUv.x
-               + pc.uvToPrevUv1 * eyeUv.y
-               + pc.uvToPrevUv2 * nearestZ
-               + pc.uvToPrevUv3;
-    vec2 prevUv = prevH.xy / max(prevH.w, 1e-5);
-    vec2 unjitUv = eyeUv + vec2(pc.unjitOffX, pc.unjitOffY);
-    vec2 motion = 2.0 * (unjitUv - prevUv);
+    vec4 prevBase = pc.uvToPrevUv0 * eyeUv.x
+                  + pc.uvToPrevUv1 * eyeUv.y
+                  + pc.uvToPrevUv3;
+    vec4 prevH    = prevBase + pc.uvToPrevUv2 * nearestZ;
+    vec2 prevUv   = prevH.xy / max(prevH.w, 1e-5);
+    vec2 unjitUv  = eyeUv + vec2(pc.unjitOffX, pc.unjitOffY);
+    vec2 motion   = 2.0 * (unjitUv - prevUv);
 
-    float depthclip = 0.0;
-    if (maxC < 1.0 - 1.0e-5) {
-        // In standard [0..1] hyperbolic Z, (1 - maxC) = nearZ / dist, so relative metric depth jump
-        // |D_neigh - D_near| / D_neigh == |maxC - neigh4| / (1 - maxC). Use a 6% relative depth threshold.
-        float depthSep = 0.06 * max(1.0 - maxC, 1.0e-5);
-        const float kEps = 1.19e-7;
-        float wDepth = 0.0;
-        wDepth += clamp(depthSep / (abs(maxC - btmLeft4)  + kEps), 0.0, 1.0);
-        wDepth += clamp(depthSep / (abs(maxC - btmRight4) + kEps), 0.0, 1.0);
-        wDepth += clamp(depthSep / (abs(maxC - topLeft4)  + kEps), 0.0, 1.0);
-        wDepth += clamp(depthSep / (abs(maxC - topRight4) + kEps), 0.0, 1.0);
-        float edgeDepthJump = clamp(1.0 - wDepth * 0.25, 0.0, 1.0);
-
-        // Static silhouettes are NOT disocclusions: scale depthclip by actual render-space pixel motion
-        // so standing still / micro-motion keeps full temporal stabilization on thin wires, fences & pillars!
-        float motionRenderPx = 0.5 * length(motion * renderSize);
-        depthclip = edgeDepthJump * smoothstep(0.30, 1.80, motionRenderPx);
-    }
+    // True translation-parallax disocclusion:
+    // Under pure HMD rotation, uvToPrevUv2 == 0 so prevUvNear == prevUvFar -> parallaxPx == 0 (zero stillness snap!).
+    // Under HMD translation across a depth edge, |prevUvNear - prevUvFar| * renderSize measures newly uncovered texels.
+    vec4 prevHFar   = prevBase + pc.uvToPrevUv2 * farthestZ;
+    vec2 prevUvFar  = prevHFar.xy / max(prevHFar.w, 1e-5);
+    float parallaxPx = length((prevUv - prevUvFar) * renderSize);
+    float depthclip  = clamp(parallaxPx * 0.5, 0.0, 1.0);
 
     outMotionDepthClip = vec4(motion, depthclip, 0.0);
 }

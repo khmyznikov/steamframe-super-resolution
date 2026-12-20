@@ -488,6 +488,7 @@ static constexpr uint32_t kMaxZcCache    = 16u;
 
 struct ZcTargetEntry {
     uint64_t      imageHandle = 0;
+    uint32_t      arrayLayer = 0;
     uint32_t      w = 0;
     uint32_t      h = 0;
     VkFormat      fmt = VK_FORMAT_UNDEFINED;
@@ -706,6 +707,8 @@ struct OpenVrState {
     uint32_t              depthCacheNext = 0;
     ZcTargetEntry         zcCache[kMaxZcCache] = {};
     uint32_t              zcCacheNext = 0;
+    uint64_t              lastEyeZcImg[2] = {0, 0};
+    bool                  zcIsStereoArray = false;
     bool                  internalOutReady = false;
 };
 
@@ -1086,6 +1089,8 @@ static void destroyVulkanState() {
         if (gSt.zcCache[i].view) v.DestroyImageView(gSt.vkDevice, gSt.zcCache[i].view, nullptr);
         gSt.zcCache[i] = ZcTargetEntry{};
     }
+    gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
+    gSt.zcIsStereoArray = false;
     gSt.internalOutReady = false;
     for (int e = 0; e < 2; e++) {
         if (gSt.msaaResView[e]) v.DestroyImageView(gSt.vkDevice, gSt.msaaResView[e], nullptr);
@@ -1267,6 +1272,7 @@ static bool ensureVulkanPipeline(
     VkAttachmentDescription attZc = att;
     attZc.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkSubpassDependency depsZc[2] = {deps[0], deps[1]};
+    depsZc[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     depsZc[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     depsZc[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     VkRenderPassCreateInfo rpZcCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attZc, 1, &sub, 2, depsZc};
@@ -1433,13 +1439,14 @@ static bool ensureInternalOutImages() {
     return true;
 }
 
-static bool getOrCreateZcTarget(uint64_t imgHandle, uint32_t w, uint32_t h, VkFormat fmt, VkFramebuffer& outFbo) {
+static bool getOrCreateZcTarget(uint64_t imgHandle, uint32_t arrayLayer, uint32_t w, uint32_t h, VkFormat fmt, VkFramebuffer& outFbo) {
     outFbo = VK_NULL_HANDLE;
     if (imgHandle == 0 || gSt.zcRenderPass == VK_NULL_HANDLE) return false;
     auto& v = gSt.vk;
     for (uint32_t i = 0; i < kMaxZcCache; i++) {
         const auto& c = gSt.zcCache[i];
-        if (c.imageHandle == imgHandle && c.w == w && c.h == h && c.fmt == fmt && c.fbo != VK_NULL_HANDLE) {
+        if (c.imageHandle == imgHandle && c.arrayLayer == arrayLayer &&
+            c.w == w && c.h == h && c.fmt == fmt && c.fbo != VK_NULL_HANDLE) {
             outFbo = c.fbo;
             return true;
         }
@@ -1460,7 +1467,7 @@ static bool getOrCreateZcTarget(uint64_t imgHandle, uint32_t w, uint32_t h, VkFo
     ivCi.image = reinterpret_cast<VkImage>(imgHandle);
     ivCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ivCi.format = fmt;
-    ivCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    ivCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
     if (v.CreateImageView(gSt.vkDevice, &ivCi, nullptr, &view) != VK_SUCCESS) return false;
 
     VkFramebuffer fbo = VK_NULL_HANDLE;
@@ -1473,7 +1480,7 @@ static bool getOrCreateZcTarget(uint64_t imgHandle, uint32_t w, uint32_t h, VkFo
         return false;
     }
 
-    gSt.zcCache[idx] = {imgHandle, w, h, fmt, view, fbo};
+    gSt.zcCache[idx] = {imgHandle, arrayLayer, w, h, fmt, view, fbo};
     outFbo = fbo;
     return true;
 }
@@ -2463,7 +2470,9 @@ static int hook_CompositorSubmit(
         int32_t curTid = static_cast<int32_t>(syscall(SYS_gettid));
         if (gSt.mainTid != 0 && curTid != gSt.mainTid) gSt.submitTid = curTid;
         loadInitialPathsAndTarget();
-        pollLiveConfig(tCall0);
+        if (eEye == 0) {
+            pollLiveConfig(tCall0);
+        }
         syncThreadAffinitiesLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
         if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
@@ -2639,17 +2648,25 @@ static int hook_CompositorSubmit(
         VkFence fence = gSt.fences[eEye][slot];
         VkFramebuffer zcFbo = VK_NULL_HANDLE;
         bool useZeroCopy = false;
-        if (zcBorrowedImg != 0 && !useHold && !useSgsr2 &&
-            getOrCreateZcTarget(zcBorrowedImg, outW, outH, appFmt, zcFbo)) {
-            useZeroCopy = true;
-            outVkImg = reinterpret_cast<VkImage>(zcBorrowedImg);
-            gSt.zeroCopyEyes++;
-            if (!gSt.loggedZeroCopy) {
-                gSt.loggedZeroCopy = true;
-                logMsg("Zero-Copy GetSubmitTexture active: direct render into CVRSharedVulkanTexture 0x%llx (%ux%u)",
-                       static_cast<unsigned long long>(zcBorrowedImg), outW, outH);
+        uint32_t zcLayer = 0u;
+        if (zcBorrowedImg != 0 && !useHold && !useSgsr2) {
+            gSt.lastEyeZcImg[eEye] = zcBorrowedImg;
+            if (gSt.lastEyeZcImg[0] != 0 && gSt.lastEyeZcImg[0] == gSt.lastEyeZcImg[1]) {
+                gSt.zcIsStereoArray = true;
             }
-        } else {
+            zcLayer = gSt.zcIsStereoArray ? static_cast<uint32_t>(eEye) : 0u;
+            if (getOrCreateZcTarget(zcBorrowedImg, zcLayer, outW, outH, appFmt, zcFbo)) {
+                useZeroCopy = true;
+                outVkImg = reinterpret_cast<VkImage>(zcBorrowedImg);
+                gSt.zeroCopyEyes++;
+                if (!gSt.loggedZeroCopy) {
+                    gSt.loggedZeroCopy = true;
+                    logMsg("Zero-Copy GetSubmitTexture active: direct render into CVRSharedVulkanTexture 0x%llx layer=%u (%ux%u)",
+                           static_cast<unsigned long long>(zcBorrowedImg), zcLayer, outW, outH);
+                }
+            }
+        }
+        if (!useZeroCopy) {
             if (!ensureInternalOutImages()) {
                 return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
             }

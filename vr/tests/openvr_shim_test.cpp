@@ -1258,20 +1258,21 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         std::printf("Phase 2 blink-hold check passed!\n");
     }
 
-    // 5e. Phase 3 Zero-Copy GetSubmitTexture conformance:
-    //   Allocate 6 shared 3024x3024 VkImages (3-ring x 2 eyes, usage 0x17 matching CVRSharedVulkanTexture),
-    //   enable zerocopy=1, verify 100% identity match in Submit (skipping vkCmdCopyImage), and verify
-    //   direct SGSRv1 pixel output rendered into the borrowed VkImage in VK_IMAGE_LAYOUT_GENERAL!
+    // 5e. Phase 3 Zero-Copy GetSubmitTexture conformance (2-layer combined CVRSharedVulkanTexture):
+    //   Allocate 3 shared 3024x3024 arrayLayers=2 VkImages (exact SteamVR 0x23dd68 2-layer stereo array
+    //   where GetSubmitTexture returns the SAME VkImage for Left & Right eye!), verify layer 0 receives
+    //   Left Eye (220,180,40) and layer 1 receives Right Eye (60,210,90) with zero cross-eye overwrite!
     {
         CHECK(uploadSceneObj(0)); // Restore clean top/bottom color pattern on left eye
-        VkImage sharedVk[6] = {};
-        VkDeviceMemory sharedMem[6] = {};
+        VkImage sharedVk[3] = {};
+        VkDeviceMemory sharedMem[3] = {};
         uint64_t sharedHandles[6] = {};
         VkImageCreateInfo zcCi = imCi;
         zcCi.extent = {3024, 3024, 1};
+        zcCi.arrayLayers = 2;
         zcCi.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 3; i++) {
             CHECK(vkCreateImage(dev, &zcCi, nullptr, &sharedVk[i]) == VK_SUCCESS);
             VkMemoryRequirements zmr = {};
             vkGetImageMemoryRequirements(dev, sharedVk[i], &zmr);
@@ -1281,7 +1282,8 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             };
             CHECK(vkAllocateMemory(dev, &zmai, nullptr, &sharedMem[i]) == VK_SUCCESS);
             CHECK(vkBindImageMemory(dev, sharedVk[i], sharedMem[i], 0) == VK_SUCCESS);
-            sharedHandles[i] = reinterpret_cast<uint64_t>(sharedVk[i]);
+            sharedHandles[i]     = reinterpret_cast<uint64_t>(sharedVk[i]); // Left Eye [0..2]
+            sharedHandles[i + 3] = reinterpret_cast<uint64_t>(sharedVk[i]); // Right Eye [0..2] (same 2-layer VkImage!)
         }
         setMockShared(sharedHandles);
         if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
@@ -1306,38 +1308,37 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         }
         CHECK(cap->getSubmitTexCalls - prevGs == 8);
         CHECK(cap->zeroCopySubmits - prevZc == 8);
+        CHECK(lastZcLeft == lastZcRight && lastZcLeft != 0);
 
-        // Read back directly from VK_IMAGE_LAYOUT_GENERAL (CVRSharedVulkanTexture handoff layout!)
-        vkResetCommandBuffer(cb, 0);
-        vkBeginCommandBuffer(cb, &cbbi);
-        VkBufferImageCopy rbic = {};
-        rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        rbic.imageExtent = {3024, 3024, 1};
-        vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(lastZcLeft), VK_IMAGE_LAYOUT_GENERAL, rbBuf, 1, &rbic);
-        vkEndCommandBuffer(cb);
-        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-        vkQueueWaitIdle(queue);
-        uint8_t* rb = nullptr;
-        CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
-        const uint8_t* topPx = rb + (600ull * 3024ull + 1512ull) * 4ull;
-        const uint8_t* botPx = rb + (2400ull * 3024ull + 1512ull) * 4ull;
-        std::printf("Phase 3 Zero-Copy shared VkImage GENERAL check: zcSubmits=%d top=(%u,%u,%u) bot=(%u,%u,%u)\n",
-                    cap->zeroCopySubmits - prevZc,
-                    topPx[0], topPx[1], topPx[2], botPx[0], botPx[1], botPx[2]);
-        // Remember vFlipped=true ({0,1,0.5,0}) flips top/bottom in output -> row 600 has bot color (30,110,230), row 2400 has top (220,180,40) OR vice-versa depending on outBounds!
-        // In our shader, output preserves vFlipped (row 600 = src row ~342 = (220,180,40), row 2400 = src row ~1371 = (30,110,230))!
-        bool matchNormal = (std::abs((int)topPx[0] - 220) <= 6 && std::abs((int)botPx[0] - 30) <= 6);
-        bool matchFlip   = (std::abs((int)topPx[0] - 30)  <= 6 && std::abs((int)botPx[0] - 220) <= 6);
-        vkUnmapMemory(dev, rbMem);
-        CHECK(matchNormal || matchFlip);
-        (void)lastZcRight;
+        auto verifyLayerTopBot = [&](uint32_t layer, int expTopB, int expTopG, int expBotB, int expBotG) -> bool {
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkBufferImageCopy rbic = {};
+            rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
+            rbic.imageExtent = {3024, 3024, 1};
+            vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(lastZcLeft), VK_IMAGE_LAYOUT_GENERAL, rbBuf, 1, &rbic);
+            vkEndCommandBuffer(cb);
+            if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+            vkQueueWaitIdle(queue);
+            uint8_t* rb = nullptr;
+            if (vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) != VK_SUCCESS) return false;
+            const uint8_t* topPx = rb + (600ull * 3024ull + 1512ull) * 4ull;
+            const uint8_t* botPx = rb + (2400ull * 3024ull + 1512ull) * 4ull;
+            std::printf("Phase 3 Zero-Copy 2-layer VkImage[layer=%u]: top=(%u,%u,%u) bot=(%u,%u,%u)\n",
+                        layer, topPx[0], topPx[1], topPx[2], botPx[0], botPx[1], botPx[2]);
+            bool ok = (std::abs((int)topPx[0] - expTopB) <= 6 && std::abs((int)topPx[1] - expTopG) <= 6 &&
+                       std::abs((int)botPx[0] - expBotB) <= 6 && std::abs((int)botPx[1] - expBotG) <= 6);
+            vkUnmapMemory(dev, rbMem);
+            return ok;
+        };
+        // Layer 0 MUST have Left Eye (220,180,40)/(30,110,230) and Layer 1 MUST have Right Eye (60,210,90)/(200,50,190)!
+        CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
+        CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
 
-        // Destroy our mock shared images ONLY AFTER CoreCleanup (or wait idle + clear mock first!)
         setMockShared(nullptr);
-        // CoreCleanup will destroy zcCache framebuffers/views before we destroy sharedVk[0..5]!
         reinterpret_cast<CleanupFn>(coreVt[1])(core);
         CHECK(cap->cleanupCalls == 1);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 3; i++) {
             vkDestroyImage(dev, sharedVk[i], nullptr);
             vkFreeMemory(dev, sharedMem[i], nullptr);
         }

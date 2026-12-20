@@ -23,11 +23,11 @@ layout(push_constant) uniform Sgsr2UpscalePush {
     float jitterX;       // Sub-pixel jitter [-0.5, +0.5] in render pixels (0 if static frustum)
     float jitterY;
     float scaleRatioX;   // float(outW) / float(subW)
-    float scaleRatioY;   // min(2.0, pow(outW*outH / (subW*subH), 3.0))
-    float minLerp;       // Minimum history contribution on static camera (e.g. 0.15)
+    float scaleRatioY;   // min(20.0, pow(outW*outH / (subW*subH), 3.0))
+    float gazeHeadTanX;  // Dynamic eye-tracked head-space gaze tangent X (0 if untracked)
     float reset;         // 1.0 on first frame / cut, 0.0 steady-state
     float sharpness;     // Post-temporal RCAS micro-contrast applied ONLY to outSceneColor (0..1.5)
-    int   modeFlags;     // bit 4 (16): hud | bits 7..8: compare | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 13 (8192): vFlipped
+    int   modeFlags;     // bit 4 (16): hud | bits 7..8: compare | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 14 (16384): eyeTracked
     float tanL;
     float tanR;
     float tanY0;
@@ -36,6 +36,7 @@ layout(push_constant) uniform Sgsr2UpscalePush {
     float r10; float r11; float r12;
     float r20; float r21; float r22;
     float roiHalfTan;
+    float gazeHeadTanY;  // Dynamic eye-tracked head-space gaze tangent Y (0 if untracked)
 } pc;
 
 vec3 toPercep(vec3 c) {
@@ -220,7 +221,8 @@ void main() {
         dot(vec3(pc.r20, pc.r21, pc.r22), dEye)
     );
     vec2 headTan = dHead.xy / max(-dHead.z, 1e-4);
-    float r = length(headTan);
+    vec2 gazeDelta = headTan - vec2(pc.gazeHeadTanX, pc.gazeHeadTanY);
+    float r = length(gazeDelta);
     float rOuter = pc.roiHalfTan * 1.24;
 
     vec2 jitterOff = vec2(pc.jitterX, pc.jitterY);
@@ -238,14 +240,24 @@ void main() {
     float motionOutPx = 0.5 * length(motion * outputSize);
     bool hudOn   = (pc.modeFlags & 16) != 0;
     bool isSplit = (pc.modeFlags & 512) != 0;
+    bool eyeTracked = (pc.modeFlags & 16384) != 0;
 
-    if (isSplit && hudOn && abs(headTan.x) <= 0.0020) {
+    if (isSplit && hudOn && abs(headTan.x) <= 0.0025) {
         outSceneColor = vec4(fromPercep(vec3(0.15, 0.95, 0.55)), 1.0);
         return;
     }
-    if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0020) {
+    if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0055) {
         outSceneColor = vec4(fromPercep(vec3(0.15, 0.85, 1.00)), 1.0);
         return;
+    }
+    if (hudOn && eyeTracked) {
+        bool gazeRing = abs(r - 0.035) <= 0.0022;
+        bool gazeTick = (abs(gazeDelta.x) <= 0.0018 && abs(gazeDelta.y) >= 0.035 && abs(gazeDelta.y) <= 0.052) ||
+                        (abs(gazeDelta.y) <= 0.0018 && abs(gazeDelta.x) >= 0.035 && abs(gazeDelta.x) <= 0.052);
+        if (gazeRing || gazeTick) {
+            outSceneColor = vec4(fromPercep(vec3(0.20, 1.00, 0.45)), 1.0);
+            return;
+        }
     }
 
     // Left half in sgsr2_split: unjittered single-frame spatial SGSR v1 for aligned A/B comparison
@@ -328,18 +340,11 @@ void main() {
                 vec3 clampMax = min(rectMax, rectCenter + sboxVar);
                 vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
 
-                // Smoothly hold thin 0xMSAA features across natural standing head sway (<0.7 px/frame),
-                // dropping strictly to 0% at 1.8 px/frame so head turns never ghost or trail.
-                bool outOfBox = any(greaterThan(clampMin, historyColor)) || any(greaterThan(historyColor, clampMax));
-                float stillKeep = 0.70 * (1.0 - smoothstep(0.65, 1.80, motionOutPx)) * (1.0 - depthFactor);
-                float lerpContrib = outOfBox ? stillKeep : 1.0;
-                vec3 blendedHist = mix(clampedHist, historyColor, clamp(lerpContrib, 0.0, 1.0));
-
                 float micro = smoothstep(0.05, 0.55, motionOutPx);
                 float histMass = mix(mix(8.5, 4.2, micro), 1.2, boxScale);
                 float motionAlphaFloor = 0.22 * smoothstep(0.8, 3.5, motionOutPx) + 0.65 * depthFactor;
                 float alpha = clamp(max(wConf / (histMass + wConf), motionAlphaFloor), 0.0, 1.0);
-                outPercep = mix(blendedHist, upsampled, alpha);
+                outPercep = mix(clampedHist, upsampled, alpha);
             }
         } else {
             // Unjittered fallback: smooth 12-tap SGSR v1 spatial input + bicubic variance-clamped temporal AA
@@ -380,10 +385,8 @@ void main() {
                 vec3 clampMax = min(boxMax + pad, m1 + gamma * sigma + pad);
                 vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
 
-                float calmTrust = 0.55 * (1.0 - smoothstep(0.25, 2.20, motionOutPx)) * (1.0 - depthFactor);
-                vec3 blendedHist = mix(clampedHist, historyColor, calmTrust);
                 float alpha = clamp(mix(0.10, 0.24, smoothstep(0.20, 2.50, motionOutPx)) + 0.76 * depthFactor, 0.10, 1.0);
-                outPercep = mix(blendedHist, spatialSgsr1, alpha);
+                outPercep = mix(clampedHist, spatialSgsr1, alpha);
             }
         }
     }

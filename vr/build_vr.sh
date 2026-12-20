@@ -19,7 +19,6 @@ glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp"  
 glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/unpack_eye_foveated_u8.comp"   -o "$OUT_DIR/spv/unpack.spv"
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/upscale_fullscreen.vert"       -o "$OUT_DIR/spv/upscale_vert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/upscale_foveated.frag"         -o "$OUT_DIR/spv/upscale_frag.spv"
-glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr1_hold.frag"               -o "$OUT_DIR/spv/sgsr1_hold.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_convert.frag"            -o "$OUT_DIR/spv/sgsr2_convert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"            -o "$OUT_DIR/spv/sgsr2_upscale.spv"
 
@@ -33,7 +32,6 @@ for spv_name, hdr_name, sym in [
     ("unpack.spv",        "unpack_eye_foveated_u8_spv.h",  "kUnpackEyeSpv"),
     ("upscale_vert.spv",  "upscale_fullscreen_vert_spv.h", "kUpscaleVertSpv"),
     ("upscale_frag.spv",  "upscale_foveated_frag_spv.h",   "kUpscaleFragSpv"),
-    ("sgsr1_hold.spv",    "sgsr1_hold_frag_spv.h",         "kSgsr1HoldSpv"),
     ("sgsr2_convert.spv", "sgsr2_convert_frag_spv.h",      "kSgsr2ConvertSpv"),
     ("sgsr2_upscale.spv", "sgsr2_upscale_frag_spv.h",      "kSgsr2UpscaleSpv"),
 ]:

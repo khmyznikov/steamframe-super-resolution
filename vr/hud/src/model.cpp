@@ -47,7 +47,7 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 
 static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
-           k == "zerocopy" || k == "fxaa" || k == "farsmooth" || k == "hold" || k == "affinity" ||
+           k == "zerocopy" || k == "fxaa" || k == "affinity" ||
            k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 

@@ -158,8 +158,8 @@ static void testLiveConfig() {
     readLiveConfig(paths, 1234, &own);
     CHECK(!own);
 
-    // Verify known shim/layer keys (alphass, fxaa, farsmooth, hold) survive HUD render_px edits
-    LiveConfig ext = parseLiveIni("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1536\nsharpness=0.45\nalphass=1\nfxaa=1\nfarsmooth=1\nhold=1\n");
+    // Verify known shim/layer keys (alphass, fxaa, eyetrack, zerocopy) survive HUD render_px edits
+    LiveConfig ext = parseLiveIni("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1536\nsharpness=0.45\nalphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\n");
     CHECK_EQ(ext.extra.size(), 4u);
     CHECK(writeLiveConfigs(paths, 658920, ext, &err));
     LiveConfig hudEdit = LiveConfig{};
@@ -168,7 +168,7 @@ static void testLiveConfig() {
     LiveConfig reloaded = readLiveConfig(paths, 658920, &own);
     CHECK_EQ(reloaded.renderPx, 1728);
     CHECK_EQ(reloaded.extra.size(), 4u);
-    CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\nfarsmooth=1\nhold=1\n") != std::string::npos);
+    CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\n") != std::string::npos);
 
     CHECK_EQ(kPresetCount, 4);
     for (const Preset& pr : kPresets) CHECK(!modeIsSplit(pr.mode));  // debug/split preset removed from the flyout

@@ -28,7 +28,6 @@
 #include <vulkan/vulkan.h>
 
 #include "sf_vr_shared_gaze.h"
-#include "sgsr1_hold_frag_spv.h"
 #include "sgsr2_convert_frag_spv.h"
 #include "sgsr2_upscale_frag_spv.h"
 #include "upscale_foveated_frag_spv.h"
@@ -156,32 +155,6 @@ static_assert(sizeof(VRTextureWithDepth_t) == 96, "VRTextureWithDepth_t ABI mism
 static_assert(sizeof(VRTextureWithPoseAndDepth_t) == 144, "VRTextureWithPoseAndDepth_t ABI mismatch");
 static_assert(sizeof(TrackedDevicePose_t) == 80, "TrackedDevicePose_t ABI mismatch");
 
-struct InputDigitalActionData_t {
-    bool     bActive;
-    uint8_t  pad0[7];
-    uint64_t activeOrigin;
-    bool     bState;
-    bool     bChanged;
-    uint8_t  pad1[2];
-    float    fUpdateTime;
-};
-static_assert(sizeof(InputDigitalActionData_t) == 24, "InputDigitalActionData_t ABI mismatch");
-
-struct InputAnalogActionData_t {
-    bool     bActive;
-    uint8_t  pad0[7];
-    uint64_t activeOrigin;
-    float    x;
-    float    y;
-    float    z;
-    float    deltaX;
-    float    deltaY;
-    float    deltaZ;
-    float    fUpdateTime;
-    uint8_t  pad1[4];
-};
-static_assert(sizeof(InputAnalogActionData_t) == 48, "InputAnalogActionData_t ABI mismatch");
-
 struct VRVulkanTextureData_t {
     uint64_t         m_nImage;
     VkDevice         m_pDevice;
@@ -261,7 +234,7 @@ struct Sgsr2UpscalePush {
     float   jitterY;
     float   scaleRatioX;
     float   scaleRatioY;
-    float   minLerp;
+    float   gazeHeadTanX;
     float   reset;
     float   sharpness;
     int32_t modeFlags;
@@ -273,23 +246,9 @@ struct Sgsr2UpscalePush {
     float   r10, r11, r12;
     float   r20, r21, r22;
     float   roiHalfTan;
+    float   gazeHeadTanY;
 };
-static_assert(sizeof(Sgsr2UpscalePush) == 120, "Sgsr2UpscalePush ABI mismatch");
-
-struct Sgsr1HoldPush {
-    float   rowU[4];
-    float   rowV[4];
-    float   rowW[4];
-    int32_t subRect[4];
-    int32_t sizes[4];
-    float   tangents[4];
-    float   forwardRoi[4];
-    float   invZ0;
-    float   invZ1;
-    float   sharpness;
-    int32_t modeFlags;
-};
-static_assert(sizeof(Sgsr1HoldPush) == 128, "Sgsr1HoldPush ABI mismatch");
+static_assert(sizeof(Sgsr2UpscalePush) == 124, "Sgsr2UpscalePush ABI mismatch");
 
 // --- Dynamic Vulkan function table ---
 
@@ -526,8 +485,6 @@ struct OpenVrState {
     int32_t     compareMode = COMPARE_FGPU;
     bool        hudOn = false;
     bool        fxaaOn = true;
-    bool        farSmoothOn = false;
-    bool        holdOn = false;
     bool        zeroCopyOn = false;
     bool        zeroCopyActive = false;
     bool        loggedZeroCopy = false;
@@ -586,13 +543,6 @@ struct OpenVrState {
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
 
-    void*       inputObj = nullptr;
-    void*       origInputVtbl[kMaxVtblSlots] = {};
-    void*       hookInputVtbl[kMaxVtblSlots] = {};
-    uint64_t    locoHandles[32] = {};
-    uint32_t    locoHandleCount = 0;
-    int32_t     locoCooldownFrames = 0;
-
     struct PoseJitterEntry {
         bool          valid = false;
         HmdMatrix34_t renderPose = {};
@@ -630,8 +580,6 @@ struct OpenVrState {
     float         prevEyeToWorld[2][12] = {};
     float         prevTanX0[2] = {}, prevTanX1[2] = {}, prevTanY0[2] = {}, prevTanY1[2] = {};
     uint32_t      histParity[2] = {};
-    uint32_t      holdQuietFrames = 0;
-    int32_t       holdRecoveryStage = 0;
 
     // Vulkan pipeline & ring-buffered output resources
     VkDispatch            vk = {};
@@ -650,14 +598,12 @@ struct OpenVrState {
     VkSampler             nearestSampler = VK_NULL_HANDLE;
     VkShaderModule        modVert = VK_NULL_HANDLE;
     VkShaderModule        modFrag = VK_NULL_HANDLE;
-    VkShaderModule        modSgsr1Hold = VK_NULL_HANDLE;
     VkShaderModule        modSgsr2Conv = VK_NULL_HANDLE;
     VkShaderModule        modSgsr2Up = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslGfx = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslSgsr2Conv = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslSgsr2Up = VK_NULL_HANDLE;
     VkPipelineLayout      plGfx = VK_NULL_HANDLE;
-    VkPipelineLayout      plSgsr1Hold = VK_NULL_HANDLE;
     VkPipelineLayout      plSgsr2Conv = VK_NULL_HANDLE;
     VkPipelineLayout      plSgsr2Up = VK_NULL_HANDLE;
     VkRenderPass          renderPass = VK_NULL_HANDLE;
@@ -665,7 +611,6 @@ struct OpenVrState {
     VkRenderPass          rpSgsr2Conv = VK_NULL_HANDLE;
     VkRenderPass          rpSgsr2Up = VK_NULL_HANDLE;
     VkPipeline            pipeline = VK_NULL_HANDLE;
-    VkPipeline            pipeSgsr1Hold = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Conv = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Up = VK_NULL_HANDLE;
     VkDescriptorPool      descPool = VK_NULL_HANDLE;
@@ -827,10 +772,6 @@ static void loadInitialPathsAndTarget() {
                         gSt.hudOn = (atoi(p + 4) != 0);
                     } else if (strncmp(p, "fxaa=", 5) == 0) {
                         gSt.fxaaOn = (atoi(p + 5) != 0);
-                    } else if (strncmp(p, "farsmooth=", 10) == 0) {
-                        gSt.farSmoothOn = (atoi(p + 10) != 0);
-                    } else if (strncmp(p, "hold=", 5) == 0) {
-                        gSt.holdOn = (atoi(p + 5) != 0);
                     } else if (strncmp(p, "zerocopy=", 9) == 0) {
                         gSt.zeroCopyOn = (atoi(p + 9) != 0);
                     } else if (strncmp(p, "affinity=", 9) == 0) {
@@ -893,10 +834,6 @@ static void pollLiveConfig(double now) {
             gSt.hudOn = (atoi(p + 4) != 0);
         } else if (strncmp(p, "fxaa=", 5) == 0) {
             gSt.fxaaOn = (atoi(p + 5) != 0);
-        } else if (strncmp(p, "farsmooth=", 10) == 0) {
-            gSt.farSmoothOn = (atoi(p + 10) != 0);
-        } else if (strncmp(p, "hold=", 5) == 0) {
-            gSt.holdOn = (atoi(p + 5) != 0);
         } else if (strncmp(p, "zerocopy=", 9) == 0) {
             bool wantZc = (atoi(p + 9) != 0);
             if (wantZc != gSt.zeroCopyOn) {
@@ -1148,7 +1085,6 @@ static void destroyVulkanState() {
     if (gSt.descPool)       v.DestroyDescriptorPool(gSt.vkDevice, gSt.descPool, nullptr);
     if (gSt.pipeSgsr2Up)    v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
     if (gSt.pipeSgsr2Conv)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
-    if (gSt.pipeSgsr1Hold)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr1Hold, nullptr);
     if (gSt.pipeline)       v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
     if (gSt.rpSgsr2Up)      v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Up, nullptr);
     if (gSt.rpSgsr2Conv)    v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
@@ -1156,14 +1092,12 @@ static void destroyVulkanState() {
     if (gSt.renderPass)     v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
     if (gSt.plSgsr2Up)      v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Up, nullptr);
     if (gSt.plSgsr2Conv)    v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Conv, nullptr);
-    if (gSt.plSgsr1Hold)    v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr1Hold, nullptr);
     if (gSt.plGfx)          v.DestroyPipelineLayout(gSt.vkDevice, gSt.plGfx, nullptr);
     if (gSt.dslSgsr2Up)     v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Up, nullptr);
     if (gSt.dslSgsr2Conv)   v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Conv, nullptr);
     if (gSt.dslGfx)         v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslGfx, nullptr);
     if (gSt.modSgsr2Up)     v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Up, nullptr);
     if (gSt.modSgsr2Conv)   v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Conv, nullptr);
-    if (gSt.modSgsr1Hold)   v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr1Hold, nullptr);
     if (gSt.modVert)        v.DestroyShaderModule(gSt.vkDevice, gSt.modVert, nullptr);
     if (gSt.modFrag)        v.DestroyShaderModule(gSt.vkDevice, gSt.modFrag, nullptr);
     if (gSt.nearestSampler) v.DestroySampler(gSt.vkDevice, gSt.nearestSampler, nullptr);
@@ -1171,11 +1105,11 @@ static void destroyVulkanState() {
 
     gSt.cmdPool = VK_NULL_HANDLE;
     gSt.descPool = VK_NULL_HANDLE;
-    gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeSgsr1Hold = gSt.pipeline = VK_NULL_HANDLE;
+    gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeline = VK_NULL_HANDLE;
     gSt.rpSgsr2Up = gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
-    gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plSgsr1Hold = gSt.plGfx = VK_NULL_HANDLE;
+    gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plGfx = VK_NULL_HANDLE;
     gSt.dslSgsr2Up = gSt.dslSgsr2Conv = gSt.dslGfx = VK_NULL_HANDLE;
-    gSt.modSgsr2Up = gSt.modSgsr2Conv = gSt.modSgsr1Hold = gSt.modVert = gSt.modFrag = VK_NULL_HANDLE;
+    gSt.modSgsr2Up = gSt.modSgsr2Conv = gSt.modVert = gSt.modFrag = VK_NULL_HANDLE;
     gSt.nearestSampler = gSt.linearSampler = VK_NULL_HANDLE;
     gSt.vkDevice = VK_NULL_HANDLE;
 }
@@ -1218,12 +1152,10 @@ static bool ensureVulkanPipeline(
 
     VkShaderModuleCreateInfo smV  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleVertSpv),  kUpscaleVertSpv};
     VkShaderModuleCreateInfo smF  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleFragSpv),  kUpscaleFragSpv};
-    VkShaderModuleCreateInfo smH1 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr1HoldSpv),    kSgsr1HoldSpv};
     VkShaderModuleCreateInfo smC2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2ConvertSpv), kSgsr2ConvertSpv};
     VkShaderModuleCreateInfo smU2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2UpscaleSpv), kSgsr2UpscaleSpv};
     if (v.CreateShaderModule(gSt.vkDevice, &smV,  nullptr, &gSt.modVert)      != VK_SUCCESS ||
         v.CreateShaderModule(gSt.vkDevice, &smF,  nullptr, &gSt.modFrag)      != VK_SUCCESS ||
-        v.CreateShaderModule(gSt.vkDevice, &smH1, nullptr, &gSt.modSgsr1Hold) != VK_SUCCESS ||
         v.CreateShaderModule(gSt.vkDevice, &smC2, nullptr, &gSt.modSgsr2Conv) != VK_SUCCESS ||
         v.CreateShaderModule(gSt.vkDevice, &smU2, nullptr, &gSt.modSgsr2Up)   != VK_SUCCESS) return false;
 
@@ -1339,10 +1271,6 @@ static bool ensureVulkanPipeline(
     VkPipelineLayoutCreateInfo plU2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Up, 1, &pcrU2};
     if (v.CreatePipelineLayout(gSt.vkDevice, &plU2Ci, nullptr, &gSt.plSgsr2Up) != VK_SUCCESS) return false;
 
-    VkPushConstantRange pcrHold = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Sgsr1HoldPush)};
-    VkPipelineLayoutCreateInfo plHoldCi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Up, 1, &pcrHold};
-    if (v.CreatePipelineLayout(gSt.vkDevice, &plHoldCi, nullptr, &gSt.plSgsr1Hold) != VK_SUCCESS) return false;
-
     // Pass 1 RenderPass: RGBA16F MotionDepthClip -> SHADER_READ_ONLY_OPTIMAL
     VkAttachmentDescription attConv = att;
     attConv.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1363,11 +1291,6 @@ static bool ensureVulkanPipeline(
     gpCi.layout = gSt.plSgsr2Up;
     gpCi.renderPass = gSt.renderPass;
     if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Up) != VK_SUCCESS) return false;
-
-    stages[1].module = gSt.modSgsr1Hold;
-    gpCi.layout = gSt.plSgsr1Hold;
-    gpCi.renderPass = gSt.renderPass;
-    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr1Hold) != VK_SUCCESS) return false;
 
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 384};
     VkDescriptorPoolCreateInfo dpCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 1, &ps};
@@ -1891,8 +1814,7 @@ static void computeUvToPrevUv(
     int eye, const HmdMatrix34_t& hmdPose, const VRTextureDepthInfo_t& depthInfo,
     float tx0, float tx1, float ty0, float ty1,
     float jx, float jy, uint32_t subW, uint32_t subH,
-    bool forceReset, float outCols[16], bool& outReverseZ, float& outReset,
-    float* outInvZ0 = nullptr, float* outInvZ1 = nullptr, float* outRotPx = nullptr
+    bool forceReset, float outCols[16], bool& outReverseZ, float& outReset
 ) {
     float curE2W[12] = {};
     mulAffine34(hmdPose, gSt.eyeGeom[eye].e2h, curE2W);
@@ -1964,31 +1886,9 @@ static void computeUvToPrevUv(
     }
     float c1 = (invFar - invNear) / (zNormFar - zNormNear);
     float c0 = invNear - c1 * zNormNear;
-    if (outInvZ0) *outInvZ0 = outReverseZ ? (c0 + c1) : c0;
-    if (outInvZ1) *outInvZ1 = outReverseZ ? -c1 : c1;
 
     float dx = tx1 - tx0;
     float dy = ty1 - ty0;
-    if (outRotPx) {
-        if (cut) {
-            *outRotPx = 999.0f;
-        } else {
-            // Cancellation-free bounded rotation angle from A = prevR^T * curR via atan2(2*sin, 2*cos)
-            float rx = A[7] - A[5];
-            float ry = A[2] - A[6];
-            float rz = A[3] - A[1];
-            float s2 = sqrtf(rx * rx + ry * ry + rz * rz);
-            float c2 = A[0] + A[4] + A[8] - 1.0f;
-            float thetaRad = atan2f(s2, c2);
-            float rpx = thetaRad * (static_cast<float>(subW) / fmaxf(fabsf(dx), 0.1f));
-            if (!__builtin_isfinite(rpx) || rpx < 0.0f) {
-                cut = true;
-                *outRotPx = 999.0f;
-            } else {
-                *outRotPx = (rpx > 999.0f) ? 999.0f : rpx;
-            }
-        }
-    }
     float tx0Eff = tx0 - (jx / static_cast<float>(subW)) * dx;
     float ty0Eff = ty0 - (jy / static_cast<float>(subH)) * dy;
 
@@ -2061,14 +1961,8 @@ static void hook_SysGetRecommendedRenderTargetSize(void* self, uint32_t* pnWidth
     *pnHeight = sh;
 }
 
-static bool wantFullSgsr2Jitter() {
-    const char* fullEnv = getenv("SF_VR_SGSR2_FULL");
-    return (fullEnv && strcmp(fullEnv, "1") == 0);
-}
-
 static bool shouldApplyJitter(int eEye, uint32_t& outW, uint32_t& outH) {
     if (eEye != 0 && eEye != 1) return false;
-    if (!wantFullSgsr2Jitter()) return false;
     const char* jitEnv = getenv("SF_VR_SGSR2_JITTER");
     if (jitEnv && strcmp(jitEnv, "0") == 0) return false;
     if (gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT) return false;
@@ -2315,104 +2209,6 @@ static int hook_CompositorWaitGetPoses(
     return rc;
 }
 
-static bool containsSubstrCI(const char* hay, const char* needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    for (const char* h = hay; *h; h++) {
-        const char* p = h;
-        const char* n = needle;
-        while (*p && *n) {
-            char cp = (*p >= 'A' && *p <= 'Z') ? static_cast<char>(*p + 32) : *p;
-            char cn = (*n >= 'A' && *n <= 'Z') ? static_cast<char>(*n + 32) : *n;
-            if (cp != cn) break;
-            p++;
-            n++;
-        }
-        if (*n == '\0') return true;
-    }
-    return false;
-}
-
-static bool isLocomotionActionName(const char* name) {
-    if (!name || !name[0]) return false;
-    if (containsSubstrCI(name, "handpose") || containsSubstrCI(name, "pointer") ||
-        containsSubstrCI(name, "skeleton") || containsSubstrCI(name, "curl") ||
-        containsSubstrCI(name, "trigger")  || containsSubstrCI(name, "attack") ||
-        containsSubstrCI(name, "eject")    || containsSubstrCI(name, "bugbait") ||
-        containsSubstrCI(name, "menu")     || containsSubstrCI(name, "haptic") ||
-        containsSubstrCI(name, "handbrake")|| containsSubstrCI(name, "lights") ||
-        containsSubstrCI(name, "squad")) {
-        return false;
-    }
-    return containsSubstrCI(name, "/move")      || containsSubstrCI(name, "locomotion") ||
-           containsSubstrCI(name, "walk")       || containsSubstrCI(name, "strafe")     ||
-           containsSubstrCI(name, "turn")       || containsSubstrCI(name, "/jump")      ||
-           containsSubstrCI(name, "accelerate") || containsSubstrCI(name, "/brake")     ||
-           containsSubstrCI(name, "/boost")     || containsSubstrCI(name, "steer")      ||
-           containsSubstrCI(name, "drive")      || containsSubstrCI(name, "teleport")   ||
-           containsSubstrCI(name, "dash");
-}
-
-static bool isLocomotionHandleLocked(uint64_t handle) {
-    if (handle == 0) return false;
-    for (uint32_t i = 0; i < gSt.locoHandleCount; i++) {
-        if (gSt.locoHandles[i] == handle) return true;
-    }
-    return false;
-}
-
-static int hook_InputGetActionHandle(void* self, const char* pchActionName, uint64_t* pHandle) {
-    using PFN_Orig = int (*)(void*, const char*, uint64_t*);
-    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[2]);
-    int rc = orig(self, pchActionName, pHandle);
-    if (rc == 0 && pchActionName && pHandle && *pHandle != 0 && isLocomotionActionName(pchActionName)) {
-        SpinGuard lk;
-        if (!isLocomotionHandleLocked(*pHandle) && gSt.locoHandleCount < 32u) {
-            gSt.locoHandles[gSt.locoHandleCount++] = *pHandle;
-            logMsg("Registered locomotion action '%s' -> 0x%llx",
-                   pchActionName, static_cast<unsigned long long>(*pHandle));
-        }
-    }
-    return rc;
-}
-
-static int hook_InputGetDigitalActionData(
-    void* self, uint64_t action, InputDigitalActionData_t* pActionData,
-    uint32_t unActionDataSize, uint64_t ulRestrictToDevice
-) {
-    using PFN_Orig = int (*)(void*, uint64_t, InputDigitalActionData_t*, uint32_t, uint64_t);
-    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[5]);
-    int rc = orig(self, action, pActionData, unActionDataSize, ulRestrictToDevice);
-    if (rc == 0 && pActionData && unActionDataSize >= 18u && pActionData->bActive && pActionData->bState) {
-        SpinGuard lk;
-        if (isLocomotionHandleLocked(action) && gSt.locoCooldownFrames < 18) {
-            gSt.locoCooldownFrames = 18;
-        }
-    }
-    return rc;
-}
-
-static int hook_InputGetAnalogActionData(
-    void* self, uint64_t action, InputAnalogActionData_t* pActionData,
-    uint32_t unActionDataSize, uint64_t ulRestrictToDevice
-) {
-    using PFN_Orig = int (*)(void*, uint64_t, InputAnalogActionData_t*, uint32_t, uint64_t);
-    auto orig = reinterpret_cast<PFN_Orig>(gSt.origInputVtbl[6]);
-    int rc = orig(self, action, pActionData, unActionDataSize, ulRestrictToDevice);
-    if (rc == 0 && pActionData && unActionDataSize >= 24u && pActionData->bActive) {
-        float x = pActionData->x;
-        float y = pActionData->y;
-        if ((x * x + y * y) >= (0.08f * 0.08f)) {
-            SpinGuard lk;
-            bool isLoco = isLocomotionHandleLocked(action) ||
-                          (gSt.locoHandleCount == 0u && (fabsf(y) >= 0.08f || x <= -0.08f));
-            if (isLoco) {
-                gSt.locoCooldownFrames = 24; // ~266 ms at 90 Hz covers Source Engine stop-friction coasting
-            }
-        }
-    }
-    return rc;
-}
-
 static int hook_CompositorSubmit(
     void* self, int eEye, const Texture_t* pTexture, const VRTextureBounds_t* pBounds, int nSubmitFlags
 ) {
@@ -2509,7 +2305,7 @@ static int hook_CompositorSubmit(
         if (outW > 0 && gSt.zeroCopyOn && gSt.zcWarmupFrames == 0 &&
             gSt.compVer >= 29 && self == gSt.compObj &&
             gSt.origCompVtbl[5] != nullptr &&
-            gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT && !gSt.holdOn) {
+            gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT) {
             getSubmitTexPtr = gSt.origCompVtbl[5];
         }
     }
@@ -2599,10 +2395,8 @@ static int hook_CompositorSubmit(
             }
         }
 
-        // Check if depth-guided temporal hold (SGSR v1 or v2) or 2-pass SGSR v2 is active
+        // Check if 2-pass temporal SGSR v2 is active
         bool wantSgsr2 = (gSt.dispMode == DISP_SGSR2 || gSt.dispMode == DISP_SGSR2_SPLIT);
-        bool wantDepthHold = wantSgsr2 ||
-                             ((gSt.dispMode == DISP_SGSR1 || gSt.dispMode == DISP_SGSR1_SPLIT) && gSt.holdOn);
         const VRTextureDepthInfo_t* depthInfo = nullptr;
         const VRVulkanTextureData_t* depthVd = nullptr;
         uint32_t depthLayer = 0;
@@ -2610,7 +2404,7 @@ static int hook_CompositorSubmit(
         VkImageAspectFlags depthBarrierAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         VkImageView depthView = VK_NULL_HANDLE;
 
-        if (wantDepthHold && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
+        if (wantSgsr2 && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
                 depthInfo = &reinterpret_cast<const VRTextureWithPoseAndDepth_t*>(pTexture)->depth;
             } else {
@@ -2639,17 +2433,12 @@ static int hook_CompositorSubmit(
 
         uint32_t mdaTargetW = (eyeInW / 2u >= 64u) ? (eyeInW / 2u) : eyeInW;
         uint32_t mdaTargetH = (eyeInH / 2u >= 64u) ? (eyeInH / 2u) : eyeInH;
-        bool fullSgsr2 = wantFullSgsr2Jitter();
-        bool useSgsr2 = wantSgsr2 && fullSgsr2 && (depthView != VK_NULL_HANDLE) && ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH);
-        bool useHold = wantDepthHold && !useSgsr2 && !isMsaa && (depthView != VK_NULL_HANDLE) &&
-                       (depthVd->m_nWidth == vd->m_nWidth) && (depthVd->m_nHeight == vd->m_nHeight);
-        if (!useHold && !useSgsr2) {
-            gSt.prevEyeValid[eEye] = false;
-        }
-        gSt.sgsr2DepthActive = (useHold || useSgsr2);
+        bool useSgsr2 = wantSgsr2 && (depthView != VK_NULL_HANDLE) && ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH);
         if (!useSgsr2) {
+            gSt.prevEyeValid[eEye] = false;
             gSt.sgsr2JitterActive = false;
         }
+        gSt.sgsr2DepthActive = useSgsr2;
 
         auto& v = gSt.vk;
         uint32_t slot = gSt.eyeRingIdx[eEye]++ & (kRing - 1u);
@@ -2658,7 +2447,7 @@ static int hook_CompositorSubmit(
         VkFramebuffer zcFbo = VK_NULL_HANDLE;
         bool useZeroCopy = false;
         uint32_t zcLayer = 0u;
-        if (zcBorrowedImg != 0 && !useHold && !useSgsr2) {
+        if (zcBorrowedImg != 0 && !useSgsr2) {
             gSt.lastEyeZcImg[eEye] = zcBorrowedImg;
             if (gSt.lastEyeZcImg[0] != 0 && gSt.lastEyeZcImg[0] == gSt.lastEyeZcImg[1]) {
                 gSt.zcIsStereoArray = true;
@@ -2676,7 +2465,7 @@ static int hook_CompositorSubmit(
             }
         }
         if (!useZeroCopy) {
-            if (useHold || useSgsr2 || !gSt.zeroCopyOn) {
+            if (useSgsr2 || !gSt.zeroCopyOn) {
                 gSt.zcWarmupFrames = 4;
                 gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
                 gSt.zcIsStereoArray = false;
@@ -2755,178 +2544,7 @@ static int hook_CompositorSubmit(
         float roiNorm = fminf(static_cast<float>((gSt.roiLowPx / 4) * 4) / 1536.0f, 1.0f);
         float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL);
 
-        if (useHold) {
-            // 1-pass Foveated Thin-Feature Persistence + Calm SGSR v1:
-            // Zero intermediate MDA pass, zero camera jitter, and reads depth/history ONLY inside the fovea!
-            uint32_t prevSlot = (slot + kRing - 1u) & (kRing - 1u);
-            VkImage prevOutImg = gSt.outImgs[eEye][prevSlot];
-            VkImage depthVkImg = reinterpret_cast<VkImage>(depthVd->m_nImage);
-
-            VkImageMemoryBarrier preBarriers[2] = {};
-            preBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            preBarriers[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            preBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            preBarriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            preBarriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            preBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[0].image = depthVkImg;
-            preBarriers[0].subresourceRange = {depthBarrierAspect, 0, 1, depthLayer, 1};
-
-            preBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            preBarriers[1].srcAccessMask = gSt.prevEyeValid[eEye] ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
-            preBarriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            preBarriers[1].oldLayout = gSt.prevEyeValid[eEye] ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-            preBarriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            preBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[1].image = prevOutImg;
-            preBarriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            v.CmdPipelineBarrier(cb,
-                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, preBarriers);
-
-            VkDescriptorImageInfo diHold[3] = {
-                {gSt.linearSampler,  srcColorView,                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {gSt.nearestSampler, depthView,                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {gSt.linearSampler,  gSt.outViews[eEye][prevSlot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            };
-            VkWriteDescriptorSet wrHold = {
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Up[eEye][slot],
-                0, 0, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, diHold, nullptr, nullptr
-            };
-            v.UpdateDescriptorSets(gSt.vkDevice, 1, &wrHold, 0, nullptr);
-
-            HmdMatrix34_t hmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
-            bool poseValid = false;
-            int poseSrc = 0;
-            float subDet = 0.0f, waitDet = 0.0f;
-            if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
-                const HmdMatrix34_t& cand = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
-                if (isRigidPose34(cand, 10000.0f, &subDet)) {
-                    hmdPose = cand;
-                    poseValid = true;
-                    poseSrc = 1;
-                }
-            }
-            if (!poseValid && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f, &waitDet)) {
-                hmdPose = gSt.lastWaitHmdPose;
-                poseValid = true;
-                poseSrc = 2;
-            }
-
-            bool activeHold = wantSgsr2 || gSt.holdOn;
-            bool forceReset = !activeHold || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0) || !poseValid;
-            float uvCols[16] = {};
-            bool revZ = false;
-            float resetVal = 0.0f, invZ0 = 0.0f, invZ1 = 0.0f, rotPx = 0.0f;
-            computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
-                              0.0f, 0.0f, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal, &invZ0, &invZ1, &rotPx);
-
-            // Experiment 18 binocular head-turn + controller stick locomotion/strafe veto:
-            // Keep hold active across standing VR sway (< 3.4 px/frame); cut instantly on stick or deliberate head turns!
-            bool locoMoving = (gSt.locoCooldownFrames > 0);
-            if (eEye == 0) {
-                if (forceReset || resetVal > 0.5f || rotPx >= 3.40f || locoMoving) {
-                    gSt.holdQuietFrames = 0;
-                } else if (gSt.holdQuietFrames < 1000u) {
-                    gSt.holdQuietFrames++;
-                }
-                if (gSt.holdQuietFrames == 0u)      gSt.holdRecoveryStage = 0;
-                else if (gSt.holdQuietFrames == 1u) gSt.holdRecoveryStage = 2;
-                else                                gSt.holdRecoveryStage = 3;
-                if ((gSt.frames % 450u) == 60u) {
-                    logMsg("HoldPose frame=%llu src=%d subDet=%.4f rotPx=%.3f loco=%d quiet=%u stage=%d",
-                           static_cast<unsigned long long>(gSt.frames), poseSrc, subDet, rotPx,
-                           gSt.locoCooldownFrames, gSt.holdQuietFrames, gSt.holdRecoveryStage);
-                }
-            } else {
-                if (forceReset || resetVal > 0.5f || rotPx >= 3.40f || locoMoving) {
-                    gSt.holdQuietFrames = 0;
-                    gSt.holdRecoveryStage = 0;
-                }
-                if (gSt.locoCooldownFrames > 0) gSt.locoCooldownFrames--;
-            }
-
-            Sgsr1HoldPush pcHold = {};
-            auto packRow = [&](float dst[4], int row) {
-                dst[0] = uvCols[row];
-                dst[1] = uvCols[4 + row];
-                dst[2] = uvCols[8 + row];
-                dst[3] = uvCols[12 + row];
-                if (revZ) {
-                    dst[3] += dst[2];
-                    dst[2] = -dst[2];
-                }
-            };
-            packRow(pcHold.rowU, 0);
-            packRow(pcHold.rowV, 1);
-            packRow(pcHold.rowW, 3);
-            pcHold.subRect[0] = hasSubrect ? srcX : 0;
-            pcHold.subRect[1] = hasSubrect ? srcY : 0;
-            pcHold.subRect[2] = static_cast<int32_t>(eyeInW);
-            pcHold.subRect[3] = static_cast<int32_t>(eyeInH);
-            pcHold.sizes[0]   = static_cast<int32_t>(vd->m_nWidth);
-            pcHold.sizes[1]   = static_cast<int32_t>(vd->m_nHeight);
-            pcHold.sizes[2]   = static_cast<int32_t>(outW);
-            pcHold.sizes[3]   = static_cast<int32_t>(outH);
-            pcHold.tangents[0] = tanX0;
-            pcHold.tangents[1] = tanX1;
-            pcHold.tangents[2] = tanY0;
-            pcHold.tangents[3] = tanY1;
-            float egx = eg.R[0] * eyeGazeTanX + eg.R[3] * eyeGazeTanY - eg.R[6];
-            float egy = eg.R[1] * eyeGazeTanX + eg.R[4] * eyeGazeTanY - eg.R[7];
-            float egz = eg.R[2] * eyeGazeTanX + eg.R[5] * eyeGazeTanY - eg.R[8];
-            float invGazeLen = 1.0f / sqrtf(fmaxf(egx * egx + egy * egy + egz * egz, 1e-8f));
-            pcHold.forwardRoi[0] = -egx * invGazeLen;
-            pcHold.forwardRoi[1] = -egy * invGazeLen;
-            pcHold.forwardRoi[2] = -egz * invGazeLen;
-            pcHold.forwardRoi[3] = roiHalfTan;
-            pcHold.invZ0 = invZ0;
-            pcHold.invZ1 = invZ1;
-            pcHold.sharpness = gSt.sharpness;
-            int holdStageBits = activeHold ? (gSt.holdRecoveryStage & 3) : 0;
-            bool isSplitHold = (gSt.dispMode == DISP_SGSR1_SPLIT || gSt.dispMode == DISP_SGSR2_SPLIT);
-            pcHold.modeFlags = (gSt.hudOn ? 16 : 0) |
-                               (isSplitHold ? 512 : 0) |
-                               (isSrgb ? 2048 : 0) |
-                               (hasSubrect ? 4096 : 0) |
-                               (gSt.fxaaOn ? 8192 : 0) |
-                               ((resetVal > 0.5f) ? 16384 : 0) |
-                               (wantSgsr2 ? 32768 : 0) |
-                               (holdStageBits << 16);
-
-            VkRenderPassBeginInfo rpHoldBi = {
-                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
-                gSt.renderPass, gSt.outFbos[eEye][slot], {{0, 0}, {outW, outH}}, 0, nullptr
-            };
-            v.CmdBeginRenderPass(cb, &rpHoldBi, VK_SUBPASS_CONTENTS_INLINE);
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr1Hold);
-            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr1Hold, 0, 1, &gSt.dsSgsr2Up[eEye][slot], 0, nullptr);
-            VkViewport vpHold = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
-            VkRect2D scHold = {{0, 0}, {outW, outH}};
-            v.CmdSetViewport(cb, 0, 1, &vpHold);
-            v.CmdSetScissor(cb, 0, 1, &scHold);
-            v.CmdPushConstants(cb, gSt.plSgsr1Hold, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcHold), &pcHold);
-            v.CmdDraw(cb, 3, 1, 0, 0);
-            v.CmdEndRenderPass(cb);
-
-            VkImageMemoryBarrier postBarriers[2] = {preBarriers[0], preBarriers[1]};
-            postBarriers[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            postBarriers[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            postBarriers[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            postBarriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-            postBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            postBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            postBarriers[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            postBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, postBarriers);
-        } else if (useSgsr2) {
+        if (useSgsr2) {
             uint32_t prevSlot = (slot + kRing - 1u) & (kRing - 1u);
             VkImage prevOutImg = gSt.outImgs[eEye][prevSlot];
             VkImage depthVkImg = reinterpret_cast<VkImage>(depthVd->m_nImage);
@@ -3113,16 +2731,17 @@ static int hook_CompositorSubmit(
                 static_cast<int32_t>(eyeInW), static_cast<int32_t>(eyeInH),
                 static_cast<int32_t>(outW), static_cast<int32_t>(outH),
                 jx, jy, sx, sy,
-                0.15f, resetVal, gSt.sharpness,
+                eyeGazeTanX, resetVal, gSt.sharpness,
                 (gSt.hudOn ? 16 : 0) |
                 ((gSt.compareMode & 3) << 7) |
                 ((gSt.dispMode == DISP_SGSR2_SPLIT) ? 512 : 0) |
-                (isSrgb ? 2048 : 0),
+                (isSrgb ? 2048 : 0) |
+                (gSt.eyeTrackActive ? 16384 : 0),
                 tanX0, tanX1, tanY0, tanY1,
                 eg.R[0], eg.R[1], eg.R[2],
                 eg.R[3], eg.R[4], eg.R[5],
                 eg.R[6], eg.R[7], eg.R[8],
-                roiHalfTan
+                roiHalfTan, eyeGazeTanY
             };
             v.CmdPushConstants(cb, gSt.plSgsr2Up, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcUp), &pcUp);
             v.CmdDraw(cb, 3, 1, 0, 0);
@@ -3264,9 +2883,6 @@ static void hook_CoreCleanup(void* self) {
         gSt.eyeBlinkHoldFrames = 0;
         gSt.compObj = nullptr;
         gSt.compVer = 0;
-        gSt.inputObj = nullptr;
-        gSt.locoHandleCount = 0;
-        gSt.locoCooldownFrames = 0;
     }
     using PFN_Cleanup = void (*)(void*);
     auto orig = reinterpret_cast<PFN_Cleanup>(gSt.origCoreVtbl[1]);
@@ -3310,24 +2926,6 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
                 gSt.hookCompVtbl[gSt.compSubmitSlot] = reinterpret_cast<void*>(&hook_CompositorSubmit);
                 *reinterpret_cast<void***>(iface) = gSt.hookCompVtbl;
                 logMsg("Hooked %s (%p) submitSlot=%d", pchNameAndVersion, iface, gSt.compSubmitSlot);
-            }
-        }
-    } else if (strncmp(pchNameAndVersion, "IVRInput_", 9) == 0) {
-        int ver = atoi(pchNameAndVersion + 9);
-        if (ver >= 4) {
-            void** vptr = *reinterpret_cast<void***>(iface);
-            if (vptr && vptr != gSt.hookInputVtbl) {
-                gSt.inputObj = iface;
-                size_t nSlots = (ver >= 11) ? 36u : ((ver == 10) ? 32u : 28u);
-                memset(gSt.origInputVtbl, 0, sizeof(gSt.origInputVtbl));
-                memset(gSt.hookInputVtbl, 0, sizeof(gSt.hookInputVtbl));
-                memcpy(gSt.origInputVtbl, vptr, nSlots * sizeof(void*));
-                memcpy(gSt.hookInputVtbl, vptr, nSlots * sizeof(void*));
-                gSt.hookInputVtbl[2] = reinterpret_cast<void*>(&hook_InputGetActionHandle);
-                gSt.hookInputVtbl[5] = reinterpret_cast<void*>(&hook_InputGetDigitalActionData);
-                gSt.hookInputVtbl[6] = reinterpret_cast<void*>(&hook_InputGetAnalogActionData);
-                *reinterpret_cast<void***>(iface) = gSt.hookInputVtbl;
-                logMsg("Hooked %s (%p) slots=%zu", pchNameAndVersion, iface, nSlots);
             }
         }
     }

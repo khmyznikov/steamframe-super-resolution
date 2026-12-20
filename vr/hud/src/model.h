@@ -25,6 +25,7 @@ inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 41854
 inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
 inline constexpr const char* kVkMsrtssSoName = "libVkLayer_SF_vr_msrtss.so";
+inline constexpr const char* kVkCompositorSoName = "libVkLayer_SF_vr_compositor.so";
 inline constexpr const char* kLayerManifestName = "XrApiLayer_SF_vr_upscale.json";
 inline constexpr const char* kEnableMarker = "ENABLE_SF_VR_UPSCALE=1";
 
@@ -115,8 +116,10 @@ struct HudPaths {
     std::string sockContainer() const;
     std::string openvrShimHost() const;
     std::string vkMsrtssSoHost() const;
+    std::string vkCompositorSoHost() const;
     std::string hostImplicitManifest() const;
     std::string hostVulkanImplicitManifest() const;
+    std::string hostVulkanCompositorManifest() const;
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
@@ -203,6 +206,7 @@ struct StageResult {
     bool hostGlibc = false;
     bool openvrShim = false;
     bool vulkanLayer = false;
+    bool compositorLayer = false;
     std::string error;
 };
 // Stages the Lepton Bionic + host glibc implicit OpenXR layers from the layer build dir.

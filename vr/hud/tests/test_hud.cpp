@@ -254,6 +254,7 @@ static void testStaging() {
     put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
     put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
     put(p.layerBuildDir + "/libVkLayer_SF_vr_msrtss.so", "vk_msrtss");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_compositor.so", "vk_comp");
     mkdirs(p.steamRoot + "/androidarm64");
     mkdirs(p.steamRoot + "/steamapps/common/Lepton");
     StageResult r = ensureLayersStaged(p);
@@ -262,12 +263,17 @@ static void testStaging() {
     CHECK(r.hostGlibc);
     CHECK(r.openvrShim);
     CHECK(r.vulkanLayer);
+    CHECK(r.compositorLayer);
     CHECK_EQ(slurp(p.steamRoot + "/androidarm64/libXrApiLayer_SF_vr_upscale.so"), std::string("bionic"));
     CHECK_EQ(slurp(p.openvrShimHost()), std::string("openvr_shim"));
     CHECK_EQ(slurp(p.vkMsrtssSoHost()), std::string("vk_msrtss"));
-    Json vkM;
+    CHECK_EQ(slurp(p.vkCompositorSoHost()), std::string("vk_comp"));
+    Json vkM, vkCompM;
     CHECK(Json::parse(slurp(p.hostVulkanImplicitManifest()), vkM));
     CHECK_EQ(vkM.get("layer").get("library_path").asString(), p.vkMsrtssSoHost());
+    CHECK(Json::parse(slurp(p.hostVulkanCompositorManifest()), vkCompM));
+    CHECK_EQ(vkCompM.get("layer").get("library_path").asString(), p.vkCompositorSoHost());
+    CHECK_EQ(vkCompM.get("layer").get("name").asString(), std::string("VK_LAYER_SF_vr_compositor"));
     Json lepton, host;
     CHECK(Json::parse(slurp(p.steamRoot + "/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/"
                             "XrApiLayer_SF_vr_upscale.json"),

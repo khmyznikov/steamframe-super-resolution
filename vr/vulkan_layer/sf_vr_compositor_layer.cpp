@@ -1,0 +1,1134 @@
+/* Steam Frame Phase 4: Compositor-Fused Calm SGSR v1 + Ridge FXAA Layer (libVkLayer_SF_vr_compositor.so)
+ *
+ * Surgical implicit Vulkan layer targeting SteamVR's vrcompositor (DrawSceneFoveated):
+ *   - Inactive (zero-hook passthrough) for every process except `vrcompositor` (or SF_VR_COMP_FORCE=1 in tests)
+ *   - Identifies Valve's `shaders/vulkan/fsharp_vr_ps.spv` deterministically (64-bit FNV-1a + exact SPIR-V ABI check)
+ *   - Builds pre-specialized Calm SGSR v1 + Texel-Snapped Ridge FXAA pipelines alongside Valve's stock VkPipeline
+ *   - Hot-switches live via `compfuse=0|1`, `fxaa=0|1`, `hud=0|1`, `sharpness=...` in live.ini inside vkCmdBindPipeline
+ *     with ZERO filesystem edits to /opt/steamvr and instant zero-restart A/B toggling!
+ *   - Freestanding C++17 (-fno-exceptions -fno-rtti -nostdlib++, NEEDED: libc.so.6, libm.so.6 only)
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <vulkan/vk_layer.h>
+#include <vulkan/vulkan.h>
+
+#include "fsharp_vr_calm_spv.h"
+
+namespace {
+
+struct SpinLock {
+    volatile char flag = 0;
+    void lock()   { while (__atomic_test_and_set(&flag, __ATOMIC_ACQUIRE)) {} }
+    void unlock() { __atomic_clear(&flag, __ATOMIC_RELEASE); }
+};
+
+struct LockGuard {
+    SpinLock& lk;
+    explicit LockGuard(SpinLock& l) : lk(l) { lk.lock(); }
+    ~LockGuard() { lk.unlock(); }
+};
+
+static double nowMs() {
+    timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) * 1e-6;
+}
+
+static inline void* dispatchKey(const void* obj) {
+    return obj ? *reinterpret_cast<void* const*>(obj) : nullptr;
+}
+
+static constexpr size_t   kValveFsharpVrPsBytes  = 13236u;
+static constexpr uint64_t kValveFsharpVrPsFnv1a  = 0x7ca37477b97e6d47ull;
+static constexpr const char* kDefaultLiveIni     = "/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live.ini";
+static constexpr const char* kDefaultStatusJson  = "/home/steamos/.local/share/Steam/logs/sf-vr-openxr/compositor_status.json";
+
+static uint64_t fnv1a64(const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+// Structural SPIR-V ABI verifier matching fsharp_vr_ps.spv uniquely:
+//   - Fragment entry point "PS_main" with 5 interface IDs (FragCoord, inLoc0, inLoc1, inLoc2, outLoc0)
+//   - DescriptorSet 0 Bindings {4, 5, 9, 25} and NO Binding 6 (excludes fsharp_vr_depth_ps.spv)
+//   - Member offsets (member 2 @ 80, member 3 @ 96 in FsharpBlock; member 6 @ 192 in CompositorBlock)
+static bool matchesFsharpVrPsAbi(const uint32_t* code, size_t byteSize) {
+    if (!code || byteSize < 40u || (byteSize & 3u) != 0u) return false;
+    if (byteSize == kValveFsharpVrPsBytes && fnv1a64(code, byteSize) == kValveFsharpVrPsFnv1a) {
+        return true;
+    }
+    const size_t wordCount = byteSize >> 2;
+    if (code[0] != 0x07230203u) return false; // SPIR-V magic
+
+    bool hasPsMain5Iface = false;
+    bool hasBind4 = false, hasBind5 = false, hasBind6 = false, hasBind9 = false, hasBind25 = false;
+    bool hasMem2Off80 = false, hasMem3Off96 = false, hasMem6Off192 = false;
+
+    size_t i = 5u;
+    while (i < wordCount) {
+        uint32_t w0 = code[i];
+        uint16_t wc = static_cast<uint16_t>(w0 >> 16);
+        uint16_t op = static_cast<uint16_t>(w0 & 0xffffu);
+        if (wc == 0u || i + wc > wordCount) break;
+
+        if (op == 15u /* OpEntryPoint */ && wc >= 6u && code[i + 1] == 4u /* Fragment */) {
+            const char* name = reinterpret_cast<const char*>(&code[i + 3]);
+            size_t maxChars = (wc - 3u) * 4u;
+            size_t len = 0u;
+            while (len < maxChars && name[len] != '\0') ++len;
+            if (len == 7u && memcmp(name, "PS_main", 7u) == 0) {
+                size_t nameWords = (len + 1u + 3u) >> 2;
+                size_t ifaceCount = wc - 3u - nameWords;
+                if (ifaceCount == 5u) hasPsMain5Iface = true;
+            }
+        } else if (op == 71u /* OpDecorate */ && wc >= 4u && code[i + 2] == 33u /* Binding */) {
+            uint32_t b = code[i + 3];
+            if (b == 4u)       hasBind4 = true;
+            else if (b == 5u)  hasBind5 = true;
+            else if (b == 6u)  hasBind6 = true;
+            else if (b == 9u)  hasBind9 = true;
+            else if (b == 25u) hasBind25 = true;
+        } else if (op == 72u /* OpMemberDecorate */ && wc >= 5u && code[i + 3] == 35u /* Offset */) {
+            uint32_t mem = code[i + 2];
+            uint32_t off = code[i + 4];
+            if (mem == 2u && off == 80u)       hasMem2Off80 = true;
+            else if (mem == 3u && off == 96u)  hasMem3Off96 = true;
+            else if (mem == 6u && off == 192u) hasMem6Off192 = true;
+        }
+        i += wc;
+    }
+    return hasPsMain5Iface && hasBind4 && hasBind5 && !hasBind6 && hasBind9 && hasBind25 &&
+           hasMem2Off80 && hasMem3Off96 && hasMem6Off192;
+}
+
+static bool detectTargetCompositorProcess() {
+    if (const char* dis = getenv("DISABLE_SF_VR_COMPOSITOR"); dis && strcmp(dis, "1") == 0) {
+        return false;
+    }
+    if (const char* force = getenv("SF_VR_COMP_FORCE"); force && strcmp(force, "1") == 0) {
+        return true;
+    }
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[32] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return strcmp(buf, "vrcompositor") == 0;
+}
+
+static float parseSimpleFloat(const char* s) {
+    while (*s == ' ' || *s == '\t') ++s;
+    float sign = 1.0f;
+    if (*s == '-') { sign = -1.0f; ++s; }
+    else if (*s == '+') { ++s; }
+    float val = 0.0f;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10.0f + static_cast<float>(*s - '0');
+        ++s;
+    }
+    if (*s == '.') {
+        ++s;
+        float place = 0.1f;
+        while (*s >= '0' && *s <= '9') {
+            val += static_cast<float>(*s - '0') * place;
+            place *= 0.1f;
+            ++s;
+        }
+    }
+    return sign * val;
+}
+
+struct InstanceSlot {
+    void*                                    key = nullptr;
+    VkInstance                               instance = VK_NULL_HANDLE;
+    bool                                     active = false;
+    PFN_vkGetInstanceProcAddr                gipa = nullptr;
+    PFN_vkDestroyInstance                    DestroyInstance = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties EnumDevExts = nullptr;
+};
+
+struct ShaderByteCache {
+    VkShaderModule mod = VK_NULL_HANDLE;
+    uint32_t*      words = nullptr;
+    size_t         byteSize = 0;
+};
+
+struct FsharpPipeEntry {
+    VkPipeline orig = VK_NULL_HANDLE;
+    // [fxaa: 0..1][hud: 0..1]
+    VkPipeline variants[2][2] = {};
+};
+
+struct DeviceSlot {
+    void*                            key = nullptr;
+    VkDevice                         device = VK_NULL_HANDLE;
+    bool                             active = false;
+    PFN_vkGetDeviceProcAddr          gdpa = nullptr;
+    PFN_vkDestroyDevice              DestroyDevice = nullptr;
+    PFN_vkCreateShaderModule         CreateShaderModule = nullptr;
+    PFN_vkDestroyShaderModule        DestroyShaderModule = nullptr;
+    PFN_vkCreateGraphicsPipelines    CreateGraphicsPipelines = nullptr;
+    PFN_vkDestroyPipeline            DestroyPipeline = nullptr;
+    PFN_vkCmdBindPipeline            CmdBindPipeline = nullptr;
+
+    VkShaderModule                   fsharpOrigMods[8] = {};
+    ShaderByteCache                  recentVertSpv[128] = {};
+    uint32_t                         recentVertNext = 0;
+    VkShaderModule                   calmMod = VK_NULL_HANDLE;
+    FsharpPipeEntry                  pipes[8] = {};
+};
+
+static constexpr uint32_t kMaxInstances = 8u;
+static constexpr uint32_t kMaxDevices   = 8u;
+
+static SpinLock     gLock;
+static InstanceSlot gInstances[kMaxInstances] = {};
+static DeviceSlot   gDevices[kMaxDevices] = {};
+
+struct RuntimeConfig {
+    bool     compFuseOn = false;
+    bool     fxaaOn = true;
+    bool     hudOn = false;
+    int      sharpTier = 1; // 0 = soft (0.60x), 1 = default (1.00x), 2 = crisp (1.35x)
+    double   lastPollMs = 0.0;
+    double   lastStatusMs = 0.0;
+    bool     shaderMatched = false;
+    uint32_t pipelinesReady = 0;
+    uint64_t origBinds = 0;
+    uint64_t fusedBinds = 0;
+};
+static RuntimeConfig gCfg;
+
+static void writeStatusJsonLocked(double now) {
+    gCfg.lastStatusMs = now;
+    const char* statusPath = getenv("SF_VR_COMP_STATUS_FILE");
+    if (!statusPath || !statusPath[0]) statusPath = kDefaultStatusJson;
+
+    char tmpPath[300] = {};
+    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", statusPath);
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char buf[512] = {};
+    int n = snprintf(
+        buf, sizeof(buf),
+        "{\n"
+        "  \"pid\": %d,\n"
+        "  \"shader_matched\": %s,\n"
+        "  \"pipelines_ready\": %u,\n"
+        "  \"compfuse_on\": %s,\n"
+        "  \"fxaa_on\": %s,\n"
+        "  \"hud_on\": %s,\n"
+        "  \"sharp_tier\": %d,\n"
+        "  \"orig_binds\": %llu,\n"
+        "  \"fused_binds\": %llu\n"
+        "}\n",
+        static_cast<int>(getpid()),
+        gCfg.shaderMatched ? "true" : "false",
+        gCfg.pipelinesReady,
+        gCfg.compFuseOn ? "true" : "false",
+        gCfg.fxaaOn ? "true" : "false",
+        gCfg.hudOn ? "true" : "false",
+        gCfg.sharpTier,
+        static_cast<unsigned long long>(gCfg.origBinds),
+        static_cast<unsigned long long>(gCfg.fusedBinds));
+    if (n > 0) (void)write(fd, buf, static_cast<size_t>(n));
+    close(fd);
+    (void)rename(tmpPath, statusPath);
+}
+
+static void pollLiveConfigLocked(double now, bool force = false) {
+    if (!force && (now - gCfg.lastPollMs) < 200.0) return;
+    gCfg.lastPollMs = now;
+
+    const char* path = getenv("SF_VR_LIVE_FILE");
+    if (!path || !path[0]) path = kDefaultLiveIni;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[512] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    bool compFuse = false;
+    bool fxaa = true;
+    bool hud = false;
+    float sharp = 0.45f;
+
+    const char* p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        const char* end = p;
+        while (*end && *end != '\n' && *end != '\r') ++end;
+
+        if (strncmp(p, "compfuse=", 9) == 0) {
+            compFuse = (atoi(p + 9) != 0);
+        } else if (strncmp(p, "fxaa=", 5) == 0) {
+            fxaa = (atoi(p + 5) != 0);
+        } else if (strncmp(p, "hud=", 4) == 0) {
+            hud = (atoi(p + 4) != 0);
+        } else if (strncmp(p, "sharpness=", 10) == 0) {
+            sharp = parseSimpleFloat(p + 10);
+        }
+        p = (*end) ? (end + 1) : end;
+    }
+
+    gCfg.compFuseOn = compFuse;
+    gCfg.fxaaOn = fxaa;
+    gCfg.hudOn = hud;
+    gCfg.sharpTier = (sharp < 0.25f) ? 0 : ((sharp > 0.65f) ? 2 : 1);
+}
+
+static InstanceSlot* findInstance(const void* obj) {
+    void* k = dispatchKey(obj);
+    for (uint32_t i = 0; i < kMaxInstances; ++i) {
+        if (gInstances[i].key == k) return &gInstances[i];
+    }
+    return nullptr;
+}
+
+static DeviceSlot* findDevice(const void* obj) {
+    void* k = dispatchKey(obj);
+    for (uint32_t i = 0; i < kMaxDevices; ++i) {
+        if (gDevices[i].key == k) return &gDevices[i];
+    }
+    return nullptr;
+}
+
+static bool isTrackedOrigModule(const DeviceSlot& ds, VkShaderModule mod) {
+    if (mod == VK_NULL_HANDLE) return false;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        if (ds.fsharpOrigMods[i] == mod) return true;
+    }
+    return false;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateShaderModule(
+    VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule
+) {
+    PFN_vkCreateShaderModule nextFn = nullptr;
+    bool isTarget = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            nextFn = ds->CreateShaderModule;
+            isTarget = ds->active;
+        }
+    }
+    if (!nextFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult rc = nextFn(device, pCreateInfo, pAllocator, pShaderModule);
+    if (rc != VK_SUCCESS || !isTarget || !pCreateInfo || !pShaderModule || !pCreateInfo->pCode) return rc;
+
+    if (matchesFsharpVrPsAbi(pCreateInfo->pCode, pCreateInfo->codeSize)) {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            for (uint32_t i = 0; i < 8u; ++i) {
+                if (ds->fsharpOrigMods[i] == VK_NULL_HANDLE || ds->fsharpOrigMods[i] == *pShaderModule) {
+                    ds->fsharpOrigMods[i] = *pShaderModule;
+                    break;
+                }
+            }
+            if (ds->calmMod == VK_NULL_HANDLE) {
+                VkShaderModuleCreateInfo smCi = {
+                    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                    sizeof(kFsharpVrCalmSpv), kFsharpVrCalmSpv
+                };
+                (void)nextFn(device, &smCi, nullptr, &ds->calmMod);
+            }
+            gCfg.shaderMatched = true;
+            pollLiveConfigLocked(nowMs(), true);
+            writeStatusJsonLocked(nowMs());
+        }
+    } else if (pCreateInfo->codeSize >= 20u && pCreateInfo->codeSize <= 65536u && (pCreateInfo->codeSize & 3u) == 0u &&
+               pCreateInfo->pCode[0] == 0x07230203u) {
+        // Cache small vertex SPIR-V modules (e.g. 5.4 KB distort_vs_reproject_fv.spv) so async SCHED_OTHER
+        // compilation owns a private VkShaderModule independent of vrcompositor's temporary module lifetime!
+        auto* copyWords = static_cast<uint32_t*>(malloc(pCreateInfo->codeSize));
+        if (copyWords) {
+            memcpy(copyWords, pCreateInfo->pCode, pCreateInfo->codeSize);
+            LockGuard lk(gLock);
+            DeviceSlot* ds = findDevice(device);
+            if (ds) {
+                int slot = -1;
+                for (int k = 0; k < 128; ++k) {
+                    if (ds->recentVertSpv[k].mod == VK_NULL_HANDLE) { slot = k; break; }
+                }
+                if (slot < 0) slot = static_cast<int>(ds->recentVertNext++ & 127u);
+                if (ds->recentVertSpv[slot].words) free(ds->recentVertSpv[slot].words);
+                ds->recentVertSpv[slot].mod = *pShaderModule;
+                ds->recentVertSpv[slot].words = copyWords;
+                ds->recentVertSpv[slot].byteSize = pCreateInfo->codeSize;
+                copyWords = nullptr;
+            }
+            if (copyWords) free(copyWords);
+        }
+    }
+    return rc;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_DestroyShaderModule(
+    VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator
+) {
+    PFN_vkDestroyShaderModule nextFn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            nextFn = ds->DestroyShaderModule;
+            for (uint32_t i = 0; i < 8u; ++i) {
+                if (ds->fsharpOrigMods[i] == shaderModule) {
+                    ds->fsharpOrigMods[i] = VK_NULL_HANDLE;
+                }
+            }
+            for (uint32_t v = 0; v < 128u; ++v) {
+                if (ds->recentVertSpv[v].mod == shaderModule) {
+                    free(ds->recentVertSpv[v].words);
+                    ds->recentVertSpv[v] = ShaderByteCache{};
+                }
+            }
+        }
+    }
+    if (nextFn) nextFn(device, shaderModule, pAllocator);
+}
+
+struct AsyncPipeBuildJob {
+    VkDevice                         device = VK_NULL_HANDLE;
+    PFN_vkCreateGraphicsPipelines    CreateGraphicsPipelines = nullptr;
+    PFN_vkDestroyShaderModule        DestroyShaderModule = nullptr;
+    PFN_vkDestroyPipeline            DestroyPipeline = nullptr;
+    VkPipeline                       origPipe = VK_NULL_HANDLE;
+    VkShaderModule                   vertCloneMod = VK_NULL_HANDLE;
+    VkShaderModule                   calmMod = VK_NULL_HANDLE;
+    char                             vertEntryName[64] = {};
+
+    VkGraphicsPipelineCreateInfo            ci = {};
+    VkVertexInputBindingDescription         viBinds[16] = {};
+    VkVertexInputAttributeDescription       viAttrs[32] = {};
+    VkPipelineVertexInputStateCreateInfo    vi = {};
+    bool                                    hasVi = false;
+    VkPipelineInputAssemblyStateCreateInfo  ia = {};
+    bool                                    hasIa = false;
+    VkPipelineTessellationStateCreateInfo   ts = {};
+    bool                                    hasTs = false;
+    VkViewport                              vps[8] = {};
+    VkRect2D                                scs[8] = {};
+    VkPipelineViewportStateCreateInfo       vp = {};
+    bool                                    hasVp = false;
+    VkPipelineRasterizationStateCreateInfo  rs = {};
+    bool                                    hasRs = false;
+    VkSampleMask                            sMask[2] = {};
+    VkPipelineMultisampleStateCreateInfo    ms = {};
+    bool                                    hasMs = false;
+    VkPipelineDepthStencilStateCreateInfo   ds = {};
+    bool                                    hasDs = false;
+    VkPipelineColorBlendAttachmentState     cbAtts[8] = {};
+    VkPipelineColorBlendStateCreateInfo     cb = {};
+    bool                                    hasCb = false;
+    VkDynamicState                          dynStates[64] = {};
+    VkPipelineDynamicStateCreateInfo        dyn = {};
+    bool                                    hasDyn = false;
+};
+
+static void* asyncCompileVariantsThread(void* arg) {
+    auto* job = static_cast<AsyncPipeBuildJob*>(arg);
+
+    VkPipeline built[2][2] = {};
+    uint32_t builtCount = 0;
+
+    struct SpecData {
+        int32_t enableFxaa;
+        int32_t enableHud;
+        float   sharpMult;
+    };
+    VkSpecializationMapEntry mapEntries[3] = {
+        {0u, 0u, sizeof(int32_t)},
+        {1u, 4u, sizeof(int32_t)},
+        {2u, 8u, sizeof(float)},
+    };
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = job->vertCloneMod;
+    stages[0].pName = job->vertEntryName;
+
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = job->calmMod;
+    stages[1].pName = "main";
+
+    VkGraphicsPipelineCreateInfo modCi = job->ci;
+    modCi.pNext = nullptr;
+    modCi.flags &= ~(VK_PIPELINE_CREATE_DERIVATIVE_BIT | VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT);
+    modCi.stageCount = 2u;
+    modCi.pStages = stages;
+    modCi.pVertexInputState   = job->hasVi  ? &job->vi  : nullptr;
+    modCi.pInputAssemblyState = job->hasIa  ? &job->ia  : nullptr;
+    modCi.pTessellationState  = job->hasTs  ? &job->ts  : nullptr;
+    modCi.pViewportState      = job->hasVp  ? &job->vp  : nullptr;
+    modCi.pRasterizationState = job->hasRs  ? &job->rs  : nullptr;
+    modCi.pMultisampleState   = job->hasMs  ? &job->ms  : nullptr;
+    modCi.pDepthStencilState  = job->hasDs  ? &job->ds  : nullptr;
+    modCi.pColorBlendState    = job->hasCb  ? &job->cb  : nullptr;
+    modCi.pDynamicState       = job->hasDyn ? &job->dyn : nullptr;
+    modCi.basePipelineHandle  = VK_NULL_HANDLE;
+    modCi.basePipelineIndex   = -1;
+
+    for (int fx = 0; fx < 2; ++fx) {
+        for (int hd = 0; hd < 2; ++hd) {
+            SpecData sd = {fx, hd, 1.00f};
+            VkSpecializationInfo specInfo = {3u, mapEntries, sizeof(sd), &sd};
+            stages[1].pSpecializationInfo = &specInfo;
+
+            VkPipeline vp = VK_NULL_HANDLE;
+            if (job->CreateGraphicsPipelines(job->device, VK_NULL_HANDLE, 1u, &modCi, nullptr, &vp) == VK_SUCCESS &&
+                vp != VK_NULL_HANDLE) {
+                built[fx][hd] = vp;
+                ++builtCount;
+            }
+        }
+    }
+
+    if (job->vertCloneMod != VK_NULL_HANDLE && job->DestroyShaderModule) {
+        job->DestroyShaderModule(job->device, job->vertCloneMod, nullptr);
+    }
+
+    bool stored = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(job->device);
+        if (ds && ds->active && builtCount > 0u) {
+            for (int k = 0; k < 8; ++k) {
+                if (ds->pipes[k].orig == job->origPipe) {
+                    for (int fx = 0; fx < 2; ++fx)
+                        for (int hd = 0; hd < 2; ++hd)
+                            if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE)
+                                ds->DestroyPipeline(job->device, ds->pipes[k].variants[fx][hd], nullptr);
+                    memcpy(ds->pipes[k].variants, built, sizeof(built));
+                    gCfg.pipelinesReady = builtCount;
+                    pollLiveConfigLocked(nowMs(), true);
+                    writeStatusJsonLocked(nowMs());
+                    stored = true;
+                    break;
+                }
+            }
+        }
+        if (!stored && ds && ds->DestroyPipeline) {
+            for (int fx = 0; fx < 2; ++fx)
+                for (int hd = 0; hd < 2; ++hd)
+                    if (built[fx][hd] != VK_NULL_HANDLE)
+                        ds->DestroyPipeline(job->device, built[fx][hd], nullptr);
+        }
+    }
+
+    free(job);
+    return nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines
+) {
+    PFN_vkCreateGraphicsPipelines nextFn = nullptr;
+    bool isTarget = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            nextFn = ds->CreateGraphicsPipelines;
+            isTarget = ds->active;
+        }
+    }
+    if (!nextFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult rc = nextFn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+    if (rc != VK_SUCCESS || !isTarget || !pCreateInfos || !pPipelines) return rc;
+
+    for (uint32_t i = 0; i < createInfoCount; ++i) {
+        const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
+        if (!ci.pStages || ci.stageCount != 2u || pPipelines[i] == VK_NULL_HANDLE) continue;
+
+        int vertIdx = -1, fragIdx = -1;
+        for (uint32_t s = 0; s < ci.stageCount; ++s) {
+            if (ci.pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)   vertIdx = static_cast<int>(s);
+            if (ci.pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) fragIdx = static_cast<int>(s);
+        }
+        if (vertIdx < 0 || fragIdx < 0) continue;
+
+        VkShaderModule calmMod = VK_NULL_HANDLE;
+        VkShaderModule vertCloneMod = VK_NULL_HANDLE;
+        PFN_vkCreateShaderModule createSmFn = nullptr;
+        PFN_vkDestroyShaderModule destroySmFn = nullptr;
+        PFN_vkDestroyPipeline destroyPipeFn = nullptr;
+        const uint32_t* vertWords = nullptr;
+        size_t vertBytes = 0;
+
+        {
+            LockGuard lk(gLock);
+            DeviceSlot* ds = findDevice(device);
+            if (!ds || ds->calmMod == VK_NULL_HANDLE || !isTrackedOrigModule(*ds, ci.pStages[fragIdx].module)) continue;
+            calmMod = ds->calmMod;
+            createSmFn = ds->CreateShaderModule;
+            destroySmFn = ds->DestroyShaderModule;
+            destroyPipeFn = ds->DestroyPipeline;
+            for (uint32_t v = 0; v < 128u; ++v) {
+                if (ds->recentVertSpv[v].mod == ci.pStages[vertIdx].module && ds->recentVertSpv[v].words) {
+                    vertWords = ds->recentVertSpv[v].words;
+                    vertBytes = ds->recentVertSpv[v].byteSize;
+                    break;
+                }
+            }
+            if (!vertWords || !createSmFn) continue;
+
+            VkShaderModuleCreateInfo vsmCi = {
+                VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vertBytes, vertWords
+            };
+            if (createSmFn(device, &vsmCi, nullptr, &vertCloneMod) != VK_SUCCESS || vertCloneMod == VK_NULL_HANDLE) {
+                continue;
+            }
+
+            // Reserve pipe slot immediately so AsyncPipeBuildJob can publish atomically when finished
+            for (int k = 0; k < 8; ++k) {
+                if (ds->pipes[k].orig == VK_NULL_HANDLE || ds->pipes[k].orig == pPipelines[i]) {
+                    for (int fx = 0; fx < 2; ++fx)
+                        for (int hd = 0; hd < 2; ++hd)
+                            if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE) {
+                                ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd], nullptr);
+                                ds->pipes[k].variants[fx][hd] = VK_NULL_HANDLE;
+                            }
+                    ds->pipes[k].orig = pPipelines[i];
+                    break;
+                }
+            }
+        }
+
+        auto* job = static_cast<AsyncPipeBuildJob*>(calloc(1, sizeof(AsyncPipeBuildJob)));
+        if (!job) {
+            if (destroySmFn) destroySmFn(device, vertCloneMod, nullptr);
+            continue;
+        }
+        job->device = device;
+        job->CreateGraphicsPipelines = nextFn;
+        job->DestroyShaderModule = destroySmFn;
+        job->DestroyPipeline = destroyPipeFn;
+        job->origPipe = pPipelines[i];
+        job->vertCloneMod = vertCloneMod;
+        job->calmMod = calmMod;
+        strncpy(job->vertEntryName, ci.pStages[vertIdx].pName ? ci.pStages[vertIdx].pName : "main",
+                sizeof(job->vertEntryName) - 1);
+        job->ci = ci;
+
+        if (ci.pVertexInputState) {
+            job->hasVi = true;
+            job->vi = *ci.pVertexInputState;
+            job->vi.pNext = nullptr;
+            uint32_t nb = job->vi.vertexBindingDescriptionCount > 16u ? 16u : job->vi.vertexBindingDescriptionCount;
+            uint32_t na = job->vi.vertexAttributeDescriptionCount > 32u ? 32u : job->vi.vertexAttributeDescriptionCount;
+            if (nb && ci.pVertexInputState->pVertexBindingDescriptions)
+                memcpy(job->viBinds, ci.pVertexInputState->pVertexBindingDescriptions, nb * sizeof(VkVertexInputBindingDescription));
+            if (na && ci.pVertexInputState->pVertexAttributeDescriptions)
+                memcpy(job->viAttrs, ci.pVertexInputState->pVertexAttributeDescriptions, na * sizeof(VkVertexInputAttributeDescription));
+            job->vi.vertexBindingDescriptionCount = nb;
+            job->vi.pVertexBindingDescriptions = nb ? job->viBinds : nullptr;
+            job->vi.vertexAttributeDescriptionCount = na;
+            job->vi.pVertexAttributeDescriptions = na ? job->viAttrs : nullptr;
+        }
+        if (ci.pInputAssemblyState) {
+            job->hasIa = true;
+            job->ia = *ci.pInputAssemblyState;
+            job->ia.pNext = nullptr;
+        }
+        if (ci.pTessellationState) {
+            job->hasTs = true;
+            job->ts = *ci.pTessellationState;
+            job->ts.pNext = nullptr;
+        }
+        if (ci.pViewportState) {
+            job->hasVp = true;
+            job->vp = *ci.pViewportState;
+            job->vp.pNext = nullptr;
+            uint32_t nv = job->vp.viewportCount > 8u ? 8u : job->vp.viewportCount;
+            uint32_t ns = job->vp.scissorCount  > 8u ? 8u : job->vp.scissorCount;
+            if (nv && ci.pViewportState->pViewports) {
+                memcpy(job->vps, ci.pViewportState->pViewports, nv * sizeof(VkViewport));
+                job->vp.pViewports = job->vps;
+            } else {
+                job->vp.pViewports = nullptr;
+            }
+            if (ns && ci.pViewportState->pScissors) {
+                memcpy(job->scs, ci.pViewportState->pScissors, ns * sizeof(VkRect2D));
+                job->vp.pScissors = job->scs;
+            } else {
+                job->vp.pScissors = nullptr;
+            }
+        }
+        if (ci.pRasterizationState) {
+            job->hasRs = true;
+            job->rs = *ci.pRasterizationState;
+            job->rs.pNext = nullptr;
+        }
+        if (ci.pMultisampleState) {
+            job->hasMs = true;
+            job->ms = *ci.pMultisampleState;
+            job->ms.pNext = nullptr;
+            if (ci.pMultisampleState->pSampleMask) {
+                job->sMask[0] = ci.pMultisampleState->pSampleMask[0];
+                job->ms.pSampleMask = job->sMask;
+            }
+        }
+        if (ci.pDepthStencilState) {
+            job->hasDs = true;
+            job->ds = *ci.pDepthStencilState;
+            job->ds.pNext = nullptr;
+        }
+        if (ci.pColorBlendState) {
+            job->hasCb = true;
+            job->cb = *ci.pColorBlendState;
+            job->cb.pNext = nullptr;
+            uint32_t nc = job->cb.attachmentCount > 8u ? 8u : job->cb.attachmentCount;
+            if (nc && ci.pColorBlendState->pAttachments) {
+                memcpy(job->cbAtts, ci.pColorBlendState->pAttachments, nc * sizeof(VkPipelineColorBlendAttachmentState));
+                job->cb.pAttachments = job->cbAtts;
+            } else {
+                job->cb.pAttachments = nullptr;
+            }
+            job->cb.attachmentCount = nc;
+        }
+        if (ci.pDynamicState) {
+            job->hasDyn = true;
+            job->dyn = *ci.pDynamicState;
+            job->dyn.pNext = nullptr;
+            uint32_t nd = job->dyn.dynamicStateCount > 64u ? 64u : job->dyn.dynamicStateCount;
+            if (nd && ci.pDynamicState->pDynamicStates) {
+                memcpy(job->dynStates, ci.pDynamicState->pDynamicStates, nd * sizeof(VkDynamicState));
+                job->dyn.pDynamicStates = job->dynStates;
+            } else {
+                job->dyn.pDynamicStates = nullptr;
+            }
+            job->dyn.dynamicStateCount = nd;
+        }
+
+        // CRITICAL: PTHREAD_EXPLICIT_SCHED + SCHED_OTHER prevents inheriting vrcompositor's SCHED_FIFO policy
+        // so shader IR3 compilation NEVER counts against vrcompositor's RLIMIT_RTTIME (Signal 24 SIGXCPU)!
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+        sched_param sp = {};
+        pthread_attr_setschedparam(&attr, &sp);
+
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, &asyncCompileVariantsThread, job) != 0) {
+            if (destroySmFn) destroySmFn(device, vertCloneMod, nullptr);
+            free(job);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return rc;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_DestroyPipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator
+) {
+    PFN_vkDestroyPipeline nextFn = nullptr;
+    VkPipeline toDestroy[4] = {};
+    uint32_t destroyCount = 0;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            nextFn = ds->DestroyPipeline;
+            if (pipeline != VK_NULL_HANDLE) {
+                for (int k = 0; k < 8; ++k) {
+                    if (ds->pipes[k].orig == pipeline) {
+                        ds->pipes[k].orig = VK_NULL_HANDLE;
+                        for (int fx = 0; fx < 2; ++fx) {
+                            for (int hd = 0; hd < 2; ++hd) {
+                                if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE) {
+                                    toDestroy[destroyCount++] = ds->pipes[k].variants[fx][hd];
+                                    ds->pipes[k].variants[fx][hd] = VK_NULL_HANDLE;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (nextFn) {
+        for (uint32_t i = 0; i < destroyCount; ++i) nextFn(device, toDestroy[i], nullptr);
+        nextFn(device, pipeline, pAllocator);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_CmdBindPipeline(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline
+) {
+    PFN_vkCmdBindPipeline nextFn = nullptr;
+    VkPipeline bindPipe = pipeline;
+    {
+        LockGuard lk(gLock);
+        // commandBuffer shares dispatch table pointer with its parent VkDevice!
+        DeviceSlot* ds = findDevice(commandBuffer);
+        if (ds) {
+            nextFn = ds->CmdBindPipeline;
+            if (ds->active && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && pipeline != VK_NULL_HANDLE) {
+                for (int k = 0; k < 8; ++k) {
+                    if (ds->pipes[k].orig == pipeline) {
+                        double t = nowMs();
+                        pollLiveConfigLocked(t, false);
+                        if (gCfg.compFuseOn) {
+                            int fx = gCfg.fxaaOn ? 1 : 0;
+                            int hd = gCfg.hudOn  ? 1 : 0;
+                            VkPipeline cand = ds->pipes[k].variants[fx][hd];
+                            if (cand != VK_NULL_HANDLE) {
+                                bindPipe = cand;
+                                ++gCfg.fusedBinds;
+                            } else {
+                                ++gCfg.origBinds;
+                            }
+                        } else {
+                            ++gCfg.origBinds;
+                        }
+                        if ((t - gCfg.lastStatusMs) >= 1000.0) {
+                            writeStatusJsonLocked(t);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (nextFn) nextFn(commandBuffer, pipelineBindPoint, bindPipe);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance
+) {
+    VkLayerInstanceCreateInfo* chainInfo = nullptr;
+    if (pCreateInfo) {
+        auto* cur = static_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(pCreateInfo->pNext));
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && cur->function == VK_LAYER_LINK_INFO) {
+                chainInfo = cur;
+                break;
+            }
+            cur = static_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(cur->pNext));
+        }
+    }
+    if (!chainInfo || !chainInfo->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+
+    PFN_vkGetInstanceProcAddr gipa = chainInfo->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    chainInfo->u.pLayerInfo = chainInfo->u.pLayerInfo->pNext;
+
+    auto createFn = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!createFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult rc = createFn(pCreateInfo, pAllocator, pInstance);
+    if (rc != VK_SUCCESS || !pInstance) return rc;
+
+    bool active = detectTargetCompositorProcess();
+    LockGuard lk(gLock);
+    void* k = dispatchKey(*pInstance);
+    for (uint32_t i = 0; i < kMaxInstances; ++i) {
+        if (gInstances[i].key == nullptr || gInstances[i].key == k) {
+            gInstances[i].key = k;
+            gInstances[i].instance = *pInstance;
+            gInstances[i].active = active;
+            gInstances[i].gipa = gipa;
+            gInstances[i].DestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(gipa(*pInstance, "vkDestroyInstance"));
+            gInstances[i].EnumDevExts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+                gipa(*pInstance, "vkEnumerateDeviceExtensionProperties"));
+            break;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_DestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
+    PFN_vkDestroyInstance nextFn = nullptr;
+    {
+        LockGuard lk(gLock);
+        InstanceSlot* is = findInstance(instance);
+        if (is) {
+            nextFn = is->DestroyInstance;
+            *is = InstanceSlot{};
+        }
+    }
+    if (nextFn) nextFn(instance, pAllocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
+    VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDevice* pDevice
+) {
+    VkLayerDeviceCreateInfo* chainInfo = nullptr;
+    if (pCreateInfo) {
+        auto* cur = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(pCreateInfo->pNext));
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && cur->function == VK_LAYER_LINK_INFO) {
+                chainInfo = cur;
+                break;
+            }
+            cur = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(cur->pNext));
+        }
+    }
+    if (!chainInfo || !chainInfo->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+
+    PFN_vkGetInstanceProcAddr gipa = chainInfo->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr   gdpa = chainInfo->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    chainInfo->u.pLayerInfo = chainInfo->u.pLayerInfo->pNext;
+
+    bool active = false;
+    VkInstance inst = VK_NULL_HANDLE;
+    {
+        LockGuard lk(gLock);
+        InstanceSlot* is = findInstance(physicalDevice);
+        if (is) {
+            inst = is->instance;
+            active = is->active;
+        } else {
+            active = detectTargetCompositorProcess();
+        }
+    }
+
+    auto createFn = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst, "vkCreateDevice"));
+    if (!createFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult rc = createFn(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    if (rc != VK_SUCCESS || !pDevice) return rc;
+
+    LockGuard lk(gLock);
+    void* k = dispatchKey(*pDevice);
+    for (uint32_t i = 0; i < kMaxDevices; ++i) {
+        if (gDevices[i].key == nullptr || gDevices[i].key == k) {
+            DeviceSlot& ds = gDevices[i];
+            ds = DeviceSlot{};
+            ds.key = k;
+            ds.device = *pDevice;
+            ds.active = active;
+            ds.gdpa = gdpa;
+            ds.DestroyDevice           = reinterpret_cast<PFN_vkDestroyDevice>(gdpa(*pDevice, "vkDestroyDevice"));
+            ds.CreateShaderModule      = reinterpret_cast<PFN_vkCreateShaderModule>(gdpa(*pDevice, "vkCreateShaderModule"));
+            ds.DestroyShaderModule     = reinterpret_cast<PFN_vkDestroyShaderModule>(gdpa(*pDevice, "vkDestroyShaderModule"));
+            ds.CreateGraphicsPipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(gdpa(*pDevice, "vkCreateGraphicsPipelines"));
+            ds.DestroyPipeline         = reinterpret_cast<PFN_vkDestroyPipeline>(gdpa(*pDevice, "vkDestroyPipeline"));
+            ds.CmdBindPipeline         = reinterpret_cast<PFN_vkCmdBindPipeline>(gdpa(*pDevice, "vkCmdBindPipeline"));
+            break;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    PFN_vkDestroyDevice nextFn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            nextFn = ds->DestroyDevice;
+            for (int k = 0; k < 8; ++k) {
+                for (int fx = 0; fx < 2; ++fx) {
+                    for (int hd = 0; hd < 2; ++hd) {
+                        if (ds->pipes[k].variants[fx][hd] != VK_NULL_HANDLE && ds->DestroyPipeline) {
+                            ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd], nullptr);
+                        }
+                    }
+                }
+            }
+            for (uint32_t v = 0; v < 128u; ++v) {
+                if (ds->recentVertSpv[v].words) free(ds->recentVertSpv[v].words);
+            }
+            if (ds->calmMod != VK_NULL_HANDLE && ds->DestroyShaderModule) {
+                ds->DestroyShaderModule(device, ds->calmMod, nullptr);
+            }
+            *ds = DeviceSlot{};
+        }
+    }
+    if (nextFn) nextFn(device, pAllocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_EnumerateInstanceLayerProperties(
+    uint32_t* pPropertyCount, VkLayerProperties* pProperties
+) {
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pProperties) { *pPropertyCount = 1u; return VK_SUCCESS; }
+    if (*pPropertyCount < 1u) return VK_INCOMPLETE;
+    *pPropertyCount = 1u;
+    VkLayerProperties& lp = pProperties[0];
+    memset(&lp, 0, sizeof(lp));
+    strncpy(lp.layerName, "VK_LAYER_SF_vr_compositor", sizeof(lp.layerName) - 1);
+    strncpy(lp.description, "Steam Frame Phase 4 Compositor-Fused Calm SGSRv1 + Ridge FXAA Layer", sizeof(lp.description) - 1);
+    lp.specVersion = VK_API_VERSION_1_3;
+    lp.implementationVersion = 1u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_EnumerateInstanceExtensionProperties(
+    const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* /*pProperties*/
+) {
+    if (pLayerName && strcmp(pLayerName, "VK_LAYER_SF_vr_compositor") == 0) {
+        if (pPropertyCount) *pPropertyCount = 0u;
+        return VK_SUCCESS;
+    }
+    return VK_ERROR_LAYER_NOT_PRESENT;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_EnumerateDeviceLayerProperties(
+    VkPhysicalDevice /*physicalDevice*/, uint32_t* pPropertyCount, VkLayerProperties* pProperties
+) {
+    return hook_EnumerateInstanceLayerProperties(pPropertyCount, pProperties);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_EnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties
+) {
+    if (pLayerName && strcmp(pLayerName, "VK_LAYER_SF_vr_compositor") == 0) {
+        if (pPropertyCount) *pPropertyCount = 0u;
+        return VK_SUCCESS;
+    }
+    InstanceSlot* inst = nullptr;
+    {
+        LockGuard lk(gLock);
+        inst = findInstance(physicalDevice);
+    }
+    if (inst && inst->EnumDevExts) {
+        return inst->EnumDevExts(physicalDevice, pLayerName, pPropertyCount, pProperties);
+    }
+    return VK_ERROR_LAYER_NOT_PRESENT;
+}
+
+} // namespace
+
+extern "C" {
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+sf_comp_GetDeviceProcAddr(VkDevice device, const char* pName) {
+    if (!pName) return nullptr;
+    if (strcmp(pName, "vkGetDeviceProcAddr") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&sf_comp_GetDeviceProcAddr);
+    if (strcmp(pName, "vkDestroyDevice") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyDevice);
+
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    bool active = false;
+    if (device == VK_NULL_HANDLE) {
+        active = detectTargetCompositorProcess();
+    } else {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            gdpa = ds->gdpa;
+            active = ds->active;
+        }
+    }
+
+    // Zero runtime interception on non-compositor processes!
+    if (active) {
+        if (strcmp(pName, "vkCreateShaderModule") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateShaderModule);
+        if (strcmp(pName, "vkDestroyShaderModule") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyShaderModule);
+        if (strcmp(pName, "vkCreateGraphicsPipelines") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateGraphicsPipelines);
+        if (strcmp(pName, "vkDestroyPipeline") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyPipeline);
+        if (strcmp(pName, "vkCmdBindPipeline") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CmdBindPipeline);
+    }
+    return gdpa ? gdpa(device, pName) : nullptr;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+sf_comp_GetInstanceProcAddr(VkInstance instance, const char* pName) {
+    if (!pName) return nullptr;
+    if (strcmp(pName, "vkGetInstanceProcAddr") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&sf_comp_GetInstanceProcAddr);
+    if (strcmp(pName, "vkCreateInstance") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateInstance);
+    if (strcmp(pName, "vkDestroyInstance") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyInstance);
+    if (strcmp(pName, "vkCreateDevice") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateDevice);
+    if (strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_EnumerateInstanceLayerProperties);
+    if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_EnumerateInstanceExtensionProperties);
+    if (strcmp(pName, "vkEnumerateDeviceLayerProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_EnumerateDeviceLayerProperties);
+    if (strcmp(pName, "vkEnumerateDeviceExtensionProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&hook_EnumerateDeviceExtensionProperties);
+    if (strcmp(pName, "vkGetDeviceProcAddr") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&sf_comp_GetDeviceProcAddr);
+
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    bool active = false;
+    {
+        LockGuard lk(gLock);
+        InstanceSlot* is = findInstance(instance);
+        if (is) {
+            gipa = is->gipa;
+            active = is->active;
+        }
+    }
+    if (active) {
+        if (strcmp(pName, "vkDestroyDevice") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyDevice);
+        if (strcmp(pName, "vkCreateShaderModule") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateShaderModule);
+        if (strcmp(pName, "vkDestroyShaderModule") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyShaderModule);
+        if (strcmp(pName, "vkCreateGraphicsPipelines") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CreateGraphicsPipelines);
+        if (strcmp(pName, "vkDestroyPipeline") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_DestroyPipeline);
+        if (strcmp(pName, "vkCmdBindPipeline") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&hook_CmdBindPipeline);
+    }
+    return gipa ? gipa(instance, pName) : nullptr;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct) {
+    if (!pVersionStruct || pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pVersionStruct->loaderLayerInterfaceVersion > 2u) {
+        pVersionStruct->loaderLayerInterfaceVersion = 2u;
+    }
+    pVersionStruct->pfnGetInstanceProcAddr = &sf_comp_GetInstanceProcAddr;
+    pVersionStruct->pfnGetDeviceProcAddr   = &sf_comp_GetDeviceProcAddr;
+    pVersionStruct->pfnGetPhysicalDeviceProcAddr = nullptr;
+    return VK_SUCCESS;
+}
+
+} // extern "C"

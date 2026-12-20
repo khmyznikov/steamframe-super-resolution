@@ -21,6 +21,7 @@ glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/upscale_fullscreen.vert"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/upscale_foveated.frag"         -o "$OUT_DIR/spv/upscale_frag.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_convert.frag"            -o "$OUT_DIR/spv/sgsr2_convert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"            -o "$OUT_DIR/spv/sgsr2_upscale.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"            -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
 import struct, sys
@@ -28,12 +29,13 @@ from pathlib import Path
 
 spv_dir = Path(sys.argv[1])
 for spv_name, hdr_name, sym in [
-    ("pack.spv",          "pack_eye_s2d4_u8_spv.h",        "kPackEyeSpv"),
-    ("unpack.spv",        "unpack_eye_foveated_u8_spv.h",  "kUnpackEyeSpv"),
-    ("upscale_vert.spv",  "upscale_fullscreen_vert_spv.h", "kUpscaleVertSpv"),
-    ("upscale_frag.spv",  "upscale_foveated_frag_spv.h",   "kUpscaleFragSpv"),
-    ("sgsr2_convert.spv", "sgsr2_convert_frag_spv.h",      "kSgsr2ConvertSpv"),
-    ("sgsr2_upscale.spv", "sgsr2_upscale_frag_spv.h",      "kSgsr2UpscaleSpv"),
+    ("pack.spv",           "pack_eye_s2d4_u8_spv.h",        "kPackEyeSpv"),
+    ("unpack.spv",         "unpack_eye_foveated_u8_spv.h",  "kUnpackEyeSpv"),
+    ("upscale_vert.spv",   "upscale_fullscreen_vert_spv.h", "kUpscaleVertSpv"),
+    ("upscale_frag.spv",   "upscale_foveated_frag_spv.h",   "kUpscaleFragSpv"),
+    ("sgsr2_convert.spv",  "sgsr2_convert_frag_spv.h",      "kSgsr2ConvertSpv"),
+    ("sgsr2_upscale.spv",  "sgsr2_upscale_frag_spv.h",      "kSgsr2UpscaleSpv"),
+    ("fsharp_vr_calm.spv", "fsharp_vr_calm_spv.h",          "kFsharpVrCalmSpv"),
 ]:
     raw = (spv_dir / spv_name).read_bytes()
     words = struct.unpack(f"<{len(raw)//4}I", raw)
@@ -61,6 +63,13 @@ gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_msrtss_layer.cpp" \
   -lpthread -o "$OUT_DIR/libVkLayer_SF_vr_msrtss.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_vr_msrtss.json"
+
+# 3d. Compile Phase 4 freestanding Compositor-Fused Calm SGSRv1 + Ridge FXAA Vulkan layer
+gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/vulkan_layer/sf_vr_compositor_layer.cpp" \
+  -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
+cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
 
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer when Lepton rootfs is present
 LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton/images/rootfs}"

@@ -47,7 +47,7 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 
 static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
-           k == "zerocopy" || k == "fxaa" || k == "affinity" ||
+           k == "zerocopy" || k == "compfuse" || k == "fxaa" || k == "affinity" ||
            k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
@@ -132,6 +132,7 @@ std::string HudPaths::sockHost() const { return joinPath(sharedHost(), "cdsp.soc
 std::string HudPaths::sockContainer() const { return joinPath(sharedContainer, "cdsp.sock"); }
 std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
 std::string HudPaths::vkMsrtssSoHost() const { return joinPath(sharedHost(), kVkMsrtssSoName); }
+std::string HudPaths::vkCompositorSoHost() const { return joinPath(sharedHost(), kVkCompositorSoName); }
 std::string HudPaths::hostImplicitManifest() const {
     std::string dir = hostOpenxrDir.empty() ? joinPath(homeDir(), ".local/share/openxr/1/api_layers/implicit.d")
                                             : hostOpenxrDir;
@@ -142,6 +143,12 @@ std::string HudPaths::hostVulkanImplicitManifest() const {
                     : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
                                               : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
     return joinPath(dir, "VkLayer_SF_vr_msrtss.json");
+}
+std::string HudPaths::hostVulkanCompositorManifest() const {
+    std::string dir = !hostVulkanDir.empty() ? hostVulkanDir
+                    : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
+                                              : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
+    return joinPath(dir, "VkLayer_SF_vr_compositor.json");
 }
 std::vector<std::string> HudPaths::steamvrSettingsCandidates() const {
     std::vector<std::string> out;
@@ -890,6 +897,40 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         r.vulkanLayer = true;
     } else if (isFile(paths.vkMsrtssSoHost())) {
         r.vulkanLayer = true;
+    }
+
+    std::string vkCompSrc = joinPath(paths.layerBuildDir, kVkCompositorSoName);
+    if (isFile(vkCompSrc)) {
+        std::string err;
+        if (!copyFileAtomic(vkCompSrc, paths.vkCompositorSoHost(), 0755, &err)) {
+            r.error = err;
+            return r;
+        }
+        Json funcs = Json::object();
+        funcs.set("vkGetInstanceProcAddr", Json::string("sf_comp_GetInstanceProcAddr"));
+        funcs.set("vkGetDeviceProcAddr", Json::string("sf_comp_GetDeviceProcAddr"));
+        Json disEnv = Json::object();
+        disEnv.set("DISABLE_SF_VR_COMPOSITOR", Json::string("1"));
+        disEnv.set("ENABLE_SF_VR_UPSCALE", Json::string("1"));
+        Json vkLayer = Json::object();
+        vkLayer.set("name", Json::string("VK_LAYER_SF_vr_compositor"));
+        vkLayer.set("type", Json::string("GLOBAL"));
+        vkLayer.set("library_path", Json::string(paths.vkCompositorSoHost()));
+        vkLayer.set("api_version", Json::string("1.3.268"));
+        vkLayer.set("implementation_version", Json::string("1"));
+        vkLayer.set("description", Json::string("Steam Frame Phase 4 Compositor-Fused Calm SGSRv1 + Ridge FXAA Layer"));
+        vkLayer.set("disable_environment", disEnv);
+        vkLayer.set("functions", funcs);
+        Json vkManifest = Json::object();
+        vkManifest.set("file_format_version", Json::string("1.0.0"));
+        vkManifest.set("layer", vkLayer);
+        if (!writeFileAtomic(paths.hostVulkanCompositorManifest(), vkManifest.dump(2) + "\n", 0644, &err)) {
+            r.error = err;
+            return r;
+        }
+        r.compositorLayer = true;
+    } else if (isFile(paths.vkCompositorSoHost())) {
+        r.compositorLayer = true;
     }
     return r;
 }

@@ -1160,8 +1160,17 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         c.setExtra("zerocopy", zeroCopyOn ? "0" : "1");
         setLive(c, true);
     }
-    ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 360, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
-                 zeroCopyOn ? "Direct GetSubmitTexture (0 copy)" : "Internal Ring + Compositor Copy", Align::Left, 0.2f);
+    ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 185, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
+                 zeroCopyOn ? "Direct Submit (0 copy)" : "Internal Ring + Copy", Align::Left, 0.2f);
+
+    bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0;
+    Rect cfSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
+    ui.dl.textIn(ui.font, Rect{cfSw.x - 178, y, 166, rowH}, kBody, compFuseOn ? t.good : t.dim, "Comp Fuse", Align::Right, 0.15f);
+    if (toggle(ui, "live.compfuse", cfSw, compFuseOn, enabled)) {
+        LiveConfig c = live_;
+        c.setExtra("compfuse", compFuseOn ? "0" : "1");
+        setLive(c, true);
+    }
 
     y += rowH + 8;
     std::string splitDesc = base == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"

@@ -438,9 +438,10 @@ static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayo
             for (int spin = 0; spin < 4; spin++) {
                 uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
                 if (s0 & 1u) continue;
-                float rx = gSharedGazePtr->srcUvX[eye];
-                float ry = gSharedGazePtr->srcUvY[eye];
-                float rf = gSharedGazePtr->roiRadiusFrac;
+                float rx = 0.5f, ry = 0.5f, rf = 0.28f;
+                __atomic_load(&gSharedGazePtr->srcUvX[eye], &rx, __ATOMIC_RELAXED);
+                __atomic_load(&gSharedGazePtr->srcUvY[eye], &ry, __ATOMIC_RELAXED);
+                __atomic_load(&gSharedGazePtr->roiRadiusFrac, &rf, __ATOMIC_RELAXED);
                 uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
                 if (s0 == s1) {
                     uvX = rx; uvY = ry; radFrac = rf;

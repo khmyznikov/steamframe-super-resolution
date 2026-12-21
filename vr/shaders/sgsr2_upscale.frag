@@ -1,6 +1,5 @@
 #version 450
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-// Adreno 750 Turnip zero-copy VkRenderPass SGSR v2 (2-pass-fs) Pass 2: Temporal Upscale + History MRT + A/B Split.
+// Adreno 750 Turnip VkRenderPass SGSR v2 (2-pass-fs) Pass 2: Foveated Temporal Upscale + A/B Split.
 // Adapted from Snapdragon Game Super Resolution v2 (sgsr/v2/include/glsl_2_pass_fs/sgsr2_upscale.fs)
 // Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
@@ -12,22 +11,22 @@ layout(set = 0, binding = 2) uniform sampler2D uPrevHistory;
 layout(location = 0) out vec4 outSceneColor;
 
 layout(push_constant) uniform Sgsr2UpscalePush {
-    int   texW;          // Underlying color VkImage width (e.g. 3072 for 2WxH atlas, or 1536)
-    int   texH;          // Underlying color VkImage height
-    int   subX;          // Eye sub-rect X origin in color texels
-    int   subY;          // Eye sub-rect Y origin in color texels
-    int   subW;          // Eye render width (e.g. 1536)
-    int   subH;          // Eye render height (e.g. 1536)
-    int   outW;          // Display output width (e.g. 2496)
-    int   outH;          // Display output height (e.g. 2496)
-    float jitterX;       // Sub-pixel jitter [-0.5, +0.5] in render pixels (0 if static frustum)
+    int   texW;             // Underlying color VkImage width (e.g. 3072 for 2WxH atlas, or 1536)
+    int   texH;             // Underlying color VkImage height
+    int   subX;             // Eye sub-rect X origin in color texels
+    int   subY;             // Eye sub-rect Y origin in color texels
+    int   subW;             // Eye render width (e.g. 1536)
+    int   subH;             // Eye render height (e.g. 1536)
+    int   outW;             // Display output width (e.g. 2496)
+    int   outH;             // Display output height (e.g. 2496)
+    float jitterX;          // Sub-pixel jitter [-0.5, +0.5] in render pixels (0 in default VR mode)
     float jitterY;
-    float scaleRatioX;   // float(outW) / float(subW)
-    float scaleRatioY;   // min(2.0, pow(outW*outH / (subW*subH), 3.0))
-    float gazeHeadTanX;  // Dynamic eye-tracked head-space gaze tangent X (0 if untracked)
-    float reset;         // 1.0 on first frame / cut, 0.0 steady-state
-    float sharpness;     // Post-temporal RCAS micro-contrast applied ONLY to outSceneColor (0..1.5)
-    int   modeFlags;     // bit 4 (16): hud | bits 7..8: compare | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 14 (16384): eyeTracked
+    float scaleRatioX;      // float(outW) / float(subW)
+    float prevGazeHeadTanX; // Previous frame's head-space gaze tangent X for core-history validity
+    float gazeHeadTanX;     // Current frame's head-space gaze tangent X (0 if untracked)
+    float reset;            // 1.0 on first frame / cut, 0.0 steady-state
+    float sharpness;        // User sharpness setting (0..1.5); pre-TAA gain is capped while Comp Fuse handles display tier
+    int   modeFlags;        // bit 4 (16): hud | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 14 (16384): eyeTracked
     float tanL;
     float tanR;
     float tanY0;
@@ -36,7 +35,8 @@ layout(push_constant) uniform Sgsr2UpscalePush {
     float r10; float r11; float r12;
     float r20; float r21; float r22;
     float roiHalfTan;
-    float gazeHeadTanY;  // Dynamic eye-tracked head-space gaze tangent Y (0 if untracked)
+    float gazeHeadTanY;     // Current frame's head-space gaze tangent Y (0 if untracked)
+    float prevGazeHeadTanY; // Previous frame's head-space gaze tangent Y for core-history validity
 } pc;
 
 vec3 toPercep(vec3 c) {
@@ -164,21 +164,25 @@ vec2 sgsr1EdgeDirection(vec4 left, vec4 right) {
     vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);
     return delta * inversesqrt(delta.x * delta.x + delta.y * delta.y + 3.075740e-05);
 }
-vec3 sampleSgsr1Percep(vec2 eyeUv, float edgeSharpness) {
+vec3 sampleSgsr1Percep(vec2 eyeUv, vec3 preSampledCenter, bool hasPreSample, float edgeSharpness) {
     vec2 texSize = vec2(float(pc.texW), float(pc.texH));
     vec2 invSize = 1.0 / texSize;
-    vec2 uvLo = (vec2(float(pc.subX), float(pc.subY)) + vec2(1.5)) * invSize;
-    vec2 uvHi = max(uvLo, (vec2(float(pc.subX + pc.subW), float(pc.subY + pc.subH)) - vec2(1.5)) * invSize);
-    vec2 uv = clamp((vec2(float(pc.subX), float(pc.subY)) + eyeUv * vec2(float(pc.subW), float(pc.subH))) * invSize, uvLo, uvHi);
+    // Conservative 2.0-texel border margin prevents right-hand +2 gather from crossing the stereo atlas seam!
+    vec2 uvLo = (vec2(float(pc.subX), float(pc.subY)) + vec2(2.0)) * invSize;
+    vec2 uvHi = max(uvLo, (vec2(float(pc.subX + pc.subW), float(pc.subY + pc.subH)) - vec2(2.0)) * invSize);
+    vec2 rawUv = (vec2(float(pc.subX), float(pc.subY)) + eyeUv * vec2(float(pc.subW), float(pc.subH))) * invSize;
+    vec2 uv = clamp(rawUv, uvLo, uvHi);
 
-    vec3 color = toPercep(textureLod(uInputColor, uv, 0.0).rgb);
+    bool inInterior = hasPreSample && all(equal(uv, rawUv));
+    vec3 color = inInterior ? preSampledCenter : toPercep(textureLod(uInputColor, uv, 0.0).rgb);
     vec2 imgCoord = uv * texSize + vec2(-0.5, 0.5);
     vec2 imgCoordPixel = floor(imgCoord);
     vec2 coord = imgCoordPixel * invSize;
     vec2 pl = imgCoord - imgCoordPixel;
     vec4 left = toPercep4(textureGather(uInputColor, coord, 1));
     float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
-    if (edgeVote <= (4.0 / 255.0)) return color;
+    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
+    if (edgeFade <= 0.0001) return color;
 
     coord.x += invSize.x;
     vec4 right = toPercep4(textureGather(uInputColor, coord + vec2(invSize.x, 0.0), 1));
@@ -211,11 +215,11 @@ vec3 sampleSgsr1Percep(vec2 eyeUv, float edgeSharpness) {
     float finalY = aWY.y / aWY.x;
     float maxY = max(max(left.y, left.z), max(right.x, right.w));
     float minY = min(min(left.y, left.z), min(right.x, right.w));
-    float baseGain = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
+    float baseGain = 1.0 + clamp(edgeSharpness, 0.0, 1.5) * (1.0 / 0.45);
     float span = maxY - minY;
     float highContrast = smoothstep(0.14, 0.42, span);
     float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
+    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
     float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
     return clamp(color + vec3(deltaY), 0.0, 1.0);
@@ -238,6 +242,7 @@ void main() {
     vec2 gazeDelta = headTan - vec2(pc.gazeHeadTanX, pc.gazeHeadTanY);
     float r = length(gazeDelta);
     float rOuter = pc.roiHalfTan * 1.24;
+    float rInner = rOuter * 0.82;
 
     vec2 jitterOff = vec2(pc.jitterX, pc.jitterY);
     vec2 jitterUv = clamp(hruv + jitterOff * renderSizeRcp, vec2(0.0), vec2(1.0));
@@ -264,16 +269,21 @@ void main() {
         }
     }
 
-    // Left half in sgsr2_split: single-frame spatial SGSR v1 for aligned A/B comparison
+    // Periphery outside eye-tracked ROI (92.75% of 2496^2x2 = 11.5M pixels):
+    // Strictly 1 bilinear tap and ZERO uMotionDepthClip / uPrevHistory reads so GPU stays well below the 12.5 ms 80 Hz VSync cliff!
+    vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
+
+    // Left half in sgsr2_split: single-frame spatial SGSR v1 with matching rInner..rOuter feather for exact A/B comparison
     if (isSplit && headTan.x < 0.0) {
-        vec3 sgsr1Left = (r < rOuter) ? sampleSgsr1Percep(jitterUv, pc.sharpness) : sampleEyeBilinearPercep(jitterUv);
+        vec3 sgsr1Left = periphPercep;
+        if (r < rOuter) {
+            vec3 sgCore = sampleSgsr1Percep(jitterUv, periphPercep, true, pc.sharpness);
+            sgsr1Left = (r <= rInner) ? sgCore : mix(sgCore, periphPercep, smoothstep(rInner, rOuter, r));
+        }
         outSceneColor = vec4(fromPercep(sgsr1Left), 1.0);
         return;
     }
 
-    // Periphery outside eye-tracked ROI (92.75% of 2496^2x2 = 11.5M pixels):
-    // Strictly 1 bilinear tap and ZERO uMotionDepthClip / uPrevHistory reads so GPU stays well below the 12.5 ms 80 Hz VSync cliff!
-    vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
     if (r >= rOuter) {
         outSceneColor = vec4(fromPercep(periphPercep), 1.0);
         return;
@@ -286,6 +296,23 @@ void main() {
     vec2 prevUv = -0.5 * motion + hruv;
     bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
     prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
+
+    // Evaluate whether prevUv came from last frame's clean unfeathered temporal core (rPrev < rInner - Catmull margin):
+    // Rejects peripheral bilinear & feathered pixels exposed by eye saccades so newly foveated regions never tremble!
+    float qPrev = 0.0;
+    if (prevInBounds && pc.reset <= 0.5 && rInner > 0.0) {
+        vec3 prevDEye = vec3(mix(pc.tanL, pc.tanR, prevUv.x), mix(pc.tanY0, pc.tanY1, prevUv.y), -1.0);
+        vec3 prevDHead = vec3(
+            dot(vec3(pc.r00, pc.r01, pc.r02), prevDEye),
+            dot(vec3(pc.r10, pc.r11, pc.r12), prevDEye),
+            dot(vec3(pc.r20, pc.r21, pc.r22), prevDEye)
+        );
+        vec2 prevHeadTan = prevDHead.xy / max(-prevDHead.z, 1e-4);
+        float rPrev = length(prevHeadTan - vec2(pc.prevGazeHeadTanX, pc.prevGazeHeadTanY));
+        float catmullMargin = 2.5 * max(abs(pc.tanR - pc.tanL), abs(pc.tanY1 - pc.tanY0)) / max(float(pc.outW), 1.0);
+        float rCoreSafe = max(0.0, rInner - catmullMargin);
+        qPrev = 1.0 - smoothstep(rCoreSafe * 0.90, max(rCoreSafe, 1e-5), rPrev);
+    }
 
     bool hasJit = (abs(pc.jitterX) + abs(pc.jitterY) > 1e-4);
     vec2 halfRenderUv = 0.5 * renderSizeRcp;
@@ -307,13 +334,11 @@ void main() {
     vec3 outPercep;
 
     if (!hasJit) {
-        // Default VR Foveal Temporal SGSR 2 (zero artificial camera jitter -> 0.00 LSB shake anywhere on screen!):
-        // - Uses full-sharpness 12-tap edge-directed SGSR v1 for current-frame spatial clarity (never oil-painted!),
-        // - Accumulates depth + 1000 Hz IMU pose-reprojected Catmull-Rom history across natural head micro-motion
-        //   to eliminate sub-pixel specular/wire/horizon shimmer inside the eye-tracked fovea while staying razor-sharp
-        //   on joystick strafing via antiSmudge!
-        vec3 sgsr1Cur = sampleSgsr1Percep(hruv, pc.sharpness);
-        if (!prevInBounds || pc.reset > 0.5) {
+        // Pre-TAA SGSR 1 gain is capped at Qualcomm stock 0.45 (2.0x) while Comp Fuse handles higher display sharpness tiers,
+        // preventing 4.44x pre-TAA over-sharpening from inflating temporal variance and edge chatter!
+        float preTaaSharp = min(pc.sharpness, 0.45);
+        vec3 sgsr1Cur = sampleSgsr1Percep(hruv, periphPercep, true, preTaaSharp);
+        if (qPrev <= 1e-3) {
             outPercep = sgsr1Cur;
         } else {
             vec3 rectCenter = (c0 * 4.0 + (cL + cR + cU + cD) * 2.0 + (cTL + cTR + cBL + cBR)) * (1.0 / 16.0);
@@ -323,48 +348,55 @@ void main() {
             float inSpan    = max(inSpan3.r, max(inSpan3.g, inSpan3.b));
             float isSilhouette = smoothstep(0.24, 0.48, inSpan);
 
+            // Matched +/-0.5 render-px bilinear quad on current input so curLowMean/curLowSpan have the
+            // EXACT same continuous footprint and sub-pixel phase response as histLowMean/histLowSpan!
+            vec3 q00 = sampleEyeBilinearPercep(hruv + vec2(-halfRenderUv.x, -halfRenderUv.y));
+            vec3 q10 = sampleEyeBilinearPercep(hruv + vec2( halfRenderUv.x, -halfRenderUv.y));
+            vec3 q01 = sampleEyeBilinearPercep(hruv + vec2(-halfRenderUv.x,  halfRenderUv.y));
+            vec3 q11 = sampleEyeBilinearPercep(hruv + vec2( halfRenderUv.x,  halfRenderUv.y));
+            vec3 curLowMean  = 0.25 * (q00 + q10 + q01 + q11);
+            vec3 curLowMin   = min(min(q00, q10), min(q01, q11));
+            vec3 curLowMax   = max(max(q00, q10), max(q01, q11));
+            vec3 clSpan3     = curLowMax - curLowMin;
+            float curLowSpan = max(clSpan3.r, max(clSpan3.g, clSpan3.b));
+
             float histLowSpan = 0.0;
             vec3 histLowMean  = vec3(0.0);
             vec3 historyColor = sampleHistoryCatmullPercep(prevUv, halfRenderUv, histLowSpan, histLowMean);
 
-            vec3 sigmaSafe = max(rectVar, vec3(0.014));
-            vec3 meanResid = max(abs(histLowMean - rectCenter), abs(historyColor - sgsr1Cur) * 0.75);
-            float innovZ = max(meanResid.r / sigmaSafe.r,
-                               max(meanResid.g / sigmaSafe.g, meanResid.b / sigmaSafe.b));
-            float innov = smoothstep(0.55, 1.40, innovZ) * (1.0 - 0.70 * isSilhouette);
+            // 1.5 LSB quantization dead-zone + smooth boxReact threshold eliminates the 1-LSB 8-bit static limit cycle!
+            vec3 lowSigma  = max(0.45 * (curLowMax - curLowMin), vec3(0.016));
+            vec3 meanResid = max(abs(histLowMean - curLowMean) - vec3(1.5 / 255.0), vec3(0.0));
+            float innovZ   = max(meanResid.r / lowSigma.r,
+                                 max(meanResid.g / lowSigma.g, meanResid.b / lowSigma.b));
+            float innov    = smoothstep(0.60, 1.45, innovZ) * (1.0 - 0.75 * isSilhouette);
 
-            float expectedSpan = inSpan * clamp(1.35 / max(pc.scaleRatioX, 1.0), 0.45, 1.0);
-            float contrastRatio = histLowSpan / max(expectedSpan, 1e-4);
-            float texActive = smoothstep(0.022, 0.060, inSpan) * (1.0 - isSilhouette);
-            float smudgeLoss = (1.0 - smoothstep(0.28, 0.65, contrastRatio)) * texActive;
+            float contrastRatio = histLowSpan / max(curLowSpan * 0.85, 1e-4);
+            float texActive     = smoothstep(0.022, 0.060, curLowSpan) * (1.0 - isSilhouette);
+            float smudgeLoss    = (1.0 - smoothstep(0.28, 0.62, contrastRatio)) * texActive;
 
             float antiSmudge = max(innov, smudgeLoss);
-            float reactivity = max(depthFactor, antiSmudge);
+            float boxReact   = max(depthFactor, smoothstep(0.15, 0.85, antiSmudge));
 
-            float baseBox = mix(0.95, 1.55, isSilhouette);
-            float boxSize = mix(baseBox, 0.25, reactivity);
+            float baseBox = mix(1.10, 1.60, isSilhouette);
+            float boxSize = mix(baseBox, 0.28, boxReact);
             vec3 sboxVar  = rectVar * boxSize;
-            vec3 clampedHist = clamp(historyColor, max(c3Min, rectCenter - sboxVar), min(c3Max, rectCenter + sboxVar));
+            vec3 curAnchor = mix(sgsr1Cur, rectCenter, boxReact);
+            vec3 loBox = min(max(c3Min, rectCenter - sboxVar), curAnchor);
+            vec3 hiBox = max(min(c3Max, rectCenter + sboxVar), curAnchor);
+            vec3 clampedHist = clamp(historyColor, loBox, hiBox);
 
-            float baseAlpha = mix(0.22, 0.14, isSilhouette);
-            float alpha = clamp(max(baseAlpha, max(depthFactor, 0.75 * antiSmudge)), 0.14, 1.0);
-            outPercep = mix(clampedHist, sgsr1Cur, alpha);
+            float baseAlpha = mix(0.36, 0.20, isSilhouette);
+            float alpha = clamp(max(baseAlpha, max(depthFactor, 0.75 * antiSmudge)), 0.18, 1.0);
+            float wHist = (1.0 - alpha) * qPrev;
+            outPercep = mix(sgsr1Cur, clampedHist, wHist);
         }
     } else {
         // Opt-in SF_VR_SGSR2_JITTER=1 path: 4-phase antithetic RGSS + zero-phase spline reconstruction
         vec2 srcPos = vec2(inputPos) + vec2(0.5) - jitterOff;
         vec2 deltaPos = srcPos - hruv * renderSize;
-
-        float scaleSq = pc.scaleRatioX * pc.scaleRatioX;
-        float minD2 = dot(deltaPos, deltaPos) * scaleSq;
-        minD2 = min(minD2, dot(deltaPos + vec2( 1.0,  0.0), deltaPos + vec2( 1.0,  0.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2(-1.0,  0.0), deltaPos + vec2(-1.0,  0.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2( 1.0,  1.0), deltaPos + vec2( 0.0,  1.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2( 0.0, -1.0), deltaPos + vec2( 0.0, -1.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2( 1.0,  1.0), deltaPos + vec2( 1.0,  1.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2(-1.0,  1.0), deltaPos + vec2(-1.0,  1.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2( 1.0, -1.0), deltaPos + vec2( 1.0, -1.0)) * scaleSq);
-        minD2 = min(minD2, dot(deltaPos + vec2(-1.0, -1.0), deltaPos + vec2(-1.0, -1.0)) * scaleSq);
+        // inputPos already selects the nearest source texel (|deltaPos| <= 0.5), so direct distance is exact!
+        float minD2 = dot(deltaPos, deltaPos) * (pc.scaleRatioX * pc.scaleRatioX);
 
         ivec2 unjitPos = clamp(ivec2(hruv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
         vec3 uMin = c3Min;
@@ -417,7 +449,7 @@ void main() {
             upsampled = clamp(splineClamped + (splineClamped - blurColor) * (sharpGain * headroom), c3Min, c3Max);
         }
 
-        if (!prevInBounds || pc.reset > 0.5) {
+        if (qPrev <= 1e-3) {
             outPercep = upsampled;
         } else {
             vec3 q00 = sampleEyeBilinearPercep(jitterUv + vec2(-halfRenderUv.x, -halfRenderUv.y));
@@ -437,7 +469,7 @@ void main() {
             float kw = fastNegExp(-3.0 * minD2);
             float silGate = 1.0 - isSilhouette;
             vec3 lowSigma = max(0.40 * (curLowMax - curLowMin), vec3(0.016));
-            vec3 meanResid = abs(histLowMean - curLowMean);
+            vec3 meanResid = max(abs(histLowMean - curLowMean) - vec3(1.5 / 255.0), vec3(0.0));
             float innovZ = max(meanResid.r / lowSigma.r,
                                max(meanResid.g / lowSigma.g, meanResid.b / lowSigma.b)) * silGate;
             float innov = smoothstep(0.60, 1.45, innovZ);
@@ -447,7 +479,7 @@ void main() {
             float smudgeLoss = (1.0 - smoothstep(0.28, 0.62, contrastRatio)) * texActive;
 
             float antiSmudge = max(innov, smudgeLoss);
-            float reactivity = max(depthFactor, antiSmudge);
+            float reactivity = max(depthFactor, smoothstep(0.15, 0.85, antiSmudge));
 
             float baseBox = mix(1.25, 2.00, isSilhouette);
             float boxSize = mix(baseBox, 0.35, reactivity);
@@ -459,11 +491,10 @@ void main() {
             float baseAlpha = (0.07 + 0.09 * kw) * mix(1.0, 0.50, isSilhouette);
             float reactiveAlpha = max(depthFactor, 0.68 * antiSmudge);
             float alpha = clamp(max(baseAlpha, reactiveAlpha), 0.035, 1.0);
-            outPercep = mix(clampedHist, upsampled, alpha);
+            outPercep = mix(upsampled, clampedHist, (1.0 - alpha) * qPrev);
         }
     }
 
-    float rInner = rOuter * 0.82;
     if (r > rInner) {
         outPercep = mix(outPercep, periphPercep, smoothstep(rInner, rOuter, r));
     }

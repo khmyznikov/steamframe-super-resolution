@@ -1268,7 +1268,7 @@ static const char* kGlesFragBody =
     "        if (r >= rOuter) return sampleBilinear(uv);\n"
     "        mediump vec3 fc = sampleCatmullRom5Rcas(uv, uParams.y);\n"
     "        highp float rIn = rOuter * 0.80;\n"
-    "        return (r <= rIn) ? fc : mix(sampleBilinear(uv), fc, smoothstep(rOuter, rIn, r));\n"
+    "        return (r <= rIn) ? fc : mix(fc, sampleBilinear(uv), smoothstep(rIn, rOuter, r));\n"
     "    }\n"
     "    if (cmpMode == 2) return sampleBilinear(uv);\n"
     "    if (cmpMode == 1) return sampleCatmullRom5Rcas(uv, 0.0);\n"
@@ -1315,7 +1315,7 @@ static const char* kGlesFragBody =
     "        writeOut(fovCol); return;\n"
     "    }\n"
     "    mediump vec3 linCol = sampleBilinear(uv);\n"
-    "    writeOut(mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));\n"
+    "    writeOut(mix(fovCol, linCol, smoothstep(rInner, rOuter, r)));\n"
     "}\n";
 
 static bool compileGlUpscaleProg(SessionData& sd, bool useArray, GlProgUniforms& out) {

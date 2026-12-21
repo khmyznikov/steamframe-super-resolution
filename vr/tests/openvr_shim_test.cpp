@@ -1154,7 +1154,8 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(binVisMaxSwing <= 16.0f);
 
         // (5) Default VR Foveal Temporal SGSR 2 (SF_VR_SGSR2_JITTER unset -> 0.00 px projection jitter, 1-tap 80 FPS periphery!):
-        //     Verify 0 LSB shake on BOTH peripheral and foveal Nyquist P=2 floor @ sharpness=1.00 AND crisp static + strafe bricks!
+        //     Verify 0 LSB shake on BOTH peripheral and foveal true P=2 Nyquist rows (102/154) AND 113/143 diagonals @ sharpness=1.00,
+        //     plus crisp static + strafe bricks AND zero peripheral-history contamination on eye saccades (`qPrev`)!
         unsetenv("SF_VR_SGSR2_JITTER");
         setLiveMode("sgsr2", 448, 1.00f);
         auto uploadNyquistFloor = [&](float jyPx, bool restore) -> bool {
@@ -1165,14 +1166,19 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             for (int reg = 0; reg < 2; ++reg) {
                 uint32_t cyR = cys[reg];
                 for (uint32_t y = cyR - 24; y < cyR + 24; ++y) {
-                    float wy = static_cast<float>(y) + 0.5f + jyPx;
-                    uint8_t g = static_cast<uint8_t>(128.0f + 26.0f * std::cos(3.14159265f * wy) + 0.5f);
+                    // Note: NO +0.5 offset — cos(pi * y) alternates 154 / 102 (52 LSB P=2 Nyquist rows) at jyPx == 0!
+                    float wy = static_cast<float>(y) + jyPx;
+                    uint8_t gRow = static_cast<uint8_t>(128.0f + 26.0f * std::cos(3.14159265f * wy) + 0.5f);
                     for (uint32_t x = cx - 24; x < cx + 24; ++x) {
                         uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
                         if (restore) {
                             p[0] = 30; p[1] = 110; p[2] = 230; p[3] = 255;
+                        } else if (reg == 0 && x >= cx) {
+                            // 113 / 143 diagonal Nyquist pattern that previously triggered 8-bit 136<->137 limit cycles
+                            uint8_t gDiag = (((x + y) & 1u) != 0u) ? 143u : 113u;
+                            p[0] = gDiag; p[1] = gDiag; p[2] = gDiag; p[3] = 255u;
                         } else {
-                            p[0] = g; p[1] = g; p[2] = g; p[3] = 255u;
+                            p[0] = gRow; p[1] = gRow; p[2] = gRow; p[3] = 255u;
                         }
                     }
                 }
@@ -1207,8 +1213,10 @@ int runTest(const char* mockSoPath, const char* telemPath) {
 
         tpd2.depth.mProjection.m[2][2] = -1.000074f;
         tpd2.depth.mProjection.m[2][3] = -2.100155f;
-        int fovNyqMin[8] = {255,255,255,255,255,255,255,255}, fovNyqMax[8] = {};
-        int perNyqMin[8] = {255,255,255,255,255,255,255,255}, perNyqMax[8] = {};
+        int fovNyqMin[8]  = {255,255,255,255,255,255,255,255}, fovNyqMax[8]  = {};
+        int diagNyqMin[8] = {255,255,255,255,255,255,255,255}, diagNyqMax[8] = {};
+        int perNyqMin[8]  = {255,255,255,255,255,255,255,255}, perNyqMax[8]  = {};
+        int fovSpatialLo = 255, fovSpatialHi = 0;
         for (int f = 0; f < 16; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
             HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
@@ -1234,25 +1242,35 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                 uint8_t* rb = nullptr;
                 vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
                 for (int k = 0; k < 8; ++k) {
-                    int fg = rb[((1580ull + k) * 3024ull + 1512ull) * 4ull + 1];
-                    int pg = rb[((2706ull + k) * 3024ull + 1512ull) * 4ull + 1];
-                    if (fg < fovNyqMin[k]) fovNyqMin[k] = fg;
-                    if (fg > fovNyqMax[k]) fovNyqMax[k] = fg;
-                    if (pg < perNyqMin[k]) perNyqMin[k] = pg;
-                    if (pg > perNyqMax[k]) perNyqMax[k] = pg;
+                    // outBounds preserves vFlipped orientation, so src y=904 -> out y=1582 and src y=1548 -> out y=2709;
+                    // x=1496 (<1512) reads 102/154 P=2 Nyquist rows and x=1528 (>=1512) reads 113/143 diagonals!
+                    int fg = rb[((1580ull + k) * 3024ull + 1496ull) * 4ull + 1];
+                    int dg = rb[((1580ull + k) * 3024ull + 1528ull) * 4ull + 1];
+                    int pg = rb[((2706ull + k) * 3024ull + 1496ull) * 4ull + 1];
+                    if (fg < fovNyqMin[k])  fovNyqMin[k]  = fg;
+                    if (fg > fovNyqMax[k])  fovNyqMax[k]  = fg;
+                    if (dg < diagNyqMin[k]) diagNyqMin[k] = dg;
+                    if (dg > diagNyqMax[k]) diagNyqMax[k] = dg;
+                    if (pg < perNyqMin[k])  perNyqMin[k]  = pg;
+                    if (pg > perNyqMax[k])  perNyqMax[k]  = pg;
+                    if (fg < fovSpatialLo) fovSpatialLo = fg;
+                    if (fg > fovSpatialHi) fovSpatialHi = fg;
                 }
                 vkUnmapMemory(dev, rbMem);
             }
         }
-        int maxFovNyqSwing = 0, maxPerNyqSwing = 0;
+        int maxFovNyqSwing = 0, maxDiagNyqSwing = 0, maxPerNyqSwing = 0;
         for (int k = 0; k < 8; ++k) {
-            if (fovNyqMax[k] - fovNyqMin[k] > maxFovNyqSwing) maxFovNyqSwing = fovNyqMax[k] - fovNyqMin[k];
-            if (perNyqMax[k] - perNyqMin[k] > maxPerNyqSwing) maxPerNyqSwing = perNyqMax[k] - perNyqMin[k];
+            if (fovNyqMax[k]  - fovNyqMin[k]  > maxFovNyqSwing)  maxFovNyqSwing  = fovNyqMax[k]  - fovNyqMin[k];
+            if (diagNyqMax[k] - diagNyqMin[k] > maxDiagNyqSwing) maxDiagNyqSwing = diagNyqMax[k] - diagNyqMin[k];
+            if (perNyqMax[k]  - perNyqMin[k]  > maxPerNyqSwing)  maxPerNyqSwing  = perNyqMax[k]  - perNyqMin[k];
         }
+        int fovStripeSpan = fovSpatialHi - fovSpatialLo;
         CHECK(uploadNyquistFloor(0.0f, true));
 
-        // Also verify default unjittered SGSR 2 crisp static & sideways-strafe wall bricks (zero oil painting!):
-        for (int f = 0; f < 10; ++f) {
+        // Also verify default unjittered SGSR 2 crisp static & sideways-strafe wall bricks (zero oil painting!)
+        // AND eye-saccade `qPrev` gating (gaze jump from off-center onto peripheral bilinear history -> instant crispness, 0 shake):
+        for (int f = 0; f < 14; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
             (void)getProjMat(sys, 0, 2.1f, 28378.0f);
             (void)getProjMat(sys, 1, 2.1f, 28378.0f);
@@ -1263,6 +1281,56 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
         }
         int unjitStaticSpan = measureOutBrickSpan(leftOutImg);
+
+        // Eye-saccade `qPrev` test: move synthetic gaze far left (-0.65 NDC) for 6 frames so center bricks
+        // sit in 1-tap peripheral bilinear history, then snap gaze back to center (0.0 NDC) and verify Frame 0
+        // immediately renders crisp SGSR 1 bricks without importing blurred peripheral history!
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=384\nhud=0\neyetrack=2\ngaze_x=-0.65\ngaze_y=0.0\nscale=0.5714\nsharpness=1.00\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+        }
+        for (int f = 0; f < 6; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            CHECK(uploadBrickPatch(0.0f, 0.0f, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        int periphBilinSpan = measureOutBrickSpan(leftOutImg);
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=384\nhud=0\neyetrack=2\ngaze_x=0.0\ngaze_y=0.0\nscale=0.5714\nsharpness=1.00\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+        }
+        int saccadeF0Span = 0, saccadeMinSpan = 999, saccadeMaxSpan = 0;
+        for (int f = 0; f < 6; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            CHECK(uploadBrickPatch(0.0f, 0.0f, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            int sp = measureOutBrickSpan(leftOutImg);
+            if (f == 0) saccadeF0Span = sp;
+            if (sp < saccadeMinSpan) saccadeMinSpan = sp;
+            if (sp > saccadeMaxSpan) saccadeMaxSpan = sp;
+        }
+        setLiveMode("sgsr2", 448, 1.00f);
+
         for (int f = 0; f < 10; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
             (void)getProjMat(sys, 0, 2.1f, 28378.0f);
@@ -1274,12 +1342,17 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
         }
         int unjitStrafeSpan = measureOutBrickSpan(leftOutImg);
-        std::printf("Default VR SGSR v2 @ sharpness=1.00: periphNyqSwing=%d foveaNyqSwing=%d staticBrick=%d strafeBrick=%d\n",
-                    maxPerNyqSwing, maxFovNyqSwing, unjitStaticSpan, unjitStrafeSpan);
+        std::printf("Default VR SGSR v2 @ sharpness=1.00: periphNyqSwing=%d foveaNyqSwing=%d(span=%d) diagSwing=%d staticBrick=%d strafeBrick=%d saccade(periph=%d -> f0=%d settleSwing=%d)\n",
+                    maxPerNyqSwing, maxFovNyqSwing, fovStripeSpan, maxDiagNyqSwing, unjitStaticSpan, unjitStrafeSpan,
+                    periphBilinSpan, saccadeF0Span, saccadeMaxSpan - saccadeMinSpan);
+        CHECK(fovStripeSpan >= 20);
         CHECK(maxPerNyqSwing == 0);
         CHECK(maxFovNyqSwing == 0);
+        CHECK(maxDiagNyqSwing == 0);
         CHECK(unjitStaticSpan >= 46);
         CHECK(unjitStrafeSpan >= 40);
+        CHECK(saccadeF0Span >= unjitStaticSpan - 2);
+        CHECK(saccadeMaxSpan - saccadeMinSpan <= 1);
 
         CHECK(uploadBrickPatch(0.0f, 0.0f, true));
     }
@@ -1350,6 +1423,12 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         }
         TrackedDevicePose_t gp0 = {}, gp1 = {};
         CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+        // Verify Phase 2 sharedGaze is published IMMEDIATELY in WaitGetPoses (0-frame lag for AlphaSS, before Submit!):
+        CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 1u);
+        CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
+        CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
+        CHECK(std::fabs(sharedGaze->roiRadiusFrac - ((0.5f * 384.0f * 1.25f) / 1536.0f)) < 1e-4f);
+
         CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
         uint64_t gazeOutImg = cap->lastImage;
         CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
@@ -1393,7 +1472,16 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
         }
         CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 0u);
-        std::printf("Phase 2 blink-hold check passed!\n");
+        // Simulate extended tracking dropout (>18 frames): gaze must stay FROZEN at [0.75, 0.70] rather than decaying to [0.50, 0.50]!
+        for (int b = 0; b < 16; b++) {
+            CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        CHECK(sharedGaze->eyeTrackActive == 0u);
+        CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
+        CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
+        std::printf("Phase 2 WaitGetPoses 0-lag gaze + blink-hold + post-blink freeze checks passed!\n");
     }
 
     // 5e. Phase 3 Zero-Copy GetSubmitTexture conformance (2-layer combined CVRSharedVulkanTexture):

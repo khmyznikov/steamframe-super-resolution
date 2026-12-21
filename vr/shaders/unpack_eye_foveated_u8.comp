@@ -222,7 +222,7 @@ vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 uv, float r, fl
         if (r >= rOuter) return sampleBilinear(uv);
         vec3 fc = sampleCatmullRom5Rcas(uv, pc.sharpness);
         float rIn = rOuter * 0.80;
-        return (r <= rIn) ? fc : mix(sampleBilinear(uv), fc, smoothstep(rOuter, rIn, r));
+        return (r <= rIn) ? fc : mix(fc, sampleBilinear(uv), smoothstep(rIn, rOuter, r));
     }
     if (compareMode == 2) return sampleBilinear(uv);
     if (compareMode == 1) return sampleCatmullRom5(uv);
@@ -306,7 +306,7 @@ void main() {
             return;
         }
         vec3 linCol = sampleBilinear(uv);
-        writeOut(ivec2(ox, oy), mix(linCol, fovCol, smoothstep(rOuter, rInner, r)));
+        writeOut(ivec2(ox, oy), mix(fovCol, linCol, smoothstep(rInner, rOuter, r)));
         return;
     }
 

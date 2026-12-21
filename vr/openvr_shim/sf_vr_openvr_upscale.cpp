@@ -212,14 +212,13 @@ struct Sgsr2ConvertPush {
     int32_t subY;
     int32_t subW;
     int32_t subH;
-    float   cameraFovHor;
     int32_t flags;
     float   unjitOffX;
     float   unjitOffY;
     int32_t outMdaW;
     int32_t outMdaH;
 };
-static_assert(sizeof(Sgsr2ConvertPush) == 112, "Sgsr2ConvertPush ABI mismatch");
+static_assert(sizeof(Sgsr2ConvertPush) == 108, "Sgsr2ConvertPush ABI mismatch");
 
 struct Sgsr2UpscalePush {
     int32_t texW;
@@ -233,7 +232,7 @@ struct Sgsr2UpscalePush {
     float   jitterX;
     float   jitterY;
     float   scaleRatioX;
-    float   scaleRatioY;
+    float   prevGazeHeadTanX;
     float   gazeHeadTanX;
     float   reset;
     float   sharpness;
@@ -247,8 +246,9 @@ struct Sgsr2UpscalePush {
     float   r20, r21, r22;
     float   roiHalfTan;
     float   gazeHeadTanY;
+    float   prevGazeHeadTanY;
 };
-static_assert(sizeof(Sgsr2UpscalePush) == 124, "Sgsr2UpscalePush ABI mismatch");
+static_assert(sizeof(Sgsr2UpscalePush) == 128, "Sgsr2UpscalePush ABI mismatch");
 
 // --- Dynamic Vulkan function table ---
 
@@ -528,6 +528,13 @@ struct OpenVrState {
     HmdVector2  gazeNdc[2] = {{{0.0f, 0.0f}}, {{0.0f, 0.0f}}};
     float       curGazeHeadTanX[2] = {0.0f, 0.0f};
     float       curGazeHeadTanY[2] = {0.0f, 0.0f};
+    float       prevGazeHeadTanX[2] = {0.0f, 0.0f};
+    float       prevGazeHeadTanY[2] = {0.0f, 0.0f};
+    float       filtGazeHeadTanX = 0.0f;
+    float       filtGazeHeadTanY = 0.0f;
+    bool        hasFiltGaze = false;
+    bool        lastEyeUFlip[2] = {false, false};
+    bool        lastEyeVFlip[2] = {false, false};
     void*       sys026Obj = nullptr;
     void*       sys026EyeTrackFn = nullptr;
     bool        triedSys026 = false;
@@ -551,11 +558,13 @@ struct OpenVrState {
     void*       hookCompVtbl[kMaxVtblSlots] = {};
 
     struct ProjJitterSlot {
-        float jx = 0.0f;
-        float jy = 0.0f;
-        bool  jittered = false;
-        bool  valid = false;
-        bool  resync = false;
+        float         jx = 0.0f;
+        float         jy = 0.0f;
+        bool          jittered = false;
+        bool          valid = false;
+        bool          resync = false;
+        bool          hasWaitPose = false;
+        HmdMatrix34_t waitPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
     };
     EyeGeometry     eyeGeom[2] = {};
     HmdMatrix34_t   lastWaitHmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
@@ -586,14 +595,12 @@ struct OpenVrState {
     uint64_t        jitMisses = 0;
     uint64_t        jitHeldWaits = 0;
     bool            loggedJitterStatus = false;
-    float           activeJitterX[2] = {};
-    float           activeJitterY[2] = {};
 
     // Per-eye temporal state for SGSR v2
     bool          prevEyeValid[2] = {};
+    uint8_t       prevPoseSrc[2] = {};
     float         prevEyeToWorld[2][12] = {};
     float         prevTanX0[2] = {}, prevTanX1[2] = {}, prevTanY0[2] = {}, prevTanY1[2] = {};
-    uint32_t      histParity[2] = {};
 
     // Vulkan pipeline & ring-buffered output resources
     VkDispatch            vk = {};
@@ -601,7 +608,6 @@ struct OpenVrState {
     VkPhysicalDevice      vkPhys = VK_NULL_HANDLE;
     uint32_t              queueFamily = 0;
     VkFormat              outAppFmt = VK_FORMAT_UNDEFINED;
-    VkFormat              sampleUnormFmt = VK_FORMAT_UNDEFINED;
     bool                  isSrgb = false;
     uint32_t              inW = 0, inH = 0;
     uint32_t              inSamples = 1;
@@ -623,7 +629,6 @@ struct OpenVrState {
     VkRenderPass          renderPass = VK_NULL_HANDLE;
     VkRenderPass          zcRenderPass = VK_NULL_HANDLE;
     VkRenderPass          rpSgsr2Conv = VK_NULL_HANDLE;
-    VkRenderPass          rpSgsr2Up = VK_NULL_HANDLE;
     VkPipeline            pipeline = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Conv = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Up = VK_NULL_HANDLE;
@@ -634,17 +639,13 @@ struct OpenVrState {
     VkDeviceMemory        outMems[2][kRing] = {};
     VkImageView           outViews[2][kRing] = {};
     VkFramebuffer         outFbos[2][kRing] = {};
-    VkFramebuffer         outFbosSgsr2[2][kRing][2] = {};
     VkCommandBuffer       cmdBufs[2][kRing] = {};
     VkFence               fences[2][kRing] = {};
     VkDescriptorSet       dsSgsr2Conv[2][kRing] = {};
     VkDescriptorSet       dsSgsr2Up[2][kRing] = {};
     uint32_t              eyeRingIdx[2] = {};
 
-    // SGSR v2 ping-pong display-res history + render-res MotionDepthClip targets
-    VkImage               histImgs[2][2] = {};
-    VkDeviceMemory        histMems[2][2] = {};
-    VkImageView           histViews[2][2] = {};
+    // SGSR v2 half-res MotionDepthClip targets
     VkImage               mdaImgs[2] = {};
     VkDeviceMemory        mdaMems[2] = {};
     VkImageView           mdaViews[2] = {};
@@ -831,6 +832,7 @@ static void pollLiveConfig(double now) {
     if (n <= 0) return;
     buf[n] = '\0';
     int prevDispMode = gSt.dispMode;
+    bool prevHudOn = gSt.hudOn;
     float prevSx = gSt.jitterSignX, prevSy = gSt.jitterSignY;
     int prevOff = gSt.jitterRingOff;
     const char* p = buf;
@@ -842,8 +844,11 @@ static void pollLiveConfig(double now) {
         if (strncmp(p, "mode=", 5) == 0)          parseMode(p + 5);
         else if (strncmp(p, "compare=", 8) == 0)  parseCompare(p + 8);
         else if (strncmp(p, "roi=", 4) == 0) {
-            int r = atoi(p + 4);
-            if (r >= 128 && r <= 1536) gSt.roiLowPx = (r / 4) * 4;
+            int r = (atoi(p + 4) / 4) * 4;
+            if (r >= 128 && r <= 1536 && r != gSt.roiLowPx) {
+                gSt.roiLowPx = r;
+                gSt.lastGazeWaitSeq = ~0ull;
+            }
         } else if (strncmp(p, "hud=", 4) == 0) {
             gSt.hudOn = (atoi(p + 4) != 0);
         } else if (strncmp(p, "fxaa=", 5) == 0) {
@@ -874,10 +879,16 @@ static void pollLiveConfig(double now) {
             }
         } else if (strncmp(p, "gaze_x=", 7) == 0) {
             float gx = parseFloatSimple(p + 7);
-            if (gx >= -1.0f && gx <= 1.0f) gSt.synthGazeX = gx;
+            if (gx >= -1.0f && gx <= 1.0f && fabsf(gx - gSt.synthGazeX) > 1e-5f) {
+                gSt.synthGazeX = gx;
+                gSt.lastGazeWaitSeq = ~0ull;
+            }
         } else if (strncmp(p, "gaze_y=", 7) == 0) {
             float gy = parseFloatSimple(p + 7);
-            if (gy >= -1.0f && gy <= 1.0f) gSt.synthGazeY = gy;
+            if (gy >= -1.0f && gy <= 1.0f && fabsf(gy - gSt.synthGazeY) > 1e-5f) {
+                gSt.synthGazeY = gy;
+                gSt.lastGazeWaitSeq = ~0ull;
+            }
         } else if (strncmp(p, "sharpness=", 10) == 0) {
             float sh = parseFloatSimple(p + 10);
             if (sh >= 0.0f && sh <= 1.5f) gSt.sharpness = sh;
@@ -890,7 +901,8 @@ static void pollLiveConfig(double now) {
         }
         p = (*end) ? (end + 1) : end;
     }
-    if (gSt.dispMode != prevDispMode || gSt.jitterSignX != prevSx || gSt.jitterSignY != prevSy || gSt.jitterRingOff != prevOff) {
+    if (gSt.dispMode != prevDispMode || (prevHudOn && !gSt.hudOn) ||
+        gSt.jitterSignX != prevSx || gSt.jitterSignY != prevSy || gSt.jitterRingOff != prevOff) {
         gSt.loggedJitterStatus = false;
         gSt.prevEyeValid[0] = false;
         gSt.prevEyeValid[1] = false;
@@ -1071,10 +1083,6 @@ static void destroyVulkanState() {
         gSt.prevEyeValid[e] = false;
 
         for (uint32_t s = 0; s < kRing; s++) {
-            for (int h = 0; h < 2; h++) {
-                if (gSt.outFbosSgsr2[e][s][h]) v.DestroyFramebuffer(gSt.vkDevice, gSt.outFbosSgsr2[e][s][h], nullptr);
-                gSt.outFbosSgsr2[e][s][h] = VK_NULL_HANDLE;
-            }
             if (gSt.outFbos[e][s])  v.DestroyFramebuffer(gSt.vkDevice, gSt.outFbos[e][s], nullptr);
             if (gSt.outViews[e][s]) v.DestroyImageView(gSt.vkDevice, gSt.outViews[e][s], nullptr);
             if (gSt.outImgs[e][s])  v.DestroyImage(gSt.vkDevice, gSt.outImgs[e][s], nullptr);
@@ -1089,21 +1097,12 @@ static void destroyVulkanState() {
             gSt.dsSgsr2Conv[e][s]  = VK_NULL_HANDLE;
             gSt.dsSgsr2Up[e][s]    = VK_NULL_HANDLE;
         }
-        for (int h = 0; h < 2; h++) {
-            if (gSt.histViews[e][h]) v.DestroyImageView(gSt.vkDevice, gSt.histViews[e][h], nullptr);
-            if (gSt.histImgs[e][h])  v.DestroyImage(gSt.vkDevice, gSt.histImgs[e][h], nullptr);
-            if (gSt.histMems[e][h])  v.FreeMemory(gSt.vkDevice, gSt.histMems[e][h], nullptr);
-            gSt.histViews[e][h] = VK_NULL_HANDLE;
-            gSt.histImgs[e][h]  = VK_NULL_HANDLE;
-            gSt.histMems[e][h]  = VK_NULL_HANDLE;
-        }
     }
     if (gSt.cmdPool)        v.DestroyCommandPool(gSt.vkDevice, gSt.cmdPool, nullptr);
     if (gSt.descPool)       v.DestroyDescriptorPool(gSt.vkDevice, gSt.descPool, nullptr);
     if (gSt.pipeSgsr2Up)    v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
     if (gSt.pipeSgsr2Conv)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
     if (gSt.pipeline)       v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
-    if (gSt.rpSgsr2Up)      v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Up, nullptr);
     if (gSt.rpSgsr2Conv)    v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
     if (gSt.zcRenderPass)   v.DestroyRenderPass(gSt.vkDevice, gSt.zcRenderPass, nullptr);
     if (gSt.renderPass)     v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
@@ -1123,7 +1122,7 @@ static void destroyVulkanState() {
     gSt.cmdPool = VK_NULL_HANDLE;
     gSt.descPool = VK_NULL_HANDLE;
     gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeline = VK_NULL_HANDLE;
-    gSt.rpSgsr2Up = gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
+    gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
     gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plGfx = VK_NULL_HANDLE;
     gSt.dslSgsr2Up = gSt.dslSgsr2Conv = gSt.dslGfx = VK_NULL_HANDLE;
     gSt.modSgsr2Up = gSt.modSgsr2Conv = gSt.modVert = gSt.modFrag = VK_NULL_HANDLE;
@@ -1132,10 +1131,12 @@ static void destroyVulkanState() {
 }
 
 static bool ensureVulkanPipeline(
-    const VRVulkanTextureData_t& vd, VkFormat appFmt, VkFormat unormFmt, bool isSrgb, uint32_t outW, uint32_t outH
+    const VRVulkanTextureData_t& vd, VkFormat appFmt, VkFormat /*unormFmt*/, bool isSrgb, uint32_t outW, uint32_t outH
 ) {
     if (gSt.vkDevice == vd.m_pDevice && gSt.outAppFmt == appFmt &&
-        gSt.outW == outW && gSt.outH == outH && gSt.pipeline != VK_NULL_HANDLE) {
+        gSt.outW == outW && gSt.outH == outH &&
+        gSt.pipeline != VK_NULL_HANDLE && gSt.pipeSgsr2Up != VK_NULL_HANDLE &&
+        gSt.fences[1][kRing - 1] != VK_NULL_HANDLE) {
         return true;
     }
     destroyVulkanState();
@@ -1149,7 +1150,6 @@ static bool ensureVulkanPipeline(
     gSt.vkPhys = vd.m_pPhysicalDevice;
     gSt.queueFamily = vd.m_nQueueFamilyIndex;
     gSt.outAppFmt = appFmt;
-    gSt.sampleUnormFmt = unormFmt;
     gSt.isSrgb = isSrgb;
     gSt.outW = outW;
     gSt.outH = outH;
@@ -1206,7 +1206,7 @@ static bool ensureVulkanPipeline(
     deps[0].dstSubpass = 0;
     deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
     deps[1].srcSubpass = 0;
@@ -1214,20 +1214,17 @@ static bool ensureVulkanPipeline(
     deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 
     VkRenderPassCreateInfo rpCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &att, 1, &sub, 2, deps};
     if (v.CreateRenderPass(gSt.vkDevice, &rpCi, nullptr, &gSt.renderPass) != VK_SUCCESS) return false;
 
-    // Zero-Copy GetSubmitTexture RenderPass: CVRSharedVulkanTexture expects VK_IMAGE_LAYOUT_GENERAL (1)
-    // (Vulkan §8.2: attachment initialLayout/finalLayout differences remain 100% pipeline-compatible!)
+    // Zero-Copy GetSubmitTexture RenderPass: CVRSharedVulkanTexture expects VK_IMAGE_LAYOUT_GENERAL (1).
+    // Uses identical subpass dependencies (`deps`) so `renderPass` and `zcRenderPass` differ ONLY in
+    // attachment finalLayout (strict Vulkan §8.2 render-pass compatibility!).
     VkAttachmentDescription attZc = att;
     attZc.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkSubpassDependency depsZc[2] = {deps[0], deps[1]};
-    depsZc[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    depsZc[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    depsZc[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    VkRenderPassCreateInfo rpZcCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attZc, 1, &sub, 2, depsZc};
+    VkRenderPassCreateInfo rpZcCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attZc, 1, &sub, 2, deps};
     if (v.CreateRenderPass(gSt.vkDevice, &rpZcCi, nullptr, &gSt.zcRenderPass) != VK_SUCCESS) return false;
 
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -1321,7 +1318,6 @@ static bool ensureVulkanPipeline(
 
     for (int e = 0; e < 2; e++) {
         gSt.prevEyeValid[e] = false;
-        gSt.histParity[e] = 0;
 
         for (uint32_t s = 0; s < kRing; s++) {
             VkDescriptorSetAllocateInfo dsConvAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Conv};
@@ -1755,55 +1751,121 @@ static void pollEyeGazeLocked() {
     }
 }
 
-static void updateEyeGazeAndPublishLocked(
-    int eEye, uint32_t eyeInW, bool uFlipped, bool vFlipped,
-    float& outGazeHeadTanX, float& outGazeHeadTanY
-) {
-    const EyeGeometry& eg = gSt.eyeGeom[eEye];
-    float spanX = (eg.tanR - eg.tanL > 1e-3f) ? (eg.tanR - eg.tanL) : 2.0f;
-    float spanY = (eg.tanU - eg.tanD > 1e-3f) ? (eg.tanU - eg.tanD) : 2.0f;
-    float ndcOptX = -(eg.tanR + eg.tanL) / spanX;
-    float ndcOptY = -(eg.tanU + eg.tanD) / spanY;
-
-    float nx = ndcOptX;
-    float ny = ndcOptY;
-    if (gSt.eyeTrackActive) {
-        nx = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[eEye].v[0]));
-        ny = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[eEye].v[1]));
-        float gx = 0.5f * (eg.tanL + eg.tanR) + 0.5f * nx * spanX;
-        float gy = 0.5f * (eg.tanD + eg.tanU) + 0.5f * ny * spanY;
-        float gz = -1.0f;
-        float hx = eg.R[0] * gx + eg.R[1] * gy + eg.R[2] * gz;
-        float hy = eg.R[3] * gx + eg.R[4] * gy + eg.R[5] * gz;
-        float hz = eg.R[6] * gx + eg.R[7] * gy + eg.R[8] * gz;
-        float denom = (-hz > 1e-4f) ? (-hz) : 1e-4f;
-        gSt.curGazeHeadTanX[eEye] = hx / denom;
-        gSt.curGazeHeadTanY[eEye] = hy / denom;
-    } else {
-        gSt.curGazeHeadTanX[eEye] *= (gSt.eyeTrackMode == 0) ? 0.0f : 0.88f;
-        gSt.curGazeHeadTanY[eEye] *= (gSt.eyeTrackMode == 0) ? 0.0f : 0.88f;
-        if (fabsf(gSt.curGazeHeadTanX[eEye]) < 1e-4f) gSt.curGazeHeadTanX[eEye] = 0.0f;
-        if (fabsf(gSt.curGazeHeadTanY[eEye]) < 1e-4f) gSt.curGazeHeadTanY[eEye] = 0.0f;
+static void publishSharedGazeLocked() {
+    float uvX[2] = {0.5f, 0.5f};
+    float uvY[2] = {0.5f, 0.5f};
+    for (int e = 0; e < 2; e++) {
+        const EyeGeometry& eg = gSt.eyeGeom[e];
+        float spanX = (eg.tanR - eg.tanL > 1e-3f) ? (eg.tanR - eg.tanL) : 2.0f;
+        float spanY = (eg.tanU - eg.tanD > 1e-3f) ? (eg.tanU - eg.tanD) : 2.0f;
+        float nx = 0.0f, ny = 0.0f;
+        if (eg.valid) {
+            float hx = gSt.curGazeHeadTanX[e];
+            float hy = gSt.curGazeHeadTanY[e];
+            float hz = -1.0f;
+            float ex = eg.R[0] * hx + eg.R[3] * hy + eg.R[6] * hz;
+            float ey = eg.R[1] * hx + eg.R[4] * hy + eg.R[7] * hz;
+            float ez = eg.R[2] * hx + eg.R[5] * hy + eg.R[8] * hz;
+            float invZ = (-ez > 1e-4f) ? (1.0f / (-ez)) : 1.0f;
+            nx = ((ex * invZ) - 0.5f * (eg.tanL + eg.tanR)) / (0.5f * spanX);
+            ny = ((ey * invZ) - 0.5f * (eg.tanD + eg.tanU)) / (0.5f * spanY);
+        } else {
+            nx = gSt.curGazeHeadTanX[e];
+            ny = gSt.curGazeHeadTanY[e];
+        }
+        nx = fmaxf(-1.0f, fminf(1.0f, nx));
+        ny = fmaxf(-1.0f, fminf(1.0f, ny));
+        uvX[e] = gSt.lastEyeUFlip[e] ? (0.5f - 0.5f * nx) : (0.5f + 0.5f * nx);
+        uvY[e] = gSt.lastEyeVFlip[e] ? (0.5f + 0.5f * ny) : (0.5f - 0.5f * ny);
+        uvX[e] = fmaxf(0.0f, fminf(1.0f, uvX[e]));
+        uvY[e] = fmaxf(0.0f, fminf(1.0f, uvY[e]));
     }
-    outGazeHeadTanX = gSt.curGazeHeadTanX[eEye];
-    outGazeHeadTanY = gSt.curGazeHeadTanY[eEye];
 
-    float uvX = uFlipped ? (0.5f - 0.5f * nx) : (0.5f + 0.5f * nx);
-    float uvY = vFlipped ? (0.5f + 0.5f * ny) : (0.5f - 0.5f * ny);
-    uvX = fmaxf(0.0f, fminf(1.0f, uvX));
-    uvY = fmaxf(0.0f, fminf(1.0f, uvY));
-
-    float effInW = (eyeInW >= 128u) ? static_cast<float>(eyeInW) : 1536.0f;
-    float radFrac = (0.5f * static_cast<float>(gSt.roiLowPx) * 1.25f) / effInW;
+    // Match SGSR 2's constant angular ROI (`roiNorm = roiLowPx / 1536.0f`) across all render_px settings
+    // so Phase 2 AlphaSS periphery never intrudes inside SGSR 2's foveal ring at render_px >= 1844!
+    float radFrac = (0.5f * static_cast<float>((gSt.roiLowPx / 4) * 4) * 1.25f) / 1536.0f;
     radFrac = fmaxf(0.12f, fminf(0.75f, radFrac));
 
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
-    gSharedGaze.srcUvX[eEye]    = uvX;
-    gSharedGaze.srcUvY[eEye]    = uvY;
-    gSharedGaze.roiRadiusFrac   = radFrac;
-    gSharedGaze.eyeTrackActive  = gSt.eyeTrackActive ? 1u : 0u;
-    gSharedGaze.eyeTrackHwValid = gSt.eyeTrackHwValid ? 1u : 0u;
+    __atomic_store(&gSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
+    __atomic_store(&gSharedGaze.srcUvX[1], &uvX[1], __ATOMIC_RELAXED);
+    __atomic_store(&gSharedGaze.srcUvY[0], &uvY[0], __ATOMIC_RELAXED);
+    __atomic_store(&gSharedGaze.srcUvY[1], &uvY[1], __ATOMIC_RELAXED);
+    __atomic_store(&gSharedGaze.roiRadiusFrac, &radFrac, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.eyeTrackActive, gSt.eyeTrackActive ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.eyeTrackHwValid, gSt.eyeTrackHwValid ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+}
+
+static void filterStereoGazeAndPublishLocked() {
+    if (gSt.eyeTrackMode == 0) {
+        gSt.curGazeHeadTanX[0] = gSt.curGazeHeadTanX[1] = 0.0f;
+        gSt.curGazeHeadTanY[0] = gSt.curGazeHeadTanY[1] = 0.0f;
+        gSt.filtGazeHeadTanX = gSt.filtGazeHeadTanY = 0.0f;
+        gSt.hasFiltGaze = false;
+        publishSharedGazeLocked();
+        return;
+    }
+
+    if (gSt.eyeTrackActive) {
+        float rawHx[2] = {}, rawHy[2] = {};
+        for (int e = 0; e < 2; e++) {
+            const EyeGeometry& eg = gSt.eyeGeom[e];
+            float spanX = (eg.tanR - eg.tanL > 1e-3f) ? (eg.tanR - eg.tanL) : 2.0f;
+            float spanY = (eg.tanU - eg.tanD > 1e-3f) ? (eg.tanU - eg.tanD) : 2.0f;
+            float nx = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[e].v[0]));
+            float ny = fmaxf(-1.0f, fminf(1.0f, gSt.gazeNdc[e].v[1]));
+            if (eg.valid) {
+                float gx = 0.5f * (eg.tanL + eg.tanR) + 0.5f * nx * spanX;
+                float gy = 0.5f * (eg.tanD + eg.tanU) + 0.5f * ny * spanY;
+                float gz = -1.0f;
+                float hx = eg.R[0] * gx + eg.R[1] * gy + eg.R[2] * gz;
+                float hy = eg.R[3] * gx + eg.R[4] * gy + eg.R[5] * gz;
+                float hz = eg.R[6] * gx + eg.R[7] * gy + eg.R[8] * gz;
+                float denom = (-hz > 1e-4f) ? (-hz) : 1e-4f;
+                rawHx[e] = hx / denom;
+                rawHy[e] = hy / denom;
+            } else {
+                rawHx[e] = nx;
+                rawHy[e] = ny;
+            }
+        }
+
+        // Joint binocular dead-zone + saccade-bypass filter:
+        // - Preserves per-eye vergence while forcing both eyes to step together with identical alphaGaze.
+        // - Suppresses <= ~0.23 deg (0.0040 rad, ~5 px) CDSP fixation noise completely while standing still.
+        // - Snaps with zero lag (alphaGaze = 1.0) on real saccades (>= ~1.0 deg = 0.018 rad) or synthetic jumps.
+        float cycX = 0.5f * (rawHx[0] + rawHx[1]);
+        float cycY = 0.5f * (rawHy[0] + rawHy[1]);
+        float d0 = hypotf(rawHx[0] - gSt.curGazeHeadTanX[0], rawHy[0] - gSt.curGazeHeadTanY[0]);
+        float d1 = hypotf(rawHx[1] - gSt.curGazeHeadTanX[1], rawHy[1] - gSt.curGazeHeadTanY[1]);
+        float cycDist = hypotf(cycX - gSt.filtGazeHeadTanX, cycY - gSt.filtGazeHeadTanY);
+        float maxDist = fmaxf(cycDist, fmaxf(d0, d1));
+
+        float alphaGaze = 0.0f;
+        if (!gSt.hasFiltGaze || gSt.eyeTrackMode == 2 || maxDist >= 0.018f) {
+            alphaGaze = 1.0f;
+        } else if (cycDist > 0.0040f) {
+            float t = (cycDist - 0.0040f) / 0.0140f;
+            if (t > 1.0f) t = 1.0f;
+            alphaGaze = t * t * 0.65f;
+        }
+
+        if (alphaGaze > 0.0f) {
+            for (int e = 0; e < 2; e++) {
+                gSt.curGazeHeadTanX[e] += alphaGaze * (rawHx[e] - gSt.curGazeHeadTanX[e]);
+                gSt.curGazeHeadTanY[e] += alphaGaze * (rawHy[e] - gSt.curGazeHeadTanY[e]);
+            }
+            gSt.filtGazeHeadTanX = 0.5f * (gSt.curGazeHeadTanX[0] + gSt.curGazeHeadTanX[1]);
+            gSt.filtGazeHeadTanY = 0.5f * (gSt.curGazeHeadTanY[0] + gSt.curGazeHeadTanY[1]);
+            gSt.hasFiltGaze = true;
+        }
+    }
+    // Note: when !gSt.eyeTrackActive (post-blink hold expiry / temporary tracking dropout),
+    // curGazeHeadTanX/Y is intentionally FROZEN in place rather than decaying x0.88 toward (0,0),
+    // preventing involuntary ROI drift-and-snap transients while standing still!
+
+    publishSharedGazeLocked();
 }
 
 // 4-phase Antithetic Rotated-Grid Super-Sampling (RGSS):
@@ -2043,7 +2105,10 @@ static HmdMatrix44_t hook_SysGetProjectionMatrix(void* self, int eEye, float fNe
             gSt.curFrameJy = 0.0f;
             gSt.curFrameJittered = false;
         }
-        gSt.projFifo[gSt.projFifoWrite++ & 31u] = {gSt.curFrameJx, gSt.curFrameJy, gSt.curFrameJittered, true, false};
+        gSt.projFifo[gSt.projFifoWrite++ & 31u] = {
+            gSt.curFrameJx, gSt.curFrameJy, gSt.curFrameJittered, true, false,
+            gSt.hasWaitHmdPose, gSt.lastWaitHmdPose
+        };
         gSt.lastProjWaitSeq = gSt.waitPoseCalls;
         gSt.lastProjFrameMs = now;
     }
@@ -2219,7 +2284,10 @@ static int hook_CompositorWaitGetPoses(
         loadInitialPathsAndTarget();
         pollLiveConfig(nowMs());
         gSt.waitPoseCalls++;
+        refreshEyeGeometryIfNeeded(0);
+        refreshEyeGeometryIfNeeded(1);
         pollEyeGazeLocked();
+        filterStereoGazeAndPublishLocked();
         gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
             isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
@@ -2229,6 +2297,8 @@ static int hook_CompositorWaitGetPoses(
                    isRigidPose34(pGamePoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
             gSt.lastWaitHmdPose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
             gSt.hasWaitHmdPose = true;
+        } else {
+            gSt.hasWaitHmdPose = false;
         }
     }
     return rc;
@@ -2356,11 +2426,19 @@ static int hook_CompositorSubmit(
         popStereoJitterSlotLocked(eEye);
         syncThreadAffinitiesLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
+        bool flipChanged = (gSt.lastEyeUFlip[eEye] != uFlipped) || (gSt.lastEyeVFlip[eEye] != vFlipped);
+        gSt.lastEyeUFlip[eEye] = uFlipped;
+        gSt.lastEyeVFlip[eEye] = vFlipped;
         if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
+            refreshEyeGeometryIfNeeded(1);
             pollEyeGazeLocked();
+            filterStereoGazeAndPublishLocked();
             gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
+        } else if (flipChanged) {
+            publishSharedGazeLocked();
         }
-        updateEyeGazeAndPublishLocked(eEye, eyeInW, uFlipped, vFlipped, eyeGazeTanX, eyeGazeTanY);
+        eyeGazeTanX = gSt.curGazeHeadTanX[eEye];
+        eyeGazeTanY = gSt.curGazeHeadTanY[eEye];
 
         if (gSt.scaledRecW > 0 && eyeInW == gSt.scaledRecW && eyeInH == gSt.scaledRecH && gSt.origRecW > 0) {
             outW = gSt.origRecW;
@@ -2672,17 +2750,27 @@ static int hook_CompositorSubmit(
             v.UpdateDescriptorSets(gSt.vkDevice, 2, writes, 0, nullptr);
 
             HmdMatrix34_t hmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
-            bool sgsr2PoseOk = false;
+            uint8_t poseSrc = 0;
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
                 const HmdMatrix34_t& cand = reinterpret_cast<const VRTextureWithPose_t*>(pTexture)->mDeviceToAbsoluteTracking;
                 if (isRigidPose34(cand, 10000.0f)) {
                     hmdPose = cand;
-                    sgsr2PoseOk = true;
+                    poseSrc = 1;
                 }
             }
-            if (!sgsr2PoseOk && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f)) {
-                hmdPose = gSt.lastWaitHmdPose;
+            // Prefer the frame-matched WaitGetPoses pose latched into projFifo at GetProjectionMatrix(Frame n)
+            // over gSt.lastWaitHmdPose so async dxvk-submit never pairs Frame n with Frame n+1's WaitGetPoses!
+            if (poseSrc == 0 && gSt.latchedSubmitJit.valid && gSt.latchedSubmitJit.hasWaitPose &&
+                isRigidPose34(gSt.latchedSubmitJit.waitPose, 10000.0f)) {
+                hmdPose = gSt.latchedSubmitJit.waitPose;
+                poseSrc = 2;
             }
+            if (poseSrc == 0 && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f)) {
+                hmdPose = gSt.lastWaitHmdPose;
+                poseSrc = 3;
+            }
+            bool poseSrcSwitched = (gSt.prevEyeValid[eEye] && gSt.prevPoseSrc[eEye] != 0 && poseSrc != gSt.prevPoseSrc[eEye]);
+            gSt.prevPoseSrc[eEye] = poseSrc;
 
             // Consume stereo-atomic latched RGSS jitter slot popped on eEye == 0!
             float jx = 0.0f, jy = 0.0f;
@@ -2712,16 +2800,26 @@ static int hook_CompositorSubmit(
             if (eEye == 1 && gSt.sgsr2Submits[0] >= 8 && gSt.sgsr2WarmupLeft > 0) {
                 gSt.sgsr2WarmupLeft--;
             }
-            gSt.activeJitterX[eEye] = jx;
-            gSt.activeJitterY[eEye] = jy;
 
             bool jitCfgOn = isProjJitterEnabled();
-            bool forceReset = fifoResync || (jitCfgOn && !js.jittered) || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
+            // Do not wipe unjittered foveal temporal history on projFifo resync when projection jitter is OFF;
+            // still reset cleanly if pose source switched, no valid pose was available, or app flagged discontinuity.
+            bool forceReset = (jitCfgOn && (fifoResync || !js.jittered)) ||
+                              poseSrcSwitched || (poseSrc == 0 && (nSubmitFlags & kSubmitTextureWithPose) != 0) ||
+                              ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
+            float prevGazeTanX = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanX[eEye] : eyeGazeTanX;
+            float prevGazeTanY = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanY[eEye] : eyeGazeTanY;
             float uvCols[16] = {};
             bool revZ = false;
             float resetVal = 0.0f;
             computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
                               jx, jy, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal);
+            if (resetVal > 0.5f) {
+                prevGazeTanX = eyeGazeTanX;
+                prevGazeTanY = eyeGazeTanY;
+            }
+            gSt.prevGazeHeadTanX[eEye] = eyeGazeTanX;
+            gSt.prevGazeHeadTanY[eEye] = eyeGazeTanY;
             // When opt-in RGSS projection jitter is enabled, hold history invalid until the first jittered frame arrives
             if (jitCfgOn && !js.jittered) {
                 gSt.prevEyeValid[eEye] = false;
@@ -2737,20 +2835,13 @@ static int hook_CompositorSubmit(
                 dSubH = eyeInH;
             }
 
-            // Pass 1: half-res sgsr2_convert.frag -> mdaImgs[eEye] (mdaTargetW x mdaTargetH RGBA16F)
-            VkRenderPassBeginInfo rpConvBi = {
-                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
-                gSt.rpSgsr2Conv, gSt.mdaFbos[eEye], {{0, 0}, {mdaTargetW, mdaTargetH}}, 0, nullptr
-            };
-            v.CmdBeginRenderPass(cb, &rpConvBi, VK_SUBPASS_CONTENTS_INLINE);
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Conv);
-            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Conv, 0, 1, &gSt.dsSgsr2Conv[eEye][slot], 0, nullptr);
-            // Scissor Pass 1 (half-res depth dilation) to the eye-tracked foveal ROI bounding box (+20% margin + 8px pad),
-            // cutting Pass 1 fragment invocations by ~8x since Pass 2 never samples uMotionDepthClip outside rOuter!
+            // Scissor AND renderArea Pass 1 (half-res depth dilation) to the eye-tracked foveal ROI bounding box
+            // (+45% margin + 8px pad), cutting both fragment invocations AND Adreno GMEM tile stores by ~8x!
             VkRect2D scConv = {{0, 0}, {mdaTargetW, mdaTargetH}};
             if (roiHalfTan > 0.0f && fabsf(tanX1 - tanX0) > 1e-4f && fabsf(tanY1 - tanY0) > 1e-4f) {
                 float rMargin = roiHalfTan * 1.45f;
                 float uMinB = 1.0f, uMaxB = 0.0f, vMinB = 1.0f, vMaxB = 0.0f;
+                bool cornersValid = true;
                 for (int cyi = -1; cyi <= 1; cyi += 2) {
                     for (int cxi = -1; cxi <= 1; cxi += 2) {
                         float hx = eyeGazeTanX + static_cast<float>(cxi) * rMargin;
@@ -2760,7 +2851,11 @@ static int hook_CompositorSubmit(
                         float ex = eg.R[0] * hx + eg.R[3] * hy + eg.R[6] * hz;
                         float ey = eg.R[1] * hx + eg.R[4] * hy + eg.R[7] * hz;
                         float ez = eg.R[2] * hx + eg.R[5] * hy + eg.R[8] * hz;
-                        float invZ = (-ez > 1e-4f) ? (1.0f / (-ez)) : 1.0f;
+                        if (-ez <= 1e-3f) {
+                            cornersValid = false;
+                            break;
+                        }
+                        float invZ = 1.0f / (-ez);
                         float cu = ((ex * invZ) - tanX0) / (tanX1 - tanX0);
                         float cv = ((ey * invZ) - tanY0) / (tanY1 - tanY0);
                         if (cu < uMinB) uMinB = cu;
@@ -2768,20 +2863,35 @@ static int hook_CompositorSubmit(
                         if (cv < vMinB) vMinB = cv;
                         if (cv > vMaxB) vMaxB = cv;
                     }
+                    if (!cornersValid) break;
                 }
-                int32_t sx0 = static_cast<int32_t>(floorf(uMinB * static_cast<float>(mdaTargetW))) - 8;
-                int32_t sy0 = static_cast<int32_t>(floorf(vMinB * static_cast<float>(mdaTargetH))) - 8;
-                int32_t sx1 = static_cast<int32_t>(ceilf(uMaxB  * static_cast<float>(mdaTargetW))) + 8;
-                int32_t sy1 = static_cast<int32_t>(ceilf(vMaxB  * static_cast<float>(mdaTargetH))) + 8;
-                if (sx0 < 0) sx0 = 0;
-                if (sy0 < 0) sy0 = 0;
-                if (sx1 > static_cast<int32_t>(mdaTargetW)) sx1 = static_cast<int32_t>(mdaTargetW);
-                if (sy1 > static_cast<int32_t>(mdaTargetH)) sy1 = static_cast<int32_t>(mdaTargetH);
-                if (sx1 > sx0 && sy1 > sy0) {
-                    scConv.offset = {sx0, sy0};
-                    scConv.extent = {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
+                if (cornersValid) {
+                    int32_t sx0 = static_cast<int32_t>(floorf(uMinB * static_cast<float>(mdaTargetW))) - 8;
+                    int32_t sy0 = static_cast<int32_t>(floorf(vMinB * static_cast<float>(mdaTargetH))) - 8;
+                    int32_t sx1 = static_cast<int32_t>(ceilf(uMaxB  * static_cast<float>(mdaTargetW))) + 8;
+                    int32_t sy1 = static_cast<int32_t>(ceilf(vMaxB  * static_cast<float>(mdaTargetH))) + 8;
+                    if (sx0 < 0) sx0 = 0;
+                    if (sy0 < 0) sy0 = 0;
+                    if (sx1 > static_cast<int32_t>(mdaTargetW)) sx1 = static_cast<int32_t>(mdaTargetW);
+                    if (sy1 > static_cast<int32_t>(mdaTargetH)) sy1 = static_cast<int32_t>(mdaTargetH);
+                    if (sx1 > sx0 && sy1 > sy0) {
+                        scConv.offset = {sx0, sy0};
+                        scConv.extent = {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
+                    } else {
+                        scConv.offset = {0, 0};
+                        scConv.extent = {1u, 1u};
+                    }
                 }
             }
+
+            // Pass 1: half-res sgsr2_convert.frag -> mdaImgs[eEye] (mdaTargetW x mdaTargetH RGBA16F)
+            VkRenderPassBeginInfo rpConvBi = {
+                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+                gSt.rpSgsr2Conv, gSt.mdaFbos[eEye], scConv, 0, nullptr
+            };
+            v.CmdBeginRenderPass(cb, &rpConvBi, VK_SUBPASS_CONTENTS_INLINE);
+            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Conv);
+            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Conv, 0, 1, &gSt.dsSgsr2Conv[eEye][slot], 0, nullptr);
 
             VkViewport vpConv = {0.0f, 0.0f, static_cast<float>(mdaTargetW), static_cast<float>(mdaTargetH), 0.0f, 1.0f};
             v.CmdSetViewport(cb, 0, 1, &vpConv);
@@ -2795,7 +2905,6 @@ static int hook_CompositorSubmit(
             pcConv.subY = dSubY;
             pcConv.subW = static_cast<int32_t>(dSubW);
             pcConv.subH = static_cast<int32_t>(dSubH);
-            pcConv.cameraFovHor = 0.5f * fabsf(eg.tanR - eg.tanL);
             pcConv.flags = revZ ? 1 : 0;
             pcConv.unjitOffX = -jx / static_cast<float>(eyeInW);
             pcConv.unjitOffY = -jy / static_cast<float>(eyeInH);
@@ -2819,10 +2928,6 @@ static int hook_CompositorSubmit(
             v.CmdSetScissor(cb, 0, 1, &scUp);
 
             float sx = static_cast<float>(outW) / static_cast<float>(eyeInW);
-            float areaScale = (static_cast<float>(outW) * static_cast<float>(outH)) /
-                              (static_cast<float>(eyeInW) * static_cast<float>(eyeInH));
-            float sy = powf(areaScale, 3.0f);
-            if (sy > 2.0f) sy = 2.0f;
 
             Sgsr2UpscalePush pcUp = {
                 isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth),
@@ -2831,7 +2936,7 @@ static int hook_CompositorSubmit(
                 (hasSubrect && !isMsaa) ? srcY : 0,
                 static_cast<int32_t>(eyeInW), static_cast<int32_t>(eyeInH),
                 static_cast<int32_t>(outW), static_cast<int32_t>(outH),
-                jx, jy, sx, sy,
+                jx, jy, sx, prevGazeTanX,
                 eyeGazeTanX, resetVal, gSt.sharpness,
                 (gSt.hudOn ? 16 : 0) |
                 ((gSt.compareMode & 3) << 7) |
@@ -2842,7 +2947,7 @@ static int hook_CompositorSubmit(
                 eg.R[0], eg.R[1], eg.R[2],
                 eg.R[3], eg.R[4], eg.R[5],
                 eg.R[6], eg.R[7], eg.R[8],
-                roiHalfTan, eyeGazeTanY
+                roiHalfTan, eyeGazeTanY, prevGazeTanY
             };
             v.CmdPushConstants(cb, gSt.plSgsr2Up, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcUp), &pcUp);
             v.CmdDraw(cb, 3, 1, 0, 0);

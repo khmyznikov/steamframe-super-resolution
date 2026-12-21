@@ -18,7 +18,6 @@ layout(push_constant) uniform Sgsr2ConvertPush {
     int   subY;            // Eye sub-rect Y origin in depth texels
     int   subW;            // Eye sub-rect width in depth texels (renderSize.x)
     int   subH;            // Eye sub-rect height in depth texels (renderSize.y)
-    float cameraFovHor;    // tan(halfHorizFov)
     int   flags;           // bit 0: reverseZ
     float unjitOffX;       // -jitterX / subW
     float unjitOffY;       // -jitterY / subH
@@ -41,9 +40,8 @@ void main() {
     vec2 gHi = max(gLo, (vec2(float(pc.subX + pc.subW), float(pc.subY + pc.subH)) - vec2(1.0)) * invTex);
 
     // For half-res mdaCoord = ivec2(gl_FragCoord.xy), eyeUv * renderSize = 2*mdaCoord + 1.0.
-    // Subtracting 1.0 places g00 at exact integer (subOrigin + 2*mdaCoord), so Vulkan textureGather selects:
-    //   btmLeft.y  = (2*mx,   2*my  ), btmRight.x = (2*mx+1, 2*my  )
-    //   topLeft.z  = (2*mx,   2*my+1), topRight.w = (2*mx+1, 2*my+1)  --> exact central 2x2!
+    // Subtracting 1.0 places g00 at (subOrigin + 2*mdaCoord), so the four 2x2 gathers form a centered
+    // 4x4 footprint [2*m - 1 .. 2*m + 2] around the 2x2 source block [2*m .. 2*m + 1].
     vec2 atlasPos = vec2(float(pc.subX), float(pc.subY)) + eyeUv * renderSize;
     vec2 g00 = clamp((atlasPos - vec2(1.0)) * invTex, gLo, max(gLo, gHi - 2.0 * invTex));
     vec2 g10 = min(g00 + vec2(2.0 * invTex.x, 0.0), gHi);
@@ -55,7 +53,6 @@ void main() {
     vec4 topLeft  = normDepth4(textureGather(uInputDepth, g01, 0));
     vec4 topRight = normDepth4(textureGather(uInputDepth, g11, 0));
 
-    float maxC      = min(min(min(btmLeft.y, btmRight.x), topLeft.z), topRight.w);
     float btmLeft4  = min(min(min(btmLeft.y,  btmLeft.x),  btmLeft.z),  btmLeft.w);
     float btmRight4 = min(min(min(btmRight.y, btmRight.x), btmRight.z), btmRight.w);
     float topLeft4  = min(min(min(topLeft.y,  topLeft.x),  topLeft.z),  topLeft.w);
@@ -77,13 +74,12 @@ void main() {
     vec2 unjitUv  = eyeUv + vec2(pc.unjitOffX, pc.unjitOffY);
     vec2 motion   = 2.0 * (unjitUv - prevUv);
 
-    // True translation-parallax disocclusion:
-    // Under pure HMD rotation, uvToPrevUv2 == 0 so prevUvNear == prevUvFar -> parallaxPx == 0 (zero stillness snap!).
-    // Under HMD translation across a depth edge, |prevUvNear - prevUvFar| * renderSize measures newly uncovered texels.
-    vec4 prevHFar   = prevBase + pc.uvToPrevUv2 * farthestZ;
-    vec2 prevUvFar  = prevHFar.xy / max(prevHFar.w, 1e-5);
+    // True translation-parallax disocclusion with 0.5-px postural-sway dead-zone:
+    // Under pure HMD rotation or sub-millimeter sway (< 0.5 px parallax), depthclip stays 0.0 (zero edge pulsing!).
+    vec4 prevHFar    = prevBase + pc.uvToPrevUv2 * farthestZ;
+    vec2 prevUvFar   = prevHFar.xy / max(prevHFar.w, 1e-5);
     float parallaxPx = length((prevUv - prevUvFar) * renderSize);
-    float depthclip  = clamp(parallaxPx * 0.5, 0.0, 1.0);
+    float depthclip  = clamp((parallaxPx - 0.5) * 0.6, 0.0, 1.0);
 
     outMotionDepthClip = vec4(motion, depthclip, 0.0);
 }

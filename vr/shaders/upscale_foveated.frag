@@ -100,8 +100,8 @@ vec3 sampleBilinear(vec2 uv) {
 }
 
 vec3 sampleNearest(int ox, int oy, ivec2 subOrigin, ivec2 subSize) {
-    int sx = subOrigin.x + clamp((ox * subSize.x) / max(pc.outW, 1), 0, subSize.x - 1);
-    int sy = subOrigin.y + clamp((oy * subSize.y) / max(pc.outH, 1), 0, subSize.y - 1);
+    int sx = subOrigin.x + clamp(((2 * ox + 1) * subSize.x) / (2 * max(pc.outW, 1)), 0, subSize.x - 1);
+    int sy = subOrigin.y + clamp(((2 * oy + 1) * subSize.y) / (2 * max(pc.outH, 1)), 0, subSize.y - 1);
     return texelFetch(uLowResEye, ivec2(sx, sy), 0).rgb;
 }
 
@@ -134,6 +134,7 @@ vec2 sgsr1EdgeDirection(vec4 left, vec4 right) {
 vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     vec2 texSize = vec2(float(pc.inW), float(pc.inH));
     vec2 invSize = 1.0 / texSize;
+    // 2.0-texel margin (uvLo already has +0.5 -> +2.0 total) keeps right-hand +2 gather strictly inside eye sub-rect
     uv = clamp(uv, uvLo + 1.5 * invSize, max(uvLo + 1.5 * invSize, uvHi - 1.5 * invSize));
     vec3 baseLin = textureLod(uLowResEye, uv, 0.0).rgb;
     vec3 color = toPercep(baseLin);
@@ -144,7 +145,8 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     vec4 left = toPercep4(textureGather(uLowResEye, coord, 1));
 
     float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
-    if (edgeVote <= (4.0 / 255.0)) {
+    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
+    if (edgeFade <= 0.0001) {
         return baseLin;
     }
     coord.x += invSize.x;
@@ -181,13 +183,12 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     float finalY = aWY.y / aWY.x;
     float maxY = max(max(left.y, left.z), max(right.x, right.w));
     float minY = min(min(left.y, left.z), min(right.x, right.w));
-    float baseGain = (edgeSharpness > 1e-3) ? (2.0 * (edgeSharpness / 0.45)) : 2.0;
-    // Calm high-contrast silhouettes & thin wires (preserving MSAA fractional coverage without re-stair-stepping)
-    // while keeping full crispness on low/medium-contrast surface textures!
+    // Monotonic C0-continuous sharpness curve: 1.0 at sharpness=0.0, 2.0 (Qualcomm stock) at sharpness=0.45
+    float baseGain = 1.0 + clamp(edgeSharpness, 0.0, 1.5) * (1.0 / 0.45);
     float span = maxY - minY;
     float highContrast = smoothstep(0.14, 0.42, span);
     float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
+    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
     float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));

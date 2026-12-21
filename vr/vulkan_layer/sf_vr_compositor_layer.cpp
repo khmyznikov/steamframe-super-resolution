@@ -185,6 +185,8 @@ struct DeviceSlot {
     void*                            key = nullptr;
     VkDevice                         device = VK_NULL_HANDLE;
     bool                             active = false;
+    bool                             closing = false;
+    uint32_t                         pendingJobs = 0;
     PFN_vkGetDeviceProcAddr          gdpa = nullptr;
     PFN_vkDestroyDevice              DestroyDevice = nullptr;
     PFN_vkCreateShaderModule         CreateShaderModule = nullptr;
@@ -534,7 +536,7 @@ static void* asyncCompileVariantsThread(void* arg) {
     {
         LockGuard lk(gLock);
         DeviceSlot* ds = findDevice(job->device);
-        if (ds && ds->active && builtCount > 0u) {
+        if (ds && ds->active && !ds->closing && builtCount > 0u) {
             for (int k = 0; k < 8; ++k) {
                 if (ds->pipes[k].orig == job->origPipe) {
                     for (int fx = 0; fx < 2; ++fx)
@@ -551,12 +553,15 @@ static void* asyncCompileVariantsThread(void* arg) {
                 }
             }
         }
-        if (!stored && ds && ds->DestroyPipeline) {
+        if (!stored && job->DestroyPipeline) {
             for (int fx = 0; fx < 2; ++fx)
                 for (int hd = 0; hd < 2; ++hd)
                     for (int st = 0; st < 3; ++st)
                         if (built[fx][hd][st] != VK_NULL_HANDLE)
-                            ds->DestroyPipeline(job->device, built[fx][hd][st], nullptr);
+                            job->DestroyPipeline(job->device, built[fx][hd][st], nullptr);
+        }
+        if (ds && ds->pendingJobs > 0u) {
+            ds->pendingJobs--;
         }
     }
 
@@ -606,7 +611,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
         {
             LockGuard lk(gLock);
             DeviceSlot* ds = findDevice(device);
-            if (!ds || ds->calmMod == VK_NULL_HANDLE || !isTrackedOrigModule(*ds, ci.pStages[fragIdx].module)) continue;
+            if (!ds || ds->closing || ds->calmMod == VK_NULL_HANDLE || !isTrackedOrigModule(*ds, ci.pStages[fragIdx].module)) continue;
             calmMod = ds->calmMod;
             createSmFn = ds->CreateShaderModule;
             destroySmFn = ds->DestroyShaderModule;
@@ -627,7 +632,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
                 continue;
             }
 
-            // Reserve pipe slot immediately so AsyncPipeBuildJob can publish atomically when finished
+            // Reserve pipe slot and count active background compile worker before releasing gLock
             for (int k = 0; k < 8; ++k) {
                 if (ds->pipes[k].orig == VK_NULL_HANDLE || ds->pipes[k].orig == pPipelines[i]) {
                     for (int fx = 0; fx < 2; ++fx)
@@ -641,11 +646,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
                     break;
                 }
             }
+            ds->pendingJobs++;
         }
 
         auto* job = static_cast<AsyncPipeBuildJob*>(calloc(1, sizeof(AsyncPipeBuildJob)));
         if (!job) {
             if (destroySmFn) destroySmFn(device, vertCloneMod, nullptr);
+            LockGuard lk(gLock);
+            DeviceSlot* ds = findDevice(device);
+            if (ds && ds->pendingJobs > 0u) ds->pendingJobs--;
             continue;
         }
         job->device = device;
@@ -763,6 +772,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
         if (pthread_create(&tid, &attr, &asyncCompileVariantsThread, job) != 0) {
             if (destroySmFn) destroySmFn(device, vertCloneMod, nullptr);
             free(job);
+            LockGuard lk(gLock);
+            DeviceSlot* ds = findDevice(device);
+            if (ds && ds->pendingJobs > 0u) ds->pendingJobs--;
         }
         pthread_attr_destroy(&attr);
     }
@@ -967,6 +979,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
 
 static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     PFN_vkDestroyDevice nextFn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* ds = findDevice(device);
+        if (ds) {
+            ds->closing = true;
+            ds->active = false;
+        }
+    }
+    // Drain any in-flight background SCHED_OTHER pipeline compile workers before destroying calmMod / VkDevice!
+    for (;;) {
+        uint32_t pending = 0;
+        {
+            LockGuard lk(gLock);
+            DeviceSlot* ds = findDevice(device);
+            pending = ds ? ds->pendingJobs : 0u;
+        }
+        if (pending == 0u) break;
+        usleep(500);
+    }
     {
         LockGuard lk(gLock);
         DeviceSlot* ds = findDevice(device);

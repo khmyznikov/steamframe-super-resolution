@@ -721,12 +721,15 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_drawdetailprops 0\n"
                "cl_detaildist 400\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        out += "r_WaterDrawRefraction 0\n"
+        // r_WaterDrawRefraction 1 + $forceexpensive 0 activates watercheap_ps20b REFRACTALPHA (soft
+        // depth-feathered transparent shoreline border!) within 950 units (~22 m) for ~+0.7 ms GPU
+        // while auto-skipping CRefractionView completely when >22 m away and keeping 0 planar passes!
+        out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_cheapwaterstart 350\n"
-               "r_cheapwaterend 1200\n\n"
+               "r_cheapwaterstart 450\n"
+               "r_cheapwaterend 950\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"

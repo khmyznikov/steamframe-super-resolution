@@ -870,6 +870,7 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_threaded_renderables 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
 

@@ -473,7 +473,7 @@ GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir) {
     if (text.find("preset=perf") != std::string::npos || text.find("mat_reducefillrate 1") != std::string::npos) {
         return GameBoostPreset::Perf;
     }
-    if (text.find("preset=quality") != std::string::npos || text.find("mat_forceaniso 8") != std::string::npos) {
+    if (text.find("preset=quality") != std::string::npos || text.find("r_waterdrawreflection 1") != std::string::npos) {
         return GameBoostPreset::Quality;
     }
     return GameBoostPreset::Balanced;
@@ -484,6 +484,180 @@ bool isGameBoostAppliedOnDisk(const std::string& installDir) {
 }
 
 namespace {
+
+void removeTree(const std::string& path) {
+    if (path.empty()) return;
+    if (isDir(path)) {
+        for (const std::string& entry : listDir(path)) {
+            removeTree(joinPath(path, entry));
+        }
+        rmdir(path.c_str());
+    } else if (fileExists(path)) {
+        unlink(path.c_str());
+    }
+}
+
+bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
+    // Only rewrite above-water "Water" shader materials (leave *_beneath underwater VMTs untouched).
+    std::vector<std::string> lines = split(raw, '\n');
+    bool seenHeader = false;
+    bool isWaterShader = false;
+    bool isBeneath = false;
+    bool hasEnvmap = false;
+    for (const std::string& rawLine : lines) {
+        std::string line = rawLine;
+        size_t sl = line.find("//");
+        if (sl != std::string::npos) line = line.substr(0, sl);
+        std::string t = toLower(trim(line));
+        if (t.empty()) continue;
+        if (!seenHeader) {
+            seenHeader = true;
+            if (t == "\"water\"" || t == "water" || startsWith(t, "\"water\"") || startsWith(t, "water ")) {
+                isWaterShader = true;
+            }
+        }
+        if (t.find("$abovewater") != std::string::npos &&
+            (endsWith(t, "0") || endsWith(t, "\"0\""))) {
+            isBeneath = true;
+        }
+        if (t.find("$envmap") != std::string::npos && t.find("$envmaptint") == std::string::npos &&
+            t.find("$envmapframe") == std::string::npos && t.find("$envmapcontrast") == std::string::npos) {
+            hasEnvmap = true;
+        }
+    }
+    if (!isWaterShader || isBeneath) return false;
+
+    out.clear();
+    bool insertedEnvmap = hasEnvmap;
+    for (std::string line : lines) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string code = line;
+        size_t sl = code.find("//");
+        if (sl != std::string::npos) code = code.substr(0, sl);
+        std::string lc = toLower(trim(code));
+
+        if (!insertedEnvmap && lc == "{") {
+            out += line + "\n\t\"$envmap\" \"env_cubemap\"\n";
+            insertedEnvmap = true;
+            continue;
+        }
+        if (lc.find("$reflecttexture") != std::string::npos) {
+            out += "\t// sf_vr_boost balanced: disabled screen-space $reflecttexture -> 3D world env_cubemap\n";
+            continue;
+        }
+        if (lc.find("$forceexpensive") != std::string::npos) {
+            out += "\t\"$forceexpensive\" \"0\"\n";
+            continue;
+        }
+        if (lc.find("$forcecheap") != std::string::npos) {
+            out += "\t\"$forcecheap\" \"0\"\n";
+            continue;
+        }
+        if (lc.find("$envmaptint") != std::string::npos && lc.find(".2") != std::string::npos) {
+            out += "\t\"$envmaptint\" \"[ .65 .65 .65]\"\n";
+            continue;
+        }
+        out += line + "\n";
+    }
+    return true;
+}
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+}
+uint32_t readLe32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+bool readCString(const std::string& buf, size_t& pos, std::string& out) {
+    size_t nul = buf.find('\0', pos);
+    if (nul == std::string::npos) return false;
+    out = buf.substr(pos, nul - pos);
+    pos = nul + 1;
+    return true;
+}
+
+void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::string& customRoot) {
+    std::string dirBytes;
+    if (!readFile(vpkDirPath, dirBytes, 32u << 20) || dirBytes.size() < 12) return;
+    const auto* hdr = reinterpret_cast<const uint8_t*>(dirBytes.data());
+    if (readLe32(hdr) != 0x55aa1234u) return;
+    uint32_t ver = readLe32(hdr + 4);
+    uint32_t treeSz = readLe32(hdr + 8);
+    size_t hdrSz = (ver == 1u) ? 12u : (ver == 2u ? 28u : 0u);
+    if (hdrSz == 0u || hdrSz + treeSz > dirBytes.size()) return;
+
+    std::string prefix = vpkDirPath;
+    if (endsWith(prefix, "_dir.vpk")) prefix.resize(prefix.size() - 8);
+    else return;
+
+    size_t pos = hdrSz;
+    size_t treeEnd = hdrSz + treeSz;
+    std::string ext, path, fn;
+    while (pos < treeEnd && readCString(dirBytes, pos, ext) && !ext.empty()) {
+        std::string extLo = toLower(ext);
+        while (pos < treeEnd && readCString(dirBytes, pos, path) && !path.empty()) {
+            std::string pathLo = toLower(path);
+            bool wantDir = (extLo == "vmt") &&
+                           (startsWith(pathLo, "materials/nature") || startsWith(pathLo, "materials/dev") ||
+                            startsWith(pathLo, "materials/water"));
+            while (pos < treeEnd && readCString(dirBytes, pos, fn) && !fn.empty()) {
+                if (pos + 18 > treeEnd) return;
+                const auto* ep = reinterpret_cast<const uint8_t*>(dirBytes.data() + pos);
+                uint16_t preloadSz = readLe16(ep + 4);
+                uint16_t archIdx   = readLe16(ep + 6);
+                uint32_t entryOff  = readLe32(ep + 8);
+                uint32_t entryLen  = readLe32(ep + 12);
+                pos += 18;
+                if (pos + preloadSz > treeEnd) return;
+                std::string preload = dirBytes.substr(pos, preloadSz);
+                pos += preloadSz;
+
+                if (!wantDir || entryLen > (256u << 10)) continue;
+
+                std::string raw = preload;
+                if (entryLen > 0) {
+                    if (archIdx == 0x7fffu) {
+                        size_t dataOff = hdrSz + treeSz + entryOff;
+                        if (dataOff + entryLen > dirBytes.size()) continue;
+                        raw += dirBytes.substr(dataOff, entryLen);
+                    } else {
+                        std::string archPath = strfmt("%s_%03u.vpk", prefix.c_str(), unsigned(archIdx));
+                        FILE* af = std::fopen(archPath.c_str(), "rb");
+                        if (!af) continue;
+                        std::string tail(entryLen, '\0');
+                        bool okRead = (std::fseek(af, static_cast<long>(entryOff), SEEK_SET) == 0 &&
+                                       std::fread(&tail[0], 1, entryLen, af) == entryLen);
+                        std::fclose(af);
+                        if (!okRead) continue;
+                        raw += tail;
+                    }
+                }
+
+                std::string rewritten;
+                if (rewriteWaterVmtForBalanced(raw, rewritten)) {
+                    std::string outPath = joinPath(customRoot, path + "/" + fn + ".vmt");
+                    mkdirs(dirName(outPath), 0755);
+                    writeFileAtomic(outPath, rewritten, 0644, nullptr);
+                }
+            }
+        }
+    }
+}
+
+void syncBalancedWaterCustomMod(const std::string& installDir, const std::string& cfgDir, GameBoostPreset preset) {
+    std::string modDir = dirName(cfgDir);
+    if (modDir.empty()) return;
+    std::string customBoostDir = joinPath(joinPath(modDir, "custom"), "sf_vr_boost");
+    removeTree(customBoostDir);
+    if (preset != GameBoostPreset::Balanced) return;
+
+    mkdirs(customBoostDir, 0755);
+    for (const char* sub : {"hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
+        std::string vpk = joinPath(installDir, sub);
+        if (isFile(vpk)) extractBalancedWaterVmtsFromVpk(vpk, customBoostDir);
+    }
+}
 
 std::string buildSfVrBoostCfg(GameBoostPreset preset) {
     const char* tag = gameBoostPresetId(preset);
@@ -499,16 +673,17 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
         out += "mat_forceaniso 8\n"
                "mat_reducefillrate 0\n\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        out += "mat_forceaniso 4\n"
+        // Balanced pairs mat_reducefillrate 0 with hlvr/custom/sf_vr_boost water VMT overrides
+        // ($forceexpensive 0, $forcecheap 0, no $reflecttexture) so Water_DX90 calls
+        // DrawCheapWater(bBlend=true): Fresnel-transparent shoreline + 3D world-locked env_cubemap
+        // reflections with ZERO extra planar/refraction stereo camera passes at any distance!
+        out += "mat_forceaniso 6\n"
                "mat_reducefillrate 0\n\n";
     } else {
-        // Perf: mat_reducefillrate 1 sets bForceCheap=1 in stdshader_dx9 Water_DX90 so water uses
-        // world-locked 3D env_cubemap Fresnel (watercheap_ps20b) instead of un-updated screen-space _rt_WaterReflection!
         out += "mat_forceaniso 4\n"
                "mat_reducefillrate 1\n\n";
     }
 
-    const char* skyScale = (preset == GameBoostPreset::Balanced) ? "1.25" : "1.5";
     out += "sv_alternateticks 1\n"
            "cl_threaded_bone_setup 1\n"
            "r_threaded_particles 1\n"
@@ -521,7 +696,7 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
            "r_fastzreject 0\n\n"
            "hlvr_cheaper_sky 0\n"
            "hlvr_shared_sky 1\n"
-           "hlvr_shared_sky_res_scale " + std::string(skyScale) + "\n"
+           "hlvr_shared_sky_res_scale 1.5\n"
            "hlvr_enable_foveated_rendering 1\n"
            "hlvr_enable_eye_tracking 1\n"
            "hlvr_foveation_radius1 0.50\n"
@@ -546,15 +721,12 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_drawdetailprops 0\n"
                "cl_detaildist 400\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        // Balanced: live 3D planar water reflections + refraction with tight 7..15 m cutoff,
-        // underwater leaf PVS culling (r_ForceWaterLeaf 1), threaded renderables, and worldlist cache!
-        out += "r_WaterDrawRefraction 1\n"
-               "r_waterdrawreflection 1\n"
+        out += "r_WaterDrawRefraction 0\n"
+               "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_ForceWaterLeaf 1\n"
-               "r_cheapwaterstart 300\n"
-               "r_cheapwaterend 650\n\n"
+               "r_cheapwaterstart 350\n"
+               "r_cheapwaterend 1200\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"
@@ -564,10 +736,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 0\n"
-               "cl_detaildist 400\n";
+               "cl_detaildist 500\n";
     } else {
-        // Quality: extended ~14..30 m 3D planar water reflections + refraction + 8x anisotropic filtering +
-        // 1.5x shared 3D skybox + HL2 LUT color correction + shore detail props & impact debris
+        // Quality: full 3D stereo planar water reflections + refraction + 8x anisotropic filtering +
+        // 1.5x shared 3D skybox + HL2 LUT color correction + shore detail props & impact debris (best @ 72 Hz)
         out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 1\n"
                "r_waterforceexpensive 0\n"
@@ -655,6 +827,7 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
 
     if (preset != GameBoostPreset::Off) {
         if (!writeFileAtomic(boostPath, buildSfVrBoostCfg(preset), 0644, err)) return false;
+        syncBalancedWaterCustomMod(installDir, cfgDir, preset);
         if (!updateHookCfgFile(autoexecPath, true, err)) return false;
         if (!updateHookCfgFile(gameCfgPath, true, err)) return false;
         if (isFile(mobilePath)) {
@@ -683,6 +856,7 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
         return true;
     }
 
+    syncBalancedWaterCustomMod(installDir, cfgDir, GameBoostPreset::Off);
     unlink(boostPath.c_str());
     if (!updateHookCfgFile(autoexecPath, false, err)) return false;
     if (!updateHookCfgFile(gameCfgPath, false, err)) return false;

@@ -26,7 +26,7 @@ layout(push_constant) uniform Sgsr2UpscalePush {
     float gazeHeadTanX;     // Current frame's head-space gaze tangent X (0 if untracked)
     float reset;            // 1.0 on first frame / cut, 0.0 steady-state
     float sharpness;        // User sharpness setting (0..1.5); pre-TAA gain is capped while Comp Fuse handles display tier
-    int   modeFlags;        // bit 4 (16): hud | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 14 (16384): eyeTracked
+    int   modeFlags;        // bit 4 (16): hud | bit 9 (512): isSplit | bit 11 (2048): srgbInOut | bit 12 (4096): histPercepIO | bit 14 (16384): eyeTracked
     float tanL;
     float tanR;
     float tanY0;
@@ -47,9 +47,18 @@ vec4 toPercep4(vec4 c) {
     return ((pc.modeFlags & 2048) != 0) ? sqrt(max(c, vec4(0.0))) : c;
 }
 
+vec3 toHistPercep(vec3 c) {
+    return ((pc.modeFlags & 4096) != 0) ? c : toPercep(c);
+}
+
 vec3 fromPercep(vec3 c) {
     c = clamp(c, 0.0, 1.0);
     return ((pc.modeFlags & 2048) != 0) ? (c * c) : c;
+}
+
+vec3 fromHistPercep(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return ((pc.modeFlags & 4096) != 0) ? c : fromPercep(c);
 }
 
 float fastNegExp(float x) {
@@ -98,15 +107,15 @@ vec3 sampleHistoryCatmullPercep(vec2 uv, vec2 halfRenderUv, out float outHistSpa
     vec2 tc3  = clamp((tc1 + 2.0) * invSize, 0.5 * invSize, 0.5 * invSize + (texSize - 1.0) * invSize);
     vec2 tc12 = clamp((tc1 + w2 / max(w12, vec2(1e-5))) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
 
-    vec3 c0 = toPercep(textureLod(uPrevHistory, vec2(tc12.x, tc0.y ), 0.0).rgb);
-    vec3 c1 = toPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc12.y), 0.0).rgb);
-    vec3 c2 = toPercep(textureLod(uPrevHistory, vec2(tc12.x, tc12.y), 0.0).rgb);
-    vec3 c3 = toPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc12.y), 0.0).rgb);
-    vec3 c4 = toPercep(textureLod(uPrevHistory, vec2(tc12.x, tc3.y ), 0.0).rgb);
-    vec3 c5 = toPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc0.y ), 0.0).rgb);
-    vec3 c6 = toPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc0.y ), 0.0).rgb);
-    vec3 c7 = toPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc3.y ), 0.0).rgb);
-    vec3 c8 = toPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc3.y ), 0.0).rgb);
+    vec3 c0 = toHistPercep(textureLod(uPrevHistory, vec2(tc12.x, tc0.y ), 0.0).rgb);
+    vec3 c1 = toHistPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc12.y), 0.0).rgb);
+    vec3 c2 = toHistPercep(textureLod(uPrevHistory, vec2(tc12.x, tc12.y), 0.0).rgb);
+    vec3 c3 = toHistPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc12.y), 0.0).rgb);
+    vec3 c4 = toHistPercep(textureLod(uPrevHistory, vec2(tc12.x, tc3.y ), 0.0).rgb);
+    vec3 c5 = toHistPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc0.y ), 0.0).rgb);
+    vec3 c6 = toHistPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc0.y ), 0.0).rgb);
+    vec3 c7 = toHistPercep(textureLod(uPrevHistory, vec2(tc0.x,  tc3.y ), 0.0).rgb);
+    vec3 c8 = toHistPercep(textureLod(uPrevHistory, vec2(tc3.x,  tc3.y ), 0.0).rgb);
 
     vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
@@ -117,10 +126,10 @@ vec3 sampleHistoryCatmullPercep(vec2 uv, vec2 halfRenderUv, out float outHistSpa
 
     vec2 uvLo = 0.5 * invSize;
     vec2 uvHi = 1.0 - 0.5 * invSize;
-    vec3 h00 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
-    vec3 h10 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
-    vec3 h01 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
-    vec3 h11 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h00 = toHistPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h10 = toHistPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h01 = toHistPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h11 = toHistPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
     vec3 hMin4 = min(min(h00, h10), min(h01, h11));
     vec3 hMax4 = max(max(h00, h10), max(h01, h11));
     vec3 hSpan4 = hMax4 - hMin4;
@@ -247,16 +256,16 @@ void main() {
     vec2 jitterOff = vec2(pc.jitterX, pc.jitterY);
     vec2 jitterUv = clamp(hruv + jitterOff * renderSizeRcp, vec2(0.0), vec2(1.0));
 
-    bool hudOn   = (pc.modeFlags & 16) != 0;
-    bool isSplit = (pc.modeFlags & 512) != 0;
+    bool hudOn      = ((pc.modeFlags & 16) != 0) && ((pc.modeFlags & 4096) == 0);
+    bool isSplit    = (pc.modeFlags & 512) != 0;
     bool eyeTracked = (pc.modeFlags & 16384) != 0;
 
     if (isSplit && hudOn && abs(headTan.x) <= 0.0025) {
-        outSceneColor = vec4(fromPercep(vec3(0.15, 0.95, 0.55)), 1.0);
+        outSceneColor = vec4(fromHistPercep(vec3(0.15, 0.95, 0.55)), 1.0);
         return;
     }
     if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0055) {
-        outSceneColor = vec4(fromPercep(vec3(0.15, 0.85, 1.00)), 1.0);
+        outSceneColor = vec4(fromHistPercep(vec3(0.15, 0.85, 1.00)), 1.0);
         return;
     }
     if (hudOn && eyeTracked) {
@@ -264,13 +273,12 @@ void main() {
         bool gazeTick = (abs(gazeDelta.x) <= 0.0018 && abs(gazeDelta.y) >= 0.035 && abs(gazeDelta.y) <= 0.052) ||
                         (abs(gazeDelta.y) <= 0.0018 && abs(gazeDelta.x) >= 0.035 && abs(gazeDelta.x) <= 0.052);
         if (gazeRing || gazeTick) {
-            outSceneColor = vec4(fromPercep(vec3(0.20, 1.00, 0.45)), 1.0);
+            outSceneColor = vec4(fromHistPercep(vec3(0.20, 1.00, 0.45)), 1.0);
             return;
         }
     }
 
-    // Periphery outside eye-tracked ROI (92.75% of 2496^2x2 = 11.5M pixels):
-    // Strictly 1 bilinear tap and ZERO uMotionDepthClip / uPrevHistory reads so GPU stays well below the 12.5 ms 80 Hz VSync cliff!
+    // Periphery outside eye-tracked ROI: 1 bilinear tap and ZERO uMotionDepthClip / uPrevHistory reads
     vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
 
     // Left half in sgsr2_split: single-frame spatial SGSR v1 with matching rInner..rOuter feather for exact A/B comparison
@@ -280,12 +288,12 @@ void main() {
             vec3 sgCore = sampleSgsr1Percep(jitterUv, periphPercep, true, pc.sharpness);
             sgsr1Left = (r <= rInner) ? sgCore : mix(sgCore, periphPercep, smoothstep(rInner, rOuter, r));
         }
-        outSceneColor = vec4(fromPercep(sgsr1Left), 1.0);
+        outSceneColor = vec4(fromHistPercep(sgsr1Left), 1.0);
         return;
     }
 
     if (r >= rOuter) {
-        outSceneColor = vec4(fromPercep(periphPercep), 1.0);
+        outSceneColor = vec4(fromHistPercep(periphPercep), 1.0);
         return;
     }
 
@@ -499,5 +507,5 @@ void main() {
         outPercep = mix(outPercep, periphPercep, smoothstep(rInner, rOuter, r));
     }
 
-    outSceneColor = vec4(fromPercep(outPercep), 1.0);
+    outSceneColor = vec4(fromHistPercep(outPercep), 1.0);
 }

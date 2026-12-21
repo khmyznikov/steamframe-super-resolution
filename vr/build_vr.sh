@@ -21,6 +21,7 @@ glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/upscale_fullscreen.vert"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/upscale_foveated.frag"         -o "$OUT_DIR/spv/upscale_frag.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_convert.frag"            -o "$OUT_DIR/spv/sgsr2_convert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"            -o "$OUT_DIR/spv/sgsr2_upscale.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"            -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
@@ -29,13 +30,14 @@ from pathlib import Path
 
 spv_dir = Path(sys.argv[1])
 for spv_name, hdr_name, sym in [
-    ("pack.spv",           "pack_eye_s2d4_u8_spv.h",        "kPackEyeSpv"),
-    ("unpack.spv",         "unpack_eye_foveated_u8_spv.h",  "kUnpackEyeSpv"),
-    ("upscale_vert.spv",   "upscale_fullscreen_vert_spv.h", "kUpscaleVertSpv"),
-    ("upscale_frag.spv",   "upscale_foveated_frag_spv.h",   "kUpscaleFragSpv"),
-    ("sgsr2_convert.spv",  "sgsr2_convert_frag_spv.h",      "kSgsr2ConvertSpv"),
-    ("sgsr2_upscale.spv",  "sgsr2_upscale_frag_spv.h",      "kSgsr2UpscaleSpv"),
-    ("fsharp_vr_calm.spv", "fsharp_vr_calm_spv.h",          "kFsharpVrCalmSpv"),
+    ("pack.spv",            "pack_eye_s2d4_u8_spv.h",         "kPackEyeSpv"),
+    ("unpack.spv",          "unpack_eye_foveated_u8_spv.h",   "kUnpackEyeSpv"),
+    ("upscale_vert.spv",    "upscale_fullscreen_vert_spv.h",  "kUpscaleVertSpv"),
+    ("upscale_frag.spv",    "upscale_foveated_frag_spv.h",    "kUpscaleFragSpv"),
+    ("sgsr2_convert.spv",   "sgsr2_convert_frag_spv.h",       "kSgsr2ConvertSpv"),
+    ("sgsr2_upscale.spv",   "sgsr2_upscale_frag_spv.h",       "kSgsr2UpscaleSpv"),
+    ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
+    ("fsharp_vr_calm.spv",  "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
 ]:
     raw = (spv_dir / spv_name).read_bytes()
     words = struct.unpack(f"<{len(raw)//4}I", raw)

@@ -28,6 +28,7 @@
 #include <vulkan/vulkan.h>
 
 #include "sf_vr_shared_gaze.h"
+#include "sgsr2_composite_frag_spv.h"
 #include "sgsr2_convert_frag_spv.h"
 #include "sgsr2_upscale_frag_spv.h"
 #include "upscale_foveated_frag_spv.h"
@@ -250,6 +251,31 @@ struct Sgsr2UpscalePush {
 };
 static_assert(sizeof(Sgsr2UpscalePush) == 128, "Sgsr2UpscalePush ABI mismatch");
 
+struct Sgsr2CompositePush {
+    int32_t texW;
+    int32_t texH;
+    int32_t subX;
+    int32_t subY;
+    int32_t subW;
+    int32_t subH;
+    int32_t outW;
+    int32_t outH;
+    float   jitterX;
+    float   jitterY;
+    int32_t modeFlags;
+    float   roiHalfTan;
+    float   tanL;
+    float   tanR;
+    float   tanY0;
+    float   tanY1;
+    float   r00, r01, r02;
+    float   r10, r11, r12;
+    float   r20, r21, r22;
+    float   gazeHeadTanX;
+    float   gazeHeadTanY;
+};
+static_assert(sizeof(Sgsr2CompositePush) == 108, "Sgsr2CompositePush ABI mismatch");
+
 // --- Dynamic Vulkan function table ---
 
 struct VkDispatch {
@@ -257,6 +283,7 @@ struct VkDispatch {
     PFN_vkGetInstanceProcAddr               GetInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr                 GetDeviceProcAddr = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
 
     PFN_vkCreateSampler                     CreateSampler = nullptr;
     PFN_vkDestroySampler                    DestroySampler = nullptr;
@@ -329,6 +356,8 @@ static bool loadVulkanDispatch(VkInstance inst, VkDevice dev, VkDispatch& v) {
 
     v.GetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         v.GetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties"));
+    v.GetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        v.GetInstanceProcAddr(inst, "vkGetPhysicalDeviceFormatProperties"));
 
     #define LOAD_DEV_FN(field, name) \
         v.field = reinterpret_cast<decltype(v.field)>(v.GetDeviceProcAddr(dev, name)); \
@@ -620,18 +649,24 @@ struct OpenVrState {
     VkShaderModule        modFrag = VK_NULL_HANDLE;
     VkShaderModule        modSgsr2Conv = VK_NULL_HANDLE;
     VkShaderModule        modSgsr2Up = VK_NULL_HANDLE;
+    VkShaderModule        modSgsr2Comp = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslGfx = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslSgsr2Conv = VK_NULL_HANDLE;
     VkDescriptorSetLayout dslSgsr2Up = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dslSgsr2Comp = VK_NULL_HANDLE;
     VkPipelineLayout      plGfx = VK_NULL_HANDLE;
     VkPipelineLayout      plSgsr2Conv = VK_NULL_HANDLE;
     VkPipelineLayout      plSgsr2Up = VK_NULL_HANDLE;
+    VkPipelineLayout      plSgsr2Comp = VK_NULL_HANDLE;
     VkRenderPass          renderPass = VK_NULL_HANDLE;
     VkRenderPass          zcRenderPass = VK_NULL_HANDLE;
     VkRenderPass          rpSgsr2Conv = VK_NULL_HANDLE;
+    VkRenderPass          rpSgsr2Hist = VK_NULL_HANDLE;
     VkPipeline            pipeline = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Conv = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Up = VK_NULL_HANDLE;
+    VkPipeline            pipeSgsr2Periph = VK_NULL_HANDLE;
+    VkPipeline            pipeSgsr2Fovea = VK_NULL_HANDLE;
     VkDescriptorPool      descPool = VK_NULL_HANDLE;
     VkCommandPool         cmdPool = VK_NULL_HANDLE;
 
@@ -643,9 +678,18 @@ struct OpenVrState {
     VkFence               fences[2][kRing] = {};
     VkDescriptorSet       dsSgsr2Conv[2][kRing] = {};
     VkDescriptorSet       dsSgsr2Up[2][kRing] = {};
+    VkDescriptorSet       dsSgsr2Comp[2][kRing] = {};
     uint32_t              eyeRingIdx[2] = {};
 
-    // SGSR v2 half-res MotionDepthClip targets
+    // SGSR v2 10-bit perceptual foveal ping-pong history (rendered only on scFovea) + half-res MotionDepthClip
+    VkFormat              histFmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    bool                  sgsr2HistReady = false;
+    uint32_t              histParity[2] = {};
+    bool                  histLayoutReady[2][2] = {};
+    VkImage               histImgs[2][2] = {};
+    VkDeviceMemory        histMems[2][2] = {};
+    VkImageView           histViews[2][2] = {};
+    VkFramebuffer         histFbos[2][2] = {};
     VkImage               mdaImgs[2] = {};
     VkDeviceMemory        mdaMems[2] = {};
     VkImageView           mdaViews[2] = {};
@@ -1061,6 +1105,7 @@ static void destroyVulkanState() {
     gSt.zcIsStereoArray = false;
     gSt.zcWarmupFrames = 4;
     gSt.internalOutReady = false;
+    gSt.sgsr2HistReady = false;
     for (int e = 0; e < 2; e++) {
         if (gSt.msaaResView[e]) v.DestroyImageView(gSt.vkDevice, gSt.msaaResView[e], nullptr);
         if (gSt.msaaResImg[e])  v.DestroyImage(gSt.vkDevice, gSt.msaaResImg[e], nullptr);
@@ -1081,6 +1126,18 @@ static void destroyVulkanState() {
         gSt.mdaMems[e]  = VK_NULL_HANDLE;
         gSt.mdaW[e] = gSt.mdaH[e] = 0;
         gSt.prevEyeValid[e] = false;
+        gSt.histParity[e] = 0;
+        for (int h = 0; h < 2; h++) {
+            if (gSt.histFbos[e][h])  v.DestroyFramebuffer(gSt.vkDevice, gSt.histFbos[e][h], nullptr);
+            if (gSt.histViews[e][h]) v.DestroyImageView(gSt.vkDevice, gSt.histViews[e][h], nullptr);
+            if (gSt.histImgs[e][h])  v.DestroyImage(gSt.vkDevice, gSt.histImgs[e][h], nullptr);
+            if (gSt.histMems[e][h])  v.FreeMemory(gSt.vkDevice, gSt.histMems[e][h], nullptr);
+            gSt.histFbos[e][h]  = VK_NULL_HANDLE;
+            gSt.histViews[e][h] = VK_NULL_HANDLE;
+            gSt.histImgs[e][h]  = VK_NULL_HANDLE;
+            gSt.histMems[e][h]  = VK_NULL_HANDLE;
+            gSt.histLayoutReady[e][h] = false;
+        }
 
         for (uint32_t s = 0; s < kRing; s++) {
             if (gSt.outFbos[e][s])  v.DestroyFramebuffer(gSt.vkDevice, gSt.outFbos[e][s], nullptr);
@@ -1096,36 +1153,43 @@ static void destroyVulkanState() {
             gSt.cmdBufs[e][s]      = VK_NULL_HANDLE;
             gSt.dsSgsr2Conv[e][s]  = VK_NULL_HANDLE;
             gSt.dsSgsr2Up[e][s]    = VK_NULL_HANDLE;
+            gSt.dsSgsr2Comp[e][s]  = VK_NULL_HANDLE;
         }
     }
-    if (gSt.cmdPool)        v.DestroyCommandPool(gSt.vkDevice, gSt.cmdPool, nullptr);
-    if (gSt.descPool)       v.DestroyDescriptorPool(gSt.vkDevice, gSt.descPool, nullptr);
-    if (gSt.pipeSgsr2Up)    v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
-    if (gSt.pipeSgsr2Conv)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
-    if (gSt.pipeline)       v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
-    if (gSt.rpSgsr2Conv)    v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
-    if (gSt.zcRenderPass)   v.DestroyRenderPass(gSt.vkDevice, gSt.zcRenderPass, nullptr);
-    if (gSt.renderPass)     v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
-    if (gSt.plSgsr2Up)      v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Up, nullptr);
-    if (gSt.plSgsr2Conv)    v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Conv, nullptr);
-    if (gSt.plGfx)          v.DestroyPipelineLayout(gSt.vkDevice, gSt.plGfx, nullptr);
-    if (gSt.dslSgsr2Up)     v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Up, nullptr);
-    if (gSt.dslSgsr2Conv)   v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Conv, nullptr);
-    if (gSt.dslGfx)         v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslGfx, nullptr);
-    if (gSt.modSgsr2Up)     v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Up, nullptr);
-    if (gSt.modSgsr2Conv)   v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Conv, nullptr);
-    if (gSt.modVert)        v.DestroyShaderModule(gSt.vkDevice, gSt.modVert, nullptr);
-    if (gSt.modFrag)        v.DestroyShaderModule(gSt.vkDevice, gSt.modFrag, nullptr);
-    if (gSt.nearestSampler) v.DestroySampler(gSt.vkDevice, gSt.nearestSampler, nullptr);
-    if (gSt.linearSampler)  v.DestroySampler(gSt.vkDevice, gSt.linearSampler, nullptr);
+    if (gSt.cmdPool)         v.DestroyCommandPool(gSt.vkDevice, gSt.cmdPool, nullptr);
+    if (gSt.descPool)        v.DestroyDescriptorPool(gSt.vkDevice, gSt.descPool, nullptr);
+    if (gSt.pipeSgsr2Fovea)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Fovea, nullptr);
+    if (gSt.pipeSgsr2Periph) v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Periph, nullptr);
+    if (gSt.pipeSgsr2Up)     v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
+    if (gSt.pipeSgsr2Conv)   v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
+    if (gSt.pipeline)        v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
+    if (gSt.rpSgsr2Hist)     v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Hist, nullptr);
+    if (gSt.rpSgsr2Conv)     v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
+    if (gSt.zcRenderPass)    v.DestroyRenderPass(gSt.vkDevice, gSt.zcRenderPass, nullptr);
+    if (gSt.renderPass)      v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
+    if (gSt.plSgsr2Comp)     v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Comp, nullptr);
+    if (gSt.plSgsr2Up)       v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Up, nullptr);
+    if (gSt.plSgsr2Conv)     v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Conv, nullptr);
+    if (gSt.plGfx)           v.DestroyPipelineLayout(gSt.vkDevice, gSt.plGfx, nullptr);
+    if (gSt.dslSgsr2Comp)    v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Comp, nullptr);
+    if (gSt.dslSgsr2Up)      v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Up, nullptr);
+    if (gSt.dslSgsr2Conv)    v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Conv, nullptr);
+    if (gSt.dslGfx)          v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslGfx, nullptr);
+    if (gSt.modSgsr2Comp)    v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Comp, nullptr);
+    if (gSt.modSgsr2Up)      v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Up, nullptr);
+    if (gSt.modSgsr2Conv)    v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Conv, nullptr);
+    if (gSt.modVert)         v.DestroyShaderModule(gSt.vkDevice, gSt.modVert, nullptr);
+    if (gSt.modFrag)         v.DestroyShaderModule(gSt.vkDevice, gSt.modFrag, nullptr);
+    if (gSt.nearestSampler)  v.DestroySampler(gSt.vkDevice, gSt.nearestSampler, nullptr);
+    if (gSt.linearSampler)   v.DestroySampler(gSt.vkDevice, gSt.linearSampler, nullptr);
 
     gSt.cmdPool = VK_NULL_HANDLE;
     gSt.descPool = VK_NULL_HANDLE;
-    gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeline = VK_NULL_HANDLE;
-    gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
-    gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plGfx = VK_NULL_HANDLE;
-    gSt.dslSgsr2Up = gSt.dslSgsr2Conv = gSt.dslGfx = VK_NULL_HANDLE;
-    gSt.modSgsr2Up = gSt.modSgsr2Conv = gSt.modVert = gSt.modFrag = VK_NULL_HANDLE;
+    gSt.pipeSgsr2Fovea = gSt.pipeSgsr2Periph = gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeline = VK_NULL_HANDLE;
+    gSt.rpSgsr2Hist = gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
+    gSt.plSgsr2Comp = gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plGfx = VK_NULL_HANDLE;
+    gSt.dslSgsr2Comp = gSt.dslSgsr2Up = gSt.dslSgsr2Conv = gSt.dslGfx = VK_NULL_HANDLE;
+    gSt.modSgsr2Comp = gSt.modSgsr2Up = gSt.modSgsr2Conv = gSt.modVert = gSt.modFrag = VK_NULL_HANDLE;
     gSt.nearestSampler = gSt.linearSampler = VK_NULL_HANDLE;
     gSt.vkDevice = VK_NULL_HANDLE;
 }
@@ -1135,7 +1199,7 @@ static bool ensureVulkanPipeline(
 ) {
     if (gSt.vkDevice == vd.m_pDevice && gSt.outAppFmt == appFmt &&
         gSt.outW == outW && gSt.outH == outH &&
-        gSt.pipeline != VK_NULL_HANDLE && gSt.pipeSgsr2Up != VK_NULL_HANDLE &&
+        gSt.pipeline != VK_NULL_HANDLE && gSt.pipeSgsr2Fovea != VK_NULL_HANDLE &&
         gSt.fences[1][kRing - 1] != VK_NULL_HANDLE) {
         return true;
     }
@@ -1167,14 +1231,16 @@ static bool ensureVulkanPipeline(
     sampCi.minFilter = VK_FILTER_NEAREST;
     if (v.CreateSampler(gSt.vkDevice, &sampCi, nullptr, &gSt.nearestSampler) != VK_SUCCESS) return false;
 
-    VkShaderModuleCreateInfo smV  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleVertSpv),  kUpscaleVertSpv};
-    VkShaderModuleCreateInfo smF  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleFragSpv),  kUpscaleFragSpv};
-    VkShaderModuleCreateInfo smC2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2ConvertSpv), kSgsr2ConvertSpv};
-    VkShaderModuleCreateInfo smU2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2UpscaleSpv), kSgsr2UpscaleSpv};
+    VkShaderModuleCreateInfo smV  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleVertSpv),    kUpscaleVertSpv};
+    VkShaderModuleCreateInfo smF  = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleFragSpv),    kUpscaleFragSpv};
+    VkShaderModuleCreateInfo smC2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2ConvertSpv),   kSgsr2ConvertSpv};
+    VkShaderModuleCreateInfo smU2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2UpscaleSpv),   kSgsr2UpscaleSpv};
+    VkShaderModuleCreateInfo smM2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kSgsr2CompositeSpv), kSgsr2CompositeSpv};
     if (v.CreateShaderModule(gSt.vkDevice, &smV,  nullptr, &gSt.modVert)      != VK_SUCCESS ||
         v.CreateShaderModule(gSt.vkDevice, &smF,  nullptr, &gSt.modFrag)      != VK_SUCCESS ||
         v.CreateShaderModule(gSt.vkDevice, &smC2, nullptr, &gSt.modSgsr2Conv) != VK_SUCCESS ||
-        v.CreateShaderModule(gSt.vkDevice, &smU2, nullptr, &gSt.modSgsr2Up)   != VK_SUCCESS) return false;
+        v.CreateShaderModule(gSt.vkDevice, &smU2, nullptr, &gSt.modSgsr2Up)   != VK_SUCCESS ||
+        v.CreateShaderModule(gSt.vkDevice, &smM2, nullptr, &gSt.modSgsr2Comp) != VK_SUCCESS) return false;
 
     VkDescriptorSetLayoutBinding b0 = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dslCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b0};
@@ -1285,6 +1351,28 @@ static bool ensureVulkanPipeline(
     VkPipelineLayoutCreateInfo plU2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Up, 1, &pcrU2};
     if (v.CreatePipelineLayout(gSt.vkDevice, &plU2Ci, nullptr, &gSt.plSgsr2Up) != VK_SUCCESS) return false;
 
+    VkDescriptorSetLayoutBinding bComp[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslCompCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bComp};
+    if (v.CreateDescriptorSetLayout(gSt.vkDevice, &dslCompCi, nullptr, &gSt.dslSgsr2Comp) != VK_SUCCESS) return false;
+    VkPushConstantRange pcrM2 = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Sgsr2CompositePush)};
+    VkPipelineLayoutCreateInfo plM2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Comp, 1, &pcrM2};
+    if (v.CreatePipelineLayout(gSt.vkDevice, &plM2Ci, nullptr, &gSt.plSgsr2Comp) != VK_SUCCESS) return false;
+
+    // Select 10-bit perceptual UNORM history (`4 B/px` Adreno UBWC, 4x finer than 8-bit, exact linear-in-perceptual filtering!)
+    gSt.histFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (v.GetPhysicalDeviceFormatProperties != nullptr) {
+        VkFormatProperties fp10 = {};
+        v.GetPhysicalDeviceFormatProperties(gSt.vkPhys, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp10);
+        constexpr VkFormatFeatureFlags kNeed =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((fp10.optimalTilingFeatures & kNeed) == kNeed) {
+            gSt.histFmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        }
+    }
+
     // Pass 1 RenderPass: RGBA16F MotionDepthClip -> SHADER_READ_ONLY_OPTIMAL
     VkAttachmentDescription attConv = att;
     attConv.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1295,7 +1383,12 @@ static bool ensureVulkanPipeline(
     VkRenderPassCreateInfo rpConvCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attConv, 1, &sub, 2, depsConv};
     if (v.CreateRenderPass(gSt.vkDevice, &rpConvCi, nullptr, &gSt.rpSgsr2Conv) != VK_SUCCESS) return false;
 
-    // Pass 2 uses the single-attachment gSt.renderPass (4 B/px full Adreno GMEM tiles, reusing outImgs[prevSlot] as history!)
+    // Pass 2A RenderPass: 10-bit perceptual foveal history (scFovea GMEM tiles only) -> SHADER_READ_ONLY_OPTIMAL
+    VkAttachmentDescription attHist = attConv;
+    attHist.format = gSt.histFmt;
+    VkRenderPassCreateInfo rpHistCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attHist, 1, &sub, 2, depsConv};
+    if (v.CreateRenderPass(gSt.vkDevice, &rpHistCi, nullptr, &gSt.rpSgsr2Hist) != VK_SUCCESS) return false;
+
     stages[1].module = gSt.modSgsr2Conv;
     gpCi.layout = gSt.plSgsr2Conv;
     gpCi.renderPass = gSt.rpSgsr2Conv;
@@ -1303,11 +1396,26 @@ static bool ensureVulkanPipeline(
 
     stages[1].module = gSt.modSgsr2Up;
     gpCi.layout = gSt.plSgsr2Up;
-    gpCi.renderPass = gSt.renderPass;
+    gpCi.renderPass = gSt.rpSgsr2Hist;
     if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Up) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 384};
-    VkDescriptorPoolCreateInfo dpCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 1, &ps};
+    // Pass 2B Zero-Copy Composite pipelines (compatible with both gSt.renderPass and gSt.zcRenderPass):
+    //   kFoveaStage = 0 -> ultra-low-GPR fullscreen 1-tap peripheral bilinear into GMEM SRAM
+    //   kFoveaStage = 1 -> scissored foveal history composite + non-polluting HUD overlay
+    int32_t specStageVal = 0;
+    VkSpecializationMapEntry specEntry = {0u, 0u, sizeof(int32_t)};
+    VkSpecializationInfo specInfo = {1u, &specEntry, sizeof(int32_t), &specStageVal};
+    stages[1].module = gSt.modSgsr2Comp;
+    stages[1].pSpecializationInfo = &specInfo;
+    gpCi.layout = gSt.plSgsr2Comp;
+    gpCi.renderPass = gSt.renderPass;
+    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Periph) != VK_SUCCESS) return false;
+    specStageVal = 1;
+    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Fovea) != VK_SUCCESS) return false;
+    stages[1].pSpecializationInfo = nullptr;
+
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512};
+    VkDescriptorPoolCreateInfo dpCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 320, 1, &ps};
     if (v.CreateDescriptorPool(gSt.vkDevice, &dpCi, nullptr, &gSt.descPool) != VK_SUCCESS) return false;
 
     VkCommandPoolCreateInfo cpCi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, gSt.queueFamily};
@@ -1318,18 +1426,70 @@ static bool ensureVulkanPipeline(
 
     for (int e = 0; e < 2; e++) {
         gSt.prevEyeValid[e] = false;
+        gSt.histParity[e] = 0;
 
         for (uint32_t s = 0; s < kRing; s++) {
             VkDescriptorSetAllocateInfo dsConvAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Conv};
             VkDescriptorSetAllocateInfo dsUpAi   = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Up};
+            VkDescriptorSetAllocateInfo dsCompAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Comp};
             if (v.AllocateDescriptorSets(gSt.vkDevice, &dsConvAi, &gSt.dsSgsr2Conv[e][s]) != VK_SUCCESS ||
-                v.AllocateDescriptorSets(gSt.vkDevice, &dsUpAi,   &gSt.dsSgsr2Up[e][s])   != VK_SUCCESS) return false;
+                v.AllocateDescriptorSets(gSt.vkDevice, &dsUpAi,   &gSt.dsSgsr2Up[e][s])   != VK_SUCCESS ||
+                v.AllocateDescriptorSets(gSt.vkDevice, &dsCompAi, &gSt.dsSgsr2Comp[e][s]) != VK_SUCCESS) return false;
 
             if (v.AllocateCommandBuffers(gSt.vkDevice, &cbAi, &gSt.cmdBufs[e][s]) != VK_SUCCESS) return false;
             if (v.CreateFence(gSt.vkDevice, &fenceCi, nullptr, &gSt.fences[e][s]) != VK_SUCCESS) return false;
         }
     }
-    logMsg("Initialized OpenVR zero-copy SGSRv1 + SGSRv2 pipelines: -> %ux%u fmt=%d", outW, outH, static_cast<int>(appFmt));
+    logMsg("Initialized OpenVR zero-copy SGSRv1 + SGSRv2 pipelines: -> %ux%u fmt=%d histFmt=%d",
+           outW, outH, static_cast<int>(appFmt), static_cast<int>(gSt.histFmt));
+    return true;
+}
+
+static bool ensureSgsr2HistoryTargets() {
+    if (gSt.sgsr2HistReady) return true;
+    auto& v = gSt.vk;
+    for (int e = 0; e < 2; e++) {
+        gSt.histParity[e] = 0;
+        for (int h = 0; h < 2; h++) {
+            VkImageCreateInfo imCi = {};
+            imCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            imCi.imageType = VK_IMAGE_TYPE_2D;
+            imCi.format = gSt.histFmt;
+            imCi.extent = {gSt.outW, gSt.outH, 1};
+            imCi.mipLevels = 1;
+            imCi.arrayLayers = 1;
+            imCi.samples = VK_SAMPLE_COUNT_1_BIT;
+            imCi.tiling = VK_IMAGE_TILING_OPTIMAL;
+            imCi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            imCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (v.CreateImage(gSt.vkDevice, &imCi, nullptr, &gSt.histImgs[e][h]) != VK_SUCCESS) return false;
+
+            VkMemoryRequirements mreq = {};
+            v.GetImageMemoryRequirements(gSt.vkDevice, gSt.histImgs[e][h], &mreq);
+            uint32_t mt = findMemType(mreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size, mt};
+            if (v.AllocateMemory(gSt.vkDevice, &mai, nullptr, &gSt.histMems[e][h]) != VK_SUCCESS) return false;
+            v.BindImageMemory(gSt.vkDevice, gSt.histImgs[e][h], gSt.histMems[e][h], 0);
+
+            VkImageViewCreateInfo ivCi = {};
+            ivCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            ivCi.image = gSt.histImgs[e][h];
+            ivCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivCi.format = gSt.histFmt;
+            ivCi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (v.CreateImageView(gSt.vkDevice, &ivCi, nullptr, &gSt.histViews[e][h]) != VK_SUCCESS) return false;
+
+            VkFramebufferCreateInfo fbCi = {
+                VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
+                gSt.rpSgsr2Hist, 1, &gSt.histViews[e][h], gSt.outW, gSt.outH, 1
+            };
+            if (v.CreateFramebuffer(gSt.vkDevice, &fbCi, nullptr, &gSt.histFbos[e][h]) != VK_SUCCESS) return false;
+            gSt.histLayoutReady[e][h] = false;
+        }
+    }
+    gSt.sgsr2HistReady = true;
+    logMsg("Allocated SGSRv2 10-bit perceptual foveal history targets (%ux%u x4, fmt=%d)",
+           gSt.outW, gSt.outH, static_cast<int>(gSt.histFmt));
     return true;
 }
 
@@ -1376,6 +1536,26 @@ static bool ensureInternalOutImages() {
     gSt.internalOutReady = true;
     logMsg("Allocated internal %ux%u ring output images (8x)", gSt.outW, gSt.outH);
     return true;
+}
+
+static void releaseIdleInternalOutImages() {
+    if (!gSt.internalOutReady || gSt.vkDevice == VK_NULL_HANDLE) return;
+    auto& v = gSt.vk;
+    for (int e = 0; e < 2; e++) {
+        v.WaitForFences(gSt.vkDevice, kRing, gSt.fences[e], VK_TRUE, UINT64_MAX);
+        for (uint32_t s = 0; s < kRing; s++) {
+            if (gSt.outFbos[e][s])  v.DestroyFramebuffer(gSt.vkDevice, gSt.outFbos[e][s], nullptr);
+            if (gSt.outViews[e][s]) v.DestroyImageView(gSt.vkDevice, gSt.outViews[e][s], nullptr);
+            if (gSt.outImgs[e][s])  v.DestroyImage(gSt.vkDevice, gSt.outImgs[e][s], nullptr);
+            if (gSt.outMems[e][s])  v.FreeMemory(gSt.vkDevice, gSt.outMems[e][s], nullptr);
+            gSt.outFbos[e][s]  = VK_NULL_HANDLE;
+            gSt.outViews[e][s] = VK_NULL_HANDLE;
+            gSt.outImgs[e][s]  = VK_NULL_HANDLE;
+            gSt.outMems[e][s]  = VK_NULL_HANDLE;
+        }
+    }
+    gSt.internalOutReady = false;
+    logMsg("Reclaimed 8x %ux%u warmup internal output images (Zero-Copy steady-state active)", gSt.outW, gSt.outH);
 }
 
 static bool getOrCreateZcTarget(uint64_t imgHandle, uint32_t arrayLayer, uint32_t w, uint32_t h, VkFormat fmt, VkFramebuffer& outFbo) {
@@ -2360,6 +2540,61 @@ static void popStereoJitterSlotLocked(int eEye) {
     }
 }
 
+static bool computeRoiTileRect(
+    const EyeGeometry& eg, float eyeGazeTanX, float eyeGazeTanY,
+    float tanX0, float tanX1, float tanY0, float tanY1,
+    float rBoundTan, int32_t padPx, uint32_t targetW, uint32_t targetH,
+    VkRect2D& outRect
+) {
+    outRect = {{0, 0}, {targetW, targetH}};
+    if (rBoundTan <= 0.0f || fabsf(tanX1 - tanX0) <= 1e-4f || fabsf(tanY1 - tanY0) <= 1e-4f) {
+        return true;
+    }
+    float uMinB = 1.0f, uMaxB = 0.0f, vMinB = 1.0f, vMaxB = 0.0f;
+    for (int cyi = -1; cyi <= 1; cyi += 2) {
+        for (int cxi = -1; cxi <= 1; cxi += 2) {
+            float hx = eyeGazeTanX + static_cast<float>(cxi) * rBoundTan;
+            float hy = eyeGazeTanY + static_cast<float>(cyi) * rBoundTan;
+            float hz = -1.0f;
+            float ex = eg.R[0] * hx + eg.R[3] * hy + eg.R[6] * hz;
+            float ey = eg.R[1] * hx + eg.R[4] * hy + eg.R[7] * hz;
+            float ez = eg.R[2] * hx + eg.R[5] * hy + eg.R[8] * hz;
+            if (-ez <= 1e-3f) {
+                return true;
+            }
+            float invZ = 1.0f / (-ez);
+            float cu = ((ex * invZ) - tanX0) / (tanX1 - tanX0);
+            float cv = ((ey * invZ) - tanY0) / (tanY1 - tanY0);
+            if (cu < uMinB) uMinB = cu;
+            if (cu > uMaxB) uMaxB = cu;
+            if (cv < vMinB) vMinB = cv;
+            if (cv > vMaxB) vMaxB = cv;
+        }
+    }
+    int32_t sx0 = static_cast<int32_t>(floorf(uMinB * static_cast<float>(targetW))) - padPx;
+    int32_t sy0 = static_cast<int32_t>(floorf(vMinB * static_cast<float>(targetH))) - padPx;
+    int32_t sx1 = static_cast<int32_t>(ceilf(uMaxB  * static_cast<float>(targetW))) + padPx;
+    int32_t sy1 = static_cast<int32_t>(ceilf(vMaxB  * static_cast<float>(targetH))) + padPx;
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 > static_cast<int32_t>(targetW)) sx1 = static_cast<int32_t>(targetW);
+    if (sy1 > static_cast<int32_t>(targetH)) sy1 = static_cast<int32_t>(targetH);
+    if (sx1 <= sx0 || sy1 <= sy0) {
+        outRect = {{0, 0}, {targetW >= 32u ? 32u : targetW, targetH >= 32u ? 32u : targetH}};
+        return false;
+    }
+    // Align renderArea / scissor to 32x32 Adreno GMEM / UBWC tile boundaries
+    sx0 &= ~31;
+    sy0 &= ~31;
+    sx1 = (sx1 + 31) & ~31;
+    sy1 = (sy1 + 31) & ~31;
+    if (sx1 > static_cast<int32_t>(targetW)) sx1 = static_cast<int32_t>(targetW);
+    if (sy1 > static_cast<int32_t>(targetH)) sy1 = static_cast<int32_t>(targetH);
+    outRect.offset = {sx0, sy0};
+    outRect.extent = {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
+    return true;
+}
+
 static int hook_CompositorSubmit(
     void* self, int eEye, const Texture_t* pTexture, const VRTextureBounds_t* pBounds, int nSubmitFlags
 ) {
@@ -2415,6 +2650,17 @@ static int hook_CompositorSubmit(
     uint32_t outW = 0, outH = 0;
     float eyeGazeTanX = 0.0f, eyeGazeTanY = 0.0f;
     void* getSubmitTexPtr = nullptr;
+    int32_t snapDispMode = DISP_SGSR1;
+    int32_t snapCompareMode = COMPARE_FGPU;
+    int32_t snapRoiLowPx = 616;
+    float snapSharpness = 0.45f;
+    bool snapHudOn = false;
+    bool snapFxaaOn = true;
+    bool snapEyeTrackActive = false;
+    bool snapZeroCopyOn = false;
+    float snapJitSx = 1.0f, snapJitSy = 1.0f;
+    EyeGeometry eg = {};
+    OpenVrState::ProjJitterSlot js = {};
     {
         SpinGuard lk;
         int32_t curTid = static_cast<int32_t>(syscall(SYS_gettid));
@@ -2462,12 +2708,25 @@ static int hook_CompositorSubmit(
         }
         gSt.submittedW = (outW > 0) ? outW : eyeInW;
         gSt.submittedH = (outW > 0) ? outH : eyeInH;
+        // Phase 3 Zero-Copy GetSubmitTexture is now active for ALL upscaled modes including SGSR 2!
         if (outW > 0 && gSt.zeroCopyOn && gSt.zcWarmupFrames == 0 &&
             gSt.compVer >= 29 && self == gSt.compObj &&
-            gSt.origCompVtbl[5] != nullptr &&
-            gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT) {
+            gSt.origCompVtbl[5] != nullptr) {
             getSubmitTexPtr = gSt.origCompVtbl[5];
         }
+
+        snapDispMode = gSt.dispMode;
+        snapCompareMode = gSt.compareMode;
+        snapRoiLowPx = gSt.roiLowPx;
+        snapSharpness = gSt.sharpness;
+        snapHudOn = gSt.hudOn;
+        snapFxaaOn = gSt.fxaaOn;
+        snapEyeTrackActive = gSt.eyeTrackActive;
+        snapZeroCopyOn = gSt.zeroCopyOn;
+        snapJitSx = gSt.jitterSignX;
+        snapJitSy = gSt.jitterSignY;
+        eg = gSt.eyeGeom[eEye];
+        js = gSt.latchedSubmitJit;
     }
     if (outW == 0) {
         int rcPassthru = origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
@@ -2536,219 +2795,137 @@ static int hook_CompositorSubmit(
         }
     }
 
+    // Submit-thread-owned Vulkan resource lookups + command recording run OUTSIDE SpinGuard
+    // so dxvk-submit never stalls Main thread inside WaitGetPoses / GetProjectionMatrix!
+    VkImageView srcColorView = VK_NULL_HANDLE;
+    VkDescriptorSet srcDs = VK_NULL_HANDLE;
+    bool isMsaa = vd->m_nSampleCount > 1;
+    if (isMsaa) {
+        if (!ensureMsaaResolveTarget(eEye, eyeInW, eyeInH)) {
+            return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        }
+        srcDs = gSt.msaaResDs[eEye];
+        srcColorView = gSt.msaaResView[eEye];
+    } else {
+        srcDs = getOrCreateSrcDescriptor(vd->m_nImage, arrayLayer, vd->m_nWidth, vd->m_nHeight, &srcColorView);
+        if (srcDs == VK_NULL_HANDLE || srcColorView == VK_NULL_HANDLE) {
+            return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        }
+    }
+
+    bool wantSgsr2 = (snapDispMode == DISP_SGSR2 || snapDispMode == DISP_SGSR2_SPLIT);
+    const VRTextureDepthInfo_t* depthInfo = nullptr;
+    const VRVulkanTextureData_t* depthVd = nullptr;
+    uint32_t depthLayer = 0;
+    VkFormat depthVkFmt = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags depthBarrierAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageView depthView = VK_NULL_HANDLE;
+
+    if (wantSgsr2 && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
+        if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
+            depthInfo = &reinterpret_cast<const VRTextureWithPoseAndDepth_t*>(pTexture)->depth;
+        } else {
+            depthInfo = &reinterpret_cast<const VRTextureWithDepth_t*>(pTexture)->depth;
+        }
+        if (depthInfo && depthInfo->handle) {
+            depthVd = reinterpret_cast<const VRVulkanTextureData_t*>(depthInfo->handle);
+            if ((nSubmitFlags & kSubmitVulkanTextureWithArrayData) != 0) {
+                const auto* dad = reinterpret_cast<const VRVulkanTextureArrayData_t*>(depthInfo->handle);
+                if (dad->m_unArrayIndex < dad->m_unArraySize) depthLayer = dad->m_unArrayIndex;
+            }
+            if (depthVd->m_nImage != 0 && depthVd->m_pDevice == vd->m_pDevice &&
+                depthVd->m_nSampleCount <= 1 && depthVd->m_nWidth >= 64 && depthVd->m_nHeight >= 64 &&
+                classifyDepthVkFmt(depthVd->m_nFormat, depthVkFmt, depthBarrierAspect)) {
+                depthView = getOrCreateDepthView(depthVd->m_nImage, depthLayer, depthVd->m_nWidth, depthVd->m_nHeight, depthVkFmt);
+                if (!gSt.loggedDepthInfo && depthView != VK_NULL_HANDLE) {
+                    gSt.loggedDepthInfo = true;
+                    logMsg("SGSRv2 depth attached: %ux%u fmt=%u flags=0x%x vRange=[%.3f, %.3f] P22=%.4f P23=%.4f",
+                           depthVd->m_nWidth, depthVd->m_nHeight, depthVd->m_nFormat, nSubmitFlags,
+                           depthInfo->vRange.v[0], depthInfo->vRange.v[1],
+                           depthInfo->mProjection.m[2][2], depthInfo->mProjection.m[2][3]);
+                }
+            }
+        }
+    }
+
+    uint32_t mdaTargetW = (eyeInW / 2u >= 64u) ? (eyeInW / 2u) : eyeInW;
+    uint32_t mdaTargetH = (eyeInH / 2u >= 64u) ? (eyeInH / 2u) : eyeInH;
+    bool useSgsr2 = wantSgsr2 && (depthView != VK_NULL_HANDLE) &&
+                    ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH) &&
+                    ensureSgsr2HistoryTargets();
+
+    auto& v = gSt.vk;
+    uint32_t slot = gSt.eyeRingIdx[eEye]++ & (kRing - 1u);
+    VkCommandBuffer cb = gSt.cmdBufs[eEye][slot];
+    VkFence fence = gSt.fences[eEye][slot];
+    VkFramebuffer zcFbo = VK_NULL_HANDLE;
+    bool useZeroCopy = false;
+    uint32_t zcLayer = 0u;
+    if (zcBorrowedImg != 0) {
+        gSt.lastEyeZcImg[eEye] = zcBorrowedImg;
+        if (gSt.lastEyeZcImg[0] != 0 && gSt.lastEyeZcImg[0] == gSt.lastEyeZcImg[1]) {
+            gSt.zcIsStereoArray = true;
+        }
+        zcLayer = gSt.zcIsStereoArray ? static_cast<uint32_t>(eEye) : 0u;
+        if (getOrCreateZcTarget(zcBorrowedImg, zcLayer, outW, outH, appFmt, zcFbo)) {
+            useZeroCopy = true;
+            outVkImg = reinterpret_cast<VkImage>(zcBorrowedImg);
+        }
+    }
+    if (useZeroCopy && eEye == 1 && gSt.internalOutReady && gSt.zeroCopyEyes >= 16u) {
+        releaseIdleInternalOutImages();
+    }
+    if (!useZeroCopy) {
+        if (!snapZeroCopyOn) {
+            gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
+            gSt.zcIsStereoArray = false;
+        }
+        if (!ensureInternalOutImages()) {
+            return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        }
+        outVkImg = gSt.outImgs[eEye][slot];
+    }
+
+    float tanX0 = uFlipped ? eg.tanR : eg.tanL;
+    float tanX1 = uFlipped ? eg.tanL : eg.tanR;
+    // OpenVR VRTextureBounds_t defines (0,0) at top-left: when vMin=1, vMax=0 (vFlipped=true, e.g. HL2VR),
+    // VkImage row 0 (eyeUV.y=0) is bottom (eg.tanD) and row H-1 (eyeUV.y=1) is top (eg.tanU).
+    float tanY0 = vFlipped ? eg.tanD : eg.tanU;
+    float tanY1 = vFlipped ? eg.tanU : eg.tanD;
+    // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
+    float roiNorm = fminf(static_cast<float>((snapRoiLowPx / 4) * 4) / 1536.0f, 1.0f);
+    float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL);
+
+    float jx = 0.0f, jy = 0.0f;
+    float prevGazeTanX = eyeGazeTanX, prevGazeTanY = eyeGazeTanY;
+    float uvCols[16] = {};
+    bool revZ = false;
+    float resetVal = 0.0f;
+    uint32_t curHist = 0u, prevHist = 1u;
+
+    // Sub-microsecond SpinGuard #2: update shared pose/history scalars with zero Vulkan calls!
     {
         SpinGuard lk;
-
-        VkImageView srcColorView = VK_NULL_HANDLE;
-        VkDescriptorSet srcDs = VK_NULL_HANDLE;
-        bool isMsaa = vd->m_nSampleCount > 1;
-        if (isMsaa) {
-            // Resolve ONLY this eye's sub-rectangle (eyeInW x eyeInH) instead of resolving the 2WxH stereo atlas twice!
-            if (!ensureMsaaResolveTarget(eEye, eyeInW, eyeInH)) {
-                return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        if (useZeroCopy) {
+            gSt.zeroCopyEyes++;
+            if (!gSt.loggedZeroCopy) {
+                gSt.loggedZeroCopy = true;
+                logMsg("Zero-Copy GetSubmitTexture active (mode=%d): direct render into CVRSharedVulkanTexture 0x%llx layer=%u (%ux%u)",
+                       snapDispMode, static_cast<unsigned long long>(zcBorrowedImg), zcLayer, outW, outH);
             }
-            srcDs = gSt.msaaResDs[eEye];
-            srcColorView = gSt.msaaResView[eEye];
-        } else {
-            srcDs = getOrCreateSrcDescriptor(vd->m_nImage, arrayLayer, vd->m_nWidth, vd->m_nHeight, &srcColorView);
-            if (srcDs == VK_NULL_HANDLE || srcColorView == VK_NULL_HANDLE) {
-                return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
-            }
+        } else if (!snapZeroCopyOn) {
+            gSt.zcWarmupFrames = 4;
+        } else if (eEye == 1 && gSt.zcWarmupFrames > 0) {
+            gSt.zcWarmupFrames--;
         }
+        gSt.zeroCopyActive = useZeroCopy;
+        gSt.sgsr2DepthActive = useSgsr2;
 
-        // Check if 2-pass temporal SGSR v2 is active
-        bool wantSgsr2 = (gSt.dispMode == DISP_SGSR2 || gSt.dispMode == DISP_SGSR2_SPLIT);
-        const VRTextureDepthInfo_t* depthInfo = nullptr;
-        const VRVulkanTextureData_t* depthVd = nullptr;
-        uint32_t depthLayer = 0;
-        VkFormat depthVkFmt = VK_FORMAT_UNDEFINED;
-        VkImageAspectFlags depthBarrierAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-        VkImageView depthView = VK_NULL_HANDLE;
-
-        if (wantSgsr2 && (nSubmitFlags & kSubmitTextureWithDepth) != 0) {
-            if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
-                depthInfo = &reinterpret_cast<const VRTextureWithPoseAndDepth_t*>(pTexture)->depth;
-            } else {
-                depthInfo = &reinterpret_cast<const VRTextureWithDepth_t*>(pTexture)->depth;
-            }
-            if (depthInfo && depthInfo->handle) {
-                depthVd = reinterpret_cast<const VRVulkanTextureData_t*>(depthInfo->handle);
-                if ((nSubmitFlags & kSubmitVulkanTextureWithArrayData) != 0) {
-                    const auto* dad = reinterpret_cast<const VRVulkanTextureArrayData_t*>(depthInfo->handle);
-                    if (dad->m_unArrayIndex < dad->m_unArraySize) depthLayer = dad->m_unArrayIndex;
-                }
-                if (depthVd->m_nImage != 0 && depthVd->m_pDevice == vd->m_pDevice &&
-                    depthVd->m_nSampleCount <= 1 && depthVd->m_nWidth >= 64 && depthVd->m_nHeight >= 64 &&
-                    classifyDepthVkFmt(depthVd->m_nFormat, depthVkFmt, depthBarrierAspect)) {
-                    depthView = getOrCreateDepthView(depthVd->m_nImage, depthLayer, depthVd->m_nWidth, depthVd->m_nHeight, depthVkFmt);
-                    if (!gSt.loggedDepthInfo && depthView != VK_NULL_HANDLE) {
-                        gSt.loggedDepthInfo = true;
-                        logMsg("SGSRv2 depth attached: %ux%u fmt=%u flags=0x%x vRange=[%.3f, %.3f] P22=%.4f P23=%.4f",
-                               depthVd->m_nWidth, depthVd->m_nHeight, depthVd->m_nFormat, nSubmitFlags,
-                               depthInfo->vRange.v[0], depthInfo->vRange.v[1],
-                               depthInfo->mProjection.m[2][2], depthInfo->mProjection.m[2][3]);
-                    }
-                }
-            }
-        }
-
-        uint32_t mdaTargetW = (eyeInW / 2u >= 64u) ? (eyeInW / 2u) : eyeInW;
-        uint32_t mdaTargetH = (eyeInH / 2u >= 64u) ? (eyeInH / 2u) : eyeInH;
-        bool useSgsr2 = wantSgsr2 && (depthView != VK_NULL_HANDLE) && ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH);
         if (!useSgsr2) {
             gSt.prevEyeValid[eEye] = false;
             gSt.sgsr2JitterActive = false;
             gSt.sgsr2WarmupLeft = 4;
-        }
-        gSt.sgsr2DepthActive = useSgsr2;
-
-        auto& v = gSt.vk;
-        uint32_t slot = gSt.eyeRingIdx[eEye]++ & (kRing - 1u);
-        VkCommandBuffer cb = gSt.cmdBufs[eEye][slot];
-        VkFence fence = gSt.fences[eEye][slot];
-        VkFramebuffer zcFbo = VK_NULL_HANDLE;
-        bool useZeroCopy = false;
-        uint32_t zcLayer = 0u;
-        if (zcBorrowedImg != 0 && !useSgsr2) {
-            gSt.lastEyeZcImg[eEye] = zcBorrowedImg;
-            if (gSt.lastEyeZcImg[0] != 0 && gSt.lastEyeZcImg[0] == gSt.lastEyeZcImg[1]) {
-                gSt.zcIsStereoArray = true;
-            }
-            zcLayer = gSt.zcIsStereoArray ? static_cast<uint32_t>(eEye) : 0u;
-            if (getOrCreateZcTarget(zcBorrowedImg, zcLayer, outW, outH, appFmt, zcFbo)) {
-                useZeroCopy = true;
-                outVkImg = reinterpret_cast<VkImage>(zcBorrowedImg);
-                gSt.zeroCopyEyes++;
-                if (!gSt.loggedZeroCopy) {
-                    gSt.loggedZeroCopy = true;
-                    logMsg("Zero-Copy GetSubmitTexture active: direct render into CVRSharedVulkanTexture 0x%llx layer=%u (%ux%u)",
-                           static_cast<unsigned long long>(zcBorrowedImg), zcLayer, outW, outH);
-                }
-            }
-        }
-        if (!useZeroCopy) {
-            if (useSgsr2 || !gSt.zeroCopyOn) {
-                gSt.zcWarmupFrames = 4;
-                gSt.lastEyeZcImg[0] = gSt.lastEyeZcImg[1] = 0;
-                gSt.zcIsStereoArray = false;
-            } else if (eEye == 1 && gSt.zcWarmupFrames > 0) {
-                gSt.zcWarmupFrames--;
-            }
-            if (!ensureInternalOutImages()) {
-                return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
-            }
-            outVkImg = gSt.outImgs[eEye][slot];
-        }
-        gSt.zeroCopyActive = useZeroCopy;
-
-        double tDraw0 = nowMs();
-        v.WaitForFences(gSt.vkDevice, 1, &fence, VK_TRUE, UINT64_MAX);
-        v.ResetFences(gSt.vkDevice, 1, &fence);
-        v.ResetCommandBuffer(cb, 0);
-
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        v.BeginCommandBuffer(cb, &bi);
-
-        VkImage srcVkImg = reinterpret_cast<VkImage>(vd->m_nImage);
-        if (isMsaa) {
-            VkImageMemoryBarrier resPre = {};
-            resPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            resPre.srcAccessMask = 0;
-            resPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            resPre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            resPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            resPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            resPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            resPre.image = gSt.msaaResImg[eEye];
-            resPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &resPre);
-
-            VkImageResolve reg = {};
-            reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
-            reg.srcOffset = {hasSubrect ? srcX : 0, hasSubrect ? srcY : 0, 0};
-            reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.dstOffset = {0, 0, 0};
-            reg.extent = {eyeInW, eyeInH, 1};
-            v.CmdResolveImage(cb, srcVkImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              gSt.msaaResImg[eEye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-
-            VkImageMemoryBarrier resPost = resPre;
-            resPost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            resPost.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            resPost.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            resPost.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &resPost);
         } else {
-            VkImageMemoryBarrier toRead = {};
-            toRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            toRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toRead.image = srcVkImg;
-            toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &toRead);
-        }
-
-        const auto& eg = gSt.eyeGeom[eEye];
-        float tanX0 = uFlipped ? eg.tanR : eg.tanL;
-        float tanX1 = uFlipped ? eg.tanL : eg.tanR;
-        // OpenVR VRTextureBounds_t defines (0,0) at top-left: when vMin=1, vMax=0 (vFlipped=true, e.g. HL2VR),
-        // VkImage row 0 (eyeUV.y=0) is bottom (eg.tanD) and row H-1 (eyeUV.y=1) is top (eg.tanU).
-        float tanY0 = vFlipped ? eg.tanD : eg.tanU;
-        float tanY1 = vFlipped ? eg.tanU : eg.tanD;
-        // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
-        float roiNorm = fminf(static_cast<float>((gSt.roiLowPx / 4) * 4) / 1536.0f, 1.0f);
-        float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL);
-
-        if (useSgsr2) {
-            uint32_t prevSlot = (slot + kRing - 1u) & (kRing - 1u);
-            VkImage prevOutImg = gSt.outImgs[eEye][prevSlot];
-            VkImage depthVkImg = reinterpret_cast<VkImage>(depthVd->m_nImage);
-
-            VkImageMemoryBarrier preBarriers[2] = {};
-            preBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            preBarriers[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            preBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            preBarriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            preBarriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            preBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[0].image = depthVkImg;
-            preBarriers[0].subresourceRange = {depthBarrierAspect, 0, 1, depthLayer, 1};
-
-            preBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            preBarriers[1].srcAccessMask = gSt.prevEyeValid[eEye] ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
-            preBarriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            preBarriers[1].oldLayout = gSt.prevEyeValid[eEye] ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-            preBarriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            preBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            preBarriers[1].image = prevOutImg;
-            preBarriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            v.CmdPipelineBarrier(cb,
-                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, preBarriers);
-
-            // Update fence-protected descriptor sets for Pass 1 (half-res Convert) and Pass 2 (single-MRT Upscale)
-            VkDescriptorImageInfo diDepth = {gSt.nearestSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo diUp[3] = {
-                {gSt.linearSampler, srcColorView,                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {gSt.linearSampler, gSt.mdaViews[eEye],            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {gSt.linearSampler, gSt.outViews[eEye][prevSlot],  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            };
-            VkWriteDescriptorSet writes[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Conv[eEye][slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDepth, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Up[eEye][slot],   0, 0, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, diUp,     nullptr, nullptr},
-            };
-            v.UpdateDescriptorSets(gSt.vkDevice, 2, writes, 0, nullptr);
-
             HmdMatrix34_t hmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
             uint8_t poseSrc = 0;
             if ((nSubmitFlags & kSubmitTextureWithPose) != 0) {
@@ -2758,11 +2935,8 @@ static int hook_CompositorSubmit(
                     poseSrc = 1;
                 }
             }
-            // Prefer the frame-matched WaitGetPoses pose latched into projFifo at GetProjectionMatrix(Frame n)
-            // over gSt.lastWaitHmdPose so async dxvk-submit never pairs Frame n with Frame n+1's WaitGetPoses!
-            if (poseSrc == 0 && gSt.latchedSubmitJit.valid && gSt.latchedSubmitJit.hasWaitPose &&
-                isRigidPose34(gSt.latchedSubmitJit.waitPose, 10000.0f)) {
-                hmdPose = gSt.latchedSubmitJit.waitPose;
+            if (poseSrc == 0 && js.valid && js.hasWaitPose && isRigidPose34(js.waitPose, 10000.0f)) {
+                hmdPose = js.waitPose;
                 poseSrc = 2;
             }
             if (poseSrc == 0 && gSt.hasWaitHmdPose && isRigidPose34(gSt.lastWaitHmdPose, 10000.0f)) {
@@ -2772,20 +2946,17 @@ static int hook_CompositorSubmit(
             bool poseSrcSwitched = (gSt.prevEyeValid[eEye] && gSt.prevPoseSrc[eEye] != 0 && poseSrc != gSt.prevPoseSrc[eEye]);
             gSt.prevPoseSrc[eEye] = poseSrc;
 
-            // Consume stereo-atomic latched RGSS jitter slot popped on eEye == 0!
-            float jx = 0.0f, jy = 0.0f;
-            const auto& js = gSt.latchedSubmitJit;
             bool fifoResync = js.resync;
             if (js.valid && js.jittered) {
-                jx = (uFlipped ? -1.0f : 1.0f) * js.jx * gSt.jitterSignX;
-                jy = (vFlipped ? -1.0f : 1.0f) * js.jy * gSt.jitterSignY;
+                jx = (uFlipped ? -1.0f : 1.0f) * js.jx * snapJitSx;
+                jy = (vFlipped ? -1.0f : 1.0f) * js.jy * snapJitSy;
                 gSt.sgsr2JitterActive = (fabsf(jx) + fabsf(jy) > 1e-4f);
                 if (eEye == 0) gSt.jitExactMatches++;
                 if (!gSt.loggedJitterStatus && gSt.sgsr2Submits[eEye] >= 14 &&
-                    (gSt.sgsr2JitterActive || (gSt.jitterSignX == 0.0f && gSt.jitterSignY == 0.0f))) {
+                    (gSt.sgsr2JitterActive || (snapJitSx == 0.0f && snapJitSy == 0.0f))) {
                     gSt.loggedJitterStatus = true;
                     logMsg("SGSRv2 RGSS4 FIFO active: ringOff=%d sx=%.0f sy=%.0f waitCalls=%llu projMatCalls=%llu submits=%llu jx=%.3f jy=%.3f",
-                           gSt.jitterRingOff, gSt.jitterSignX, gSt.jitterSignY,
+                           gSt.jitterRingOff, snapJitSx, snapJitSy,
                            static_cast<unsigned long long>(gSt.waitPoseCalls),
                            static_cast<unsigned long long>(gSt.projMatCalls),
                            static_cast<unsigned long long>(gSt.sgsr2Submits[0]), jx, jy);
@@ -2802,16 +2973,11 @@ static int hook_CompositorSubmit(
             }
 
             bool jitCfgOn = isProjJitterEnabled();
-            // Do not wipe unjittered foveal temporal history on projFifo resync when projection jitter is OFF;
-            // still reset cleanly if pose source switched, no valid pose was available, or app flagged discontinuity.
             bool forceReset = (jitCfgOn && (fifoResync || !js.jittered)) ||
                               poseSrcSwitched || (poseSrc == 0 && (nSubmitFlags & kSubmitTextureWithPose) != 0) ||
                               ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
-            float prevGazeTanX = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanX[eEye] : eyeGazeTanX;
-            float prevGazeTanY = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanY[eEye] : eyeGazeTanY;
-            float uvCols[16] = {};
-            bool revZ = false;
-            float resetVal = 0.0f;
+            prevGazeTanX = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanX[eEye] : eyeGazeTanX;
+            prevGazeTanY = gSt.prevEyeValid[eEye] ? gSt.prevGazeHeadTanY[eEye] : eyeGazeTanY;
             computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
                               jx, jy, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal);
             if (resetVal > 0.5f) {
@@ -2820,221 +2986,324 @@ static int hook_CompositorSubmit(
             }
             gSt.prevGazeHeadTanX[eEye] = eyeGazeTanX;
             gSt.prevGazeHeadTanY[eEye] = eyeGazeTanY;
-            // When opt-in RGSS projection jitter is enabled, hold history invalid until the first jittered frame arrives
             if (jitCfgOn && !js.jittered) {
                 gSt.prevEyeValid[eEye] = false;
             }
-
-            // Depth sub-rectangle: match stereo-atlas crop if depth has same 2WxH layout, else full per-eye depth
-            int32_t dSubX = 0, dSubY = 0;
-            uint32_t dSubW = depthVd->m_nWidth, dSubH = depthVd->m_nHeight;
-            if (hasSubrect && depthVd->m_nWidth == vd->m_nWidth && depthVd->m_nHeight == vd->m_nHeight) {
-                dSubX = srcX;
-                dSubY = srcY;
-                dSubW = eyeInW;
-                dSubH = eyeInH;
-            }
-
-            // Scissor AND renderArea Pass 1 (half-res depth dilation) to the eye-tracked foveal ROI bounding box
-            // (+45% margin + 8px pad), cutting both fragment invocations AND Adreno GMEM tile stores by ~8x!
-            VkRect2D scConv = {{0, 0}, {mdaTargetW, mdaTargetH}};
-            if (roiHalfTan > 0.0f && fabsf(tanX1 - tanX0) > 1e-4f && fabsf(tanY1 - tanY0) > 1e-4f) {
-                float rMargin = roiHalfTan * 1.45f;
-                float uMinB = 1.0f, uMaxB = 0.0f, vMinB = 1.0f, vMaxB = 0.0f;
-                bool cornersValid = true;
-                for (int cyi = -1; cyi <= 1; cyi += 2) {
-                    for (int cxi = -1; cxi <= 1; cxi += 2) {
-                        float hx = eyeGazeTanX + static_cast<float>(cxi) * rMargin;
-                        float hy = eyeGazeTanY + static_cast<float>(cyi) * rMargin;
-                        float hz = -1.0f;
-                        // Eye ray e = R^T * h (R is eye->head orthonormal 3x3)
-                        float ex = eg.R[0] * hx + eg.R[3] * hy + eg.R[6] * hz;
-                        float ey = eg.R[1] * hx + eg.R[4] * hy + eg.R[7] * hz;
-                        float ez = eg.R[2] * hx + eg.R[5] * hy + eg.R[8] * hz;
-                        if (-ez <= 1e-3f) {
-                            cornersValid = false;
-                            break;
-                        }
-                        float invZ = 1.0f / (-ez);
-                        float cu = ((ex * invZ) - tanX0) / (tanX1 - tanX0);
-                        float cv = ((ey * invZ) - tanY0) / (tanY1 - tanY0);
-                        if (cu < uMinB) uMinB = cu;
-                        if (cu > uMaxB) uMaxB = cu;
-                        if (cv < vMinB) vMinB = cv;
-                        if (cv > vMaxB) vMaxB = cv;
-                    }
-                    if (!cornersValid) break;
-                }
-                if (cornersValid) {
-                    int32_t sx0 = static_cast<int32_t>(floorf(uMinB * static_cast<float>(mdaTargetW))) - 8;
-                    int32_t sy0 = static_cast<int32_t>(floorf(vMinB * static_cast<float>(mdaTargetH))) - 8;
-                    int32_t sx1 = static_cast<int32_t>(ceilf(uMaxB  * static_cast<float>(mdaTargetW))) + 8;
-                    int32_t sy1 = static_cast<int32_t>(ceilf(vMaxB  * static_cast<float>(mdaTargetH))) + 8;
-                    if (sx0 < 0) sx0 = 0;
-                    if (sy0 < 0) sy0 = 0;
-                    if (sx1 > static_cast<int32_t>(mdaTargetW)) sx1 = static_cast<int32_t>(mdaTargetW);
-                    if (sy1 > static_cast<int32_t>(mdaTargetH)) sy1 = static_cast<int32_t>(mdaTargetH);
-                    if (sx1 > sx0 && sy1 > sy0) {
-                        scConv.offset = {sx0, sy0};
-                        scConv.extent = {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
-                    } else {
-                        scConv.offset = {0, 0};
-                        scConv.extent = {1u, 1u};
-                    }
-                }
-            }
-
-            // Pass 1: half-res sgsr2_convert.frag -> mdaImgs[eEye] (mdaTargetW x mdaTargetH RGBA16F)
-            VkRenderPassBeginInfo rpConvBi = {
-                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
-                gSt.rpSgsr2Conv, gSt.mdaFbos[eEye], scConv, 0, nullptr
-            };
-            v.CmdBeginRenderPass(cb, &rpConvBi, VK_SUBPASS_CONTENTS_INLINE);
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Conv);
-            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Conv, 0, 1, &gSt.dsSgsr2Conv[eEye][slot], 0, nullptr);
-
-            VkViewport vpConv = {0.0f, 0.0f, static_cast<float>(mdaTargetW), static_cast<float>(mdaTargetH), 0.0f, 1.0f};
-            v.CmdSetViewport(cb, 0, 1, &vpConv);
-            v.CmdSetScissor(cb, 0, 1, &scConv);
-
-            Sgsr2ConvertPush pcConv = {};
-            memcpy(pcConv.uvToPrevUv, uvCols, sizeof(uvCols));
-            pcConv.depthTexW = static_cast<int32_t>(depthVd->m_nWidth);
-            pcConv.depthTexH = static_cast<int32_t>(depthVd->m_nHeight);
-            pcConv.subX = dSubX;
-            pcConv.subY = dSubY;
-            pcConv.subW = static_cast<int32_t>(dSubW);
-            pcConv.subH = static_cast<int32_t>(dSubH);
-            pcConv.flags = revZ ? 1 : 0;
-            pcConv.unjitOffX = -jx / static_cast<float>(eyeInW);
-            pcConv.unjitOffY = -jy / static_cast<float>(eyeInH);
-            pcConv.outMdaW = static_cast<int32_t>(mdaTargetW);
-            pcConv.outMdaH = static_cast<int32_t>(mdaTargetH);
-            v.CmdPushConstants(cb, gSt.plSgsr2Conv, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcConv), &pcConv);
-            v.CmdDraw(cb, 3, 1, 0, 0);
-            v.CmdEndRenderPass(cb);
-
-            // Pass 2: single-attachment sgsr2_upscale.frag -> outImgs[eEye][slot] (full Adreno GMEM tiles!)
-            VkRenderPassBeginInfo rpUpBi = {
-                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
-                gSt.renderPass, gSt.outFbos[eEye][slot], {{0, 0}, {outW, outH}}, 0, nullptr
-            };
-            v.CmdBeginRenderPass(cb, &rpUpBi, VK_SUBPASS_CONTENTS_INLINE);
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Up);
-            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Up, 0, 1, &gSt.dsSgsr2Up[eEye][slot], 0, nullptr);
-            VkViewport vpUp = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
-            VkRect2D scUp = {{0, 0}, {outW, outH}};
-            v.CmdSetViewport(cb, 0, 1, &vpUp);
-            v.CmdSetScissor(cb, 0, 1, &scUp);
-
-            float sx = static_cast<float>(outW) / static_cast<float>(eyeInW);
-
-            Sgsr2UpscalePush pcUp = {
-                isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth),
-                isMsaa ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(vd->m_nHeight),
-                (hasSubrect && !isMsaa) ? srcX : 0,
-                (hasSubrect && !isMsaa) ? srcY : 0,
-                static_cast<int32_t>(eyeInW), static_cast<int32_t>(eyeInH),
-                static_cast<int32_t>(outW), static_cast<int32_t>(outH),
-                jx, jy, sx, prevGazeTanX,
-                eyeGazeTanX, resetVal, gSt.sharpness,
-                (gSt.hudOn ? 16 : 0) |
-                ((gSt.compareMode & 3) << 7) |
-                ((gSt.dispMode == DISP_SGSR2_SPLIT) ? 512 : 0) |
-                (isSrgb ? 2048 : 0) |
-                (gSt.eyeTrackActive ? 16384 : 0),
-                tanX0, tanX1, tanY0, tanY1,
-                eg.R[0], eg.R[1], eg.R[2],
-                eg.R[3], eg.R[4], eg.R[5],
-                eg.R[6], eg.R[7], eg.R[8],
-                roiHalfTan, eyeGazeTanY, prevGazeTanY
-            };
-            v.CmdPushConstants(cb, gSt.plSgsr2Up, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcUp), &pcUp);
-            v.CmdDraw(cb, 3, 1, 0, 0);
-            v.CmdEndRenderPass(cb);
-
-            VkImageMemoryBarrier postBarriers[2] = {preBarriers[0], preBarriers[1]};
-            postBarriers[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            postBarriers[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            postBarriers[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            postBarriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-            postBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            postBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            postBarriers[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            postBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, postBarriers);
-        } else {
-            int32_t effMode = wantSgsr2 ? ((gSt.dispMode == DISP_SGSR2_SPLIT) ? DISP_SGSR1_SPLIT : DISP_SGSR1)
-                                        : gSt.dispMode;
-            VkRenderPass activeRp   = useZeroCopy ? gSt.zcRenderPass : gSt.renderPass;
-            VkFramebuffer activeFbo = useZeroCopy ? zcFbo            : gSt.outFbos[eEye][slot];
-            VkRenderPassBeginInfo rpBi = {
-                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
-                activeRp, activeFbo, {{0, 0}, {outW, outH}}, 0, nullptr
-            };
-            v.CmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeline);
-            v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plGfx, 0, 1, &srcDs, 0, nullptr);
-
-            VkViewport vp = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
-            VkRect2D scis = {{0, 0}, {outW, outH}};
-            v.CmdSetViewport(cb, 0, 1, &vp);
-            v.CmdSetScissor(cb, 0, 1, &scis);
-
-            bool shaderSubrect = hasSubrect && !isMsaa;
-            int32_t shaderInW = isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth);
-            int32_t shaderInH = isMsaa ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(vd->m_nHeight);
-            int32_t flags = (effMode & 15) |
-                            (gSt.hudOn ? 16 : 0) |
-                            ((gSt.compareMode & 3) << 7) |
-                            (isSrgb ? 2048 : 0) |
-                            (shaderSubrect ? 4096 : 0) |
-                            (gSt.fxaaOn ? 8192 : 0) |
-                            (gSt.eyeTrackActive ? 16384 : 0);
-            PushUnpack pc = {
-                shaderInW, shaderInH,
-                static_cast<int32_t>(outW), static_cast<int32_t>(outH),
-                shaderSubrect ? srcX : 0,
-                shaderSubrect ? srcY : 0,
-                shaderSubrect ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(outW),
-                shaderSubrect ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(outH),
-                eyeGazeTanX, eyeGazeTanY, 0, flags,
-                tanX0, tanX1, tanY0, tanY1,
-                eg.R[0], eg.R[1], eg.R[2],
-                eg.R[3], eg.R[4], eg.R[5],
-                eg.R[6], eg.R[7], eg.R[8],
-                roiHalfTan, gSt.sharpness
-            };
-            v.CmdPushConstants(cb, gSt.plGfx, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-            v.CmdDraw(cb, 3, 1, 0, 0);
-            v.CmdEndRenderPass(cb);
+            curHist = gSt.histParity[eEye] & 1u;
+            prevHist = curHist ^ 1u;
+            gSt.histParity[eEye] = prevHist;
         }
-
-        if (!isMsaa) {
-            VkImageMemoryBarrier backToSrc = {};
-            backToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            backToSrc.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            backToSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            backToSrc.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            backToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            backToSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            backToSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            backToSrc.image = srcVkImg;
-            backToSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
-            v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &backToSrc);
-        }
-
-        v.EndCommandBuffer(cb);
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
-        v.QueueSubmit(vd->m_pQueue, 1, &si, fence);
-
-        gSt.eyeDrawMsAcc += (nowMs() - tDraw0);
-        gSt.upscaledEyes++;
     }
+
+    double tDraw0 = nowMs();
+    v.WaitForFences(gSt.vkDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+    v.ResetFences(gSt.vkDevice, 1, &fence);
+    v.ResetCommandBuffer(cb, 0);
+
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    v.BeginCommandBuffer(cb, &bi);
+
+    VkImage srcVkImg = reinterpret_cast<VkImage>(vd->m_nImage);
+    if (isMsaa) {
+        VkImageMemoryBarrier resPre = {};
+        resPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        resPre.srcAccessMask = 0;
+        resPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        resPre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        resPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        resPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        resPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        resPre.image = gSt.msaaResImg[eEye];
+        resPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &resPre);
+
+        VkImageResolve reg = {};
+        reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, arrayLayer, 1};
+        reg.srcOffset = {hasSubrect ? srcX : 0, hasSubrect ? srcY : 0, 0};
+        reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.dstOffset = {0, 0, 0};
+        reg.extent = {eyeInW, eyeInH, 1};
+        v.CmdResolveImage(cb, srcVkImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          gSt.msaaResImg[eEye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        VkImageMemoryBarrier resPost = resPre;
+        resPost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        resPost.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        resPost.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        resPost.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &resPost);
+    } else {
+        VkImageMemoryBarrier toRead = {};
+        toRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.image = srcVkImg;
+        toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+        v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toRead);
+    }
+
+    if (useSgsr2) {
+        VkImage depthVkImg = reinterpret_cast<VkImage>(depthVd->m_nImage);
+
+        VkImageMemoryBarrier preBarriers[2] = {};
+        uint32_t preCount = 1u;
+        preBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        preBarriers[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        preBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        preBarriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        preBarriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        preBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBarriers[0].image = depthVkImg;
+        preBarriers[0].subresourceRange = {depthBarrierAspect, 0, 1, depthLayer, 1};
+
+        if (!gSt.histLayoutReady[eEye][prevHist]) {
+            preBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            preBarriers[1].srcAccessMask = 0;
+            preBarriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            preBarriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            preBarriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            preBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preBarriers[1].image = gSt.histImgs[eEye][prevHist];
+            preBarriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            gSt.histLayoutReady[eEye][prevHist] = true;
+            preCount = 2u;
+        }
+        v.CmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, preCount, preBarriers);
+
+        // Update fence-protected descriptor sets for Pass 1 (Convert), Pass 2A (Foveal History), and Pass 2B (Zero-Copy Composite)
+        VkDescriptorImageInfo diDepth = {gSt.nearestSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo diUp[3] = {
+            {gSt.linearSampler, srcColorView,                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {gSt.linearSampler, gSt.mdaViews[eEye],          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {gSt.linearSampler, gSt.histViews[eEye][prevHist], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        };
+        VkDescriptorImageInfo diComp[2] = {
+            {gSt.linearSampler,  srcColorView,                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {gSt.nearestSampler, gSt.histViews[eEye][curHist], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        };
+        VkWriteDescriptorSet writes[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Conv[eEye][slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDepth, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Up[eEye][slot],   0, 0, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, diUp,     nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, gSt.dsSgsr2Comp[eEye][slot], 0, 0, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, diComp,   nullptr, nullptr},
+        };
+        v.UpdateDescriptorSets(gSt.vkDevice, 3, writes, 0, nullptr);
+
+        int32_t dSubX = 0, dSubY = 0;
+        uint32_t dSubW = depthVd->m_nWidth, dSubH = depthVd->m_nHeight;
+        if (hasSubrect && depthVd->m_nWidth == vd->m_nWidth && depthVd->m_nHeight == vd->m_nHeight) {
+            dSubX = srcX;
+            dSubY = srcY;
+            dSubW = eyeInW;
+            dSubH = eyeInH;
+        }
+
+        // Compute 32x32 GMEM-tile-aligned ROI bounding boxes for Pass 1 (`scConv`) and Pass 2A/2B (`scFovea`)
+        VkRect2D scConv = {};
+        (void)computeRoiTileRect(eg, eyeGazeTanX, eyeGazeTanY, tanX0, tanX1, tanY0, tanY1,
+                                 roiHalfTan * 1.45f, 8, mdaTargetW, mdaTargetH, scConv);
+
+        VkRect2D scFovea = {};
+        float rFovBound = (roiHalfTan > 0.0f) ? (roiHalfTan * 1.28f + (snapHudOn ? 0.012f : 0.004f)) : 0.0f;
+        bool hasFoveaRect = computeRoiTileRect(eg, eyeGazeTanX, eyeGazeTanY, tanX0, tanX1, tanY0, tanY1,
+                                               rFovBound, 6, outW, outH, scFovea);
+
+        // Pass 1: half-res sgsr2_convert.frag -> mdaImgs[eEye] (`scConv` GMEM tiles only!)
+        VkRenderPassBeginInfo rpConvBi = {
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            gSt.rpSgsr2Conv, gSt.mdaFbos[eEye], scConv, 0, nullptr
+        };
+        v.CmdBeginRenderPass(cb, &rpConvBi, VK_SUBPASS_CONTENTS_INLINE);
+        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Conv);
+        v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Conv, 0, 1, &gSt.dsSgsr2Conv[eEye][slot], 0, nullptr);
+
+        VkViewport vpConv = {0.0f, 0.0f, static_cast<float>(mdaTargetW), static_cast<float>(mdaTargetH), 0.0f, 1.0f};
+        v.CmdSetViewport(cb, 0, 1, &vpConv);
+        v.CmdSetScissor(cb, 0, 1, &scConv);
+
+        Sgsr2ConvertPush pcConv = {};
+        memcpy(pcConv.uvToPrevUv, uvCols, sizeof(uvCols));
+        pcConv.depthTexW = static_cast<int32_t>(depthVd->m_nWidth);
+        pcConv.depthTexH = static_cast<int32_t>(depthVd->m_nHeight);
+        pcConv.subX = dSubX;
+        pcConv.subY = dSubY;
+        pcConv.subW = static_cast<int32_t>(dSubW);
+        pcConv.subH = static_cast<int32_t>(dSubH);
+        pcConv.flags = revZ ? 1 : 0;
+        pcConv.unjitOffX = -jx / static_cast<float>(eyeInW);
+        pcConv.unjitOffY = -jy / static_cast<float>(eyeInH);
+        pcConv.outMdaW = static_cast<int32_t>(mdaTargetW);
+        pcConv.outMdaH = static_cast<int32_t>(mdaTargetH);
+        v.CmdPushConstants(cb, gSt.plSgsr2Conv, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcConv), &pcConv);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+        v.CmdEndRenderPass(cb);
+
+        // Pass 2A: 10-bit perceptual sgsr2_upscale.frag -> histImgs[eEye][curHist] (`scFovea` GMEM tiles ONLY -> -89% heavy invocations!)
+        VkRenderPassBeginInfo rpUpBi = {
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            gSt.rpSgsr2Hist, gSt.histFbos[eEye][curHist], scFovea, 0, nullptr
+        };
+        v.CmdBeginRenderPass(cb, &rpUpBi, VK_SUBPASS_CONTENTS_INLINE);
+        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Up);
+        v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Up, 0, 1, &gSt.dsSgsr2Up[eEye][slot], 0, nullptr);
+        VkViewport vpUp = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
+        v.CmdSetViewport(cb, 0, 1, &vpUp);
+        v.CmdSetScissor(cb, 0, 1, &scFovea);
+
+        float sx = static_cast<float>(outW) / static_cast<float>(eyeInW);
+        int32_t shaderInW = isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth);
+        int32_t shaderInH = isMsaa ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(vd->m_nHeight);
+        int32_t shaderSubX = (hasSubrect && !isMsaa) ? srcX : 0;
+        int32_t shaderSubY = (hasSubrect && !isMsaa) ? srcY : 0;
+        int32_t baseModeFlags = (snapHudOn ? 16 : 0) |
+                                ((snapCompareMode & 3) << 7) |
+                                ((snapDispMode == DISP_SGSR2_SPLIT) ? 512 : 0) |
+                                (isSrgb ? 2048 : 0) |
+                                (snapEyeTrackActive ? 16384 : 0);
+
+        Sgsr2UpscalePush pcUp = {
+            shaderInW, shaderInH, shaderSubX, shaderSubY,
+            static_cast<int32_t>(eyeInW), static_cast<int32_t>(eyeInH),
+            static_cast<int32_t>(outW), static_cast<int32_t>(outH),
+            jx, jy, sx, prevGazeTanX,
+            eyeGazeTanX, resetVal, snapSharpness,
+            baseModeFlags | 4096 /* histPercepIO */,
+            tanX0, tanX1, tanY0, tanY1,
+            eg.R[0], eg.R[1], eg.R[2],
+            eg.R[3], eg.R[4], eg.R[5],
+            eg.R[6], eg.R[7], eg.R[8],
+            roiHalfTan, eyeGazeTanY, prevGazeTanY
+        };
+        v.CmdPushConstants(cb, gSt.plSgsr2Up, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcUp), &pcUp);
+        if (hasFoveaRect) {
+            v.CmdDraw(cb, 3, 1, 0, 0);
+        }
+        v.CmdEndRenderPass(cb);
+        gSt.histLayoutReady[eEye][curHist] = true;
+
+        // Pass 2B: Zero-Copy single-attachment GMEM composite directly into SteamVR's CVRSharedVulkanTexture (`zcFbo`):
+        //   Draw 1: 4-GPR fullscreen 1-tap peripheral bilinear into on-chip GMEM SRAM
+        //   Draw 2: Scissored `scFovea` 10-bit perceptual history composite + non-polluting HUD overlay
+        VkRenderPass activeRp   = useZeroCopy ? gSt.zcRenderPass : gSt.renderPass;
+        VkFramebuffer activeFbo = useZeroCopy ? zcFbo            : gSt.outFbos[eEye][slot];
+        VkRect2D scFull = {{0, 0}, {outW, outH}};
+        VkRenderPassBeginInfo rpCompBi = {
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            activeRp, activeFbo, scFull, 0, nullptr
+        };
+        v.CmdBeginRenderPass(cb, &rpCompBi, VK_SUBPASS_CONTENTS_INLINE);
+        v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Comp, 0, 1, &gSt.dsSgsr2Comp[eEye][slot], 0, nullptr);
+        v.CmdSetViewport(cb, 0, 1, &vpUp);
+
+        Sgsr2CompositePush pcComp = {
+            shaderInW, shaderInH, shaderSubX, shaderSubY,
+            static_cast<int32_t>(eyeInW), static_cast<int32_t>(eyeInH),
+            static_cast<int32_t>(outW), static_cast<int32_t>(outH),
+            jx, jy, baseModeFlags, roiHalfTan,
+            tanX0, tanX1, tanY0, tanY1,
+            eg.R[0], eg.R[1], eg.R[2],
+            eg.R[3], eg.R[4], eg.R[5],
+            eg.R[6], eg.R[7], eg.R[8],
+            eyeGazeTanX, eyeGazeTanY
+        };
+        v.CmdPushConstants(cb, gSt.plSgsr2Comp, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcComp), &pcComp);
+
+        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Periph);
+        v.CmdSetScissor(cb, 0, 1, &scFull);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+
+        if (hasFoveaRect) {
+            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Fovea);
+            v.CmdSetScissor(cb, 0, 1, &scFovea);
+            v.CmdDraw(cb, 3, 1, 0, 0);
+        }
+        v.CmdEndRenderPass(cb);
+
+        VkImageMemoryBarrier postDepth = preBarriers[0];
+        postDepth.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        postDepth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        postDepth.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        postDepth.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &postDepth);
+    } else {
+        int32_t effMode = wantSgsr2 ? ((snapDispMode == DISP_SGSR2_SPLIT) ? DISP_SGSR1_SPLIT : DISP_SGSR1)
+                                    : snapDispMode;
+        VkRenderPass activeRp   = useZeroCopy ? gSt.zcRenderPass : gSt.renderPass;
+        VkFramebuffer activeFbo = useZeroCopy ? zcFbo            : gSt.outFbos[eEye][slot];
+        VkRenderPassBeginInfo rpBi = {
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            activeRp, activeFbo, {{0, 0}, {outW, outH}}, 0, nullptr
+        };
+        v.CmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
+        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeline);
+        v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plGfx, 0, 1, &srcDs, 0, nullptr);
+
+        VkViewport vp = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
+        VkRect2D scis = {{0, 0}, {outW, outH}};
+        v.CmdSetViewport(cb, 0, 1, &vp);
+        v.CmdSetScissor(cb, 0, 1, &scis);
+
+        bool shaderSubrect = hasSubrect && !isMsaa;
+        int32_t shaderInW = isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth);
+        int32_t shaderInH = isMsaa ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(vd->m_nHeight);
+        int32_t flags = (effMode & 15) |
+                        (snapHudOn ? 16 : 0) |
+                        ((snapCompareMode & 3) << 7) |
+                        (isSrgb ? 2048 : 0) |
+                        (shaderSubrect ? 4096 : 0) |
+                        (snapFxaaOn ? 8192 : 0) |
+                        (snapEyeTrackActive ? 16384 : 0);
+        PushUnpack pc = {
+            shaderInW, shaderInH,
+            static_cast<int32_t>(outW), static_cast<int32_t>(outH),
+            shaderSubrect ? srcX : 0,
+            shaderSubrect ? srcY : 0,
+            shaderSubrect ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(outW),
+            shaderSubrect ? static_cast<int32_t>(eyeInH) : static_cast<int32_t>(outH),
+            eyeGazeTanX, eyeGazeTanY, 0, flags,
+            tanX0, tanX1, tanY0, tanY1,
+            eg.R[0], eg.R[1], eg.R[2],
+            eg.R[3], eg.R[4], eg.R[5],
+            eg.R[6], eg.R[7], eg.R[8],
+            roiHalfTan, snapSharpness
+        };
+        v.CmdPushConstants(cb, gSt.plGfx, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+        v.CmdEndRenderPass(cb);
+    }
+
+    if (!isMsaa) {
+        VkImageMemoryBarrier backToSrc = {};
+        backToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        backToSrc.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        backToSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        backToSrc.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        backToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        backToSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        backToSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        backToSrc.image = srcVkImg;
+        backToSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
+        v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &backToSrc);
+    }
+
+    v.EndCommandBuffer(cb);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+    v.QueueSubmit(vd->m_pQueue, 1, &si, fence);
+    double drawElapsedMs = nowMs() - tDraw0;
 
     VRVulkanTextureData_t outVd = *vd;
     outVd.m_nImage = reinterpret_cast<uint64_t>(outVkImg);
@@ -3049,14 +3318,18 @@ static int hook_CompositorSubmit(
 
     int rc = origSubmit(self, eEye, modTex, passBounds, cleanFlags);
 
-    if (eEye == 1) {
+    {
         double tNow = nowMs();
         SpinGuard lk;
-        gSt.frames++;
-        gSt.lastUnpackMs = gSt.eyeDrawMsAcc;
-        gSt.eyeDrawMsAcc = 0.0;
-        gSt.lastEndframeMs = tNow - tCall0;
-        flushTelemetry(tNow);
+        gSt.eyeDrawMsAcc += drawElapsedMs;
+        gSt.upscaledEyes++;
+        if (eEye == 1) {
+            gSt.frames++;
+            gSt.lastUnpackMs = gSt.eyeDrawMsAcc;
+            gSt.eyeDrawMsAcc = 0.0;
+            gSt.lastEndframeMs = tNow - tCall0;
+            flushTelemetry(tNow);
+        }
     }
     return rc;
 }

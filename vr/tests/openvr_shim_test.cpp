@@ -1217,7 +1217,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         int diagNyqMin[8] = {255,255,255,255,255,255,255,255}, diagNyqMax[8] = {};
         int perNyqMin[8]  = {255,255,255,255,255,255,255,255}, perNyqMax[8]  = {};
         int fovSpatialLo = 255, fovSpatialHi = 0;
-        for (int f = 0; f < 16; ++f) {
+        for (int f = 0; f < 18; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
             HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
             (void)getProjMat(sys, 1, 2.1f, 28378.0f);
@@ -1229,7 +1229,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             leftOutImg = cap->lastImage;
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
 
-            if (f >= 6) {
+            if (f >= 10) {
                 vkResetCommandBuffer(cb, 0);
                 vkBeginCommandBuffer(cb, &cbbi);
                 VkBufferImageCopy rbic = {};
@@ -1561,6 +1561,146 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         // Layer 0 MUST have Left Eye (220,180,40)/(30,110,230) and Layer 1 MUST have Right Eye (60,210,90)/(200,50,190)!
         CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
         CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
+
+        // 5f. Phase 3 + SGSR v2 Zero-Copy + 1.5 m Floor Postural-Sway Registration Conformance:
+        //   Verify mode=sgsr2 with zerocopy=1 renders directly into CVRSharedVulkanTexture (VK_IMAGE_LAYOUT_GENERAL,
+        //   0 intermediate outImgs copies!) AND accurately tracks a 1.5 m close floor (`64.5` Source units @ 43 units/m)
+        //   under +/-8 mm lateral postural sway (`~8.1` display-px parallax swing)!
+        {
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkImageMemoryBarrier dbFloor = {};
+            dbFloor.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            dbFloor.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            dbFloor.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            dbFloor.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            dbFloor.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            dbFloor.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            dbFloor.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            dbFloor.image = depthImg;
+            dbFloor.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &dbFloor);
+            // 1.5 m floor in HL2VR Source units (1.5 * 43.0 = 64.5 units) with P22=-1.000074, P23=-2.100155
+            VkClearDepthStencilValue cdvFloor = {1.000074f - (2.100155f / (1.5f * 43.0f)), 0};
+            vkCmdClearDepthStencilImage(cb, depthImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cdvFloor, 1, &dbFloor.subresourceRange);
+            dbFloor.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            dbFloor.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            dbFloor.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            dbFloor.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &dbFloor);
+            vkEndCommandBuffer(cb);
+            CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+            vkQueueWaitIdle(queue);
+
+            if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+                FILE* f = std::fopen(lf, "wb");
+                if (f) {
+                    std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=448\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=1.00\neyetrack=0\nzerocopy=1\n");
+                    std::fclose(f);
+                }
+                struct timespec ts = {0, 270000000};
+                nanosleep(&ts, nullptr);
+            }
+
+            tpd2.depth.mProjection.m[2][2] = -1.000074f;
+            tpd2.depth.mProjection.m[2][3] = -2.100155f;
+
+            auto uploadFloorBricks = [&](float shiftX, bool restoreClean) -> bool {
+                uint8_t* mp2 = nullptr;
+                if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+                uint32_t cx = 1728u / 2u;
+                uint32_t cy = atlasH / 2u + 40u;
+                for (uint32_t y = cy - 32u; y < cy + 32u; ++y) {
+                    for (uint32_t x = cx - 32u; x < cx + 32u; ++x) {
+                        uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4u;
+                        if (restoreClean) {
+                            p[0] = 30; p[1] = 110; p[2] = 230; p[3] = 255;
+                        } else {
+                            float wx = static_cast<float>(x) + 0.5f - shiftX;
+                            float wave = std::fmin(std::fmax(0.5f + 1.5f * std::cos((wx - 0.5f) * (3.14159265f * 0.5f)), 0.0f), 1.0f);
+                            uint8_t g = static_cast<uint8_t>(102.0f + 50.0f * wave + 0.5f);
+                            p[0] = 70u; p[1] = g; p[2] = 180u; p[3] = 255u;
+                        }
+                    }
+                }
+                vkUnmapMemory(dev, uploadMem);
+                vkResetCommandBuffer(cb, 0);
+                vkBeginCommandBuffer(cb, &cbbi);
+                VkImageMemoryBarrier bPre = {};
+                bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bPre.image = srcImg;
+                bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+                VkBufferImageCopy upBic = {};
+                upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                upBic.imageExtent = {atlasW, atlasH, 1};
+                vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+                bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+                vkEndCommandBuffer(cb);
+                if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+                vkQueueWaitIdle(queue);
+                return true;
+            };
+
+            int prevZc2 = cap->zeroCopySubmits;
+            int prevGs2 = cap->getSubmitTexCalls;
+            int minSwaySpan = 999;
+            for (int f = 0; f < 12; ++f) {
+                float swayX = 0.008f * std::sin(0.65f * static_cast<float>(f));
+                // Moving camera +swayX shifts a stationary 1.5 m world floor by -swayX / 1.5 in tangent space:
+                float shiftPx = -(swayX / 1.5f) * 0.5f * 1728.0f;
+                CHECK(uploadFloorBricks(shiftPx, false));
+                CHECK(waitGetPoses(comp, &zp0, 1, &zp1, 1) == 0);
+                (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+                (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+                tpd2.pose.mDeviceToAbsoluteTracking = zp0.mDeviceToAbsoluteTracking;
+                tpd2.pose.mDeviceToAbsoluteTracking.m[0][3] += swayX;
+                CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+                lastZcLeft = cap->lastImage;
+                CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+                lastZcRight = cap->lastImage;
+
+                if (f >= 4) {
+                    vkResetCommandBuffer(cb, 0);
+                    vkBeginCommandBuffer(cb, &cbbi);
+                    VkBufferImageCopy rbic = {};
+                    rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    rbic.imageExtent = {3024, 3024, 1};
+                    vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(lastZcLeft), VK_IMAGE_LAYOUT_GENERAL, rbBuf, 1, &rbic);
+                    vkEndCommandBuffer(cb);
+                    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+                    vkQueueWaitIdle(queue);
+                    uint8_t* rb = nullptr;
+                    CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+                    int loG = 255, hiG = 0;
+                    for (int ox = 1492; ox <= 1532; ++ox) {
+                        int g = rb[(1582ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull + 1];
+                        if (g < loG) loG = g;
+                        if (g > hiG) hiG = g;
+                    }
+                    vkUnmapMemory(dev, rbMem);
+                    if (hiG - loG < minSwaySpan) minSwaySpan = hiG - loG;
+                }
+            }
+            std::printf("Phase 3 Zero-Copy SGSRv2 + 1.5m floor sway check: zcSubmits=%d minSwayBrickSpan=%d\n",
+                        cap->zeroCopySubmits - prevZc2, minSwaySpan);
+            CHECK(cap->getSubmitTexCalls - prevGs2 == 24);
+            CHECK(cap->zeroCopySubmits - prevZc2 == 24);
+            CHECK(lastZcLeft == lastZcRight && lastZcLeft != 0);
+            CHECK(minSwaySpan >= 39);
+            CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
+            CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
+            CHECK(uploadFloorBricks(0.0f, true));
+        }
 
         setMockShared(nullptr);
         reinterpret_cast<CleanupFn>(coreVt[1])(core);

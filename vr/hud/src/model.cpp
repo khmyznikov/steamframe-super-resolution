@@ -426,12 +426,13 @@ bool isGameBoostAppliedOnDisk(const std::string& installDir) {
 namespace {
 
 constexpr const char* kSfVrBoostCfgBody =
-    "// Steam Frame 90 Hz Max-FPS Minimal Boost + Adreno LRZ (managed by sf_vr_hud)\n"
+    "// Steam Frame VR Boost + Adreno LRZ + Crisp 3D Skybox & HL2 Water (managed by sf_vr_hud)\n"
     "hlvr_msaa 0\n"
     "mat_antialias 0\n"
     "mat_aaquality 0\n"
     "mat_alphacoverage 1\n"
-    "mat_forceaniso 4\n\n"
+    "mat_forceaniso 4\n"
+    "mat_reducefillrate 0\n\n"
     "sv_alternateticks 1\n"
     "cl_threaded_bone_setup 1\n"
     "r_threaded_particles 1\n"
@@ -440,20 +441,20 @@ constexpr const char* kSfVrBoostCfgBody =
     "mat_queue_mode 2\n"
     "mat_forcehardwaresync 0\n"
     "r_fastzreject 0\n\n"
-    "hlvr_cheaper_sky 1\n"
+    "hlvr_cheaper_sky 0\n"
     "hlvr_shared_sky 1\n"
-    "hlvr_shared_sky_res_scale 0.5\n"
+    "hlvr_shared_sky_res_scale 1.5\n"
     "hlvr_enable_foveated_rendering 1\n"
     "hlvr_enable_eye_tracking 1\n"
     "hlvr_foveation_radius1 0.50\n"
     "hlvr_foveation_radius2 0.75\n"
     "hlvr_foveation_radius3 0.88\n\n"
-    "r_waterdrawreflection 0\n"
-    "r_WaterDrawRefraction 0\n"
+    "r_WaterDrawRefraction 1\n"
+    "r_waterdrawreflection 1\n"
     "r_waterforceexpensive 0\n"
     "r_waterforcereflectentities 0\n"
-    "r_cheapwaterstart 0\n"
-    "r_cheapwaterend 0.1\n\n"
+    "r_cheapwaterstart 800\n"
+    "r_cheapwaterend 1600\n\n"
     "mat_disable_bloom 1\n"
     "mat_colorcorrection 0\n"
     "r_dynamic 0\n"
@@ -628,12 +629,12 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         break;
     }
 
-    std::vector<int> freeHiA720;
-    for (int c : {2, 3, 4})
-        if (c != softapCore) freeHiA720.push_back(c);
-    while (freeHiA720.size() < 2) freeHiA720.push_back(3);
+    std::vector<int> renderPool;
+    for (int c = 2; c <= 6; ++c) {
+        if (c != softapCore) renderPool.push_back(c);
+    }
 
-    // 2. Inspect target process threads and assign Prime (CPU 7), two 3.15 GHz A720 cores, and 2.96 GHz A720 pair (5-6).
+    // 2. Inspect target process threads and assign Prime (CPU 7), A720 render pool (2..6 minus softapCore), and helpers (5-6).
     struct ThreadRec {
         uint32_t tid = 0;
         std::string comm;
@@ -669,12 +670,15 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
 
     for (const ThreadRec& tr : threads) {
+        bool isRenderCrit = (tr.tid == renderTid && renderTid != 0) ||
+                            tr.comm == "dxvk-cs" ||
+                            tr.comm == "dxvk-submit" ||
+                            tr.comm == "dxvk-queue" ||
+                            tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
-        } else if (tr.tid == renderTid && renderTid != 0) {
-            plan[tr.tid] = {freeHiA720[0]};
-        } else if (tr.comm == "dxvk-cs" || tr.comm == "vkd3d_queue") {
-            plan[tr.tid] = {freeHiA720[1]};
+        } else if (isRenderCrit) {
+            plan[tr.tid] = renderPool;
         } else {
             plan[tr.tid] = {5, 6};
         }

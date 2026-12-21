@@ -813,6 +813,9 @@ static void testHudApp() {
     d.frame();
     CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 1") != std::string::npos);
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
@@ -852,11 +855,13 @@ static void testHudApp() {
         put(fproc + "/5000/task/5002/stat", mkStat(5002, "hl2.exe", 3500, 100, 7));
         put(fproc + "/5000/task/5003/stat", mkStat(5003, "dxvk-cs", 2400, 100, 5));
         put(fproc + "/5000/task/5004/stat", mkStat(5004, "dxvk-submit", 400, 50, 5));
+        put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
-        CHECK(planOn[5002] == std::vector<int>({2}));
-        CHECK(planOn[5003] == std::vector<int>({3}));
-        CHECK(planOn[5004] == std::vector<int>({5, 6}));
+        CHECK(planOn[5002] == std::vector<int>({2, 3, 5, 6}));
+        CHECK(planOn[5003] == std::vector<int>({2, 3, 5, 6}));
+        CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));
+        CHECK(planOn[5005] == std::vector<int>({5, 6}));
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));
     }

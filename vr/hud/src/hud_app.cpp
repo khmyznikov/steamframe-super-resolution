@@ -1278,7 +1278,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         tooltip_.title = "Engine Boost Config (sf_vr_boost.cfg)";
         tooltip_.text =
             "Writes sf_vr_boost.cfg (Adreno LRZ r_fastzreject 0, 45 Hz interpolated server ticks, eye-tracked VRS, "
-            "and cheap sky/water) for 90 Hz VR. Toggle OFF to restore untouched stock game cfgs.";
+            "1.5x shared 3D skybox, and world-only HL2 water reflections/refraction). Toggle OFF to restore stock cfgs.";
     }
     bool bstCapable = g && g->supportsBoostCfg;
     bool bstOn = bstCapable && g->gameBoost;

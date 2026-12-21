@@ -450,7 +450,7 @@ constexpr const char* kSfVrBoostCfgBody =
     "hlvr_foveation_radius2 0.75\n"
     "hlvr_foveation_radius3 0.88\n\n"
     "r_WaterDrawRefraction 1\n"
-    "r_waterdrawreflection 1\n"
+    "r_waterdrawreflection 0\n"
     "r_waterforceexpensive 0\n"
     "r_waterforcereflectentities 0\n"
     "r_cheapwaterstart 800\n"

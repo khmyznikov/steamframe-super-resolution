@@ -78,9 +78,9 @@ vec3 bSpline3ZeroPhase(float u) {
 }
 
 // Exact 9-tap separable anti-ringing Catmull-Rom history sampler (weights sum identically to 1.0)
-// Paired with a spatially symmetric 5-tap (+/-1 texel) cross centered on exact `uv` so neighborhood
-// mean & contrast statistics have zero (-0.25 -> +0.25) diagonal centroid jump across texel centers.
-vec3 sampleHistoryCatmullPercep(vec2 uv, out float outHistContrast, out vec3 outHistMean) {
+// Paired with a scale-matched +/-0.5 render-texel bilinear quad (`halfRenderUv`) so `outHistMean` &
+// `outHistSpan` have the EXACT same angular footprint and Nyquist zero as `curLowMean` & `curLowSpan`!
+vec3 sampleHistoryCatmullPercep(vec2 uv, vec2 halfRenderUv, out float outHistSpan, out vec3 outHistMean) {
     vec2 texSize = vec2(float(pc.outW), float(pc.outH));
     vec2 invSize = 1.0 / texSize;
     vec2 pos = uv * texSize;
@@ -117,17 +117,15 @@ vec3 sampleHistoryCatmullPercep(vec2 uv, out float outHistContrast, out vec3 out
 
     vec2 uvLo = 0.5 * invSize;
     vec2 uvHi = 1.0 - 0.5 * invSize;
-    // Scale-matched symmetric +/-0.5 render-texel cross centered on exact `uv` (matches [1,2,1] binomial width, zero centroid bias!)
-    vec2 stepUv = vec2(0.5 * max(pc.scaleRatioX, 1.0), 0.5 * max(pc.scaleRatioX, 1.0)) * invSize;
-    vec3 hL = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(-stepUv.x, 0.0), uvLo, uvHi), 0.0).rgb);
-    vec3 hR = toPercep(textureLod(uPrevHistory, clamp(uv + vec2( stepUv.x, 0.0), uvLo, uvHi), 0.0).rgb);
-    vec3 hU = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(0.0, -stepUv.y), uvLo, uvHi), 0.0).rgb);
-    vec3 hD = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(0.0,  stepUv.y), uvLo, uvHi), 0.0).rgb);
-    vec3 hMin5 = min(catmullRes, min(min(hL, hR), min(hU, hD)));
-    vec3 hMax5 = max(catmullRes, max(max(hL, hR), max(hU, hD)));
-    vec3 hSpan5 = hMax5 - hMin5;
-    outHistContrast = max(hSpan5.r, max(hSpan5.g, hSpan5.b));
-    outHistMean = (catmullRes * 2.0 + hL + hR + hU + hD) * (1.0 / 6.0);
+    vec3 h00 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h10 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x, -halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h01 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2(-halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 h11 = toPercep(textureLod(uPrevHistory, clamp(uv + vec2( halfRenderUv.x,  halfRenderUv.y), uvLo, uvHi), 0.0).rgb);
+    vec3 hMin4 = min(min(h00, h10), min(h01, h11));
+    vec3 hMax4 = max(max(h00, h10), max(h01, h11));
+    vec3 hSpan4 = hMax4 - hMin4;
+    outHistSpan = max(hSpan4.r, max(hSpan4.g, hSpan4.b));
+    outHistMean = 0.25 * (h00 + h10 + h01 + h11);
     return catmullRes;
 }
 
@@ -282,11 +280,60 @@ void main() {
     prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
 
     bool hasJit = (abs(pc.jitterX) + abs(pc.jitterY) > 1e-4);
+    vec2 halfRenderUv = 0.5 * renderSizeRcp;
 
-    // Periphery outside eye-tracked ROI: clean unjittered spatial sample (no peripheral history loop
-    // that could retain mode-switch transients across the outer 93% of the frame; 40 Hz antithetic RGSS
-    // pairs [+J, -J] cancel in persistence of vision).
+    // Jitter-cancelled +/-0.5 render-pixel bilinear quad around jitterUv:
+    // Has an exact frequency null at Nyquist (P = 2 px, cos^2(pi/2) == 0) while preserving P >= 4 brick contrast!
+    vec3 curLowMean = vec3(0.0);
+    vec3 curLowMin  = vec3(0.0);
+    vec3 curLowMax  = vec3(0.0);
+    float curLowSpan = 0.0;
+    if (hasJit && prevInBounds && pc.reset <= 0.5) {
+        vec3 q00 = sampleEyeBilinearPercep(jitterUv + vec2(-halfRenderUv.x, -halfRenderUv.y));
+        vec3 q10 = sampleEyeBilinearPercep(jitterUv + vec2( halfRenderUv.x, -halfRenderUv.y));
+        vec3 q01 = sampleEyeBilinearPercep(jitterUv + vec2(-halfRenderUv.x,  halfRenderUv.y));
+        vec3 q11 = sampleEyeBilinearPercep(jitterUv + vec2( halfRenderUv.x,  halfRenderUv.y));
+        curLowMean = 0.25 * (q00 + q10 + q01 + q11);
+        curLowMin  = min(min(q00, q10), min(q01, q11));
+        curLowMax  = max(max(q00, q10), max(q01, q11));
+        vec3 clSpan3 = curLowMax - curLowMin;
+        curLowSpan = max(clSpan3.r, max(clSpan3.g, clSpan3.b));
+    }
+
+    // Periphery outside eye-tracked ROI (92.7% of area at roi=448):
+    // Lean 8-tap reprojected + coverage-padded temporal stabilization eliminates the 20 Hz RGSS4 B(+/-0.375) vs
+    // B(+/-0.125) contrast pump on grazing-angle cobble floors and 1x horizon railings while keeping gaze transitions seamless!
     vec3 periphPercep = sampleEyeBilinearPercep(jitterUv);
+    if (hasJit && prevInBounds && pc.reset <= 0.5) {
+        vec2 outInv = 1.0 / vec2(float(pc.outW), float(pc.outH));
+        vec2 pUvLo = 0.5 * outInv;
+        vec2 pUvHi = 1.0 - 0.5 * outInv;
+        vec3 prevH = toPercep(textureLod(uPrevHistory, prevUv, 0.0).rgb);
+        vec3 hd0   = toPercep(textureLod(uPrevHistory, clamp(prevUv - halfRenderUv, pUvLo, pUvHi), 0.0).rgb);
+        vec3 hd1   = toPercep(textureLod(uPrevHistory, clamp(prevUv + halfRenderUv, pUvLo, pUvHi), 0.0).rgb);
+        vec3 histPMean = (prevH + hd0 + hd1) * (1.0 / 3.0);
+
+        vec3 pMin = min(periphPercep, curLowMin);
+        vec3 pMax = max(periphPercep, curLowMax);
+        vec3 pSpan3 = pMax - pMin;
+        float pSpan = max(pSpan3.r, max(pSpan3.g, pSpan3.b));
+        float pSil = smoothstep(0.18, 0.36, pSpan);
+
+        vec3 pSig = max(0.45 * (curLowMax - curLowMin), vec3(0.020));
+        vec3 pDiff = abs(histPMean - curLowMean);
+        float pInnovZ = max(pDiff.r / pSig.r, max(pDiff.g / pSig.g, pDiff.b / pSig.b)) * (1.0 - pSil);
+        float pReact = max(depthFactor, smoothstep(0.70, 1.60, pInnovZ));
+
+        // 0.65 * pSpan3 recovers full 1x silhouette/wire coverage attenuated ~0.5x by +/-0.5 bilinear taps
+        vec3 pPad = 0.65 * pSpan3 * (1.0 - pReact);
+        vec3 pClamped = clamp(prevH, pMin - pPad, pMax + pPad);
+
+        ivec2 pInPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
+        vec2 pDelta = (vec2(pInPos) + vec2(0.5) - jitterOff - hruv * renderSize) * pc.scaleRatioX;
+        float pKw = fastNegExp(-3.0 * dot(pDelta, pDelta));
+        float pAlpha = clamp(max(0.05 + 0.06 * pKw, 0.62 * pReact), 0.05, 1.0);
+        periphPercep = mix(pClamped, periphPercep, pAlpha);
+    }
     if (r >= rOuter) {
         outSceneColor = vec4(fromPercep(periphPercep), 1.0);
         return;
@@ -295,8 +342,6 @@ void main() {
     vec3 outPercep;
 
     if (hasJit) {
-        // Motion-invariant SGSR v2 with antithetic 4-phase RGSS, jitter-invariant 4x4 variance box,
-        // closest-sample kernel confidence weighting, and symmetric history neighborhood statistics.
         ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
         vec2 srcPos = vec2(inputPos) + vec2(0.5) - jitterOff;
         vec2 deltaPos = srcPos - hruv * renderSize;
@@ -311,7 +356,6 @@ void main() {
         vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
         vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
 
-        // Track closest jittered texel center in output-pixel space so off-center phases barely perturb converged history
         float scaleSq = pc.scaleRatioX * pc.scaleRatioX;
         float minD2 = dot(deltaPos, deltaPos) * scaleSq;
         minD2 = min(minD2, dot(deltaPos + vec2( 1.0,  0.0), deltaPos + vec2( 1.0,  0.0)) * scaleSq);
@@ -326,40 +370,48 @@ void main() {
         vec3 c3Min = min(c0, min(min(min(cL, cR), min(cU, cD)), min(min(cTL, cTR), min(cBL, cBR))));
         vec3 c3Max = max(c0, max(max(max(cL, cR), max(cU, cD)), max(max(cTL, cTR), max(cBL, cBR))));
 
-        // Jitter-invariant 3x3 neighborhood anchored at unjittered hruv * renderSize (preserves period-4 wall-brick
-        // mean variation during joystick strafe while having zero RGSS phase wobble), unioned with [c3Min, c3Max]
-        // so stationary 1x binary silhouettes never collapse variance when jitter shifts inputPos by +/-1 texel!
         ivec2 unjitPos = clamp(ivec2(hruv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
         vec3 uMin = c3Min;
         vec3 uMax = c3Max;
         vec3 uSum = vec3(0.0);
         vec3 uSq  = vec3(0.0);
         if (unjitPos == inputPos) {
-            uSum = (c0 * 4.0 + (cL + cR + cU + cD) * 2.0 + (cTL + cTR + cBL + cBR)) * (1.0 / 16.0);
-            uSq  = (c0*c0 * 4.0 + (cL*cL + cR*cR + cU*cU + cD*cD) * 2.0 + (cTL*cTL + cTR*cTR + cBL*cBL + cBR*cBR)) * (1.0 / 16.0);
+            uSum = (cTL + cU + cTR + cL + c0 + cR + cBL + cD + cBR) * (1.0 / 9.0);
+            uSq  = (cTL*cTL + cU*cU + cTR*cTR + cL*cL + c0*c0 + cR*cR + cBL*cBL + cD*cD + cBR*cBR) * (1.0 / 9.0);
         } else {
             for (int jy = -1; jy <= 1; ++jy) {
-                float wyB = (jy == 0) ? 2.0 : 1.0;
                 for (int jx = -1; jx <= 1; ++jx) {
-                    float wB = wyB * ((jx == 0) ? 2.0 : 1.0) * (1.0 / 16.0);
                     vec3 tv = fetchEyePercep(unjitPos + ivec2(jx, jy));
                     uMin = min(uMin, tv);
                     uMax = max(uMax, tv);
-                    uSum += tv * wB;
-                    uSq  += tv * tv * wB;
+                    uSum += tv * (1.0 / 9.0);
+                    uSq  += tv * tv * (1.0 / 9.0);
                 }
             }
         }
         vec3 rectCenter = uSum;
         vec3 uVar = sqrt(max(uSq - rectCenter * rectCenter, vec3(1e-8)));
-        // Expand std floor to cover the union span on silhouettes when inputPos != unjitPos
         vec3 rectVar = max(uVar, (uMax - uMin) * 0.28);
         vec3 rectMin = uMin;
         vec3 rectMax = uMax;
 
         vec3 inSpan3 = rectMax - rectMin;
         float inSpan = max(inSpan3.r, max(inSpan3.g, inSpan3.b));
-        float isSilhouette = smoothstep(0.28, 0.50, inSpan);
+        vec3 c3Span3 = c3Max - c3Min;
+        float c3Span = max(c3Span3.r, max(c3Span3.g, c3Span3.b));
+        float isSilhouette = smoothstep(0.26, 0.48, inSpan);
+
+        // Directional 1-texel strict-extremum Nyquist detector (catches horizontal floor lines & vertical grilles!):
+        // - Monotonic ramps:  (c0 - cU)*(c0 - cD) <= 0 -> nyqAmp == 0 -> isNyquist == 0!
+        // - P >= 4 2px bricks: one neighbor matches c0 -> min(|c0-cU|, |c0-cD|) == 0 -> isNyquist == 0!
+        // - P = 2..3 Nyquist:  c0 is a strict 1-texel peak/trough -> nyqAmp / c3Span -> 1.0 -> isNyquist == 1!
+        float c0G = c0.g;
+        float dL = c0G - cL.g, dR = c0G - cR.g;
+        float dU = c0G - cU.g, dD = c0G - cD.g;
+        float nyqX = (dL * dR > 0.0) ? min(abs(dL), abs(dR)) : 0.0;
+        float nyqY = (dU * dD > 0.0) ? min(abs(dU), abs(dD)) : 0.0;
+        float nyqAmp = max(nyqX, nyqY);
+        float isNyquist = smoothstep(0.35, 0.75, nyqAmp / max(c3Span, 1e-4)) * smoothstep(0.025, 0.065, c3Span);
 
         vec3 wx = spline3ZeroPhase(-deltaPos.x);
         vec3 wy = spline3ZeroPhase(-deltaPos.y);
@@ -367,56 +419,61 @@ void main() {
                          + (cL  * wx.x + c0 * wx.y + cR  * wx.z) * wy.y
                          + (cBL * wx.x + cD * wx.y + cBR * wx.z) * wy.z;
 
+        vec3 bx = bSpline3ZeroPhase(-deltaPos.x);
+        vec3 by = bSpline3ZeroPhase(-deltaPos.y);
+        vec3 blurColor = (cTL * bx.x + cU * bx.y + cTR * bx.z) * by.x
+                       + (cL  * bx.x + c0 * bx.y + cR  * bx.z) * by.y
+                       + (cBL * bx.x + cD * bx.y + cBR * bx.z) * by.z;
+
         vec3 splineClamped = clamp(splineColor, c3Min, c3Max);
-        vec3 upsampled = splineClamped;
+        // Relax spline toward Nyquist-zero curLowMean ONLY on strict 1-texel P=2..3 Nyquist Moire (isNyquist==0 on P>=4!)
+        vec3 nyqCalm = (prevInBounds && pc.reset <= 0.5) ? curLowMean : blurColor;
+        vec3 curBase = mix(splineClamped, nyqCalm, 0.80 * isNyquist);
+        vec3 upsampled = curBase;
         if (pc.sharpness > 1e-3) {
-            vec3 bx = bSpline3ZeroPhase(-deltaPos.x);
-            vec3 by = bSpline3ZeroPhase(-deltaPos.y);
-            vec3 blurColor = (cTL * bx.x + cU * bx.y + cTR * bx.z) * by.x
-                           + (cL  * bx.x + c0 * bx.y + cR  * bx.z) * by.y
-                           + (cBL * bx.x + cD * bx.y + cBR * bx.z) * by.z;
             vec3 headroom = clamp(4.0 * min(c3Min, vec3(1.0) - c3Max), vec3(0.0), vec3(1.0));
-            // Attenuate sharpening on high-contrast silhouettes so 1x binary edges never ring in temporal history
-            float sharpGain = (pc.sharpness / 0.45) * 1.05 * (1.0 - 0.90 * isSilhouette);
-            upsampled = clamp(splineClamped + (splineClamped - blurColor) * (sharpGain * headroom), c3Min, c3Max);
+            // Cap in-history sharpening (<= 0.45x, zero on silhouettes & Nyquist) so uPrevHistory stays clean even at sharpness=1.00!
+            float sharpGain = min(pc.sharpness, 0.55) * 0.80 * (1.0 - isSilhouette) * (1.0 - isNyquist);
+            upsampled = clamp(curBase + (splineClamped - blurColor) * (sharpGain * headroom), c3Min, c3Max);
         }
 
         if (!prevInBounds || pc.reset > 0.5) {
             outPercep = upsampled;
         } else {
-            float histContrast = 0.0;
-            vec3 histMean5 = vec3(0.0);
-            vec3 historyColor = sampleHistoryCatmullPercep(prevUv, histContrast, histMean5);
+            float histLowSpan = 0.0;
+            vec3 histLowMean = vec3(0.0);
+            vec3 historyColor = sampleHistoryCatmullPercep(prevUv, halfRenderUv, histLowSpan, histLowMean);
 
             float kw = fastNegExp(-3.0 * minD2);
 
-            // Jitter-phase-invariant uncompensated-motion anti-smudge:
-            // Both rectCenter/uVar (unjittered [1,2,1] binomial) and histMean5/histContrast (symmetric +/-0.5 render-px cross)
-            // are phase-invariant, and isSilhouette prevents 1x binary silhouette edges from false-triggering alpha!
-            float silGate = 1.0 - isSilhouette;
-            vec3 sigmaSafe = max(uVar, vec3(0.014));
-            vec3 meanResid = max(abs(histMean5 - rectCenter), kw * abs(historyColor - splineClamped) * 0.85);
-            float innovZ = max(meanResid.r / sigmaSafe.r,
-                               max(meanResid.g / sigmaSafe.g, meanResid.b / sigmaSafe.b)) * silGate;
-            float innov = smoothstep(0.45, 1.25, innovZ);
+            // Scale-matched, Nyquist-immune anti-smudge:
+            // Compares ONLY curLowMean/curLowSpan (+/-0.5 render-px quad) against histLowMean/histLowSpan (+/-0.5 render-px quad)
+            // with zero sharpened-vs-unsharpened residual and zero P=2 Nyquist false triggers!
+            float silGate = (1.0 - isSilhouette) * (1.0 - 0.85 * isNyquist);
+            vec3 lowSigma = max(0.40 * (curLowMax - curLowMin), vec3(0.016));
+            vec3 meanResid = abs(histLowMean - curLowMean);
+            float innovZ = max(meanResid.r / lowSigma.r,
+                               max(meanResid.g / lowSigma.g, meanResid.b / lowSigma.b)) * silGate;
+            float innov = smoothstep(0.65, 1.50, innovZ);
 
-            float contrastRatio = histContrast / max(inSpan * 0.65, 1e-4);
-            float texActive = smoothstep(0.024, 0.065, inSpan) * silGate;
-            float smudgeLoss = (1.0 - smoothstep(0.28, 0.62, contrastRatio)) * texActive;
+            float contrastRatio = histLowSpan / max(curLowSpan * 0.85, 1e-4);
+            float texActive = smoothstep(0.025, 0.070, curLowSpan) * silGate;
+            float smudgeLoss = (1.0 - smoothstep(0.25, 0.60, contrastRatio)) * texActive;
 
             float antiSmudge = max(innov, smudgeLoss);
             float reactivity = max(depthFactor, antiSmudge);
 
-            float baseBox = mix(1.25, 2.00, isSilhouette);
+            float calmFactor = max(isSilhouette, isNyquist);
+            float baseBox = mix(1.60, 2.20, calmFactor);
             float boxSize = mix(baseBox, 0.35, reactivity);
             vec3 sboxVar = rectVar * boxSize;
             vec3 clampMin = max(rectMin, rectCenter - sboxVar);
             vec3 clampMax = min(rectMax, rectCenter + sboxVar);
             vec3 clampedHist = clamp(historyColor, clampMin, clampMax);
 
-            float baseAlpha = (0.07 + 0.09 * kw) * mix(1.0, 0.50, isSilhouette);
+            float baseAlpha = (0.06 + 0.08 * kw) * (1.0 - 0.45 * calmFactor);
             float reactiveAlpha = max(depthFactor, 0.68 * antiSmudge);
-            float alpha = clamp(max(baseAlpha, reactiveAlpha), 0.035, 1.0);
+            float alpha = clamp(max(baseAlpha, reactiveAlpha), 0.030, 1.0);
             outPercep = mix(clampedHist, upsampled, alpha);
         }
     } else {

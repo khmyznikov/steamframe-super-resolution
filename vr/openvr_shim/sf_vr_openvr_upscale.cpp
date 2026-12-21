@@ -393,6 +393,9 @@ static bool loadVulkanDispatch(VkInstance inst, VkDevice dev, VkDispatch& v) {
 static float parseFloatSimple(const char* s) {
     if (!s) return 0.0f;
     while (*s == ' ' || *s == '\t') s++;
+    bool neg = false;
+    if (*s == '-') { neg = true; s++; }
+    else if (*s == '+') { s++; }
     float intPart = 0.0f;
     bool any = false;
     while (*s >= '0' && *s <= '9') {
@@ -410,7 +413,9 @@ static float parseFloatSimple(const char* s) {
             any = true;
         }
     }
-    return any ? (intPart + fracPart / div) : 0.0f;
+    if (!any) return 0.0f;
+    float val = intPart + fracPart / div;
+    return neg ? -val : val;
 }
 
 static float normalizeRenderScale(float s) {
@@ -540,6 +545,8 @@ struct OpenVrState {
     void*       compObj = nullptr;
     int         compVer = 0;
     int         compSubmitSlot = 6;
+    int         compClearSlot = 8;
+    int         compHandoffSlot = 9;
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
 
@@ -568,10 +575,11 @@ struct OpenVrState {
     ProjJitterSlot  latchedSubmitJit = {};
     uint64_t        projFifoWrite = 0;
     uint64_t        projFifoRead = 0;
+    uint64_t        totalStereoSubmits = 0;
+    uint64_t        handoffsSinceSubmit = 0;
     uint64_t        lastProjWaitSeq = ~0ull;
     double          lastProjFrameMs = 0.0;
     int             lastProjEye = -1;
-    bool            submittedInCycle = false;
     uint64_t        waitPoseCalls = 0;
     uint64_t        projMatCalls = 0;
     uint64_t        jitExactMatches = 0;
@@ -1877,21 +1885,30 @@ static void computeUvToPrevUv(
 
     float nearZ = (gSt.appNearZ > 0.005f) ? gSt.appNearZ : 0.07f;
     float farZ  = (gSt.appFarZ  > nearZ + 1.0f) ? gSt.appFarZ : 500.0f;
+    float appUnitScale = 1.0f;
     if (nearZ > 0.5f) {
-        nearZ /= 43.0f;
-        farZ  /= 43.0f;
+        // Source Engine passes nearZ/farZ in inches (~43-52.5 units/m) while OpenVR hmdPose is in meters!
+        appUnitScale = 43.0f;
+        nearZ /= appUnitScale;
+        farZ  /= appUnitScale;
     }
     float invNear = 1.0f / nearZ;
     float invFar  = (farZ > nearZ * 2.0f) ? (1.0f / farZ) : 0.0f;
     const auto& P = depthInfo.mProjection;
     if (fabsf(P.m[2][2]) > 1e-4f && fabsf(P.m[2][3]) > 1e-4f && P.m[3][2] < -0.5f) {
-        // Derive both near and far metric inverse-Z directly from depthInfo.mProjection:
-        // for z_depth = -P22 + P23 / d_meters, 1 / d_meters = (z_depth + P22) / P23!
-        float candInvNear = P.m[2][2] / P.m[2][3];
-        float candInvFar  = (1.0f + P.m[2][2]) / P.m[2][3];
-        if (candInvNear > 0.01f && candInvNear < 500.0f && candInvFar >= 0.0f && candInvFar < candInvNear) {
-            invNear = candInvNear;
-            invFar  = candInvFar;
+        // Normalize depthInfo.mProjection to meters as well: when P23/P22 > 0.5 (e.g. HL2VR P22=-1.0001, P23=-2.10),
+        // mProjection is in Source units and must be multiplied by 43.0 so 3D translation parallax is not 43x too small!
+        float rawInvNear = P.m[2][2] / P.m[2][3];
+        float rawInvFar  = (1.0f + P.m[2][2]) / P.m[2][3];
+        if (rawInvNear > 1e-4f) {
+            float rawNearUnits = 1.0f / rawInvNear;
+            float projUnitScale = (rawNearUnits > 0.5f) ? appUnitScale : 1.0f;
+            float candInvNear = rawInvNear * projUnitScale;
+            float candInvFar  = rawInvFar  * projUnitScale;
+            if (candInvNear > 0.01f && candInvNear < 500.0f && candInvFar >= 0.0f && candInvFar < candInvNear) {
+                invNear = candInvNear;
+                invFar  = candInvFar;
+            }
         }
     }
     float c1 = (invFar - invNear) / (zNormFar - zNormNear);
@@ -2194,7 +2211,6 @@ static int hook_CompositorWaitGetPoses(
         loadInitialPathsAndTarget();
         pollLiveConfig(nowMs());
         gSt.waitPoseCalls++;
-        gSt.submittedInCycle = false;
         pollEyeGazeLocked();
         gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
@@ -2210,24 +2226,40 @@ static int hook_CompositorWaitGetPoses(
     return rc;
 }
 
-static void hook_CompositorPostPresentHandoff(void* self) {
-    using PFN_Handoff = void (*)(void*);
-    auto orig = reinterpret_cast<PFN_Handoff>(gSt.origCompVtbl[gSt.compSubmitSlot + 2]);
+static void hook_CompositorClearLastSubmittedFrame(void* self) {
+    using PFN_Clear = void (*)(void*);
+    auto orig = reinterpret_cast<PFN_Clear>(gSt.origCompVtbl[gSt.compClearSlot]);
     if (orig) orig(self);
     if (gSt.sceneActive) {
         SpinGuard lk;
-        // In DXVK OpenVR (0x1006af6f), PostPresentHandoff is called ONLY when Submit(0/1) was skipped for a frame.
-        // Pop the skipped frame's projection slot so projFifo never drifts across loading/skipped frames!
-        if (!gSt.submittedInCycle && gSt.projFifoWrite > gSt.projFifoRead) {
+        gSt.prevEyeValid[0] = false;
+        gSt.prevEyeValid[1] = false;
+        gSt.sgsr2WarmupLeft = 4;
+    }
+}
+
+static void hook_CompositorPostPresentHandoff(void* self) {
+    using PFN_Handoff = void (*)(void*);
+    auto orig = reinterpret_cast<PFN_Handoff>(gSt.origCompVtbl[gSt.compHandoffSlot]);
+    if (orig) orig(self);
+    if (gSt.sceneActive) {
+        SpinGuard lk;
+        gSt.handoffsSinceSubmit++;
+        // Safe skipped-frame drain (100% immune to Submit -> WaitGetPoses -> PostPresentHandoff interleaving!):
+        // - Normal Submit -> [WaitGetPoses] -> PostPresentHandoff has handoffsSinceSubmit == 1 (never pops!).
+        // - A genuinely skipped Submit produces handoffsSinceSubmit >= 2 (or pre-first-submit handoff) while
+        //   unpopped projections sit in projFifo, popping the exact skipped slot.
+        if ((gSt.handoffsSinceSubmit >= 2u || gSt.totalStereoSubmits == 0u) &&
+            gSt.projFifoWrite > gSt.projFifoRead) {
             gSt.projFifoRead++;
         }
-        gSt.submittedInCycle = false;
     }
 }
 
 static void popStereoJitterSlotLocked(int eEye) {
     if (eEye != 0) return;
-    gSt.submittedInCycle = true;
+    gSt.totalStereoSubmits++;
+    gSt.handoffsSinceSubmit = 0;
     bool fifoResync = false;
     uint64_t inFlight = (gSt.projFifoWrite >= gSt.projFifoRead) ? (gSt.projFifoWrite - gSt.projFifoRead) : 0u;
     if (inFlight > 4u) {
@@ -2944,13 +2976,22 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
             if (vptr && vptr != gSt.hookCompVtbl) {
                 gSt.compObj = iface;
                 gSt.compVer = ver;
-                gSt.compSubmitSlot = (ver >= 29) ? 6 : 5;
+                // Exact OpenVR ABI slots:
+                //   _029: [5]=GetSubmitTexture [6]=Submit [7]=SubmitWithArrayIndex [8]=ClearLastSubmittedFrame [9]=PostPresentHandoff
+                //   _028: [5]=Submit [6]=SubmitWithArrayIndex [7]=ClearLastSubmittedFrame [8]=PostPresentHandoff
+                //   <=27: [5]=Submit [6]=ClearLastSubmittedFrame [7]=PostPresentHandoff
+                gSt.compSubmitSlot  = (ver >= 29) ? 6 : 5;
+                gSt.compClearSlot   = (ver >= 29) ? 8 : ((ver == 28) ? 7 : 6);
+                gSt.compHandoffSlot = gSt.compClearSlot + 1;
                 memcpy(gSt.origCompVtbl, vptr, sizeof(gSt.origCompVtbl));
                 memcpy(gSt.hookCompVtbl, vptr, sizeof(gSt.hookCompVtbl));
                 gSt.hookCompVtbl[2] = reinterpret_cast<void*>(&hook_CompositorWaitGetPoses);
                 gSt.hookCompVtbl[gSt.compSubmitSlot] = reinterpret_cast<void*>(&hook_CompositorSubmit);
-                if (gSt.origCompVtbl[gSt.compSubmitSlot + 2] != nullptr) {
-                    gSt.hookCompVtbl[gSt.compSubmitSlot + 2] = reinterpret_cast<void*>(&hook_CompositorPostPresentHandoff);
+                if (gSt.origCompVtbl[gSt.compClearSlot] != nullptr) {
+                    gSt.hookCompVtbl[gSt.compClearSlot] = reinterpret_cast<void*>(&hook_CompositorClearLastSubmittedFrame);
+                }
+                if (gSt.origCompVtbl[gSt.compHandoffSlot] != nullptr) {
+                    gSt.hookCompVtbl[gSt.compHandoffSlot] = reinterpret_cast<void*>(&hook_CompositorPostPresentHandoff);
                 }
                 *reinterpret_cast<void***>(iface) = gSt.hookCompVtbl;
                 logMsg("Hooked %s (%p) submitSlot=%d", pchNameAndVersion, iface, gSt.compSubmitSlot);

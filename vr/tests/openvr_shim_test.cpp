@@ -324,8 +324,9 @@ static void* gMockComp029Vtable[16] = {
     reinterpret_cast<void*>(&mockCompWrongSlot),           // [4] GetLastPoseForTrackedDeviceIndex
     reinterpret_cast<void*>(&mockComp029GetSubmitTexture), // [5] GetSubmitTexture (slot 5 in 029!)
     reinterpret_cast<void*>(&mockComp029Submit),           // [6] Submit (slot 6 in 029!)
-    reinterpret_cast<void*>(&mockNoop),                    // [7] ClearLastSubmittedFrame
-    reinterpret_cast<void*>(&mockNoop),                    // [8] PostPresentHandoff
+    reinterpret_cast<void*>(&mockCompWrongSlot),           // [7] SubmitWithArrayIndex (POISONED!)
+    reinterpret_cast<void*>(&mockNoop),                    // [8] ClearLastSubmittedFrame (slot 8 in 029!)
+    reinterpret_cast<void*>(&mockNoop),                    // [9] PostPresentHandoff (slot 9 in 029!)
 };
 static void** gMockComp029Obj = gMockComp029Vtable;
 
@@ -998,11 +999,12 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             return true;
         };
 
-        auto setLiveMode = [&](const char* modeName) {
+        auto setLiveMode = [&](const char* modeName, int roiPx = 684, float sharpVal = 0.45f) {
             if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
                 FILE* f = std::fopen(lf, "wb");
                 if (f) {
-                    std::fprintf(f, "mode=%s\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n", modeName);
+                    std::fprintf(f, "mode=%s\ncompare=fgpu\nroi=%d\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=%.2f\n",
+                                 modeName, roiPx, sharpVal);
                     std::fclose(f);
                 }
                 struct timespec ts = {0, 270000000};
@@ -1011,7 +1013,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         };
 
         using PostHandoffFn = void (*)(void*);
-        auto postHandoff = reinterpret_cast<PostHandoffFn>(compVt[8]);
+        auto postHandoff = reinterpret_cast<PostHandoffFn>(compVt[9]);
 
         // Prime 1-frame mat_queue_mode 2 queue while in SGSR 1: Main thread records Frame 0 BEFORE Submit runs!
         setLiveMode("sgsr1");
@@ -1034,10 +1036,13 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
             qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
         }
+        // Baseline Handoff after normal Submit -> WaitGetPoses (Astra Ordering #2: MUST NOT discard queued qJx/qJy!)
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+        postHandoff(comp);
 
         // Flip SGSR 1 -> SGSR 2 while the unjittered SGSR 1 frame (qJx==0, qJy==0) is STILL queued in flight!
         setLiveMode("sgsr2");
-        // Also simulate one skipped Submit frame calling PostPresentHandoff (dxvk_d3d9 0x1006af6f)
+        // Now simulate one genuinely skipped Submit frame calling PostPresentHandoff (0 submits since last Handoff!)
         CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
         postHandoff(comp);
         {
@@ -1048,20 +1053,25 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         }
 
         int minDiagG = 255, maxDiagG = 0;
-        for (int f = 0; f < 20; ++f) {
+        for (int f = 0; f < 28; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
             CHECK(uploadShiftedDiag(qJx, qJy, false));
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            // Exercise Ordering #2 on every frame: Submit(0,1) -> async WaitGetPoses -> PostPresentHandoff!
+            if ((f & 1) == 0) {
+                CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+                postHandoff(comp);
+            }
 
             HmdMatrix44_t pmNext = getProjMat(sys, 0, 3.0f, 20000.0f);
             (void)getProjMat(sys, 1, 3.0f, 20000.0f);
             qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
             qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
 
-            if (f >= 12) {
+            if (f >= 18) {
                 vkResetCommandBuffer(cb, 0);
                 vkBeginCommandBuffer(cb, &cbbi);
                 VkBufferImageCopy rbic = {};
@@ -1141,6 +1151,125 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                     asyncDiagSwing, binVisMaxSwing);
         CHECK(asyncDiagSwing <= 3);
         CHECK(binVisMaxSwing <= 16.0f);
+
+        // (5) Waterfront grazing-angle Nyquist P=2 floor check at roi=448 & sharpness=1.00 (BOTH periphery & fovea!):
+        //     Before fix: peripheral P=2 floor oscillated 23 LSB (20 Hz B(+/-0.375) vs B(+/-0.125) pump) and fovea
+        //     oscillated 19-20 LSB (43% false anti-smudge activation at sharpness=1.00).
+        setLiveMode("sgsr2", 448, 1.00f);
+        auto uploadNyquistFloor = [&](float jyPx, bool restore) -> bool {
+            uint8_t* mp2 = nullptr;
+            if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
+            uint32_t cx = recW / 2;
+            const uint32_t cys[2] = {atlasH / 2 + 40, atlasH - 180}; // [0]=fovea (904->1582), [1]=periphery (1548->2709, outside roi=448!)
+            for (int reg = 0; reg < 2; ++reg) {
+                uint32_t cyR = cys[reg];
+                for (uint32_t y = cyR - 24; y < cyR + 24; ++y) {
+                    // vFlipped=true test bounds: wy = y + 0.5 + jyPx, period P = 2.0 render texels (Nyquist!)
+                    float wy = static_cast<float>(y) + 0.5f + jyPx;
+                    uint8_t g = static_cast<uint8_t>(128.0f + 26.0f * std::cos(3.14159265f * wy) + 0.5f);
+                    for (uint32_t x = cx - 24; x < cx + 24; ++x) {
+                        uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
+                        if (restore) {
+                            p[0] = 30; p[1] = 110; p[2] = 230; p[3] = 255;
+                        } else {
+                            p[0] = g; p[1] = g; p[2] = g; p[3] = 255u;
+                        }
+                    }
+                }
+            }
+            vkUnmapMemory(dev, uploadMem);
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkImageMemoryBarrier bPre = {};
+            bPre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bPre.image = srcImg;
+            bPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            VkBufferImageCopy upBic = {};
+            upBic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            upBic.imageExtent = {atlasW, atlasH, 1};
+            vkCmdCopyBufferToImage(cb, uploadBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upBic);
+            bPre.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bPre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            bPre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bPre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPre);
+            vkEndCommandBuffer(cb);
+            if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+            vkQueueWaitIdle(queue);
+            return true;
+        };
+
+        // Prime queued frame for Nyquist floor test (also set Source-unit P23 = -2.10 on depthInfo.mProjection!)
+        tpd2.depth.mProjection.m[2][2] = -1.000074f;
+        tpd2.depth.mProjection.m[2][3] = -2.100155f;
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+        {
+            HmdMatrix44_t pmN = getProjMat(sys, 2, 2.1f, 28378.0f);
+            (void)pmN;
+            HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            qJx = -0.5f * pm0N.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pm0N.m[1][2] * static_cast<float>(recH);
+        }
+        int fovNyqMin[8] = {255,255,255,255,255,255,255,255}, fovNyqMax[8] = {};
+        int perNyqMin[8] = {255,255,255,255,255,255,255,255}, perNyqMax[8] = {};
+        for (int f = 0; f < 28; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            CHECK(uploadNyquistFloor(qJy, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+
+            HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            qJx = -0.5f * pm0N.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pm0N.m[1][2] * static_cast<float>(recH);
+
+            if (f >= 16) {
+                vkResetCommandBuffer(cb, 0);
+                vkBeginCommandBuffer(cb, &cbbi);
+                VkBufferImageCopy rbic = {};
+                rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                rbic.imageExtent = {3024, 3024, 1};
+                vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+                vkEndCommandBuffer(cb);
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                uint8_t* rb = nullptr;
+                vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+                for (int k = 0; k < 8; ++k) {
+                    int fg = rb[((1580ull + k) * 3024ull + 1512ull) * 4ull + 1];
+                    int pg = rb[((2706ull + k) * 3024ull + 1512ull) * 4ull + 1];
+                    if (fg < fovNyqMin[k]) fovNyqMin[k] = fg;
+                    if (fg > fovNyqMax[k]) fovNyqMax[k] = fg;
+                    if (pg < perNyqMin[k]) perNyqMin[k] = pg;
+                    if (pg > perNyqMax[k]) perNyqMax[k] = pg;
+                }
+                vkUnmapMemory(dev, rbMem);
+            }
+        }
+        int maxFovNyqSwing = 0, maxPerNyqSwing = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (fovNyqMax[k] - fovNyqMin[k] > maxFovNyqSwing) maxFovNyqSwing = fovNyqMax[k] - fovNyqMin[k];
+            if (perNyqMax[k] - perNyqMin[k] > maxPerNyqSwing) maxPerNyqSwing = perNyqMax[k] - perNyqMin[k];
+        }
+        std::printf("SGSR v2 Nyquist P=2 floor @ sharpness=1.00: periphSwing=%d foveaSwing=%d\n",
+                    maxPerNyqSwing, maxFovNyqSwing);
+        CHECK(maxPerNyqSwing <= 5);  // Was 23 LSB before peripheral stabilizer!
+        CHECK(maxFovNyqSwing <= 10); // Was 20 LSB before Nyquist-immune anti-smudge!
+
+        // Restore clean background & drain final queued frame
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+        CHECK(uploadNyquistFloor(0.0f, true));
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
     }
 
     // 5c. Phase 1 checks:

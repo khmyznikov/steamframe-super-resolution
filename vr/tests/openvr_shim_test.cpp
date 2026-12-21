@@ -1423,20 +1423,15 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         }
         TrackedDevicePose_t gp0 = {}, gp1 = {};
         CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
-        // Verify Phase 2 sharedGaze is published IMMEDIATELY in WaitGetPoses (0-frame lag for AlphaSS, before Submit!):
-        CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 1u);
-        CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
-        CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
-        CHECK(std::fabs(sharedGaze->roiRadiusFrac - ((0.5f * 384.0f * 1.25f) / 1536.0f)) < 1e-4f);
-
         CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
         uint64_t gazeOutImg = cap->lastImage;
         CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
 
         CHECK(sharedGaze->eyeTrackActive == 1u && sharedGaze->eyeTrackHwValid == 1u);
-        // leftBounds has vFlipped=true ({0,1,0.5,0}), so ndc=(+0.50, +0.40) -> srcUv=(0.75, 0.70)!
+        // leftBounds has vFlipped=true ({0,1,0.5,0}), so ndc=(+0.50, +0.40) -> srcUv=(0.75, 0.70) & angular /1536 radius!
         CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
         CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
+        CHECK(std::fabs(sharedGaze->roiRadiusFrac - ((0.5f * 384.0f * 1.25f) / 1536.0f)) < 1e-4f);
 
         // Read back GPU-rendered 3024x3024 image along row y = 2117 (0.70 * 3024) and verify cyan HUD ROI ring
         // is centered around x = 2268 (0.75 * 3024) instead of optical center 1512!

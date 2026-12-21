@@ -65,21 +65,30 @@ void main() {
     float topRightMax = max(max(topRight.y, topRight.x), max(topRight.z, topRight.w));
     float farthestZ   = max(max(btmLeftMax, btmRightMax), max(topLeftMax, topRightMax));
 
-    // Reproject (eyeUv.x, eyeUv.y, nearestZ, 1.0) into previous frame's unjittered [0..1]^2 eyeUv
+    // Exact 2x2 source block [2*m .. 2*m + 1] inside the 4x4 gather [2*m - 1 .. 2*m + 2]:
+    // In unjittered VR (`unjitOff == 0`), reprojecting with `innerNearZ` prevents foreground translation
+    // from dragging a 6.5-display-pixel halo of background/horizon rocks around depth edges!
+    float innerNearZ = min(min(btmLeft.y, btmRight.x), min(topLeft.z, topRight.w));
+    bool hasJit = (abs(pc.unjitOffX) + abs(pc.unjitOffY) > 1e-6);
+    float motionZ = hasJit ? nearestZ : innerNearZ;
+
+    // Reproject (eyeUv.x, eyeUv.y, motionZ, 1.0) into previous frame's unjittered [0..1]^2 eyeUv
     vec4 prevBase = pc.uvToPrevUv0 * eyeUv.x
                   + pc.uvToPrevUv1 * eyeUv.y
                   + pc.uvToPrevUv3;
-    vec4 prevH    = prevBase + pc.uvToPrevUv2 * nearestZ;
+    vec4 prevH    = prevBase + pc.uvToPrevUv2 * motionZ;
     vec2 prevUv   = prevH.xy / max(prevH.w, 1e-5);
     vec2 unjitUv  = eyeUv + vec2(pc.unjitOffX, pc.unjitOffY);
     vec2 motion   = 2.0 * (unjitUv - prevUv);
 
-    // True translation-parallax disocclusion with 0.5-px postural-sway dead-zone:
-    // Under pure HMD rotation or sub-millimeter sway (< 0.5 px parallax), depthclip stays 0.0 (zero edge pulsing!).
+    // Translation-parallax disocclusion across the 4x4 neighborhood (0.12 render-px = 0.19 display-px noise floor):
+    // Under pure HMD rotation parallaxPx == 0.0; at multi-depth foreground/horizon edges it rejects halo pull before 0.2 px!
+    vec4 prevHNear   = prevBase + pc.uvToPrevUv2 * nearestZ;
     vec4 prevHFar    = prevBase + pc.uvToPrevUv2 * farthestZ;
-    vec2 prevUvFar   = prevHFar.xy / max(prevHFar.w, 1e-5);
-    float parallaxPx = length((prevUv - prevUvFar) * renderSize);
-    float depthclip  = clamp((parallaxPx - 0.5) * 0.6, 0.0, 1.0);
+    vec2 prevUvNear  = prevHNear.xy / max(prevHNear.w, 1e-5);
+    vec2 prevUvFar   = prevHFar.xy  / max(prevHFar.w,  1e-5);
+    float parallaxPx = length((prevUvNear - prevUvFar) * renderSize);
+    float depthclip  = clamp((parallaxPx - 0.12) * 0.85, 0.0, 1.0);
 
     outMotionDepthClip = vec4(motion, depthclip, 0.0);
 }

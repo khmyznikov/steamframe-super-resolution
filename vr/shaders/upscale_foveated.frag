@@ -145,8 +145,7 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     vec4 left = toPercep4(textureGather(uLowResEye, coord, 1));
 
     float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
-    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
-    if (edgeFade <= 0.0001) {
+    if (edgeVote <= (4.0 / 255.0)) {
         return baseLin;
     }
     coord.x += invSize.x;
@@ -188,7 +187,7 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     float span = maxY - minY;
     float highContrast = smoothstep(0.14, 0.42, span);
     float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
+    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
     float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));

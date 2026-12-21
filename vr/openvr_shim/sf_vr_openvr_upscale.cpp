@@ -2011,10 +2011,9 @@ static void filterStereoGazeAndPublishLocked() {
             }
         }
 
-        // Joint binocular dead-zone + saccade-bypass filter:
-        // - Preserves per-eye vergence while forcing both eyes to step together with identical alphaGaze.
-        // - Suppresses <= ~0.23 deg (0.0040 rad, ~5 px) CDSP fixation noise completely while standing still.
-        // - Snaps with zero lag (alphaGaze = 1.0) on real saccades (>= ~1.0 deg = 0.018 rad) or synthetic jumps.
+        // Joint binocular VOR-safe smooth filter + saccade bypass:
+        // - Never freezes gaze inside a dead-zone (so Vestibulo-Ocular Reflex head sway tracks smoothly every frame!).
+        // - Dampens sub-pixel CDSP sensor noise (alpha=0.55 near 0) while reaching 1.0 smoothly by ~0.35 deg (0.006 rad).
         float cycX = 0.5f * (rawHx[0] + rawHx[1]);
         float cycY = 0.5f * (rawHy[0] + rawHy[1]);
         float d0 = hypotf(rawHx[0] - gSt.curGazeHeadTanX[0], rawHy[0] - gSt.curGazeHeadTanY[0]);
@@ -2022,24 +2021,20 @@ static void filterStereoGazeAndPublishLocked() {
         float cycDist = hypotf(cycX - gSt.filtGazeHeadTanX, cycY - gSt.filtGazeHeadTanY);
         float maxDist = fmaxf(cycDist, fmaxf(d0, d1));
 
-        float alphaGaze = 0.0f;
-        if (!gSt.hasFiltGaze || gSt.eyeTrackMode == 2 || maxDist >= 0.018f) {
-            alphaGaze = 1.0f;
-        } else if (cycDist > 0.0040f) {
-            float t = (cycDist - 0.0040f) / 0.0140f;
-            if (t > 1.0f) t = 1.0f;
-            alphaGaze = t * t * 0.65f;
+        float alphaGaze = 1.0f;
+        if (gSt.hasFiltGaze && gSt.eyeTrackMode != 2 && maxDist < 0.0060f) {
+            float t = maxDist / 0.0060f;
+            float s = t * t * (3.0f - 2.0f * t);
+            alphaGaze = 0.55f + 0.45f * s;
         }
 
-        if (alphaGaze > 0.0f) {
-            for (int e = 0; e < 2; e++) {
-                gSt.curGazeHeadTanX[e] += alphaGaze * (rawHx[e] - gSt.curGazeHeadTanX[e]);
-                gSt.curGazeHeadTanY[e] += alphaGaze * (rawHy[e] - gSt.curGazeHeadTanY[e]);
-            }
-            gSt.filtGazeHeadTanX = 0.5f * (gSt.curGazeHeadTanX[0] + gSt.curGazeHeadTanX[1]);
-            gSt.filtGazeHeadTanY = 0.5f * (gSt.curGazeHeadTanY[0] + gSt.curGazeHeadTanY[1]);
-            gSt.hasFiltGaze = true;
+        for (int e = 0; e < 2; e++) {
+            gSt.curGazeHeadTanX[e] += alphaGaze * (rawHx[e] - gSt.curGazeHeadTanX[e]);
+            gSt.curGazeHeadTanY[e] += alphaGaze * (rawHy[e] - gSt.curGazeHeadTanY[e]);
         }
+        gSt.filtGazeHeadTanX = 0.5f * (gSt.curGazeHeadTanX[0] + gSt.curGazeHeadTanX[1]);
+        gSt.filtGazeHeadTanY = 0.5f * (gSt.curGazeHeadTanY[0] + gSt.curGazeHeadTanY[1]);
+        gSt.hasFiltGaze = true;
     }
     // Note: when !gSt.eyeTrackActive (post-blink hold expiry / temporary tracking dropout),
     // curGazeHeadTanX/Y is intentionally FROZEN in place rather than decaying x0.88 toward (0,0),
@@ -2406,10 +2401,6 @@ static void syncThreadAffinitiesLocked(double now) {
     gSt.affinityScanCount++;
 
     int softapCore = detectSoftapCore();
-    int hiA = 2, hiB = 3;
-    if (softapCore == 2)      { hiA = 3; hiB = 4; }
-    else if (softapCore == 3) { hiA = 2; hiB = 4; }
-    else if (softapCore == 4) { hiA = 2; hiB = 3; }
 
     int32_t mainT = (gSt.mainTid > 0) ? gSt.mainTid : static_cast<int32_t>(getpid());
     DIR* td = opendir("/proc/self/task");
@@ -2428,13 +2419,22 @@ static void syncThreadAffinitiesLocked(double now) {
         }
         cpu_set_t set;
         CPU_ZERO(&set);
+        bool isRenderCrit = (gSt.submitTid > 0 && tid == gSt.submitTid) ||
+                            strcmp(comm, "dxvk-cs") == 0 ||
+                            strcmp(comm, "dxvk-submit") == 0 ||
+                            strcmp(comm, "dxvk-queue") == 0 ||
+                            strcmp(comm, "vkd3d_queue") == 0;
         if (tid == mainT) {
             CPU_SET(7, &set);
-        } else if (gSt.submitTid > 0 && tid == gSt.submitTid) {
-            CPU_SET(hiA, &set);
-            gSt.affinityPinnedSubmit = true;
-        } else if (strcmp(comm, "dxvk-cs") == 0 || strcmp(comm, "vkd3d_queue") == 0) {
-            CPU_SET(hiB, &set);
+        } else if (isRenderCrit) {
+            // Allow critical render/DXVK threads across all 5 Cortex-A720 big cores (CPU 2..6, minus softapCore)
+            // so XRServiceLoopTh / vrserver bursts on CPU 2 never cause 16ms single-core preemption stalls!
+            for (int c = 2; c <= 6; c++) {
+                if (c != softapCore) CPU_SET(c, &set);
+            }
+            if (gSt.submitTid > 0 && tid == gSt.submitTid) {
+                gSt.affinityPinnedSubmit = true;
+            }
         } else {
             CPU_SET(5, &set);
             CPU_SET(6, &set);
@@ -2443,8 +2443,8 @@ static void syncThreadAffinitiesLocked(double now) {
     }
     closedir(td);
     if (!gSt.affinityApplied) {
-        logMsg("CPU affinity pinned: main=%d->CPU7 submit=%d->CPU%d dxvk-cs->CPU%d helpers->5-6 (softap=%d)",
-               mainT, gSt.submitTid, hiA, hiB, softapCore);
+        logMsg("CPU affinity pinned: main=%d->CPU7 render/dxvk(submit=%d)->CPU2-6 helpers->5-6 (softap=%d)",
+               mainT, gSt.submitTid, softapCore);
     }
     gSt.affinityApplied = true;
 }
@@ -2464,11 +2464,6 @@ static int hook_CompositorWaitGetPoses(
         loadInitialPathsAndTarget();
         pollLiveConfig(nowMs());
         gSt.waitPoseCalls++;
-        refreshEyeGeometryIfNeeded(0);
-        refreshEyeGeometryIfNeeded(1);
-        pollEyeGazeLocked();
-        filterStereoGazeAndPublishLocked();
-        gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
             isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
             gSt.lastWaitHmdPose = pRenderPoseArray[0].mDeviceToAbsoluteTracking;

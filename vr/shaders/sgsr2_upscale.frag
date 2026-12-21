@@ -190,8 +190,7 @@ vec3 sampleSgsr1Percep(vec2 eyeUv, vec3 preSampledCenter, bool hasPreSample, flo
     vec2 pl = imgCoord - imgCoordPixel;
     vec4 left = toPercep4(textureGather(uInputColor, coord, 1));
     float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
-    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
-    if (edgeFade <= 0.0001) return color;
+    if (edgeVote <= (4.0 / 255.0)) return color;
 
     coord.x += invSize.x;
     vec4 right = toPercep4(textureGather(uInputColor, coord + vec2(invSize.x, 0.0), 1));
@@ -228,7 +227,7 @@ vec3 sampleSgsr1Percep(vec2 eyeUv, vec3 preSampledCenter, bool hasPreSample, flo
     float span = maxY - minY;
     float highContrast = smoothstep(0.14, 0.42, span);
     float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
+    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
     float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
     return clamp(color + vec3(deltaY), 0.0, 1.0);

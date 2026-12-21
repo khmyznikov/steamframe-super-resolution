@@ -470,10 +470,10 @@ GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir) {
     if (cfgDir.empty()) return GameBoostPreset::Off;
     std::string text;
     if (!readFile(joinPath(cfgDir, "sf_vr_boost.cfg"), text)) return GameBoostPreset::Off;
-    if (text.find("preset=perf") != std::string::npos || text.find("r_WaterDrawRefraction 0") != std::string::npos) {
+    if (text.find("preset=perf") != std::string::npos || text.find("mat_reducefillrate 1") != std::string::npos) {
         return GameBoostPreset::Perf;
     }
-    if (text.find("preset=quality") != std::string::npos || text.find("r_waterdrawreflection 1") != std::string::npos) {
+    if (text.find("preset=quality") != std::string::npos || text.find("mat_forceaniso 8") != std::string::npos) {
         return GameBoostPreset::Quality;
     }
     return GameBoostPreset::Balanced;
@@ -502,22 +502,26 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
         out += "mat_forceaniso 4\n"
                "mat_reducefillrate 0\n\n";
     } else {
+        // Perf: mat_reducefillrate 1 sets bForceCheap=1 in stdshader_dx9 Water_DX90 so water uses
+        // world-locked 3D env_cubemap Fresnel (watercheap_ps20b) instead of un-updated screen-space _rt_WaterReflection!
         out += "mat_forceaniso 4\n"
                "mat_reducefillrate 1\n\n";
     }
 
+    const char* skyScale = (preset == GameBoostPreset::Balanced) ? "1.25" : "1.5";
     out += "sv_alternateticks 1\n"
            "cl_threaded_bone_setup 1\n"
            "r_threaded_particles 1\n"
+           "r_threaded_renderables 1\n"
+           "r_worldlistcache 1\n"
            "r_queued_ropes 1\n"
            "r_queued_decals 1\n"
            "mat_queue_mode 2\n"
            "mat_forcehardwaresync 0\n"
            "r_fastzreject 0\n\n"
-           // Keep crisp 9x (2304^2) shared 3D skybox horizon rocks across Perf, Balanced, and Quality
            "hlvr_cheaper_sky 0\n"
            "hlvr_shared_sky 1\n"
-           "hlvr_shared_sky_res_scale 1.5\n"
+           "hlvr_shared_sky_res_scale " + std::string(skyScale) + "\n"
            "hlvr_enable_foveated_rendering 1\n"
            "hlvr_enable_eye_tracking 1\n"
            "hlvr_foveation_radius1 0.50\n"
@@ -529,8 +533,8 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_cheapwaterstart 0\n"
-               "r_cheapwaterend 0.1\n\n"
+               "r_cheapwaterstart 500\n"
+               "r_cheapwaterend 1200\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"
@@ -542,12 +546,15 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_drawdetailprops 0\n"
                "cl_detaildist 400\n";
     } else if (preset == GameBoostPreset::Balanced) {
+        // Balanced: live 3D planar water reflections + refraction with tight 7..15 m cutoff,
+        // underwater leaf PVS culling (r_ForceWaterLeaf 1), threaded renderables, and worldlist cache!
         out += "r_WaterDrawRefraction 1\n"
-               "r_waterdrawreflection 0\n"
+               "r_waterdrawreflection 1\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_cheapwaterstart 800\n"
-               "r_cheapwaterend 1600\n\n"
+               "r_ForceWaterLeaf 1\n"
+               "r_cheapwaterstart 300\n"
+               "r_cheapwaterend 650\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"
@@ -559,15 +566,15 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_drawdetailprops 0\n"
                "cl_detaildist 400\n";
     } else {
-        // Quality: optimized near-field (~9..20 m) planar world reflections + underwater leaf PVS culling +
-        // 8x anisotropic filtering + HL2 LUT color correction + shore detail props & impact debris
+        // Quality: extended ~14..30 m 3D planar water reflections + refraction + 8x anisotropic filtering +
+        // 1.5x shared 3D skybox + HL2 LUT color correction + shore detail props & impact debris
         out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 1\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
                "r_ForceWaterLeaf 1\n"
-               "r_cheapwaterstart 400\n"
-               "r_cheapwaterend 850\n\n"
+               "r_cheapwaterstart 600\n"
+               "r_cheapwaterend 1300\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 1\n"
                "r_dynamic 0\n"

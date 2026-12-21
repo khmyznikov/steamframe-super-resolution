@@ -814,18 +814,22 @@ static void testHudApp() {
     d.frame();
     CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=perf") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 0") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 0.1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
 
     CHECK(d.click("game.boost.2"));
     app.waitJobs();
     d.frame();
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_threaded_renderables 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.25") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 650") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
 
     CHECK(d.click("game.boost.3"));
@@ -834,7 +838,7 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=quality") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 850") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 1300") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_forceaniso 8") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_colorcorrection 1") != std::string::npos);
     CHECK_EQ(detectGameBoostPresetOnDisk(labCfg + "/../.."), GameBoostPreset::Quality);

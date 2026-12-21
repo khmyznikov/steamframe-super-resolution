@@ -1988,10 +1988,18 @@ static void hook_SysGetRecommendedRenderTargetSize(void* self, uint32_t* pnWidth
     *pnHeight = sh;
 }
 
+static bool isProjJitterEnabled() {
+    // Default OFF in VR: global GetProjectionMatrix jitter either shakes the un-accumulated 92.75% periphery
+    // or pushes 2496^2x2 past the 12.5 ms 80 Hz VSync cliff, whereas 1000 Hz IMU natural head micro-motion
+    // already provides continuous non-oscillatory sub-pixel sampling inside the eye-tracked foveal ROI.
+    // Set SF_VR_SGSR2_JITTER=1 to explicitly enable 4-phase RGSS projection jitter.
+    const char* jitEnv = getenv("SF_VR_SGSR2_JITTER");
+    return (jitEnv && strcmp(jitEnv, "1") == 0);
+}
+
 static bool shouldApplyJitter(int eEye, uint32_t& outW, uint32_t& outH) {
     if (eEye != 0 && eEye != 1) return false;
-    const char* jitEnv = getenv("SF_VR_SGSR2_JITTER");
-    if (jitEnv && strcmp(jitEnv, "0") == 0) return false;
+    if (!isProjJitterEnabled()) return false;
     if (gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT) return false;
     // Start jittering only once steady-state 3D depth frames are active and warmup/mode-switch drain completed
     if (!gSt.sgsr2DepthActive || gSt.sgsr2Submits[0] < 8 || gSt.sgsr2WarmupLeft > 0) return false;
@@ -2707,14 +2715,15 @@ static int hook_CompositorSubmit(
             gSt.activeJitterX[eEye] = jx;
             gSt.activeJitterY[eEye] = jy;
 
-            bool forceReset = fifoResync || !js.jittered || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
+            bool jitCfgOn = isProjJitterEnabled();
+            bool forceReset = fifoResync || (jitCfgOn && !js.jittered) || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
             float uvCols[16] = {};
             bool revZ = false;
             float resetVal = 0.0f;
             computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
                               jx, jy, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal);
-            // Do not mark temporal history valid until a genuinely jittered frame has been reconstructed!
-            if (!js.jittered) {
+            // When opt-in RGSS projection jitter is enabled, hold history invalid until the first jittered frame arrives
+            if (jitCfgOn && !js.jittered) {
                 gSt.prevEyeValid[eEye] = false;
             }
 
@@ -2736,8 +2745,45 @@ static int hook_CompositorSubmit(
             v.CmdBeginRenderPass(cb, &rpConvBi, VK_SUBPASS_CONTENTS_INLINE);
             v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Conv);
             v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plSgsr2Conv, 0, 1, &gSt.dsSgsr2Conv[eEye][slot], 0, nullptr);
-            VkViewport vpConv = {0.0f, 0.0f, static_cast<float>(mdaTargetW), static_cast<float>(mdaTargetH), 0.0f, 1.0f};
+            // Scissor Pass 1 (half-res depth dilation) to the eye-tracked foveal ROI bounding box (+20% margin + 8px pad),
+            // cutting Pass 1 fragment invocations by ~8x since Pass 2 never samples uMotionDepthClip outside rOuter!
             VkRect2D scConv = {{0, 0}, {mdaTargetW, mdaTargetH}};
+            if (roiHalfTan > 0.0f && fabsf(tanX1 - tanX0) > 1e-4f && fabsf(tanY1 - tanY0) > 1e-4f) {
+                float rMargin = roiHalfTan * 1.45f;
+                float uMinB = 1.0f, uMaxB = 0.0f, vMinB = 1.0f, vMaxB = 0.0f;
+                for (int cyi = -1; cyi <= 1; cyi += 2) {
+                    for (int cxi = -1; cxi <= 1; cxi += 2) {
+                        float hx = eyeGazeTanX + static_cast<float>(cxi) * rMargin;
+                        float hy = eyeGazeTanY + static_cast<float>(cyi) * rMargin;
+                        float hz = -1.0f;
+                        // Eye ray e = R^T * h (R is eye->head orthonormal 3x3)
+                        float ex = eg.R[0] * hx + eg.R[3] * hy + eg.R[6] * hz;
+                        float ey = eg.R[1] * hx + eg.R[4] * hy + eg.R[7] * hz;
+                        float ez = eg.R[2] * hx + eg.R[5] * hy + eg.R[8] * hz;
+                        float invZ = (-ez > 1e-4f) ? (1.0f / (-ez)) : 1.0f;
+                        float cu = ((ex * invZ) - tanX0) / (tanX1 - tanX0);
+                        float cv = ((ey * invZ) - tanY0) / (tanY1 - tanY0);
+                        if (cu < uMinB) uMinB = cu;
+                        if (cu > uMaxB) uMaxB = cu;
+                        if (cv < vMinB) vMinB = cv;
+                        if (cv > vMaxB) vMaxB = cv;
+                    }
+                }
+                int32_t sx0 = static_cast<int32_t>(floorf(uMinB * static_cast<float>(mdaTargetW))) - 8;
+                int32_t sy0 = static_cast<int32_t>(floorf(vMinB * static_cast<float>(mdaTargetH))) - 8;
+                int32_t sx1 = static_cast<int32_t>(ceilf(uMaxB  * static_cast<float>(mdaTargetW))) + 8;
+                int32_t sy1 = static_cast<int32_t>(ceilf(vMaxB  * static_cast<float>(mdaTargetH))) + 8;
+                if (sx0 < 0) sx0 = 0;
+                if (sy0 < 0) sy0 = 0;
+                if (sx1 > static_cast<int32_t>(mdaTargetW)) sx1 = static_cast<int32_t>(mdaTargetW);
+                if (sy1 > static_cast<int32_t>(mdaTargetH)) sy1 = static_cast<int32_t>(mdaTargetH);
+                if (sx1 > sx0 && sy1 > sy0) {
+                    scConv.offset = {sx0, sy0};
+                    scConv.extent = {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
+                }
+            }
+
+            VkViewport vpConv = {0.0f, 0.0f, static_cast<float>(mdaTargetW), static_cast<float>(mdaTargetH), 0.0f, 1.0f};
             v.CmdSetViewport(cb, 0, 1, &vpConv);
             v.CmdSetScissor(cb, 0, 1, &scConv);
 

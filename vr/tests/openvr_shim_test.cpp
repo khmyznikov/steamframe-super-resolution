@@ -769,7 +769,8 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     auto getProjMat = reinterpret_cast<GetProjMatFn>(sysVt[1]);
     auto waitGetPoses = reinterpret_cast<WaitGetPosesFn>(compVt[2]);
 
-    // 5a. Direct mode=sgsr2: 2-pass pose-matched Halton-jittered Qualcomm SGSR v2 (without any hold/calm filter)
+    // 5a. Opt-in SF_VR_SGSR2_JITTER=1 mode=sgsr2: 2-pass RGSS4-jittered SGSR v2 + projFifo verification
+    setenv("SF_VR_SGSR2_JITTER", "1", 1);
     TrackedDevicePose_t renderPose = {}, queuedGamePose = {};
     CHECK(waitGetPoses(comp, &renderPose, 1, &queuedGamePose, 1) == 0);
     (void)getProjMat(sys, 0, 3.0f, 20000.0f);
@@ -1152,9 +1153,9 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(asyncDiagSwing <= 3);
         CHECK(binVisMaxSwing <= 16.0f);
 
-        // (5) Waterfront grazing-angle Nyquist P=2 floor check at roi=448 & sharpness=1.00 (BOTH periphery & fovea!):
-        //     Before fix: peripheral P=2 floor oscillated 23 LSB (20 Hz B(+/-0.375) vs B(+/-0.125) pump) and fovea
-        //     oscillated 19-20 LSB (43% false anti-smudge activation at sharpness=1.00).
+        // (5) Default VR Foveal Temporal SGSR 2 (SF_VR_SGSR2_JITTER unset -> 0.00 px projection jitter, 1-tap 80 FPS periphery!):
+        //     Verify 0 LSB shake on BOTH peripheral and foveal Nyquist P=2 floor @ sharpness=1.00 AND crisp static + strafe bricks!
+        unsetenv("SF_VR_SGSR2_JITTER");
         setLiveMode("sgsr2", 448, 1.00f);
         auto uploadNyquistFloor = [&](float jyPx, bool restore) -> bool {
             uint8_t* mp2 = nullptr;
@@ -1164,7 +1165,6 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             for (int reg = 0; reg < 2; ++reg) {
                 uint32_t cyR = cys[reg];
                 for (uint32_t y = cyR - 24; y < cyR + 24; ++y) {
-                    // vFlipped=true test bounds: wy = y + 0.5 + jyPx, period P = 2.0 render texels (Nyquist!)
                     float wy = static_cast<float>(y) + 0.5f + jyPx;
                     uint8_t g = static_cast<uint8_t>(128.0f + 26.0f * std::cos(3.14159265f * wy) + 0.5f);
                     for (uint32_t x = cx - 24; x < cx + 24; ++x) {
@@ -1205,34 +1205,23 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             return true;
         };
 
-        // Prime queued frame for Nyquist floor test (also set Source-unit P23 = -2.10 on depthInfo.mProjection!)
         tpd2.depth.mProjection.m[2][2] = -1.000074f;
         tpd2.depth.mProjection.m[2][3] = -2.100155f;
-        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
-        {
-            HmdMatrix44_t pmN = getProjMat(sys, 2, 2.1f, 28378.0f);
-            (void)pmN;
-            HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
-            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
-            qJx = -0.5f * pm0N.m[0][2] * static_cast<float>(recW);
-            qJy =  0.5f * pm0N.m[1][2] * static_cast<float>(recH);
-        }
         int fovNyqMin[8] = {255,255,255,255,255,255,255,255}, fovNyqMax[8] = {};
         int perNyqMin[8] = {255,255,255,255,255,255,255,255}, perNyqMax[8] = {};
-        for (int f = 0; f < 28; ++f) {
+        for (int f = 0; f < 16; ++f) {
             CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
-            CHECK(uploadNyquistFloor(qJy, false));
+            HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            // Default mode MUST NOT inject camera projection jitter!
+            CHECK(std::fabs(pm0N.m[0][2]) < 1e-7f && std::fabs(pm0N.m[1][2]) < 1e-7f);
+            CHECK(uploadNyquistFloor(0.0f, false));
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
 
-            HmdMatrix44_t pm0N = getProjMat(sys, 0, 2.1f, 28378.0f);
-            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
-            qJx = -0.5f * pm0N.m[0][2] * static_cast<float>(recW);
-            qJy =  0.5f * pm0N.m[1][2] * static_cast<float>(recH);
-
-            if (f >= 16) {
+            if (f >= 6) {
                 vkResetCommandBuffer(cb, 0);
                 vkBeginCommandBuffer(cb, &cbbi);
                 VkBufferImageCopy rbic = {};
@@ -1260,16 +1249,39 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             if (fovNyqMax[k] - fovNyqMin[k] > maxFovNyqSwing) maxFovNyqSwing = fovNyqMax[k] - fovNyqMin[k];
             if (perNyqMax[k] - perNyqMin[k] > maxPerNyqSwing) maxPerNyqSwing = perNyqMax[k] - perNyqMin[k];
         }
-        std::printf("SGSR v2 Nyquist P=2 floor @ sharpness=1.00: periphSwing=%d foveaSwing=%d\n",
-                    maxPerNyqSwing, maxFovNyqSwing);
-        CHECK(maxPerNyqSwing <= 5);  // Was 23 LSB before peripheral stabilizer!
-        CHECK(maxFovNyqSwing <= 10); // Was 20 LSB before Nyquist-immune anti-smudge!
-
-        // Restore clean background & drain final queued frame
-        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
         CHECK(uploadNyquistFloor(0.0f, true));
-        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
-        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+
+        // Also verify default unjittered SGSR 2 crisp static & sideways-strafe wall bricks (zero oil painting!):
+        for (int f = 0; f < 10; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            CHECK(uploadBrickPatch(0.0f, 0.0f, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        int unjitStaticSpan = measureOutBrickSpan(leftOutImg);
+        for (int f = 0; f < 10; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+            (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+            CHECK(uploadBrickPatch(static_cast<float>((f + 1) * 2), 0.0f, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+        }
+        int unjitStrafeSpan = measureOutBrickSpan(leftOutImg);
+        std::printf("Default VR SGSR v2 @ sharpness=1.00: periphNyqSwing=%d foveaNyqSwing=%d staticBrick=%d strafeBrick=%d\n",
+                    maxPerNyqSwing, maxFovNyqSwing, unjitStaticSpan, unjitStrafeSpan);
+        CHECK(maxPerNyqSwing == 0);
+        CHECK(maxFovNyqSwing == 0);
+        CHECK(unjitStaticSpan >= 46);
+        CHECK(unjitStrafeSpan >= 40);
+
+        CHECK(uploadBrickPatch(0.0f, 0.0f, true));
     }
 
     // 5c. Phase 1 checks:

@@ -396,6 +396,10 @@ void HudApp::setCpuAffinity(bool enable) {
 }
 
 void HudApp::setGameBoost(bool enable) {
+    setGameBoostPreset(enable ? GameBoostPreset::Balanced : GameBoostPreset::Off);
+}
+
+void HudApp::setGameBoostPreset(GameBoostPreset preset) {
     GameInfo* g = findGame(selected_);
     if (!g || !g->supportsBoostCfg || enableBusy_) return;
     enableBusy_ = true;
@@ -405,27 +409,28 @@ void HudApp::setGameBoost(bool enable) {
     GameRuntime runtime = g->runtime;
     bool layerEnabled = g->enabled;
     bool cpuAffinity = g->cpuAffinity;
+    bool enable = (preset != GameBoostPreset::Off);
     LaunchOptionsClient* lo = lo_;
-    post([this, paths, appid, installDir, runtime, layerEnabled, cpuAffinity, enable, lo] {
+    post([this, paths, appid, installDir, runtime, layerEnabled, cpuAffinity, preset, enable, lo] {
         std::string err, verified;
-        bool ok = applyGameBoostFiles(installDir, enable, &err);
+        bool ok = applyGameBoostPreset(installDir, preset, &err);
         bool updatedLo = false;
         if (ok) {
             ProfilesDb db(paths.profilesJson());
             db.load();
-            db.setGameBoost(appid, enable);
+            db.setGameBoostPreset(appid, preset);
             if (layerEnabled && lo) {
                 std::string cur, loErr;
                 std::string newOpts = buildLaunchOptions(paths, appid, runtime, cpuAffinity, enable);
                 if (lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verified, loErr)) {
                     db.recordEnabled(appid, cur, newOpts);
-                    db.setGameBoost(appid, enable);
+                    db.setGameBoostPreset(appid, preset);
                     updatedLo = true;
                 }
             }
             db.save(nullptr);
         }
-        postResult([this, appid, enable, ok, err, updatedLo, verified] {
+        postResult([this, appid, preset, enable, ok, err, updatedLo, verified] {
             enableBusy_ = false;
             db_.load();
             if (!ok) {
@@ -433,14 +438,20 @@ void HudApp::setGameBoost(bool enable) {
                 return;
             }
             if (GameInfo* game = findGame(appid)) {
+                game->boostPreset = preset;
                 game->gameBoost = enable;
                 if (updatedLo) {
                     game->launchOptions = verified;
                     game->launchOptionsKnown = true;
                 }
             }
-            setStatus(StatusLine::Ok, enable ? "Boost Config ON \xC2\xB7 sf_vr_boost.cfg applied (next launch / save load)"
-                                             : "Boost Config OFF \xC2\xB7 untouched stock game cfgs restored");
+            if (enable) {
+                setStatus(StatusLine::Ok,
+                          strfmt("Boost %s \xC2\xB7 sf_vr_boost.cfg applied (next launch / map load)",
+                                 gameBoostPresetLabel(preset)));
+            } else {
+                setStatus(StatusLine::Ok, "Boost Off \xC2\xB7 untouched stock game cfgs restored");
+            }
         });
     });
 }
@@ -460,7 +471,8 @@ void HudApp::launchSelected() {
     bool layerEnabled = g->enabled;
     bool cpuAffinity = g->cpuAffinity;
     bool supportsBoost = g->supportsBoostCfg;
-    bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    GameBoostPreset boostPreset = supportsBoost ? g->boostPreset : GameBoostPreset::Off;
+    bool gameBoost = (boostPreset != GameBoostPreset::Off);
     LiveConfig live = live_;
     if (runtime != GameRuntime::LeptonAndroid) {
         live.setExtra("affinity", cpuAffinity ? "1" : "0");
@@ -468,11 +480,11 @@ void HudApp::launchSelected() {
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
 
-    post([this, paths, appid, name, installDir, runtime, layerEnabled, cpuAffinity, supportsBoost, gameBoost, live, lo, vr] {
+    post([this, paths, appid, name, installDir, runtime, layerEnabled, cpuAffinity, supportsBoost, boostPreset, gameBoost, live, lo, vr] {
         std::string err, verified;
         bool updatedLo = false;
         writeLiveConfigs(paths, appid, live, nullptr);
-        if (supportsBoost && !applyGameBoostFiles(installDir, gameBoost, &err)) {
+        if (supportsBoost && !applyGameBoostPreset(installDir, boostPreset, &err)) {
             postResult([this, err] {
                 launchBusy_ = false;
                 setStatus(StatusLine::Error, "Pre-launch boost cfg failed: " + err);
@@ -482,7 +494,7 @@ void HudApp::launchSelected() {
         ProfilesDb db(paths.profilesJson());
         db.load();
         db.setCpuAffinity(appid, cpuAffinity);
-        if (supportsBoost) db.setGameBoost(appid, gameBoost);
+        if (supportsBoost) db.setGameBoostPreset(appid, boostPreset);
         if (layerEnabled) {
             StageResult st = ensureLayersStaged(paths);
             if (!st.error.empty()) {
@@ -516,7 +528,7 @@ void HudApp::launchSelected() {
         if (vr && vr->connected()) launched = vr->launchApp(appid, err);
         if (!launched && lo) launched = lo->launchGame(appid, err);
 
-        postResult([this, appid, name, runtime, cpuAffinity, supportsBoost, gameBoost, launched, err, updatedLo, verified] {
+        postResult([this, appid, name, runtime, cpuAffinity, supportsBoost, boostPreset, gameBoost, launched, err, updatedLo, verified] {
             launchBusy_ = false;
             db_.load();
             if (updatedLo) {
@@ -538,7 +550,10 @@ void HudApp::launchSelected() {
             std::string note = (runtime != GameRuntime::LeptonAndroid)
                                    ? (cpuAffinity ? " \xC2\xB7 Affinity ON" : " \xC2\xB7 Affinity OFF")
                                    : "";
-            if (supportsBoost) note += gameBoost ? " \xC2\xB7 Boost ON" : " \xC2\xB7 Boost OFF";
+            if (supportsBoost) {
+                note += gameBoost ? (std::string(" \xC2\xB7 Boost ") + gameBoostPresetLabel(boostPreset))
+                                  : std::string(" \xC2\xB7 Boost Off");
+            }
             setStatus(StatusLine::Ok, "Launched " + name + note);
         });
     });
@@ -1224,70 +1239,74 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     int hi = segmented(ui, "next.hz", Rect{hx, y + 2, hW, rowH - 4}, kHzOpts, vrOk ? indexOf(kHzOptions, hz_) : -1, vrOk);
     if (hi >= 0) setHz(kHzOptions[hi]);
 
-    // Per-game CPU Affinity & Engine Boost Config togglers
+    // Per-game CPU Affinity toggle + 4-way Engine Boost Preset picker (Off / Perf / Bal / Qual)
     y += rowH + 8;
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.7f));
     y += 8;
     const float optH = 44;
-    float halfW = (r.w - 2 * x0 - 28) * 0.5f;
+    float innerW = r.w - 2 * x0;
+    float leftW = 282.0f;
 
     // Left column: CPU Affinity
     float ax = r.x + x0;
     std::string affLbl = "CPU Affinity";
     float affTw = ui.font.measure(affLbl, kBody);
-    Rect affInfo{ax + affTw + 10, y + optH * 0.5f - 12, 24, 24};
-    Ui::Hit aih = ui.interact("game.affinity.info", Rect{ax, y + 4, affTw + 42, optH - 8});
+    Rect affInfo{ax + affTw + 8, y + optH * 0.5f - 12, 24, 24};
+    Ui::Hit aih = ui.interact("game.affinity.info", Rect{ax, y + 4, affTw + 38, optH - 8});
     rowLabel(ui, Rect{ax, y, affTw + 4, optH}, affLbl);
     ui.dl.circle(affInfo.cx(), affInfo.cy(), 11, aih.hovered ? t.accent : t.well);
     ui.dl.stroke(affInfo, 12, 1.5f, aih.hovered ? t.accentHi : t.strokeHi);
     ui.dl.textIn(ui.font, affInfo, 15, aih.hovered ? rgb(0xFFFFFF) : t.dim, "i", Align::Center, 0.5f);
     if (aih.hovered) {
         tooltip_.show = true;
-        tooltip_.anchor = Rect{ax, y, halfW, optH};
+        tooltip_.anchor = Rect{ax, y, leftW, optH};
         tooltip_.title = "CPU Affinity Fix";
         tooltip_.text =
-            "Pins the game main thread to Cortex-X4 Prime (CPU 7) and separates render worker & DXVK "
-            "command threads onto dedicated 3.15 GHz A720 cores while avoiding softapmanager.";
+            "Pins the game main thread to Cortex-X4 Prime (CPU 7) and balances critical render & DXVK "
+            "threads across Cortex-A720 cores (CPU 2-6) while steering around softapmanager.";
     }
     bool affCapable = g && g->runtime != GameRuntime::LeptonAndroid;
     bool affOn = affCapable && g->cpuAffinity;
-    std::string affSub = !g ? "pick game" : (!affCapable ? "Lepton N/A" : (affOn ? "Prime + A720" : "OS default"));
-    Rect affSw{ax + halfW - 62, y + (optH - 34) * 0.5f, 62, 34};
-    ui.dl.textIn(ui.font, Rect{affInfo.right() + 8, y, affSw.x - affInfo.right() - 18, optH}, kSmall,
+    std::string affSub = !g ? "pick" : (!affCapable ? "N/A" : (affOn ? "A720" : "Off"));
+    Rect affSw{ax + leftW - 62, y + (optH - 34) * 0.5f, 62, 34};
+    ui.dl.textIn(ui.font, Rect{affInfo.right() + 4, y, affSw.x - affInfo.right() - 10, optH}, kSmall,
                  affOn ? t.good : t.faint, affSub, Align::Right, 0.2f);
     if (toggle(ui, "game.affinity", affSw, affOn, affCapable && !enableBusy_ && !launchBusy_)) {
         setCpuAffinity(!affOn);
     }
 
     // Center divider
-    ui.dl.rrect(Rect{r.cx() - 0.5f, y + 8, 1, optH - 16}, 0.5f, withAlpha(t.stroke, 0.8f));
+    float divX = ax + leftW + 12;
+    ui.dl.rrect(Rect{divX - 0.5f, y + 8, 1, optH - 16}, 0.5f, withAlpha(t.stroke, 0.8f));
 
-    // Right column: Engine Boost Config
-    float bx = r.cx() + 14;
-    std::string bstLbl = "Boost Config";
+    // Right column: Engine Boost Preset picker (Off / Perf / Bal / Qual)
+    float bx = divX + 12;
+    float rightW = (r.x + x0 + innerW) - bx;
+    std::string bstLbl = "Boost";
     float bstTw = ui.font.measure(bstLbl, kBody);
-    Rect bstInfo{bx + bstTw + 10, y + optH * 0.5f - 12, 24, 24};
-    Ui::Hit bih = ui.interact("game.boost.info", Rect{bx, y + 4, bstTw + 42, optH - 8});
+    Rect bstInfo{bx + bstTw + 8, y + optH * 0.5f - 12, 24, 24};
+    Ui::Hit bih = ui.interact("game.boost.info", Rect{bx, y + 4, bstTw + 38, optH - 8});
     rowLabel(ui, Rect{bx, y, bstTw + 4, optH}, bstLbl);
     ui.dl.circle(bstInfo.cx(), bstInfo.cy(), 11, bih.hovered ? t.accent : t.well);
     ui.dl.stroke(bstInfo, 12, 1.5f, bih.hovered ? t.accentHi : t.strokeHi);
     ui.dl.textIn(ui.font, bstInfo, 15, bih.hovered ? rgb(0xFFFFFF) : t.dim, "i", Align::Center, 0.5f);
     if (bih.hovered) {
         tooltip_.show = true;
-        tooltip_.anchor = Rect{bx, y, halfW, optH};
-        tooltip_.title = "Engine Boost Config (sf_vr_boost.cfg)";
+        tooltip_.anchor = Rect{bx, y, rightW, optH};
+        tooltip_.title = "Engine Boost Preset (sf_vr_boost.cfg)";
         tooltip_.text =
-            "Writes sf_vr_boost.cfg (Adreno LRZ r_fastzreject 0, 45 Hz interpolated server ticks, eye-tracked VRS, "
-            "1.5x shared 3D skybox, and DX90 Fresnel/refractive HL2 water). Toggle OFF to restore stock cfgs.";
+            "Off: untouched stock cfgs.  Perf: max FPS without water shaders (keeps 1.5x crisp skybox rocks).  "
+            "Bal: DX90 Fresnel/refractive HL2 water + 1.5x skybox (locked 80/90 Hz).  Qual: near-field planar "
+            "water reflections (r_ForceWaterLeaf 1, 20 m cutoff) + 8x aniso + LUT grading + shore detail (best @ 72 Hz).";
     }
     bool bstCapable = g && g->supportsBoostCfg;
-    bool bstOn = bstCapable && g->gameBoost;
-    std::string bstSub = !g ? "pick game" : (!bstCapable ? "Source N/A" : (bstOn ? "90 Hz cfg" : "Stock cfg"));
-    Rect bstSw{bx + halfW - 62, y + (optH - 34) * 0.5f, 62, 34};
-    ui.dl.textIn(ui.font, Rect{bstInfo.right() + 8, y, bstSw.x - bstInfo.right() - 18, optH}, kSmall,
-                 bstOn ? t.good : t.faint, bstSub, Align::Right, 0.2f);
-    if (toggle(ui, "game.boost", bstSw, bstOn, bstCapable && !enableBusy_ && !launchBusy_)) {
-        setGameBoost(!bstOn);
+    int bstSel = bstCapable ? static_cast<int>(g->boostPreset) : -1;
+    float segX = bstInfo.right() + 12;
+    Rect bstSeg{segX, y + 3, (bx + rightW) - segX, optH - 6};
+    int bi = segmented(ui, "game.boost", bstSeg, {"Off", "Perf", "Bal", "Qual"}, bstSel,
+                       bstCapable && !enableBusy_ && !launchBusy_);
+    if (bi >= 0) {
+        setGameBoostPreset(static_cast<GameBoostPreset>(bi));
     }
 }
 

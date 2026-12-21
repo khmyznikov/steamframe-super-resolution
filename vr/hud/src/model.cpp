@@ -396,17 +396,64 @@ void ProfilesDb::setCpuAffinity(uint32_t appid, bool on) {
     rec(appid).set("cpu_affinity", Json::boolean(on));
 }
 
+const char* gameBoostPresetId(GameBoostPreset p) {
+    switch (p) {
+        case GameBoostPreset::Perf:     return "perf";
+        case GameBoostPreset::Balanced: return "balanced";
+        case GameBoostPreset::Quality:  return "quality";
+        case GameBoostPreset::Off:
+        default:                        return "off";
+    }
+}
+
+const char* gameBoostPresetLabel(GameBoostPreset p) {
+    switch (p) {
+        case GameBoostPreset::Perf:     return "Performance";
+        case GameBoostPreset::Balanced: return "Balanced";
+        case GameBoostPreset::Quality:  return "Quality";
+        case GameBoostPreset::Off:
+        default:                        return "Off";
+    }
+}
+
+GameBoostPreset parseGameBoostPreset(const std::string& s, GameBoostPreset fallback) {
+    std::string v = toLower(trim(s));
+    if (v == "off" || v == "0" || v == "false" || v == "stock") return GameBoostPreset::Off;
+    if (v == "perf" || v == "performance" || v == "1") return GameBoostPreset::Perf;
+    if (v == "bal" || v == "balanced" || v == "2") return GameBoostPreset::Balanced;
+    if (v == "qual" || v == "quality" || v == "3") return GameBoostPreset::Quality;
+    return fallback;
+}
+
 bool ProfilesDb::hasGameBoost(uint32_t appid) const {
-    return db_.get(strfmt("%u", appid)).has("game_boost");
+    const Json& r = db_.get(strfmt("%u", appid));
+    return r.has("boost_preset") || r.has("game_boost");
 }
 
 bool ProfilesDb::gameBoost(uint32_t appid, bool defaultVal) const {
-    const Json& r = db_.get(strfmt("%u", appid));
-    return r.has("game_boost") ? r.get("game_boost").asBool(defaultVal) : defaultVal;
+    return gameBoostPreset(appid, defaultVal ? GameBoostPreset::Balanced : GameBoostPreset::Off) != GameBoostPreset::Off;
 }
 
 void ProfilesDb::setGameBoost(uint32_t appid, bool on) {
-    rec(appid).set("game_boost", Json::boolean(on));
+    setGameBoostPreset(appid, on ? GameBoostPreset::Balanced : GameBoostPreset::Off);
+}
+
+GameBoostPreset ProfilesDb::gameBoostPreset(uint32_t appid, GameBoostPreset defaultVal) const {
+    const Json& r = db_.get(strfmt("%u", appid));
+    if (r.has("boost_preset")) {
+        return parseGameBoostPreset(r.get("boost_preset").asString(""), defaultVal);
+    }
+    if (r.has("game_boost")) {
+        return r.get("game_boost").asBool(defaultVal != GameBoostPreset::Off) ? GameBoostPreset::Balanced
+                                                                              : GameBoostPreset::Off;
+    }
+    return defaultVal;
+}
+
+void ProfilesDb::setGameBoostPreset(uint32_t appid, GameBoostPreset preset) {
+    Json& r = rec(appid);
+    r.set("boost_preset", Json::string(gameBoostPresetId(preset)));
+    r.set("game_boost", Json::boolean(preset != GameBoostPreset::Off));
 }
 
 std::string findSourceBoostCfgDir(const std::string& installDir) {
@@ -418,53 +465,122 @@ std::string findSourceBoostCfgDir(const std::string& installDir) {
     return "";
 }
 
-bool isGameBoostAppliedOnDisk(const std::string& installDir) {
+GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir) {
     std::string cfgDir = findSourceBoostCfgDir(installDir);
-    return !cfgDir.empty() && isFile(joinPath(cfgDir, "sf_vr_boost.cfg"));
+    if (cfgDir.empty()) return GameBoostPreset::Off;
+    std::string text;
+    if (!readFile(joinPath(cfgDir, "sf_vr_boost.cfg"), text)) return GameBoostPreset::Off;
+    if (text.find("preset=perf") != std::string::npos || text.find("r_WaterDrawRefraction 0") != std::string::npos) {
+        return GameBoostPreset::Perf;
+    }
+    if (text.find("preset=quality") != std::string::npos || text.find("r_waterdrawreflection 1") != std::string::npos) {
+        return GameBoostPreset::Quality;
+    }
+    return GameBoostPreset::Balanced;
+}
+
+bool isGameBoostAppliedOnDisk(const std::string& installDir) {
+    return detectGameBoostPresetOnDisk(installDir) != GameBoostPreset::Off;
 }
 
 namespace {
 
-constexpr const char* kSfVrBoostCfgBody =
-    "// Steam Frame VR Boost + Adreno LRZ + Crisp 3D Skybox & HL2 Water (managed by sf_vr_hud)\n"
-    "hlvr_msaa 0\n"
-    "mat_antialias 0\n"
-    "mat_aaquality 0\n"
-    "mat_alphacoverage 1\n"
-    "mat_forceaniso 4\n"
-    "mat_reducefillrate 0\n\n"
-    "sv_alternateticks 1\n"
-    "cl_threaded_bone_setup 1\n"
-    "r_threaded_particles 1\n"
-    "r_queued_ropes 1\n"
-    "r_queued_decals 1\n"
-    "mat_queue_mode 2\n"
-    "mat_forcehardwaresync 0\n"
-    "r_fastzreject 0\n\n"
-    "hlvr_cheaper_sky 0\n"
-    "hlvr_shared_sky 1\n"
-    "hlvr_shared_sky_res_scale 1.5\n"
-    "hlvr_enable_foveated_rendering 1\n"
-    "hlvr_enable_eye_tracking 1\n"
-    "hlvr_foveation_radius1 0.50\n"
-    "hlvr_foveation_radius2 0.75\n"
-    "hlvr_foveation_radius3 0.88\n\n"
-    "r_WaterDrawRefraction 1\n"
-    "r_waterdrawreflection 0\n"
-    "r_waterforceexpensive 0\n"
-    "r_waterforcereflectentities 0\n"
-    "r_cheapwaterstart 800\n"
-    "r_cheapwaterend 1600\n\n"
-    "mat_disable_bloom 1\n"
-    "mat_colorcorrection 0\n"
-    "r_dynamic 0\n"
-    "muzzleflash_light 0\n"
-    "r_shadows 0\n"
-    "r_shadowrendertotexture 0\n"
-    "cl_ejectbrass 0\n"
-    "r_drawflecks 0\n"
-    "r_drawdetailprops 0\n"
-    "cl_detaildist 400\n";
+std::string buildSfVrBoostCfg(GameBoostPreset preset) {
+    const char* tag = gameBoostPresetId(preset);
+    std::string out = strfmt(
+        "// Steam Frame VR Boost (sf_vr_boost preset=%s, managed by sf_vr_hud)\n"
+        "hlvr_msaa 0\n"
+        "mat_antialias 0\n"
+        "mat_aaquality 0\n"
+        "mat_alphacoverage 1\n",
+        tag);
+
+    if (preset == GameBoostPreset::Quality) {
+        out += "mat_forceaniso 8\n"
+               "mat_reducefillrate 0\n\n";
+    } else if (preset == GameBoostPreset::Balanced) {
+        out += "mat_forceaniso 4\n"
+               "mat_reducefillrate 0\n\n";
+    } else {
+        out += "mat_forceaniso 4\n"
+               "mat_reducefillrate 1\n\n";
+    }
+
+    out += "sv_alternateticks 1\n"
+           "cl_threaded_bone_setup 1\n"
+           "r_threaded_particles 1\n"
+           "r_queued_ropes 1\n"
+           "r_queued_decals 1\n"
+           "mat_queue_mode 2\n"
+           "mat_forcehardwaresync 0\n"
+           "r_fastzreject 0\n\n"
+           // Keep crisp 9x (2304^2) shared 3D skybox horizon rocks across Perf, Balanced, and Quality
+           "hlvr_cheaper_sky 0\n"
+           "hlvr_shared_sky 1\n"
+           "hlvr_shared_sky_res_scale 1.5\n"
+           "hlvr_enable_foveated_rendering 1\n"
+           "hlvr_enable_eye_tracking 1\n"
+           "hlvr_foveation_radius1 0.50\n"
+           "hlvr_foveation_radius2 0.75\n"
+           "hlvr_foveation_radius3 0.88\n\n";
+
+    if (preset == GameBoostPreset::Perf) {
+        out += "r_WaterDrawRefraction 0\n"
+               "r_waterdrawreflection 0\n"
+               "r_waterforceexpensive 0\n"
+               "r_waterforcereflectentities 0\n"
+               "r_cheapwaterstart 0\n"
+               "r_cheapwaterend 0.1\n\n"
+               "mat_disable_bloom 1\n"
+               "mat_colorcorrection 0\n"
+               "r_dynamic 0\n"
+               "muzzleflash_light 0\n"
+               "r_shadows 0\n"
+               "r_shadowrendertotexture 0\n"
+               "cl_ejectbrass 0\n"
+               "r_drawflecks 0\n"
+               "r_drawdetailprops 0\n"
+               "cl_detaildist 400\n";
+    } else if (preset == GameBoostPreset::Balanced) {
+        out += "r_WaterDrawRefraction 1\n"
+               "r_waterdrawreflection 0\n"
+               "r_waterforceexpensive 0\n"
+               "r_waterforcereflectentities 0\n"
+               "r_cheapwaterstart 800\n"
+               "r_cheapwaterend 1600\n\n"
+               "mat_disable_bloom 1\n"
+               "mat_colorcorrection 0\n"
+               "r_dynamic 0\n"
+               "muzzleflash_light 0\n"
+               "r_shadows 0\n"
+               "r_shadowrendertotexture 0\n"
+               "cl_ejectbrass 0\n"
+               "r_drawflecks 0\n"
+               "r_drawdetailprops 0\n"
+               "cl_detaildist 400\n";
+    } else {
+        // Quality: optimized near-field (~9..20 m) planar world reflections + underwater leaf PVS culling +
+        // 8x anisotropic filtering + HL2 LUT color correction + shore detail props & impact debris
+        out += "r_WaterDrawRefraction 1\n"
+               "r_waterdrawreflection 1\n"
+               "r_waterforceexpensive 0\n"
+               "r_waterforcereflectentities 0\n"
+               "r_ForceWaterLeaf 1\n"
+               "r_cheapwaterstart 400\n"
+               "r_cheapwaterend 850\n\n"
+               "mat_disable_bloom 1\n"
+               "mat_colorcorrection 1\n"
+               "r_dynamic 0\n"
+               "muzzleflash_light 0\n"
+               "r_shadows 0\n"
+               "r_shadowrendertotexture 0\n"
+               "cl_ejectbrass 1\n"
+               "r_drawflecks 1\n"
+               "r_drawdetailprops 1\n"
+               "cl_detaildist 600\n";
+    }
+    return out;
+}
 
 std::string stripBoostExecLines(const std::string& text) {
     std::string out;
@@ -517,7 +633,7 @@ bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr,
 
 }  // namespace
 
-bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err) {
+bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset, std::string* err) {
     std::string cfgDir = findSourceBoostCfgDir(installDir);
     if (cfgDir.empty()) {
         if (err) *err = "no Source VR mod cfg directory found in " + installDir;
@@ -530,8 +646,8 @@ bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string
     std::string mobileOrigPath = joinPath(cfgDir, "mobile.cfg.orig");
     std::string configPath = joinPath(cfgDir, "config.cfg");
 
-    if (enable) {
-        if (!writeFileAtomic(boostPath, kSfVrBoostCfgBody, 0644, err)) return false;
+    if (preset != GameBoostPreset::Off) {
+        if (!writeFileAtomic(boostPath, buildSfVrBoostCfg(preset), 0644, err)) return false;
         if (!updateHookCfgFile(autoexecPath, true, err)) return false;
         if (!updateHookCfgFile(gameCfgPath, true, err)) return false;
         if (isFile(mobilePath)) {
@@ -544,7 +660,7 @@ bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string
                 std::string origBase;
                 if (!readFile(mobileOrigPath, origBase)) origBase = stripBoostExecLines(mobCur);
                 std::string patched = stripBoostExecLines(origBase) +
-                                      "\n// Apply Steam Frame 90 Hz overrides after server.dll exec mobile.cfg\n"
+                                      "\n// Apply Steam Frame VR Boost overrides after server.dll exec mobile.cfg\n"
                                       "exec sf_vr_boost.cfg\n";
                 if (!writeFileAtomic(mobilePath, patched, 0755, err)) return false;
             }
@@ -584,6 +700,10 @@ bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string
         }
     }
     return true;
+}
+
+bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err) {
+    return applyGameBoostPreset(installDir, enable ? GameBoostPreset::Balanced : GameBoostPreset::Off, err);
 }
 
 std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, bool enable, const std::string& procRoot) {
@@ -745,7 +865,15 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.enabled = launchOptionsEnabled(g.launchOptions);
             g.cpuAffinity = db.cpuAffinity(acf.appid, g.runtime != GameRuntime::LeptonAndroid);
             g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
-            g.gameBoost = g.supportsBoostCfg && db.gameBoost(acf.appid, isGameBoostAppliedOnDisk(idir));
+            if (g.supportsBoostCfg) {
+                GameBoostPreset onDisk = detectGameBoostPresetOnDisk(idir);
+                g.boostPreset = db.gameBoostPreset(acf.appid, onDisk);
+                // If sf_vr_boost.cfg was removed externally, keep Off unless DB explicitly chose a preset
+                if (onDisk == GameBoostPreset::Off && !db.hasGameBoost(acf.appid)) {
+                    g.boostPreset = GameBoostPreset::Off;
+                }
+            }
+            g.gameBoost = g.supportsBoostCfg && (g.boostPreset != GameBoostPreset::Off);
             readDiskSteamVrVideo(paths, acf.appid, g.targetPx, g.hz);
             games.push_back(std::move(g));
         }

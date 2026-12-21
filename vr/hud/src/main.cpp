@@ -674,6 +674,7 @@ int main(int argc, char** argv) {
             j.set("cpu_affinity", Json::boolean(g.cpuAffinity));
             j.set("supports_boost_cfg", Json::boolean(g.supportsBoostCfg));
             j.set("game_boost", Json::boolean(g.gameBoost));
+            j.set("boost_preset", Json::string(gameBoostPresetId(g.boostPreset)));
             j.set("target_px", Json::number(g.targetPx));
             j.set("hz", Json::number(g.hz));
             LiveConfig c = readLiveConfig(o.paths, g.appid);

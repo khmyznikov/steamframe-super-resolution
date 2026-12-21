@@ -130,6 +130,16 @@ LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFi
 enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy };
 const char* runtimeLabel(GameRuntime r);
 
+enum class GameBoostPreset : int {
+    Off      = 0,
+    Perf     = 1,
+    Balanced = 2,
+    Quality  = 3,
+};
+const char* gameBoostPresetId(GameBoostPreset p);
+const char* gameBoostPresetLabel(GameBoostPreset p);
+GameBoostPreset parseGameBoostPreset(const std::string& s, GameBoostPreset fallback = GameBoostPreset::Balanced);
+
 struct GameInfo {
     uint32_t appid = 0;
     std::string name;
@@ -142,7 +152,8 @@ struct GameInfo {
     int hz = 90;
     bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
     bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)
-    bool gameBoost = false;        // sf_vr_boost.cfg enabled
+    bool gameBoost = false;        // sf_vr_boost.cfg enabled (boostPreset != Off)
+    GameBoostPreset boostPreset = GameBoostPreset::Off;
     bool supported() const { return true; }
 };
 
@@ -175,6 +186,8 @@ public:
     bool hasGameBoost(uint32_t appid) const;
     bool gameBoost(uint32_t appid, bool defaultVal = false) const;
     void setGameBoost(uint32_t appid, bool on);
+    GameBoostPreset gameBoostPreset(uint32_t appid, GameBoostPreset defaultVal = GameBoostPreset::Off) const;
+    void setGameBoostPreset(uint32_t appid, GameBoostPreset preset);
     const Json& json() const { return db_; }
 
 private:
@@ -192,6 +205,8 @@ bool launchOptionsEnabled(const std::string& opts);
 // Source VR mod boost config management (e.g. Half-Life 2: VR Mod hlvr/cfg/sf_vr_boost.cfg).
 std::string findSourceBoostCfgDir(const std::string& installDir);
 bool isGameBoostAppliedOnDisk(const std::string& installDir);
+GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir);
+bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset, std::string* err = nullptr);
 bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err = nullptr);
 
 // Per-thread Snapdragon 8 Gen 3 CPU affinity planner & applier (Main -> CPU 7 Prime, Render & dxvk-cs -> free

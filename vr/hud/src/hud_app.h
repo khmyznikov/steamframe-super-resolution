@@ -82,6 +82,7 @@ public:
     void setEnabled(bool enable);
     void setCpuAffinity(bool enable);
     void setGameBoost(bool enable);
+    void setGameBoostPreset(GameBoostPreset preset);
     void launchSelected();
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);

@@ -808,29 +808,50 @@ static void testHudApp() {
     CHECK(d.click("library.refresh"));
     app.waitJobs();
     d.frame();
-    CHECK(d.click("game.boost"));
+    // Test all 4 Boost presets: Perf (1) -> Bal (2) -> Qual (3) -> Off (0)
+    CHECK(d.click("game.boost.1"));
     app.waitJobs();
     d.frame();
     CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=perf") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 0.1") != std::string::npos);
+
+    CHECK(d.click("game.boost.2"));
+    app.waitJobs();
+    d.frame();
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
+
+    CHECK(d.click("game.boost.3"));
+    app.waitJobs();
+    d.frame();
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=quality") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 850") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_forceaniso 8") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_colorcorrection 1") != std::string::npos);
+    CHECK_EQ(detectGameBoostPresetOnDisk(labCfg + "/../.."), GameBoostPreset::Quality);
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
     CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") != std::string::npos);
 
-    // Launch directly from HUD with Affinity ON + Boost ON
+    // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));
     app.waitJobs();
     d.frame();
     CHECK_EQ(vr.launchedAppId, 450390u);
     CHECK(vr.overlayHidden);
 
-    // Toggle Boost Config OFF -> restores stock mobile.cfg & config.cfg and removes +exec sf_vr_boost.cfg
-    CHECK(d.click("game.boost"));
+    // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg and removes +exec sf_vr_boost.cfg
+    CHECK(d.click("game.boost.0"));
     app.waitJobs();
     d.frame();
     CHECK(!fileExists(labCfg + "/sf_vr_boost.cfg"));

@@ -639,12 +639,14 @@ laser pointer.
     `live.ini`.
   - **Next launch:** `render_px` (`1440`–`2160`) plus SteamVR
     `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`
-    (`2160` / `2496` / `2880` / `3024` / `3408` px, `90` / `120` Hz), plus
+    (`2160` / `2496` / `2880` / `3024` / `3408` px, `72` / `80` / `90` / `120` Hz), plus
     per-title **CPU Affinity** (pins main thread to Cortex-X4 Prime `CPU 7` and
-    separates render worker + `dxvk-cs` onto dedicated `3.15 GHz` A720 cores
-    avoiding `softapmanager`, both live and on launch) and **Boost Config**
-    (writes or cleanly restores Source VR `sf_vr_boost.cfg` with Adreno LRZ
-    `r_fastzreject 0` and `45 Hz` interpolated server ticks).
+    balances critical render / DXVK threads across Cortex-A720 `CPU 2–6`
+    avoiding `softapmanager`, both live and on launch) and a 4-way **Boost**
+    preset picker (`Off` / `Perf` / `Bal` / `Qual` — writes or cleanly restores
+    Source VR `sf_vr_boost.cfg` with Adreno LRZ `r_fastzreject 0`, `45 Hz`
+    interpolated server ticks, `9×`-pixel `1.5×` shared 3D skybox, and tiered
+    HL2 water/aniso/LUT settings).
   - **Direct Launch button:** launches the selected VR game directly from the
     flyout (`IVRApplications::LaunchApplication("steam.app.<appid>")` with
     Steam CEF fallback), applying its current Upscaler, CPU Affinity, and Boost

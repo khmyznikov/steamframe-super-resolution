@@ -546,6 +546,9 @@ struct OpenVrState {
     struct ProjJitterSlot {
         float jx = 0.0f;
         float jy = 0.0f;
+        bool  jittered = false;
+        bool  valid = false;
+        bool  resync = false;
     };
     EyeGeometry     eyeGeom[2] = {};
     HmdMatrix34_t   lastWaitHmdPose = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
@@ -553,18 +556,22 @@ struct OpenVrState {
     float           appNearZ = 0.07f;
     float           appFarZ = 500.0f;
     uint64_t        sgsr2Submits[2] = {};
+    uint32_t        sgsr2WarmupLeft = 8;
     uint32_t        haltonPhaseIdx = 0;
     float           curFrameJx = 0.0f;
     float           curFrameJy = 0.0f;
+    bool            curFrameJittered = false;
     float           jitterSignX = 1.0f;
     float           jitterSignY = 1.0f;
     int             jitterRingOff = 0;
     ProjJitterSlot  projFifo[32] = {};
+    ProjJitterSlot  latchedSubmitJit = {};
     uint64_t        projFifoWrite = 0;
     uint64_t        projFifoRead = 0;
     uint64_t        lastProjWaitSeq = ~0ull;
     double          lastProjFrameMs = 0.0;
     int             lastProjEye = -1;
+    bool            submittedInCycle = false;
     uint64_t        waitPoseCalls = 0;
     uint64_t        projMatCalls = 0;
     uint64_t        jitExactMatches = 0;
@@ -879,10 +886,9 @@ static void pollLiveConfig(double now) {
         gSt.loggedJitterStatus = false;
         gSt.prevEyeValid[0] = false;
         gSt.prevEyeValid[1] = false;
-        gSt.projFifoWrite = gSt.projFifoRead = 0;
-        gSt.lastProjWaitSeq = ~0ull;
-        gSt.lastProjFrameMs = 0.0;
-        gSt.lastProjEye = -1;
+        // Keep projFifoWrite / projFifoRead intact so in-flight rendered frames in mat_queue_mode 2 / dxvk-submit
+        // never shift by 1-2 slots across mode switches; drain unjittered frames cleanly before re-enabling jitter!
+        gSt.sgsr2WarmupLeft = 4;
     }
 }
 
@@ -1792,16 +1798,17 @@ static void updateEyeGazeAndPublishLocked(
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
 }
 
-static float haltonSeq(uint32_t idx, uint32_t base) {
-    float f = 1.0f;
-    float r = 0.0f;
-    uint32_t i = idx;
-    while (i > 0u) {
-        f /= static_cast<float>(base);
-        r += f * static_cast<float>(i % base);
-        i /= base;
+// 4-phase Antithetic Rotated-Grid Super-Sampling (RGSS):
+// Consecutive frames form exact antithetic pairs [(+a,+b), (-a,-b)] and [(-b,+a), (+b,-a)] that
+// cancel 1st-order sub-pixel bias in 2 frames (40 Hz @ 80 Hz HMD), eliminating the 10 Hz 4-frame
+// negative-diagonal drift present in 8-phase Halton(2, 3).
+static void rgss4Jitter(uint32_t phaseIdx, float& outJx, float& outJy) {
+    switch (phaseIdx & 3u) {
+        case 0u: outJx =  0.125f; outJy =  0.375f; break;
+        case 1u: outJx = -0.125f; outJy = -0.375f; break;
+        case 2u: outJx = -0.375f; outJy =  0.125f; break;
+        default: outJx =  0.375f; outJy = -0.125f; break;
     }
-    return r - 0.5f;
 }
 
 static void mulAffine34(const HmdMatrix34_t& a, const HmdMatrix34_t& b, float out[12]) {
@@ -1969,8 +1976,8 @@ static bool shouldApplyJitter(int eEye, uint32_t& outW, uint32_t& outH) {
     const char* jitEnv = getenv("SF_VR_SGSR2_JITTER");
     if (jitEnv && strcmp(jitEnv, "0") == 0) return false;
     if (gSt.dispMode != DISP_SGSR2 && gSt.dispMode != DISP_SGSR2_SPLIT) return false;
-    // Start jittering only once 8 steady-state 3D depth frames have been submitted (skips startup/init calls)
-    if (!gSt.sgsr2DepthActive || gSt.sgsr2Submits[0] < 8) return false;
+    // Start jittering only once steady-state 3D depth frames are active and warmup/mode-switch drain completed
+    if (!gSt.sgsr2DepthActive || gSt.sgsr2Submits[0] < 8 || gSt.sgsr2WarmupLeft > 0) return false;
     outW = (gSt.inW > 0) ? gSt.inW : ((gSt.scaledRecW > 0) ? gSt.scaledRecW : 1536u);
     outH = (gSt.inH > 0) ? gSt.inH : ((gSt.scaledRecH > 0) ? gSt.scaledRecH : 1536u);
     return outW >= 64 && outH >= 64;
@@ -1987,34 +1994,42 @@ static HmdMatrix44_t hook_SysGetProjectionMatrix(void* self, int eEye, float fNe
     if (fNearZ > 0.001f) gSt.appNearZ = fNearZ;
     if (fFarZ > fNearZ)  gSt.appFarZ  = fFarZ;
     uint32_t w = 0, h = 0;
-    if (shouldApplyJitter(eEye, w, h)) {
-        // Generate Halton jitter strictly at GetProjectionMatrix frame boundaries and push into projFifo:
-        // Immune to async dxvk-submit WaitGetPoses(K+1) running ahead of Main-thread GetProjectionMatrix(K)!
-        double now = nowMs();
-        bool fifoEmpty = (gSt.projFifoWrite == gSt.projFifoRead);
-        bool newFrame = false;
-        if (fifoEmpty && (gSt.lastProjEye < 0 || (eEye == 0 && gSt.lastProjEye == 1))) {
-            newFrame = true;
-        } else if (eEye == 0 && gSt.lastProjEye == 1 &&
-                   (gSt.waitPoseCalls != gSt.lastProjWaitSeq || (now - gSt.lastProjFrameMs) > 2.5)) {
-            newFrame = true;
+
+    // Always track stereo rendered frames in projFifo across ALL modes from Frame 0 (pushing {0, 0, false}
+    // when unjittered!) so Source Engine mat_queue_mode 2 + dxvk-submit in-flight frames keep exact d == 0
+    // correspondence across startup and live SGSR1 <-> SGSR2 mode switches.
+    double now = nowMs();
+    bool fifoEmpty = (gSt.projFifoWrite == gSt.projFifoRead);
+    bool newFrame = false;
+    if (eEye == 0 && gSt.lastProjEye < 0) {
+        newFrame = true;
+    } else if (eEye == 0 && gSt.lastProjEye == 1 &&
+               (fifoEmpty || gSt.waitPoseCalls != gSt.lastProjWaitSeq || (now - gSt.lastProjFrameMs) > 2.5)) {
+        newFrame = true;
+    }
+    bool wantJit = shouldApplyJitter(eEye, w, h);
+    if (newFrame) {
+        if (wantJit) {
+            uint32_t phaseIdx = gSt.haltonPhaseIdx++;
+            rgss4Jitter(phaseIdx, gSt.curFrameJx, gSt.curFrameJy);
+            gSt.curFrameJittered = true;
+        } else {
+            gSt.curFrameJx = 0.0f;
+            gSt.curFrameJy = 0.0f;
+            gSt.curFrameJittered = false;
         }
-        if (newFrame) {
-            uint32_t phase = (gSt.haltonPhaseIdx++ & 7u) + 1u;
-            gSt.curFrameJx = haltonSeq(phase, 2u);
-            gSt.curFrameJy = haltonSeq(phase, 3u);
-            gSt.projFifo[gSt.projFifoWrite++ & 31u] = {gSt.curFrameJx, gSt.curFrameJy};
-            gSt.lastProjWaitSeq = gSt.waitPoseCalls;
-            gSt.lastProjFrameMs = now;
-        }
-        gSt.lastProjEye = eEye;
+        gSt.projFifo[gSt.projFifoWrite++ & 31u] = {gSt.curFrameJx, gSt.curFrameJy, gSt.curFrameJittered, true, false};
+        gSt.lastProjWaitSeq = gSt.waitPoseCalls;
+        gSt.lastProjFrameMs = now;
+    }
+    gSt.lastProjEye = eEye;
+
+    if (gSt.curFrameJittered && wantJit) {
         float jx = gSt.curFrameJx * gSt.jitterSignX;
         float jy = gSt.curFrameJy * gSt.jitterSignY;
         float p32 = (fabsf(mat.m[3][2]) > 0.1f) ? mat.m[3][2] : -1.0f;
         mat.m[0][2] += p32 * (2.0f * jx) / static_cast<float>(w);
         mat.m[1][2] -= p32 * (2.0f * jy) / static_cast<float>(h);
-    } else {
-        gSt.lastProjEye = -1;
     }
     return mat;
 }
@@ -2179,6 +2194,7 @@ static int hook_CompositorWaitGetPoses(
         loadInitialPathsAndTarget();
         pollLiveConfig(nowMs());
         gSt.waitPoseCalls++;
+        gSt.submittedInCycle = false;
         pollEyeGazeLocked();
         gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
@@ -2192,6 +2208,46 @@ static int hook_CompositorWaitGetPoses(
         }
     }
     return rc;
+}
+
+static void hook_CompositorPostPresentHandoff(void* self) {
+    using PFN_Handoff = void (*)(void*);
+    auto orig = reinterpret_cast<PFN_Handoff>(gSt.origCompVtbl[gSt.compSubmitSlot + 2]);
+    if (orig) orig(self);
+    if (gSt.sceneActive) {
+        SpinGuard lk;
+        // In DXVK OpenVR (0x1006af6f), PostPresentHandoff is called ONLY when Submit(0/1) was skipped for a frame.
+        // Pop the skipped frame's projection slot so projFifo never drifts across loading/skipped frames!
+        if (!gSt.submittedInCycle && gSt.projFifoWrite > gSt.projFifoRead) {
+            gSt.projFifoRead++;
+        }
+        gSt.submittedInCycle = false;
+    }
+}
+
+static void popStereoJitterSlotLocked(int eEye) {
+    if (eEye != 0) return;
+    gSt.submittedInCycle = true;
+    bool fifoResync = false;
+    uint64_t inFlight = (gSt.projFifoWrite >= gSt.projFifoRead) ? (gSt.projFifoWrite - gSt.projFifoRead) : 0u;
+    if (inFlight > 4u) {
+        gSt.projFifoRead = gSt.projFifoWrite - 1u;
+        inFlight = 1u;
+        fifoResync = true;
+        gSt.jitHeldWaits++;
+    }
+    if (inFlight > 0u) {
+        int64_t wantSlot = static_cast<int64_t>(gSt.projFifoRead) + static_cast<int64_t>(gSt.jitterRingOff);
+        if (wantSlot < 0) wantSlot = 0;
+        uint64_t readSlot = static_cast<uint64_t>(wantSlot);
+        if (readSlot >= gSt.projFifoWrite) readSlot = gSt.projFifoWrite - 1u;
+        gSt.latchedSubmitJit = gSt.projFifo[readSlot & 31u];
+        gSt.latchedSubmitJit.valid = true;
+        gSt.latchedSubmitJit.resync = fifoResync;
+        gSt.projFifoRead++;
+    } else {
+        gSt.latchedSubmitJit = {0.0f, 0.0f, false, false, fifoResync};
+    }
 }
 
 static int hook_CompositorSubmit(
@@ -2257,6 +2313,7 @@ static int hook_CompositorSubmit(
         if (eEye == 0) {
             pollLiveConfig(tCall0);
         }
+        popStereoJitterSlotLocked(eEye);
         syncThreadAffinitiesLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
         if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
@@ -2307,8 +2364,7 @@ static int hook_CompositorSubmit(
                 gSt.sgsr2DepthActive = false;
                 gSt.sgsr2JitterActive = false;
                 gSt.zeroCopyActive = false;
-                gSt.projFifoWrite = gSt.projFifoRead = 0;
-                gSt.lastProjEye = -1;
+                gSt.sgsr2WarmupLeft = 4;
                 gSt.lastUnpackMs = 0.0;
                 gSt.eyeDrawMsAcc = 0.0;
                 gSt.lastEndframeMs = tNow - tCall0;
@@ -2424,8 +2480,7 @@ static int hook_CompositorSubmit(
         if (!useSgsr2) {
             gSt.prevEyeValid[eEye] = false;
             gSt.sgsr2JitterActive = false;
-            gSt.projFifoWrite = gSt.projFifoRead = 0;
-            gSt.lastProjEye = -1;
+            gSt.sgsr2WarmupLeft = 4;
         }
         gSt.sgsr2DepthActive = useSgsr2;
 
@@ -2589,52 +2644,47 @@ static int hook_CompositorSubmit(
                 hmdPose = gSt.lastWaitHmdPose;
             }
 
-            // Pop exact per-frame Halton jitter pushed when GetProjectionMatrix recorded this frame into dxvk-cs!
+            // Consume stereo-atomic latched RGSS jitter slot popped on eEye == 0!
             float jx = 0.0f, jy = 0.0f;
-            bool fifoResync = false;
-            uint64_t inFlight = (gSt.projFifoWrite >= gSt.projFifoRead) ? (gSt.projFifoWrite - gSt.projFifoRead) : 0u;
-            if (inFlight > 4u) {
-                gSt.projFifoRead = gSt.projFifoWrite - 1u;
-                inFlight = 1u;
-                fifoResync = true;
-                gSt.jitHeldWaits++;
-            }
-            if (inFlight > 0u) {
-                int64_t wantSlot = static_cast<int64_t>(gSt.projFifoRead) + static_cast<int64_t>(gSt.jitterRingOff);
-                if (wantSlot < 0) wantSlot = 0;
-                uint64_t readSlot = static_cast<uint64_t>(wantSlot);
-                if (readSlot >= gSt.projFifoWrite) readSlot = gSt.projFifoWrite - 1u;
-                const auto& js = gSt.projFifo[readSlot & 31u];
+            const auto& js = gSt.latchedSubmitJit;
+            bool fifoResync = js.resync;
+            if (js.valid && js.jittered) {
                 jx = (uFlipped ? -1.0f : 1.0f) * js.jx * gSt.jitterSignX;
                 jy = (vFlipped ? -1.0f : 1.0f) * js.jy * gSt.jitterSignY;
                 gSt.sgsr2JitterActive = (fabsf(jx) + fabsf(jy) > 1e-4f);
-                if (eEye == 0 && gSt.sgsr2Submits[0] >= 8) gSt.jitExactMatches++;
+                if (eEye == 0) gSt.jitExactMatches++;
                 if (!gSt.loggedJitterStatus && gSt.sgsr2Submits[eEye] >= 14 &&
                     (gSt.sgsr2JitterActive || (gSt.jitterSignX == 0.0f && gSt.jitterSignY == 0.0f))) {
                     gSt.loggedJitterStatus = true;
-                    logMsg("SGSRv2 FIFO jitter active: inFlight=%llu ringOff=%d sx=%.0f sy=%.0f waitCalls=%llu projMatCalls=%llu submits=%llu jx=%.3f jy=%.3f",
-                           static_cast<unsigned long long>(inFlight), gSt.jitterRingOff, gSt.jitterSignX, gSt.jitterSignY,
+                    logMsg("SGSRv2 RGSS4 FIFO active: ringOff=%d sx=%.0f sy=%.0f waitCalls=%llu projMatCalls=%llu submits=%llu jx=%.3f jy=%.3f",
+                           gSt.jitterRingOff, gSt.jitterSignX, gSt.jitterSignY,
                            static_cast<unsigned long long>(gSt.waitPoseCalls),
                            static_cast<unsigned long long>(gSt.projMatCalls),
                            static_cast<unsigned long long>(gSt.sgsr2Submits[0]), jx, jy);
                 }
-                if (eEye == 1) {
-                    gSt.projFifoRead++;
-                }
             } else {
                 gSt.sgsr2JitterActive = false;
-                if (eEye == 0 && gSt.sgsr2Submits[0] >= 10) gSt.jitMisses++;
+                if (!js.valid && eEye == 0 && gSt.sgsr2Submits[0] >= 10 && gSt.sgsr2WarmupLeft == 0) {
+                    gSt.jitMisses++;
+                }
             }
             gSt.sgsr2Submits[eEye]++;
+            if (eEye == 1 && gSt.sgsr2Submits[0] >= 8 && gSt.sgsr2WarmupLeft > 0) {
+                gSt.sgsr2WarmupLeft--;
+            }
             gSt.activeJitterX[eEye] = jx;
             gSt.activeJitterY[eEye] = jy;
 
-            bool forceReset = fifoResync || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
+            bool forceReset = fifoResync || !js.jittered || ((nSubmitFlags & kSubmitFrameDiscontinuity) != 0);
             float uvCols[16] = {};
             bool revZ = false;
             float resetVal = 0.0f;
             computeUvToPrevUv(eEye, hmdPose, *depthInfo, tanX0, tanX1, tanY0, tanY1,
                               jx, jy, eyeInW, eyeInH, forceReset, uvCols, revZ, resetVal);
+            // Do not mark temporal history valid until a genuinely jittered frame has been reconstructed!
+            if (!js.jittered) {
+                gSt.prevEyeValid[eEye] = false;
+            }
 
             // Depth sub-rectangle: match stereo-atlas crop if depth has same 2WxH layout, else full per-eye depth
             int32_t dSubX = 0, dSubY = 0;
@@ -2899,6 +2949,9 @@ static void* hook_CoreGetGenericInterface(void* self, const char* pchNameAndVers
                 memcpy(gSt.hookCompVtbl, vptr, sizeof(gSt.hookCompVtbl));
                 gSt.hookCompVtbl[2] = reinterpret_cast<void*>(&hook_CompositorWaitGetPoses);
                 gSt.hookCompVtbl[gSt.compSubmitSlot] = reinterpret_cast<void*>(&hook_CompositorSubmit);
+                if (gSt.origCompVtbl[gSt.compSubmitSlot + 2] != nullptr) {
+                    gSt.hookCompVtbl[gSt.compSubmitSlot + 2] = reinterpret_cast<void*>(&hook_CompositorPostPresentHandoff);
+                }
                 *reinterpret_cast<void***>(iface) = gSt.hookCompVtbl;
                 logMsg("Hooked %s (%p) submitSlot=%d", pchNameAndVersion, iface, gSt.compSubmitSlot);
             }

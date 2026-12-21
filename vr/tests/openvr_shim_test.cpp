@@ -324,6 +324,8 @@ static void* gMockComp029Vtable[16] = {
     reinterpret_cast<void*>(&mockCompWrongSlot),           // [4] GetLastPoseForTrackedDeviceIndex
     reinterpret_cast<void*>(&mockComp029GetSubmitTexture), // [5] GetSubmitTexture (slot 5 in 029!)
     reinterpret_cast<void*>(&mockComp029Submit),           // [6] Submit (slot 6 in 029!)
+    reinterpret_cast<void*>(&mockNoop),                    // [7] ClearLastSubmittedFrame
+    reinterpret_cast<void*>(&mockNoop),                    // [8] PostPresentHandoff
 };
 static void** gMockComp029Obj = gMockComp029Vtable;
 
@@ -941,11 +943,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(staticJitterSwing <= 4); // Zero 8-phase Halton shake!
         CHECK(strafeSpan >= 28);       // Crisp strafing texture (no oil-paint wash)!
 
-        // (3) Async dxvk-submit pipeline ordering test (reproducing HL2VR dxvk_d3d9.dll 0x1006a942):
-        //     WaitGetPoses(K+1) executes BEFORE GetProjectionMatrix(K), while Submit(K) carries gamePose_K!
-        //     Shift a diagonal edge in srcImg by the EXACT (m[0][2], m[1][2]) jitter returned by GetProjectionMatrix(K)
-        //     and verify SGSR 2 cancels 100% of the diagonal Halton shift (old poseRing shifted by 1 frame and shook!).
-        auto uploadShiftedDiag = [&](float jxPx, float jyPx) -> bool {
+        // (3) Queued mat_queue_mode 2 + SGSR1 -> SGSR2 stationary mode-switch + PostPresentHandoff + 1x binary 45-deg edge:
+        //     Reproduce the exact live HL2VR pipeline depth (Submit(K-1) runs while Main thread records GetProjectionMatrix(K)),
+        //     flip SGSR1 -> SGSR2 with an unjittered frame already in flight + a skipped-Submit PostPresentHandoff frame,
+        //     and verify BOTH d == 0 ramp lock AND 1x binary 45-deg diagonal stability!
+        auto uploadShiftedDiag = [&](float jxPx, float jyPx, bool binaryStep) -> bool {
             uint8_t* mp2 = nullptr;
             if (vkMapMemory(dev, uploadMem, 0, uploadBytes, 0, reinterpret_cast<void**>(&mp2)) != VK_SUCCESS) return false;
             uint32_t cx = recW / 2;
@@ -955,9 +957,15 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                 for (uint32_t x = cx - 32; x < cx + 32; ++x) {
                     float wx = (static_cast<float>(x) + 0.5f - jxPx) - static_cast<float>(cx);
                     float wy = (static_cast<float>(y) + 0.5f + jyPx) - static_cast<float>(cy);
-                    float sd = (wx + wy) * 0.70710678f; // 45-degree diagonal ramp (top-left <-> bottom-right normal!)
-                    float cov = std::fmin(std::fmax(0.5f + sd * 0.35f, 0.0f), 1.0f);
-                    uint8_t g = static_cast<uint8_t>(60.0f + 160.0f * cov + 0.5f);
+                    uint8_t g = 0u;
+                    if (binaryStep) {
+                        // 1x point-sampled (0x MSAA) binary 45-degree silhouette (span = 170)
+                        g = ((wx + wy) >= 0.20f) ? 215u : 45u;
+                    } else {
+                        float sd = (wx + wy) * 0.70710678f;
+                        float cov = std::fmin(std::fmax(0.5f + sd * 0.35f, 0.0f), 1.0f);
+                        g = static_cast<uint8_t>(60.0f + 160.0f * cov + 0.5f);
+                    }
                     uint8_t* p = mp2 + (static_cast<size_t>(y) * atlasW + x) * 4;
                     p[0] = g; p[1] = g; p[2] = g; p[3] = 255u;
                 }
@@ -990,34 +998,70 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             return true;
         };
 
-        HmdMatrix44_t basePm = getProjMat(sys, 0, 3.0f, 20000.0f);
+        auto setLiveMode = [&](const char* modeName) {
+            if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+                FILE* f = std::fopen(lf, "wb");
+                if (f) {
+                    std::fprintf(f, "mode=%s\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.45\n", modeName);
+                    std::fclose(f);
+                }
+                struct timespec ts = {0, 270000000};
+                nanosleep(&ts, nullptr);
+            }
+        };
+
+        using PostHandoffFn = void (*)(void*);
+        auto postHandoff = reinterpret_cast<PostHandoffFn>(compVt[8]);
+
+        // Prime 1-frame mat_queue_mode 2 queue while in SGSR 1: Main thread records Frame 0 BEFORE Submit runs!
+        setLiveMode("sgsr1");
+        TrackedDevicePose_t qRp = {}, qGp = {};
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+        HmdMatrix44_t pmQueued = getProjMat(sys, 0, 3.0f, 20000.0f);
         (void)getProjMat(sys, 1, 3.0f, 20000.0f);
-        // Drain that probe frame first
-        tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
-        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
-        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
-        // Measure unjittered baseline P02/P12 from raw mock (0.0f, 0.0f in mockSys022GetProjectionMatrix!)
-        (void)basePm;
+        float qJx = -0.5f * pmQueued.m[0][2] * static_cast<float>(recW);
+        float qJy =  0.5f * pmQueued.m[1][2] * static_cast<float>(recH);
+
+        for (int f = 0; f < 3; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            // Submit(f-1) runs FIRST with previously queued (qJx, qJy), THEN Main thread records Frame f!
+            CHECK(uploadShiftedDiag(qJx, qJy, false));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            HmdMatrix44_t pmNext = getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
+        }
+
+        // Flip SGSR 1 -> SGSR 2 while the unjittered SGSR 1 frame (qJx==0, qJy==0) is STILL queued in flight!
+        setLiveMode("sgsr2");
+        // Also simulate one skipped Submit frame calling PostPresentHandoff (dxvk_d3d9 0x1006af6f)
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+        postHandoff(comp);
+        {
+            HmdMatrix44_t pmNext = getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
+        }
 
         int minDiagG = 255, maxDiagG = 0;
-        TrackedDevicePose_t asyncRp = {}, asyncGp = {};
-        CHECK(waitGetPoses(comp, &asyncRp, 1, &asyncGp, 1) == 0);
-        for (int f = 0; f < 16; ++f) {
-            // Exact HL2VR dxvk-submit async order: WaitGetPoses(K+1) runs BEFORE Main-thread GetProjectionMatrix(K)!
-            TrackedDevicePose_t aheadRp = {}, aheadGp = {};
-            CHECK(waitGetPoses(comp, &aheadRp, 1, &aheadGp, 1) == 0);
-            HmdMatrix44_t pmK = getProjMat(sys, 0, 3.0f, 20000.0f);
-            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
-            // Recover exact pixel jitter injected into pmK (mock base m[0][2]==0, m[1][2]==0, m[3][2]==-1):
-            float jxApplied = -0.5f * pmK.m[0][2] * static_cast<float>(recW);
-            float jyApplied =  0.5f * pmK.m[1][2] * static_cast<float>(recH);
-            CHECK(uploadShiftedDiag(jxApplied, jyApplied));
-            // Keep HMD pose stationary so we isolate pure Halton projection-jitter cancellation on the diagonal!
+        for (int f = 0; f < 20; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            CHECK(uploadShiftedDiag(qJx, qJy, false));
             tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
             CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
             leftOutImg = cap->lastImage;
             CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
-            if (f >= 8) {
+
+            HmdMatrix44_t pmNext = getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
+
+            if (f >= 12) {
                 vkResetCommandBuffer(cb, 0);
                 vkBeginCommandBuffer(cb, &cbbi);
                 VkBufferImageCopy rbic = {};
@@ -1036,11 +1080,67 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             }
         }
         int asyncDiagSwing = maxDiagG - minDiagG;
-        std::printf("SGSR v2 async dxvk-submit diagonal jitter check: minG=%d maxG=%d swing=%d\n",
-                    minDiagG, maxDiagG, asyncDiagSwing);
-        CHECK(asyncDiagSwing <= 3);
 
+        // (4) 1x point-sampled (0x MSAA) binary 45-degree diagonal silhouette across queued RGSS4 cycles:
+        int binHist[12][5][5] = {};
+        int binCollected = 0;
+        for (int f = 0; f < 24; ++f) {
+            CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
+            CHECK(uploadShiftedDiag(qJx, qJy, true));
+            tpd2.pose.mDeviceToAbsoluteTracking = fixedHmd;
+            CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+            leftOutImg = cap->lastImage;
+            CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+
+            HmdMatrix44_t pmNext = getProjMat(sys, 0, 3.0f, 20000.0f);
+            (void)getProjMat(sys, 1, 3.0f, 20000.0f);
+            qJx = -0.5f * pmNext.m[0][2] * static_cast<float>(recW);
+            qJy =  0.5f * pmNext.m[1][2] * static_cast<float>(recH);
+
+            if (f >= 12 && binCollected < 12) {
+                vkResetCommandBuffer(cb, 0);
+                vkBeginCommandBuffer(cb, &cbbi);
+                VkBufferImageCopy rbic = {};
+                rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                rbic.imageExtent = {3024, 3024, 1};
+                vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(leftOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+                vkEndCommandBuffer(cb);
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                uint8_t* rb = nullptr;
+                vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb));
+                for (int dy = 0; dy < 5; ++dy) {
+                    for (int dx = 0; dx < 5; ++dx) {
+                        binHist[binCollected][dy][dx] = rb[((1580ull + dy) * 3024ull + (1510ull + dx)) * 4ull + 1];
+                    }
+                }
+                vkUnmapMemory(dev, rbMem);
+                binCollected++;
+            }
+        }
+        // Drain the final queued frame so subsequent Phase 1/2/3 tests start with a clean srcImg!
+        CHECK(waitGetPoses(comp, &qRp, 1, &qGp, 1) == 0);
         CHECK(uploadBrickPatch(0.0f, 0.0f, true));
+        CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+        CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+
+        float binVisMaxSwing = 0.0f;
+        for (int dy = 0; dy < 5; ++dy) {
+            for (int dx = 0; dx < 5; ++dx) {
+                float lo = 255.0f, hi = 0.0f;
+                for (int t = 0; t + 1 < binCollected; ++t) {
+                    // 2-frame (<40 Hz) eye-integrated luminance across antithetic RGSS4 pairs
+                    float v2 = 0.5f * static_cast<float>(binHist[t][dy][dx] + binHist[t + 1][dy][dx]);
+                    if (v2 < lo) lo = v2;
+                    if (v2 > hi) hi = v2;
+                }
+                if ((hi - lo) > binVisMaxSwing) binVisMaxSwing = hi - lo;
+            }
+        }
+        std::printf("SGSR v2 queued SGSR1->SGSR2 switch + binary 45-deg check: rampSwing=%d binVisSwing=%.2f\n",
+                    asyncDiagSwing, binVisMaxSwing);
+        CHECK(asyncDiagSwing <= 3);
+        CHECK(binVisMaxSwing <= 16.0f);
     }
 
     // 5c. Phase 1 checks:

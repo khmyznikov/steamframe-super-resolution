@@ -5,8 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -47,7 +49,7 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 
 static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
-           k == "zerocopy" || k == "compfuse" || k == "fxaa" || k == "affinity" ||
+           k == "zerocopy" || k == "compfuse" || k == "fxaa" || k == "affinity" || k == "fdm" || k == "engine" ||
            k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
@@ -128,6 +130,15 @@ std::string HudPaths::telemetryContainer(uint32_t appid) const {
     return joinPath(sharedContainer, appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
 }
 std::string HudPaths::profilesJson() const { return joinPath(sharedHost(), "toolkit_profiles.json"); }
+std::string HudPaths::compositorLeaseHost() const {
+    if (const char* envP = getenv(kSfEnvCompositorLeaseFile); envP && envP[0]) return envP;
+    return joinPath(sharedHost(), "compositor_lease.bin");
+}
+std::string HudPaths::gazeBrokerHost() const {
+    if (const char* envP = getenv(kSfEnvGazeBrokerFile); envP && envP[0]) return envP;
+    return joinPath(sharedHost(), "gaze_broker.bin");
+}
+std::string HudPaths::gazeBrokerContainer() const { return joinPath(sharedContainer, "gaze_broker.bin"); }
 std::string HudPaths::sockHost() const { return joinPath(sharedHost(), "cdsp.sock"); }
 std::string HudPaths::sockContainer() const { return joinPath(sharedContainer, "cdsp.sock"); }
 std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
@@ -182,7 +193,9 @@ bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c
         }
     }
     std::string body = formatLiveIni(appCfg);
-    if (appid && !writeFileAtomic(paths.liveHost(appid), body, 0644, err)) return false;
+    if (appid) {
+        return writeFileAtomic(paths.liveHost(appid), body, 0644, err);
+    }
     return writeFileAtomic(paths.liveHost(0), body, 0644, err);
 }
 
@@ -192,6 +205,71 @@ LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFi
     if (!own) readFile(paths.liveHost(0), text);
     if (fromAppFile) *fromAppFile = own;
     return parseLiveIni(text);
+}
+
+namespace {
+uint64_t hudMonoNs() {
+    timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool writeBinaryPacketAtomic(const std::string& path, const void* data, size_t nBytes, mode_t mode) {
+    std::string dir = dirName(path);
+    if (!dir.empty() && !isDir(dir)) mkdirs(dir, 0755);
+    std::string tmp = path + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return false;
+    ssize_t w = write(fd, data, nBytes);
+    close(fd);
+    if (w != static_cast<ssize_t>(nBytes)) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    chmod(tmp.c_str(), mode);
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t scenePid,
+                          bool compFuse, bool isPassthru, bool fxaa, bool hud, double sharpness,
+                          uint64_t ttlNs) {
+    static uint64_t sLeaseSeq = 1u;
+    SfCompositorLeasePacket pkt = {};
+    pkt.magic           = kSfCompositorLeaseMagic;
+    pkt.version         = kSfCompositorLeaseVersion;
+    pkt.seq             = sLeaseSeq++;
+    pkt.heartbeatMonoNs = hudMonoNs();
+    pkt.ttlNs           = ttlNs;
+    pkt.activeAppId     = compFuse ? activeAppId : 0u;
+    pkt.scenePid        = compFuse ? scenePid : 0u;
+    pkt.compFuse        = (compFuse && activeAppId != 0u) ? 1u : 0u;
+    pkt.fxaa            = fxaa ? 1u : 0u;
+    pkt.hud             = hud ? 1u : 0u;
+    pkt.isPassthru      = isPassthru ? 1u : 0u;
+    pkt.sharpTier       = static_cast<uint8_t>((sharpness < 0.28) ? 0u : ((sharpness > 0.62) ? 2u : 1u));
+    return writeBinaryPacketAtomic(paths.compositorLeaseHost(), &pkt, sizeof(pkt), 0644);
+}
+
+bool revokeCompositorLease(const HudPaths& paths) {
+    return writeCompositorLease(paths, 0u, 0u, false, false, false, false, 0.45, 0u);
+}
+
+bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
+                           const float leftNdc[2], const float rightNdc[2]) {
+    SfGazeBrokerPacket pkt = {};
+    pkt.magic        = kSfGazeBrokerMagic;
+    pkt.version      = kSfGazeBrokerVersion;
+    pkt.seq          = (seq & ~1ULL) + 2ULL;
+    pkt.sampleMonoNs = hudMonoNs();
+    if (leftNdc)  { pkt.leftNdc[0]  = leftNdc[0];  pkt.leftNdc[1]  = leftNdc[1]; }
+    if (rightNdc) { pkt.rightNdc[0] = rightNdc[0]; pkt.rightNdc[1] = rightNdc[1]; }
+    pkt.hwValid = hwValid ? 1u : 0u;
+    return writeBinaryPacketAtomic(paths.gazeBrokerHost(), &pkt, sizeof(pkt), 0644);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -324,19 +402,44 @@ GameRuntime detectRuntime(const std::string& installPath) {
     return GameRuntime::HostProton;
 }
 
-void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz) {
+void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz,
+                          bool* outHadRes, bool* outHadHz) {
     targetPx = 3024;
     hz = 90;
+    if (outHadRes) *outHadRes = false;
+    if (outHadHz)  *outHadHz  = false;
     for (const std::string& cand : paths.steamvrSettingsCandidates()) {
         std::string text;
         Json root;
         if (!readFile(cand, text) || !Json::parse(text, root) || !root.isObject()) continue;
         const Json& sec = root.get(strfmt("steam.app.%u", appid));
-        if (sec.has("resolutionOverride")) targetPx = static_cast<int>(sec.get("resolutionOverride").asNumber(3024));
-        if (sec.has("preferredRefreshRate"))
+        if (sec.has("resolutionOverride")) {
+            targetPx = static_cast<int>(sec.get("resolutionOverride").asNumber(3024));
+            if (outHadRes) *outHadRes = true;
+        }
+        if (sec.has("preferredRefreshRate")) {
             hz = static_cast<int>(std::lround(sec.get("preferredRefreshRate").asNumber(90)));
+            if (outHadHz) *outHadHz = true;
+        }
         return;
     }
+}
+
+SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDir) {
+    if (appid == 658920u || !findSourceBoostCfgDir(installDir).empty()) {
+        return SF_ENGINE_SOURCE_DXVK9;
+    }
+    if (!installDir.empty()) {
+        if (isFile(joinPath(installDir, "UnityPlayer.dll")) ||
+            isDir(joinPath(installDir, "MonoBleedingEdge")) ||
+            appid == 1079800u || appid == 885000u || appid == 620980u) {
+            return SF_ENGINE_UNITY;
+        }
+        if (isDir(joinPath(installDir, "Engine/Binaries")) || appid == 846470u) {
+            return SF_ENGINE_UNREAL;
+        }
+    }
+    return SF_ENGINE_GENERIC;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -383,6 +486,34 @@ std::string ProfilesDb::recordDisabled(uint32_t appid) {
     return orig;
 }
 
+bool ProfilesDb::hasStockVideo(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).has("stock_video_recorded");
+}
+
+void ProfilesDb::recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz) {
+    Json& r = rec(appid);
+    if (r.get("stock_video_recorded").asBool(false)) return;
+    r.set("stock_video_recorded", Json::boolean(true));
+    r.set("orig_had_res", Json::boolean(hadRes));
+    r.set("orig_res", Json::number(origRes));
+    r.set("orig_had_hz", Json::boolean(hadHz));
+    r.set("orig_hz", Json::number(origHz));
+}
+
+bool ProfilesDb::getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz) const {
+    const Json& r = db_.get(strfmt("%u", appid));
+    if (!r.get("stock_video_recorded").asBool(false)) return false;
+    hadRes  = r.get("orig_had_res").asBool(false);
+    origRes = static_cast<int>(r.get("orig_res").asNumber(0));
+    hadHz   = r.get("orig_had_hz").asBool(false);
+    origHz  = static_cast<int>(r.get("orig_hz").asNumber(0));
+    return true;
+}
+
+void ProfilesDb::clearStockVideo(uint32_t appid) {
+    rec(appid).set("stock_video_recorded", Json::boolean(false));
+}
+
 bool ProfilesDb::hasCpuAffinity(uint32_t appid) const {
     return db_.get(strfmt("%u", appid)).has("cpu_affinity");
 }
@@ -396,33 +527,13 @@ void ProfilesDb::setCpuAffinity(uint32_t appid, bool on) {
     rec(appid).set("cpu_affinity", Json::boolean(on));
 }
 
-const char* gameBoostPresetId(GameBoostPreset p) {
-    switch (p) {
-        case GameBoostPreset::Perf:     return "perf";
-        case GameBoostPreset::Balanced: return "balanced";
-        case GameBoostPreset::Quality:  return "quality";
-        case GameBoostPreset::Off:
-        default:                        return "off";
-    }
+bool ProfilesDb::fdm(uint32_t appid, bool defaultVal) const {
+    const Json& r = db_.get(strfmt("%u", appid));
+    return r.has("fdm") ? r.get("fdm").asBool(defaultVal) : defaultVal;
 }
 
-const char* gameBoostPresetLabel(GameBoostPreset p) {
-    switch (p) {
-        case GameBoostPreset::Perf:     return "Performance";
-        case GameBoostPreset::Balanced: return "Balanced";
-        case GameBoostPreset::Quality:  return "Quality";
-        case GameBoostPreset::Off:
-        default:                        return "Off";
-    }
-}
-
-GameBoostPreset parseGameBoostPreset(const std::string& s, GameBoostPreset fallback) {
-    std::string v = toLower(trim(s));
-    if (v == "off" || v == "0" || v == "false" || v == "stock") return GameBoostPreset::Off;
-    if (v == "perf" || v == "performance" || v == "1") return GameBoostPreset::Perf;
-    if (v == "bal" || v == "balanced" || v == "2") return GameBoostPreset::Balanced;
-    if (v == "qual" || v == "quality" || v == "3") return GameBoostPreset::Quality;
-    return fallback;
+void ProfilesDb::setFdm(uint32_t appid, bool on) {
+    rec(appid).set("fdm", Json::boolean(on));
 }
 
 bool ProfilesDb::hasGameBoost(uint32_t appid) const {
@@ -456,385 +567,7 @@ void ProfilesDb::setGameBoostPreset(uint32_t appid, GameBoostPreset preset) {
     r.set("game_boost", Json::boolean(preset != GameBoostPreset::Off));
 }
 
-std::string findSourceBoostCfgDir(const std::string& installDir) {
-    if (installDir.empty()) return "";
-    for (const char* mod : {"hlvr/cfg", "episodic/cfg", "ep2/cfg"}) {
-        std::string cand = joinPath(installDir, mod);
-        if (isDir(cand)) return cand;
-    }
-    return "";
-}
-
-GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir) {
-    std::string cfgDir = findSourceBoostCfgDir(installDir);
-    if (cfgDir.empty()) return GameBoostPreset::Off;
-    std::string text;
-    if (!readFile(joinPath(cfgDir, "sf_vr_boost.cfg"), text)) return GameBoostPreset::Off;
-    if (text.find("preset=perf") != std::string::npos || text.find("mat_reducefillrate 1") != std::string::npos) {
-        return GameBoostPreset::Perf;
-    }
-    if (text.find("preset=quality") != std::string::npos || text.find("r_waterdrawreflection 1") != std::string::npos) {
-        return GameBoostPreset::Quality;
-    }
-    return GameBoostPreset::Balanced;
-}
-
-bool isGameBoostAppliedOnDisk(const std::string& installDir) {
-    return detectGameBoostPresetOnDisk(installDir) != GameBoostPreset::Off;
-}
-
 namespace {
-
-void removeTree(const std::string& path) {
-    if (path.empty()) return;
-    if (isDir(path)) {
-        for (const std::string& entry : listDir(path)) {
-            removeTree(joinPath(path, entry));
-        }
-        rmdir(path.c_str());
-    } else if (fileExists(path)) {
-        unlink(path.c_str());
-    }
-}
-
-bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
-    // Only rewrite above-water "Water" shader materials (leave *_beneath underwater VMTs untouched).
-    std::vector<std::string> lines = split(raw, '\n');
-    bool seenHeader = false;
-    bool isWaterShader = false;
-    bool isBeneath = false;
-    bool hasEnvmap = false;
-    for (const std::string& rawLine : lines) {
-        std::string line = rawLine;
-        size_t sl = line.find("//");
-        if (sl != std::string::npos) line = line.substr(0, sl);
-        std::string t = toLower(trim(line));
-        if (t.empty()) continue;
-        if (!seenHeader) {
-            seenHeader = true;
-            if (t == "\"water\"" || t == "water" || startsWith(t, "\"water\"") || startsWith(t, "water ")) {
-                isWaterShader = true;
-            }
-        }
-        if (t.find("$abovewater") != std::string::npos &&
-            (endsWith(t, "0") || endsWith(t, "\"0\""))) {
-            isBeneath = true;
-        }
-        if (t.find("$envmap") != std::string::npos && t.find("$envmaptint") == std::string::npos &&
-            t.find("$envmapframe") == std::string::npos && t.find("$envmapcontrast") == std::string::npos) {
-            hasEnvmap = true;
-        }
-    }
-    if (!isWaterShader || isBeneath) return false;
-
-    out.clear();
-    bool insertedEnvmap = hasEnvmap;
-    for (std::string line : lines) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::string code = line;
-        size_t sl = code.find("//");
-        if (sl != std::string::npos) code = code.substr(0, sl);
-        std::string lc = toLower(trim(code));
-
-        if (!insertedEnvmap && lc == "{") {
-            out += line + "\n\t\"$envmap\" \"env_cubemap\"\n";
-            insertedEnvmap = true;
-            continue;
-        }
-        if (lc.find("$reflecttexture") != std::string::npos) {
-            out += "\t// sf_vr_boost balanced: disabled screen-space $reflecttexture -> 3D world env_cubemap\n";
-            continue;
-        }
-        if (lc.find("$forceexpensive") != std::string::npos) {
-            out += "\t\"$forceexpensive\" \"0\"\n";
-            continue;
-        }
-        if (lc.find("$forcecheap") != std::string::npos) {
-            out += "\t\"$forcecheap\" \"0\"\n";
-            continue;
-        }
-        if (lc.find("$envmaptint") != std::string::npos && lc.find(".2") != std::string::npos) {
-            out += "\t\"$envmaptint\" \"[ .65 .65 .65]\"\n";
-            continue;
-        }
-        out += line + "\n";
-    }
-    return true;
-}
-
-uint16_t readLe16(const uint8_t* p) {
-    return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
-}
-uint32_t readLe32(const uint8_t* p) {
-    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-}
-
-bool readCString(const std::string& buf, size_t& pos, std::string& out) {
-    size_t nul = buf.find('\0', pos);
-    if (nul == std::string::npos) return false;
-    out = buf.substr(pos, nul - pos);
-    pos = nul + 1;
-    return true;
-}
-
-void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::string& customRoot) {
-    std::string dirBytes;
-    if (!readFile(vpkDirPath, dirBytes, 32u << 20) || dirBytes.size() < 12) return;
-    const auto* hdr = reinterpret_cast<const uint8_t*>(dirBytes.data());
-    if (readLe32(hdr) != 0x55aa1234u) return;
-    uint32_t ver = readLe32(hdr + 4);
-    uint32_t treeSz = readLe32(hdr + 8);
-    size_t hdrSz = (ver == 1u) ? 12u : (ver == 2u ? 28u : 0u);
-    if (hdrSz == 0u || hdrSz + treeSz > dirBytes.size()) return;
-
-    std::string prefix = vpkDirPath;
-    if (endsWith(prefix, "_dir.vpk")) prefix.resize(prefix.size() - 8);
-    else return;
-
-    size_t pos = hdrSz;
-    size_t treeEnd = hdrSz + treeSz;
-    std::string ext, path, fn;
-    while (pos < treeEnd && readCString(dirBytes, pos, ext) && !ext.empty()) {
-        std::string extLo = toLower(ext);
-        while (pos < treeEnd && readCString(dirBytes, pos, path) && !path.empty()) {
-            std::string pathLo = toLower(path);
-            bool wantDir = (extLo == "vmt") &&
-                           (startsWith(pathLo, "materials/nature") || startsWith(pathLo, "materials/dev") ||
-                            startsWith(pathLo, "materials/water"));
-            while (pos < treeEnd && readCString(dirBytes, pos, fn) && !fn.empty()) {
-                if (pos + 18 > treeEnd) return;
-                const auto* ep = reinterpret_cast<const uint8_t*>(dirBytes.data() + pos);
-                uint16_t preloadSz = readLe16(ep + 4);
-                uint16_t archIdx   = readLe16(ep + 6);
-                uint32_t entryOff  = readLe32(ep + 8);
-                uint32_t entryLen  = readLe32(ep + 12);
-                pos += 18;
-                if (pos + preloadSz > treeEnd) return;
-                std::string preload = dirBytes.substr(pos, preloadSz);
-                pos += preloadSz;
-
-                if (!wantDir || entryLen > (256u << 10)) continue;
-
-                std::string raw = preload;
-                if (entryLen > 0) {
-                    if (archIdx == 0x7fffu) {
-                        size_t dataOff = hdrSz + treeSz + entryOff;
-                        if (dataOff + entryLen > dirBytes.size()) continue;
-                        raw += dirBytes.substr(dataOff, entryLen);
-                    } else {
-                        std::string archPath = strfmt("%s_%03u.vpk", prefix.c_str(), unsigned(archIdx));
-                        FILE* af = std::fopen(archPath.c_str(), "rb");
-                        if (!af) continue;
-                        std::string tail(entryLen, '\0');
-                        bool okRead = (std::fseek(af, static_cast<long>(entryOff), SEEK_SET) == 0 &&
-                                       std::fread(&tail[0], 1, entryLen, af) == entryLen);
-                        std::fclose(af);
-                        if (!okRead) continue;
-                        raw += tail;
-                    }
-                }
-
-                std::string rewritten;
-                if (rewriteWaterVmtForBalanced(raw, rewritten)) {
-                    std::string outPath = joinPath(customRoot, path + "/" + fn + ".vmt");
-                    mkdirs(dirName(outPath), 0755);
-                    writeFileAtomic(outPath, rewritten, 0644, nullptr);
-                }
-            }
-        }
-    }
-}
-
-void syncBalancedWaterCustomMod(const std::string& installDir, const std::string& cfgDir, GameBoostPreset preset) {
-    std::string modDir = dirName(cfgDir);
-    if (modDir.empty()) return;
-    std::string customBoostDir = joinPath(joinPath(modDir, "custom"), "sf_vr_boost");
-    removeTree(customBoostDir);
-    if (preset != GameBoostPreset::Balanced) return;
-
-    mkdirs(customBoostDir, 0755);
-    for (const char* sub : {"hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
-        std::string vpk = joinPath(installDir, sub);
-        if (isFile(vpk)) extractBalancedWaterVmtsFromVpk(vpk, customBoostDir);
-    }
-}
-
-static constexpr const char* kManagedDxSupportMarker = "Managed by sf_vr_hud";
-
-// Source -vulkan (shaderapivk.dll) defaults mat_fastclip=0 (FCVAR_CHEAT) and routes water height
-// clipping through IDirect3DDevice9::SetClipPlane before CBaseWorldView::PushView pushes the
-// refraction view, intermittently slicing away shallow shoreline terrain on Right Eye.
-// Setting "NoUserClipPlanes" "1" in <mod>/dxsupport_override.cfg sets m_Caps.m_bUseFastClipping=1
-// natively at startup (no sv_cheats, immune to RevertAllCheatVars across map loads).
-bool syncSourceDxSupportOverride(const std::string& cfgDir, bool enable, std::string* err) {
-    std::string modDir = dirName(cfgDir);
-    if (modDir.empty()) return true;
-    std::string overridePath = joinPath(modDir, "dxsupport_override.cfg");
-    std::string existing;
-    bool hasExisting = readFile(overridePath, existing);
-    if (hasExisting && existing.find(kManagedDxSupportMarker) == std::string::npos) {
-        // Respect any user-authored dxsupport_override.cfg.
-        return true;
-    }
-    if (!enable) {
-        if (hasExisting) unlink(overridePath.c_str());
-        return true;
-    }
-    static const char* kBody =
-        "// Managed by sf_vr_hud (sf_vr_boost)\n"
-        "// Enables oblique near-plane FastClipping (m_bUseFastClipping=1) in shaderapivk.dll\n"
-        "// without FCVAR_CHEAT, preventing right-eye shoreline water refraction clipping.\n"
-        "\"dxsupport_override\"\n"
-        "{\n"
-        "\t\"0\"\n\t{\n\t\t\"name\" \"80\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
-        "\t\"1\"\n\t{\n\t\t\"name\" \"81\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
-        "\t\"2\"\n\t{\n\t\t\"name\" \"90\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
-        "\t\"3\"\n\t{\n\t\t\"name\" \"95\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
-        "\t\"4\"\n\t{\n\t\t\"name\" \"98\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
-        "}\n";
-    return writeFileAtomic(overridePath, kBody, 0644, err);
-}
-
-std::string buildSfVrBoostCfg(GameBoostPreset preset) {
-    const char* tag = gameBoostPresetId(preset);
-    std::string out = strfmt(
-        "// Steam Frame VR Boost (sf_vr_boost preset=%s, managed by sf_vr_hud)\n"
-        "hlvr_msaa 0\n"
-        "mat_antialias 0\n"
-        "mat_aaquality 0\n"
-        "mat_alphacoverage 1\n",
-        tag);
-
-    if (preset == GameBoostPreset::Quality) {
-        out += "mat_forceaniso 8\n"
-               "mat_reducefillrate 0\n\n";
-    } else if (preset == GameBoostPreset::Balanced) {
-        // Balanced pairs mat_reducefillrate 0 with hlvr/custom/sf_vr_boost water VMT overrides
-        // ($forceexpensive 0, $forcecheap 0, $refracttexture kept, $reflecttexture stripped) so
-        // Water_DX90 renders animated waterflow refraction + feathered shoreline (<950 u) blended
-        // with 3D world-locked env_cubemap reflections and zero planar reflection passes!
-        out += "mat_forceaniso 6\n"
-               "mat_reducefillrate 0\n\n";
-    } else {
-        out += "mat_forceaniso 4\n"
-               "mat_reducefillrate 1\n\n";
-    }
-
-    out += "sv_alternateticks 1\n"
-           "cl_threaded_bone_setup 1\n"
-           "r_threaded_particles 1\n"
-           "r_threaded_renderables 1\n"
-           "r_worldlistcache 1\n"
-           "r_queued_ropes 1\n"
-           "r_queued_decals 1\n"
-           "mat_queue_mode 2\n"
-           "mat_forcehardwaresync 0\n"
-           "r_fastzreject 0\n\n"
-           "hlvr_cheaper_sky 0\n"
-           "hlvr_shared_sky 1\n"
-           "hlvr_shared_sky_res_scale 1.5\n"
-           "hlvr_enable_foveated_rendering 1\n"
-           "hlvr_enable_eye_tracking 1\n"
-           "hlvr_foveation_radius1 0.50\n"
-           "hlvr_foveation_radius2 0.75\n"
-           "hlvr_foveation_radius3 0.88\n\n";
-
-    if (preset == GameBoostPreset::Perf) {
-        out += "r_WaterDrawRefraction 0\n"
-               "r_waterdrawreflection 0\n"
-               "r_waterforceexpensive 0\n"
-               "r_waterforcereflectentities 0\n"
-               "r_cheapwaterstart 500\n"
-               "r_cheapwaterend 1200\n\n"
-               "mat_disable_bloom 1\n"
-               "mat_colorcorrection 0\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
-               "cl_ejectbrass 0\n"
-               "r_drawflecks 0\n"
-               "r_drawdetailprops 0\n"
-               "cl_detaildist 400\n"
-               "cl_detailfade 200\n";
-    } else if (preset == GameBoostPreset::Balanced) {
-        // Balanced keeps animated _rt_WaterRefraction ripples + _rt_WaterRefraction.a shoreline feathering
-        // while stripping planar $reflecttexture in favor of 3D world-locked env_cubemap reflections,
-        // plus CPU-safe 800u detail grass (keeps 80 Hz CPU p95 < 12.5 ms).
-        out += "r_WaterDrawRefraction 1\n"
-               "r_waterdrawreflection 0\n"
-               "r_waterforceexpensive 0\n"
-               "r_waterforcereflectentities 0\n"
-               "r_ForceWaterLeaf 1\n"
-               "r_cheapwaterstart 450\n"
-               "r_cheapwaterend 950\n\n"
-               "mat_disable_bloom 1\n"
-               "mat_colorcorrection 0\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
-               "cl_ejectbrass 0\n"
-               "r_drawflecks 0\n"
-               "r_drawdetailprops 1\n"
-               "cl_detaildist 800\n"
-               "cl_detailfade 300\n";
-    } else {
-        // Quality: full 3D stereo planar water reflections + refraction + 8x anisotropic filtering +
-        // 1.5x shared 3D skybox + HL2 LUT color correction + full 1200u PC grass & impact debris (best @ 72 Hz)
-        out += "r_WaterDrawRefraction 1\n"
-               "r_waterdrawreflection 1\n"
-               "r_waterforceexpensive 0\n"
-               "r_waterforcereflectentities 0\n"
-               "r_ForceWaterLeaf 1\n"
-               "r_cheapwaterstart 600\n"
-               "r_cheapwaterend 1300\n\n"
-               "mat_disable_bloom 1\n"
-               "mat_colorcorrection 1\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
-               "cl_ejectbrass 1\n"
-               "r_drawflecks 1\n"
-               "r_drawdetailprops 1\n"
-               "cl_detaildist 1200\n"
-               "cl_detailfade 400\n";
-    }
-    return out;
-}
-
-std::string stripBoostExecLines(const std::string& text) {
-    std::string out;
-    for (const std::string& raw : split(text, '\n')) {
-        std::string t = trim(raw);
-        if (t == "exec sf_vr_boost.cfg" || t.find("sf_vr_boost.cfg") != std::string::npos ||
-            t.find("Apply Steam Frame") != std::string::npos) {
-            continue;
-        }
-        out += raw + "\n";
-    }
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-    if (!out.empty()) out += "\n";
-    return out;
-}
-
-bool updateHookCfgFile(const std::string& path, bool enable, std::string* err) {
-    std::string cur;
-    bool existed = readFile(path, cur);
-    std::string cleaned = existed ? stripBoostExecLines(cur) : std::string();
-    if (enable) {
-        std::string body = cleaned.empty() ? std::string("exec sf_vr_boost.cfg\n")
-                                           : (cleaned + "\nexec sf_vr_boost.cfg\n");
-        return writeFileAtomic(path, body, 0644, err);
-    }
-    if (!existed) return true;
-    if (trim(cleaned).empty()) {
-        unlink(path.c_str());
-        return true;
-    }
-    return writeFileAtomic(path, cleaned, 0644, err);
-}
 
 bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr, uint64_t& ticks) {
     size_t lp = statText.find('(');
@@ -854,83 +587,6 @@ bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr,
 }
 
 }  // namespace
-
-bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset, std::string* err) {
-    std::string cfgDir = findSourceBoostCfgDir(installDir);
-    if (cfgDir.empty()) {
-        if (err) *err = "no Source VR mod cfg directory found in " + installDir;
-        return false;
-    }
-    std::string boostPath = joinPath(cfgDir, "sf_vr_boost.cfg");
-    std::string autoexecPath = joinPath(cfgDir, "autoexec.cfg");
-    std::string gameCfgPath = joinPath(cfgDir, "game.cfg");
-    std::string mobilePath = joinPath(cfgDir, "mobile.cfg");
-    std::string mobileOrigPath = joinPath(cfgDir, "mobile.cfg.orig");
-    std::string configPath = joinPath(cfgDir, "config.cfg");
-
-    if (preset != GameBoostPreset::Off) {
-        if (!writeFileAtomic(boostPath, buildSfVrBoostCfg(preset), 0644, err)) return false;
-        if (!syncSourceDxSupportOverride(cfgDir, true, err)) return false;
-        syncBalancedWaterCustomMod(installDir, cfgDir, preset);
-        if (!updateHookCfgFile(autoexecPath, true, err)) return false;
-        if (!updateHookCfgFile(gameCfgPath, true, err)) return false;
-        if (isFile(mobilePath)) {
-            std::string mobCur;
-            if (readFile(mobilePath, mobCur)) {
-                if (!isFile(mobileOrigPath)) {
-                    std::string cleanOrig = stripBoostExecLines(mobCur);
-                    if (!writeFileAtomic(mobileOrigPath, cleanOrig, 0644, err)) return false;
-                }
-                std::string origBase;
-                if (!readFile(mobileOrigPath, origBase)) origBase = stripBoostExecLines(mobCur);
-                std::string patched = stripBoostExecLines(origBase) +
-                                      "\n// Apply Steam Frame VR Boost overrides after server.dll exec mobile.cfg\n"
-                                      "exec sf_vr_boost.cfg\n";
-                if (!writeFileAtomic(mobilePath, patched, 0755, err)) return false;
-            }
-        }
-        std::string cfgText;
-        if (readFile(configPath, cfgText)) {
-            size_t pos = cfgText.find("muzzleflash_light \"1\"");
-            if (pos != std::string::npos) {
-                cfgText.replace(pos, 21, "muzzleflash_light \"0\"");
-                writeFileAtomic(configPath, cfgText, 0644);
-            }
-        }
-        return true;
-    }
-
-    syncBalancedWaterCustomMod(installDir, cfgDir, GameBoostPreset::Off);
-    syncSourceDxSupportOverride(cfgDir, false, nullptr);
-    unlink(boostPath.c_str());
-    if (!updateHookCfgFile(autoexecPath, false, err)) return false;
-    if (!updateHookCfgFile(gameCfgPath, false, err)) return false;
-    if (isFile(mobileOrigPath)) {
-        std::string origBase;
-        if (readFile(mobileOrigPath, origBase)) {
-            if (!writeFileAtomic(mobilePath, origBase, 0755, err)) return false;
-        }
-        unlink(mobileOrigPath.c_str());
-    } else if (isFile(mobilePath)) {
-        std::string mobCur;
-        if (readFile(mobilePath, mobCur) && mobCur.find("sf_vr_boost.cfg") != std::string::npos) {
-            if (!writeFileAtomic(mobilePath, stripBoostExecLines(mobCur), 0755, err)) return false;
-        }
-    }
-    std::string cfgText;
-    if (readFile(configPath, cfgText)) {
-        size_t pos = cfgText.find("muzzleflash_light \"0\"");
-        if (pos != std::string::npos) {
-            cfgText.replace(pos, 21, "muzzleflash_light \"1\"");
-            writeFileAtomic(configPath, cfgText, 0644);
-        }
-    }
-    return true;
-}
-
-bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err) {
-    return applyGameBoostPreset(installDir, enable ? GameBoostPreset::Balanced : GameBoostPreset::Off, err);
-}
 
 std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, bool enable, const std::string& procRoot) {
     std::map<uint32_t, std::vector<int>> plan;
@@ -1087,9 +743,11 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.name = acf.name;
             g.installDir = idir;
             g.runtime = detectRuntime(idir);
+            g.engineProfile = detectEngineProfile(acf.appid, idir);
             g.launchOptions = db.lastKnownLaunchOptions(acf.appid);
             g.enabled = launchOptionsEnabled(g.launchOptions);
             g.cpuAffinity = db.cpuAffinity(acf.appid, g.runtime != GameRuntime::LeptonAndroid);
+            g.fdm = db.fdm(acf.appid, false);
             g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
             if (g.supportsBoostCfg) {
                 GameBoostPreset onDisk = detectGameBoostPresetOnDisk(idir);
@@ -1110,35 +768,118 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
     return games;
 }
 
-std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm) {
     if (runtime == GameRuntime::LeptonAndroid) {
+        const char* fdmPrefix = enableFdm
+            ? "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            : "VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_FOVE_LEVEL=0 ";
         return strfmt(
-            "VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "LEPTON_ENV_FOVE_LEVEL=0 LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1 LEPTON_ENV_SF_VR_DAEMON_SOCK=%s "
+            "%sLEPTON_ENV_SF_VR_ENABLE_OPENXR=1 LEPTON_ENV_SF_VR_DAEMON_SOCK=%s "
             "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %%command%%",
-            paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
+            fdmPrefix, paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
+        std::string vkOptPart = enableVkOpt ? " SF_VR_ENABLE_VK_OPT=1" : "";
+        std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
+                                  ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
+                                  : std::string();
         return strfmt(
-            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
             "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
-            paths.openvrShimHost().c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(),
-            paths.telemetryHost(appid).c_str(), tasksetPrefix, boostSuffix);
+            paths.openvrShimHost().c_str(), vkOptPart.c_str(), engPart.c_str(), paths.sockHost().c_str(),
+            paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix, boostSuffix);
     }
     return strfmt(
-        "ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
+        "SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
         "SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
         paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
         boostSuffix);
+}
+
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {
+    SfEngineProfile prof = (appid == 658920u || gameBoost) ? SF_ENGINE_SOURCE_DXVK9 : SF_ENGINE_GENERIC;
+    bool vkOpt = (runtime == GameRuntime::OpenVrLegacy) && (prof == SF_ENGINE_SOURCE_DXVK9);
+    return buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost, vkOpt, prof, /*enableFdm=*/false);
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime) {
     return buildLaunchOptions(paths, appid, runtime, /*cpuAffinity=*/true, /*gameBoost=*/false);
 }
 
-bool launchOptionsEnabled(const std::string& opts) { return opts.find(kEnableMarker) != std::string::npos; }
+bool launchOptionsEnabled(const std::string& opts) {
+    return opts.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+           opts.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos ||
+           opts.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+           opts.find("ENABLE_SF_VR_UPSCALE=1") != std::string::npos;
+}
+
+bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report) {
+    std::vector<std::string> issues;
+    ProfilesDb db(paths.profilesJson());
+    db.load();
+
+    std::string lo = db.lastKnownLaunchOptions(appid);
+    if (launchOptionsEnabled(lo)) {
+        issues.push_back("LaunchOptions still contain SF_VR_ENABLE_* markers");
+    }
+
+    // Check localconfig.vdf files under userdata/*/config/localconfig.vdf if present
+    std::string userdataDir = joinPath(paths.steamRoot, "userdata");
+    if (isDir(userdataDir)) {
+        for (const std::string& u : listDir(userdataDir)) {
+            std::string lcfg;
+            if (readFile(joinPath(userdataDir, u + "/config/localconfig.vdf"), lcfg, 16u << 20)) {
+                std::vector<std::string> toks = vdfTokens(lcfg);
+                std::string appStr = strfmt("%u", appid);
+                for (size_t i = 0; i + 2 < toks.size(); ++i) {
+                    if (toks[i] == appStr && toks[i + 1] == "{") {
+                        int depth = 1;
+                        for (size_t j = i + 2; j < toks.size() && depth > 0; ++j) {
+                            if (toks[j] == "{") ++depth;
+                            else if (toks[j] == "}") --depth;
+                            else if (depth == 1 && toLower(toks[j]) == "launchoptions" && j + 1 < toks.size()) {
+                                if (launchOptionsEnabled(toks[j + 1]) ||
+                                    toks[j + 1].find("sf_vr_boost.cfg") != std::string::npos ||
+                                    toks[j + 1].find("libsf_vr_openvr_upscale.so") != std::string::npos) {
+                                    issues.push_back("localconfig.vdf LaunchOptions modified: " + toks[j + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check compositor_lease.bin is not actively targeting this appid
+    std::string leaseBytes;
+    if (readFile(paths.compositorLeaseHost(), leaseBytes, 256) && leaseBytes.size() == sizeof(SfCompositorLeasePacket)) {
+        SfCompositorLeasePacket pkt = {};
+        std::memcpy(&pkt, leaseBytes.data(), sizeof(pkt));
+        if (sfEvaluateCompositorLease(pkt, hudMonoNs()) != 0u && pkt.activeAppId == appid) {
+            issues.push_back("compositor_lease.bin is still active for this AppID");
+        }
+    }
+
+    // Check game directory for Source boost files
+    for (const GameInfo& g : discoverGames(paths, db)) {
+        if (g.appid != appid) continue;
+        std::string srcLeft = verifySourceInstallDirStock(g.installDir);
+        if (!srcLeft.empty()) issues.push_back(srcLeft);
+    }
+
+    if (issues.empty()) {
+        report = strfmt("PASS: AppID %u verified 100%% stock (LaunchOptions clean, compositor lease inactive, game files clean)\n",
+                        appid);
+        return true;
+    }
+    report = strfmt("FAIL: AppID %u has %zu non-stock item(s):\n", appid, issues.size());
+    for (const std::string& it : issues) report += "  - " + it + "\n";
+    return false;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Layer staging
@@ -1163,8 +904,8 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         layer.set("api_version", Json::string("1.1"));
         layer.set("implementation_version", Json::string("1"));
         layer.set("description", Json::string("Steam Frame zero-copy Hexagon v75 CDSP stereo VR super-resolution layer"));
-        layer.set("_enable_environment", Json::string("ENABLE_SF_VR_UPSCALE"));
-        layer.set("disable_environment", Json::string("DISABLE_SF_VR_UPSCALE"));
+        layer.set("_enable_environment", Json::string("SF_VR_ENABLE_OPENXR"));
+        layer.set("disable_environment", Json::string("SF_VR_DISABLE_OPENXR"));
         Json manifest = Json::object();
         manifest.set("file_format_version", Json::string("1.0.0"));
         manifest.set("api_layer", layer);
@@ -1196,8 +937,8 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         layer.set("api_version", Json::string("1.1"));
         layer.set("implementation_version", Json::string("1"));
         layer.set("description", Json::string("Steam Frame OpenXR Toolkit layer (Host/Proton Vulkan)"));
-        layer.set("enable_environment", Json::string("ENABLE_SF_VR_UPSCALE"));
-        layer.set("disable_environment", Json::string("DISABLE_SF_VR_UPSCALE"));
+        layer.set("enable_environment", Json::string("SF_VR_ENABLE_OPENXR"));
+        layer.set("disable_environment", Json::string("SF_VR_DISABLE_OPENXR"));
         Json manifest = Json::object();
         manifest.set("file_format_version", Json::string("1.0.0"));
         manifest.set("api_layer", layer);
@@ -1232,9 +973,9 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         funcs.set("vkGetInstanceProcAddr", Json::string("sf_msrtss_GetInstanceProcAddr"));
         funcs.set("vkGetDeviceProcAddr", Json::string("sf_msrtss_GetDeviceProcAddr"));
         Json disEnv = Json::object();
-        disEnv.set("DISABLE_SF_VR_UPSCALE", Json::string("1"));
+        disEnv.set("SF_VR_DISABLE_VK_OPT", Json::string("1"));
         Json enEnv = Json::object();
-        enEnv.set("ENABLE_SF_VR_UPSCALE", Json::string("1"));
+        enEnv.set("SF_VR_ENABLE_VK_OPT", Json::string("1"));
         Json vkLayer = Json::object();
         vkLayer.set("name", Json::string("VK_LAYER_SF_vr_msrtss"));
         vkLayer.set("type", Json::string("GLOBAL"));
@@ -1269,7 +1010,9 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         funcs.set("vkGetDeviceProcAddr", Json::string("sf_comp_GetDeviceProcAddr"));
         Json disEnv = Json::object();
         disEnv.set("DISABLE_SF_VR_COMPOSITOR", Json::string("1"));
-        disEnv.set("ENABLE_SF_VR_UPSCALE", Json::string("1"));
+        disEnv.set("SF_VR_ENABLE_OPENXR", Json::string("1"));
+        disEnv.set("SF_VR_ENABLE_OPENVR", Json::string("1"));
+        disEnv.set("SF_VR_ENABLE_VK_OPT", Json::string("1"));
         Json vkLayer = Json::object();
         vkLayer.set("name", Json::string("VK_LAYER_SF_vr_compositor"));
         vkLayer.set("type", Json::string("GLOBAL"));
@@ -1378,6 +1121,27 @@ double sumRails(const std::string& root, std::initializer_list<const char*> rail
 
 HwTelemetry readHwTelemetry(const std::string& root) {
     HwTelemetry h;
+    // Dynamically resolve hwmon directories by sensor `name` when available (survives kernel renumbering),
+    // falling back to Steam Frame's canonical hwmon51/52/53/29/50 paths for synthetic unit-test trees.
+    std::string hwmonBase = root + "/sys/class/hwmon";
+    std::string fanPath, gpuTempPath;
+    if (isDir(hwmonBase)) {
+        for (const std::string& entry : listDir(hwmonBase)) {
+            if (!startsWith(entry, "hwmon")) continue;
+            std::string nm;
+            if (!readFile(hwmonBase + "/" + entry + "/name", nm, 128)) continue;
+            nm = toLower(trim(nm));
+            if (fanPath.empty() && (nm.find("fan") != std::string::npos || nm.find("pwm") != std::string::npos) &&
+                isFile(hwmonBase + "/" + entry + "/fan1_input")) {
+                fanPath = "/sys/class/hwmon/" + entry + "/fan1_input";
+            }
+            if (gpuTempPath.empty() && (nm.find("gpu") != std::string::npos || nm.find("gpuss") != std::string::npos) &&
+                isFile(hwmonBase + "/" + entry + "/temp1_input")) {
+                gpuTempPath = "/sys/class/hwmon/" + entry + "/temp1_input";
+            }
+        }
+    }
+
     // MAX34417 micro-watt rails on Steam Frame
     h.totalW = sumRails(root, {"/sys/class/hwmon/hwmon53/power1_input"}, 1e-6);
     h.gpuW = sumRails(root, {"/sys/class/hwmon/hwmon52/power1_input"}, 1e-6);
@@ -1392,8 +1156,10 @@ HwTelemetry readHwTelemetry(const std::string& root) {
                       1e-6);
     double v = 0.0;
     if (readSysNumber(root, "/sys/class/devfreq/3d00000.gpu/cur_freq", v)) h.gpuMhz = std::floor(v / 1e6);
-    if (readSysNumber(root, "/sys/class/hwmon/hwmon29/temp1_input", v)) h.gpuTempC = v / 1000.0;
-    if (readSysNumber(root, "/sys/class/hwmon/hwmon50/fan1_input", v)) h.fanRpm = v;
+    const char* gt = gpuTempPath.empty() ? "/sys/class/hwmon/hwmon29/temp1_input" : gpuTempPath.c_str();
+    if (readSysNumber(root, gt, v)) h.gpuTempC = v / 1000.0;
+    const char* fn = fanPath.empty() ? "/sys/class/hwmon/hwmon50/fan1_input" : fanPath.c_str();
+    if (readSysNumber(root, fn, v)) h.fanRpm = v;
     return h;
 }
 

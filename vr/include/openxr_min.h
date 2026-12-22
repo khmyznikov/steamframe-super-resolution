@@ -54,6 +54,7 @@ typedef struct XrSwapchain_T* XrSwapchain;
 #define XR_ERROR_API_VERSION_UNSUPPORTED -4
 #define XR_ERROR_INITIALIZATION_FAILED   -6
 #define XR_ERROR_FUNCTION_UNSUPPORTED    -7
+#define XR_ERROR_EXTENSION_NOT_PRESENT   -9
 #define XR_ERROR_HANDLE_INVALID          -12
 #define XR_ERROR_SIZE_INSUFFICIENT       -18
 
@@ -63,6 +64,7 @@ typedef struct XrSwapchain_T* XrSwapchain;
 #define XR_TYPE_SESSION_CREATE_INFO               8
 #define XR_TYPE_SWAPCHAIN_CREATE_INFO             9
 #define XR_TYPE_COMPOSITION_LAYER_PROJECTION      35
+#define XR_TYPE_COMPOSITION_LAYER_QUAD            36
 #define XR_TYPE_FRAME_END_INFO                    44
 #define XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW 48
 #define XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO      55
@@ -74,6 +76,12 @@ typedef struct XrSwapchain_T* XrSwapchain;
 #define XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR     1000090001
 #define XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR 1000024001
 #define XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR          1000024004
+
+/* XR_META_foveation_eye_tracked (natively exported by Steam Frame vrclient.so on Host & Lepton Android) */
+#define XR_TYPE_FOVEATION_EYE_TRACKED_PROFILE_CREATE_INFO_META 1000200000
+#define XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META               1000200001
+#define XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META   1000200002
+#define XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META          0x00000001ULL
 
 #define XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO 2
 
@@ -223,6 +231,8 @@ typedef struct XrSwapchainImageReleaseInfo {
 typedef struct XrOffset2Di { int32_t x; int32_t y; } XrOffset2Di;
 typedef struct XrExtent2Di { int32_t width; int32_t height; } XrExtent2Di;
 typedef struct XrRect2Di   { XrOffset2Di offset; XrExtent2Di extent; } XrRect2Di;
+typedef struct XrVector2f  { float x; float y; } XrVector2f;
+typedef struct XrExtent2Df { float width; float height; } XrExtent2Df;
 
 typedef struct XrSwapchainSubImage {
     XrSwapchain swapchain;
@@ -259,6 +269,30 @@ typedef struct XrCompositionLayerProjection {
     const XrCompositionLayerProjectionView* views;
 } XrCompositionLayerProjection;
 
+typedef struct XrCompositionLayerQuad {
+    XrStructureType     type;
+    const void*         next;
+    XrFlags64           layerFlags;
+    XrSpace             space;
+    XrEyeVisibility     eyeVisibility;
+    XrSwapchainSubImage subImage;
+    XrPosef             pose;
+    XrExtent2Df         size;
+} XrCompositionLayerQuad;
+
+typedef struct XrFoveationEyeTrackedStateMETA {
+    XrStructureType type;
+    void*           next;
+    XrVector2f      foveationCenter[2];
+    XrFlags64       flags;
+} XrFoveationEyeTrackedStateMETA;
+
+#ifdef __cplusplus
+static_assert(sizeof(XrFoveationEyeTrackedStateMETA) == 40, "XrFoveationEyeTrackedStateMETA ABI mismatch");
+static_assert(offsetof(XrFoveationEyeTrackedStateMETA, foveationCenter) == 16, "foveationCenter offset mismatch");
+static_assert(offsetof(XrFoveationEyeTrackedStateMETA, flags) == 32, "flags offset mismatch");
+#endif
+
 typedef struct XrFrameEndInfo {
     XrStructureType                            type;
     const void*                                next;
@@ -293,6 +327,8 @@ typedef XrResult (XRAPI_PTR *PFN_xrAcquireSwapchainImage)(
 typedef XrResult (XRAPI_PTR *PFN_xrWaitSwapchainImage)(XrSwapchain swapchain, const XrSwapchainImageWaitInfo* waitInfo);
 typedef XrResult (XRAPI_PTR *PFN_xrReleaseSwapchainImage)(XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* releaseInfo);
 typedef XrResult (XRAPI_PTR *PFN_xrEndFrame)(XrSession session, const XrFrameEndInfo* frameEndInfo);
+typedef XrResult (XRAPI_PTR *PFN_xrGetFoveationEyeTrackedStateMETA)(
+    XrSession session, XrFoveationEyeTrackedStateMETA* foveationState);
 
 /* OpenXR Loader <-> API Layer Negotiation Interface (v1) */
 typedef enum XrLoaderInterfaceStructs {

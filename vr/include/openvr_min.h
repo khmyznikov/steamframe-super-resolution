@@ -257,6 +257,7 @@ typedef uint32_t (*GetCurrentSceneProcessId)();
 typedef void (*SetInt32)(const char*, const char*, int32_t, EVRSettingsError*);
 typedef int32_t (*GetInt32)(const char*, const char*, EVRSettingsError*);
 typedef float (*GetFloat)(const char*, const char*, EVRSettingsError*);
+typedef void (*RemoveKeyInSection)(const char*, const char*, EVRSettingsError*);
 // IVRCompositor
 typedef bool (*GetFrameTiming)(Compositor_FrameTiming*, uint32_t);
 typedef void (*GetCumulativeStats)(Compositor_CumulativeStats*, uint32_t);

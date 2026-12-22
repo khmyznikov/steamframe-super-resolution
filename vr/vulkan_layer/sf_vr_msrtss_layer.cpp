@@ -23,6 +23,7 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "../core/config_schema.h"
 #include "sf_vr_shared_gaze.h"
 
 namespace {
@@ -180,12 +181,19 @@ static DeviceSlot   gDevices[kMaxDevices] = {};
 
 static int32_t      gTargetMsrtss = 0;    // 0, 2, or 4 (Adreno 750 framebufferColorSampleCounts = 0x7)
 static int32_t      gTargetConserv = 0;   // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)
-static int32_t      gTargetAlphaSs = 1;   // Default ON: SPIR-V 8-Rook $alphatest supersampling + footprint suppression
+static int32_t      gTargetAlphaSs = 0;   // SPIR-V 8-Rook $alphatest supersampling (enabled ONLY for SF_ENGINE_SOURCE_DXVK9)
 static int32_t      gTargetAlphaGaze = 0; // 0 or 1: gate 8-Rook taps to live eye-tracked gaze cone (1-tap outside)
+static int32_t      gEngineProfile = SF_ENGINE_GENERIC;
 static const SfVrSharedGazeState* gSharedGazePtr = nullptr;
 static double       gLastLivePollMs = 0.0;
 static char         gLivePath[256] = {};
 static bool         gLiveInit = false;
+
+static uint64_t nowMonoNs() {
+    timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
 
 static int parseMsrtssSamples(int v) {
     if (v >= 4) return 4;
@@ -209,17 +217,25 @@ static void refreshConfigLocked(double now) {
     resolveSharedGazeLocked();
     if (!gLiveInit) {
         gLiveInit = true;
+        if (const char* envProf = getenv(kSfEnvEngineProfile); envProf && envProf[0]) {
+            gEngineProfile = sfParseEngineProfile(envProf);
+        }
         const char* envM = getenv("SF_VR_MSRTSS");
         gTargetMsrtss = envM ? parseMsrtssSamples(atoi(envM)) : 0;
         const char* envC = getenv("SF_VR_CONSERV");
         gTargetConserv = (envC && atoi(envC) != 0) ? 1 : 0;
         const char* envA = getenv("SF_VR_ALPHASS");
-        gTargetAlphaSs = envA ? ((atoi(envA) != 0) ? 1 : 0) : 1;
+        if (envA && envA[0]) {
+            gTargetAlphaSs = (atoi(envA) != 0) ? 1 : 0;
+        } else {
+            gTargetAlphaSs = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9) ? 1 : 0;
+        }
         const char* envG = getenv("SF_VR_ALPHAGAZE");
         gTargetAlphaGaze = (envG && atoi(envG) != 0) ? 1 : 0;
         const char* lf = getenv("SF_VR_LIVE_FILE");
         if (lf && lf[0]) {
             strncpy(gLivePath, lf, sizeof(gLivePath) - 1);
+            gLastLivePollMs = -1000.0; // Read initial INI immediately on first call
         }
     }
     if (!gLivePath[0] || (now - gLastLivePollMs) < 250.0) return;
@@ -231,35 +247,43 @@ static void refreshConfigLocked(double now) {
     close(fd);
     if (n <= 0) return;
     buf[n] = '\0';
+
+    SfLiveConfig parsed = {};
+    sfParseLiveIniBuffer(buf, parsed, false, true);
+    if (parsed.seenMask & SF_SEEN_ENGINE) {
+        gEngineProfile = parsed.engineProfile;
+    }
+    if (parsed.seenMask & SF_SEEN_MSRTSS) {
+        if (parsed.msrtss != gTargetMsrtss) {
+            gTargetMsrtss = parsed.msrtss;
+            logMsg("MSRTSS live mode updated -> %dx", gTargetMsrtss);
+        }
+    }
+    if (parsed.seenMask & SF_SEEN_ALPHASS) {
+        int nextA = parsed.alphaSs ? 1 : 0;
+        if (nextA != gTargetAlphaSs) {
+            gTargetAlphaSs = nextA;
+            logMsg("Alpha-test SPIR-V supersampling updated -> %d", gTargetAlphaSs);
+        }
+    }
+    if (parsed.seenMask & SF_SEEN_ALPHAGAZE) {
+        int nextG = parsed.alphaGaze ? 1 : 0;
+        if (nextG != gTargetAlphaGaze) {
+            gTargetAlphaGaze = nextG;
+            logMsg("Alpha-test gaze-cone gating updated -> %d", gTargetAlphaGaze);
+        }
+    }
     const char* p = buf;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
         if (!*p) break;
         const char* end = p;
         while (*end && *end != '\n' && *end != '\r') end++;
-        if (strncmp(p, "msrtss=", 7) == 0) {
-            int nextVal = parseMsrtssSamples(atoi(p + 7));
-            if (nextVal != gTargetMsrtss) {
-                gTargetMsrtss = nextVal;
-                logMsg("MSRTSS live mode updated -> %dx", gTargetMsrtss);
-            }
-        } else if (strncmp(p, "conserv=", 8) == 0) {
+        if (strncmp(p, "conserv=", 8) == 0) {
             int nextC = (atoi(p + 8) != 0) ? 1 : 0;
             if (nextC != gTargetConserv) {
                 gTargetConserv = nextC;
                 logMsg("Conservative raster live mode updated -> %d", gTargetConserv);
-            }
-        } else if (strncmp(p, "alphass=", 8) == 0) {
-            int nextA = (atoi(p + 8) != 0) ? 1 : 0;
-            if (nextA != gTargetAlphaSs) {
-                gTargetAlphaSs = nextA;
-                logMsg("Alpha-test SPIR-V supersampling updated -> %d", gTargetAlphaSs);
-            }
-        } else if (strncmp(p, "alphagaze=", 10) == 0) {
-            int nextG = (atoi(p + 10) != 0) ? 1 : 0;
-            if (nextG != gTargetAlphaGaze) {
-                gTargetAlphaGaze = nextG;
-                logMsg("Alpha-test gaze-cone gating updated -> %d", gTargetAlphaGaze);
             }
         }
         p = (*end) ? (end + 1) : end;
@@ -450,16 +474,32 @@ static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayo
         float uvX = 0.5f, uvY = 0.5f, radFrac = 0.28f;
         resolveSharedGazeLocked();
         if (gSharedGazePtr != nullptr) {
+            uint64_t curMonoNs = nowMonoNs();
             for (int spin = 0; spin < 4; spin++) {
                 uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
                 if (s0 & 1u) continue;
                 float rx = 0.5f, ry = 0.5f, rf = 0.28f;
+                uint8_t etActive = 0u, ver = 0u;
+                uint64_t sampleNs = 0u;
                 __atomic_load(&gSharedGazePtr->srcUvX[eye], &rx, __ATOMIC_RELAXED);
                 __atomic_load(&gSharedGazePtr->srcUvY[eye], &ry, __ATOMIC_RELAXED);
                 __atomic_load(&gSharedGazePtr->roiRadiusFrac, &rf, __ATOMIC_RELAXED);
+                etActive = __atomic_load_n(&gSharedGazePtr->eyeTrackActive, __ATOMIC_RELAXED);
+                ver      = __atomic_load_n(&gSharedGazePtr->version, __ATOMIC_RELAXED);
+                if (ver >= kSfVrSharedGazeVersion) {
+                    __atomic_load(&gSharedGazePtr->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
+                }
                 uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
                 if (s0 == s1) {
-                    uvX = rx; uvY = ry; radFrac = rf;
+                    bool fresh = (ver < kSfVrSharedGazeVersion) ||
+                                 (sampleNs != 0u && curMonoNs + 50000000ULL >= sampleNs &&
+                                  (curMonoNs <= sampleNs || (curMonoNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
+                    if (rf >= 0.10f && rf <= 0.85f) radFrac = rf;
+                    if (etActive != 0u && fresh &&
+                        rx >= 0.0f && rx <= 1.0f && ry >= 0.0f && ry <= 1.0f) {
+                        uvX = rx;
+                        uvY = ry;
+                    }
                     break;
                 }
             }
@@ -1278,7 +1318,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateShaderModule(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreateShaderModule;
-            doPatch = (gTargetAlphaSs != 0);
+            doPatch = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9 && gTargetAlphaSs != 0);
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1322,10 +1362,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
 ) {
     DeviceSlot* d = nullptr;
     InstanceSlot* inst = nullptr;
+    bool wantMsrtssImages = false;
     {
         LockGuard lk(gLock);
+        refreshConfigLocked(nowMs());
         d = findDeviceLocked(device);
         if (d) inst = d->inst;
+        wantMsrtssImages = (gTargetMsrtss >= 2);
     }
     if (!d || !(d->active || d->isGameDev) || !pCreateInfo || !pImage) {
         return d ? d->CreateImage(device, pCreateInfo, pAllocator, pImage) : VK_ERROR_INITIALIZATION_FAILED;
@@ -1336,13 +1379,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
     const VkImageUsageFlags attMask = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     const bool isAtt2d = (pCreateInfo->imageType == VK_IMAGE_TYPE_2D) && ((pCreateInfo->usage & attMask) != 0);
     // Only tag VR eye-sized color/depth attachments (1300..2200) or oversized shared depth attachments
-    // for MSRTSS; never tag 1024x1024 water refraction/reflection or 2592x2592 SharedSky color RTs.
+    // for MSRTSS when gTargetMsrtss >= 2; when msrtss==0, preserve hardware Adreno UBWC compression!
     const bool isDepthAtt = (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     const bool eligibleMsrtssExtent =
         (pCreateInfo->extent.width >= 1300 && pCreateInfo->extent.height >= 1000) &&
         (isDepthAtt || (pCreateInfo->extent.width <= 2200 && pCreateInfo->extent.height <= 2200));
 
-    if (d->active && eligibleMsrtssExtent &&
+    if (d->active && wantMsrtssImages && eligibleMsrtssExtent &&
         pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
         pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
         isAtt2d &&
@@ -1527,7 +1570,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreatePipelineLayout(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreatePipelineLayout;
-            extendForGaze = d->isGameDev && (gTargetAlphaSs != 0);
+            extendForGaze = d->isGameDev && (gEngineProfile == SF_ENGINE_SOURCE_DXVK9) && (gTargetAlphaSs != 0);
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1625,7 +1668,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
         if (d) {
             pfn = d->CreateGraphicsPipelines;
             injectConserv = d->conservActive;
-            doAlphaSs = (gTargetAlphaSs != 0);
+            doAlphaSs = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9 && gTargetAlphaSs != 0);
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
@@ -2022,7 +2065,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 ? getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pDepthAttachment->imageView))
                 : nullptr;
 
-            if (d->isGameDev) {
+            if (d->isGameDev && gEngineProfile == SF_ENGINE_SOURCE_DXVK9) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
                 if (cbe) {
                     cbe->inVr3dPass = isVr3dColorPass;

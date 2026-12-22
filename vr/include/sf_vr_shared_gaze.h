@@ -4,7 +4,9 @@
 
 #include <stdint.h>
 
-static constexpr uint32_t kSfVrSharedGazeMagic = 0x5346475Au; // 'SFGZ'
+static constexpr uint32_t kSfVrSharedGazeMagic     = 0x5346475Au; // 'SFGZ'
+static constexpr uint32_t kSfVrSharedGazeVersion   = 2u;
+static constexpr uint64_t kSfVrSharedGazeMaxStaleNs = 250000000ULL; // 250 ms
 
 struct SfVrSharedGazeState {
     uint32_t          magic;
@@ -14,5 +16,7 @@ struct SfVrSharedGazeState {
     float             roiRadiusFrac;  // Foveal outer radius / eyeInW (clamped [0.12..0.75])
     uint8_t           eyeTrackActive; // 1 when live/synthetic gaze is steering ROI, else 0
     uint8_t           eyeTrackHwValid;// 1 when IVRSystem_026::GetEyeTrackedFoveationCenter returned true
-    uint8_t           pad[2];
+    uint8_t           version;        // kSfVrSharedGazeVersion
+    uint8_t           pad;
+    uint64_t          sampleMonoNs;   // CLOCK_MONOTONIC timestamp in nanoseconds
 };

@@ -27,6 +27,10 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "../core/config_schema.h"
+#include "../core/eye_geometry.h"
+#include "../core/gaze_filter.h"
+#include "../core/upscale_params.h"
 #include "sf_vr_shared_gaze.h"
 #include "sgsr2_composite_frag_spv.h"
 #include "sgsr2_convert_frag_spv.h"
@@ -70,10 +74,14 @@ volatile char SpinGuard::sFlag = 0;
 
 static int32_t minI32(int32_t a, int32_t b) { return a < b ? a : b; }
 
-static double nowMs() {
+static uint64_t nowMonoNs() {
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) * 1e-6;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static double nowMs() {
+    return static_cast<double>(nowMonoNs()) * 1e-6;
 }
 
 static void logMsg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -180,101 +188,11 @@ static constexpr int32_t kSubmitTextureWithDepth             = 16;
 static constexpr int32_t kSubmitFrameDiscontinuity           = 32;
 static constexpr int32_t kSubmitVulkanTextureWithArrayData   = 64;
 
-// Push-constant layout matching upscale_foveated.frag byte-for-byte
-struct PushUnpack {
-    int32_t inW;
-    int32_t inH;
-    int32_t outW;
-    int32_t outH;
-    int32_t roiOutX;
-    int32_t roiOutY;
-    int32_t roiOutW;
-    int32_t roiOutH;
-    float   gazeHeadTanX;
-    float   gazeHeadTanY;
-    int32_t featherPx;
-    int32_t modeFlags;
-    float   tanL;
-    float   tanR;
-    float   tanY0;
-    float   tanY1;
-    float   r00, r01, r02;
-    float   r10, r11, r12;
-    float   r20, r21, r22;
-    float   roiHalfTan;
-    float   sharpness;
-};
-
-struct Sgsr2ConvertPush {
-    float   uvToPrevUv[16];
-    int32_t depthTexW;
-    int32_t depthTexH;
-    int32_t subX;
-    int32_t subY;
-    int32_t subW;
-    int32_t subH;
-    int32_t flags;
-    float   unjitOffX;
-    float   unjitOffY;
-    int32_t outMdaW;
-    int32_t outMdaH;
-};
-static_assert(sizeof(Sgsr2ConvertPush) == 108, "Sgsr2ConvertPush ABI mismatch");
-
-struct Sgsr2UpscalePush {
-    int32_t texW;
-    int32_t texH;
-    int32_t subX;
-    int32_t subY;
-    int32_t subW;
-    int32_t subH;
-    int32_t outW;
-    int32_t outH;
-    float   jitterX;
-    float   jitterY;
-    float   scaleRatioX;
-    float   prevGazeHeadTanX;
-    float   gazeHeadTanX;
-    float   reset;
-    float   sharpness;
-    int32_t modeFlags;
-    float   tanL;
-    float   tanR;
-    float   tanY0;
-    float   tanY1;
-    float   r00, r01, r02;
-    float   r10, r11, r12;
-    float   r20, r21, r22;
-    float   roiHalfTan;
-    float   gazeHeadTanY;
-    float   prevGazeHeadTanY;
-};
-static_assert(sizeof(Sgsr2UpscalePush) == 128, "Sgsr2UpscalePush ABI mismatch");
-
-struct Sgsr2CompositePush {
-    int32_t texW;
-    int32_t texH;
-    int32_t subX;
-    int32_t subY;
-    int32_t subW;
-    int32_t subH;
-    int32_t outW;
-    int32_t outH;
-    float   jitterX;
-    float   jitterY;
-    int32_t modeFlags;
-    float   roiHalfTan;
-    float   tanL;
-    float   tanR;
-    float   tanY0;
-    float   tanY1;
-    float   r00, r01, r02;
-    float   r10, r11, r12;
-    float   r20, r21, r22;
-    float   gazeHeadTanX;
-    float   gazeHeadTanY;
-};
-static_assert(sizeof(Sgsr2CompositePush) == 108, "Sgsr2CompositePush ABI mismatch");
+// Shared compile-time-checked push-constant layouts from vr/core/upscale_params.h
+using PushUnpack         = SfPushUpscaleGfx;
+using Sgsr2ConvertPush   = SfSgsr2ConvertPush;
+using Sgsr2UpscalePush   = SfSgsr2UpscalePush;
+using Sgsr2CompositePush = SfSgsr2CompositePush;
 
 // --- Dynamic Vulkan function table ---
 
@@ -419,47 +337,21 @@ static bool loadVulkanDispatch(VkInstance inst, VkDevice dev, VkDispatch& v) {
 
 // --- Config parsing & formatting helpers ---
 
-static float parseFloatSimple(const char* s) {
-    if (!s) return 0.0f;
-    while (*s == ' ' || *s == '\t') s++;
-    bool neg = false;
-    if (*s == '-') { neg = true; s++; }
-    else if (*s == '+') { s++; }
-    float intPart = 0.0f;
-    bool any = false;
-    while (*s >= '0' && *s <= '9') {
-        intPart = intPart * 10.0f + static_cast<float>(*s - '0');
-        s++;
-        any = true;
-    }
-    float fracPart = 0.0f, div = 1.0f;
-    if (*s == '.') {
-        s++;
-        while (*s >= '0' && *s <= '9') {
-            fracPart = fracPart * 10.0f + static_cast<float>(*s - '0');
-            div *= 10.0f;
-            s++;
-            any = true;
-        }
-    }
-    if (!any) return 0.0f;
-    float val = intPart + fracPart / div;
-    return neg ? -val : val;
-}
+static float parseFloatSimple(const char* s) { return sfParseFloat(s); }
+static float normalizeRenderScale(float s) { return sfNormalizeRenderScale(s); }
 
-static float normalizeRenderScale(float s) {
-    if (s < 0.35f) s = 0.35f;
-    if (s > 0.90f) s = 0.90f;
-    const float k5over7 = 5.0f / 7.0f;
-    float d50 = (s > 0.50f)   ? (s - 0.50f)   : (0.50f - s);
-    float d67 = (s > 0.67f)   ? (s - 0.67f)   : (0.67f - s);
-    float d71 = (s > k5over7) ? (s - k5over7) : (k5over7 - s);
-    float d75 = (s > 0.75f)   ? (s - 0.75f)   : (0.75f - s);
-    if (d50 < 0.008f) return 0.50f;
-    if (d67 < 0.008f) return 2.0f / 3.0f;
-    if (d71 < 0.009f) return k5over7;
-    if (d75 < 0.008f) return 0.75f;
-    return s;
+static bool detectCmdlineContains(const char* needle) {
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[1024] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[n] = '\0';
+    return strstr(buf, needle) != nullptr;
 }
 
 static constexpr uint32_t kRing          = 4u;
@@ -517,6 +409,9 @@ struct OpenVrState {
 
     int32_t     dispMode = DISP_SGSR1;
     int32_t     compareMode = COMPARE_FGPU;
+    int32_t     engineProfile = SF_ENGINE_GENERIC;
+    bool        sgsr2PipesReady = false;
+    bool        sgsr2PipesFailed = false;
     bool        hudOn = false;
     bool        fxaaOn = true;
     bool        zeroCopyOn = false;
@@ -719,7 +614,7 @@ struct OpenVrState {
 
 static OpenVrState gSt = {};
 static SfVrSharedGazeState gSharedGaze = {
-    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f, 0u, 0u, {0u, 0u}
+    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f, 0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull
 };
 
 __attribute__((constructor))
@@ -783,6 +678,10 @@ static void loadInitialPathsAndTarget() {
     if (gSt.targetCached) return;
     gSt.renderScale = 5.0f / 7.0f;
     gSt.renderPx = 0u;
+    gSt.engineProfile = detectCmdlineContains("hl2.exe") ? SF_ENGINE_SOURCE_DXVK9 : SF_ENGINE_GENERIC;
+    if (const char* envProf = getenv(kSfEnvEngineProfile); envProf && envProf[0]) {
+        gSt.engineProfile = sfParseEngineProfile(envProf);
+    }
     if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
         strncpy(gSt.liveFilePath, lf, sizeof(gSt.liveFilePath) - 1);
     }
@@ -853,6 +752,8 @@ static void loadInitialPathsAndTarget() {
                         gSt.jitterSignY = static_cast<float>(atoi(p + 10));
                     } else if (strncmp(p, "jitter_ring_off=", 16) == 0) {
                         gSt.jitterRingOff = atoi(p + 16);
+                    } else if (strncmp(p, "engine=", 7) == 0) {
+                        gSt.engineProfile = sfParseEngineProfile(p + 7);
                     }
                     p = (*end) ? (end + 1) : end;
                 }
@@ -942,6 +843,8 @@ static void pollLiveConfig(double now) {
             gSt.jitterSignY = static_cast<float>(atoi(p + 10));
         } else if (strncmp(p, "jitter_ring_off=", 16) == 0) {
             gSt.jitterRingOff = atoi(p + 16);
+        } else if (strncmp(p, "engine=", 7) == 0) {
+            gSt.engineProfile = sfParseEngineProfile(p + 7);
         }
         p = (*end) ? (end + 1) : end;
     }
@@ -1334,11 +1237,12 @@ static bool ensureVulkanPipeline(
     gpCi.subpass = 0;
     if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeline) != VK_SUCCESS) return false;
 
-    // --- SGSR v2 (2-pass-fs) layouts, render passes & pipelines ---
-    if (v.CreateDescriptorSetLayout(gSt.vkDevice, &dslCi, nullptr, &gSt.dslSgsr2Conv) != VK_SUCCESS) return false;
+    // --- SGSR v2 (2-pass-fs) layouts, render passes & pipelines (non-fatal: spatial SGSR1/FGPU still work if SGSR2 fails) ---
+    bool sgsr2Ok = true;
+    if (v.CreateDescriptorSetLayout(gSt.vkDevice, &dslCi, nullptr, &gSt.dslSgsr2Conv) != VK_SUCCESS) sgsr2Ok = false;
     VkPushConstantRange pcrC2 = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Sgsr2ConvertPush)};
     VkPipelineLayoutCreateInfo plC2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Conv, 1, &pcrC2};
-    if (v.CreatePipelineLayout(gSt.vkDevice, &plC2Ci, nullptr, &gSt.plSgsr2Conv) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreatePipelineLayout(gSt.vkDevice, &plC2Ci, nullptr, &gSt.plSgsr2Conv) != VK_SUCCESS) sgsr2Ok = false;
 
     VkDescriptorSetLayoutBinding bUp[3] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -1346,20 +1250,20 @@ static bool ensureVulkanPipeline(
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslUpCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bUp};
-    if (v.CreateDescriptorSetLayout(gSt.vkDevice, &dslUpCi, nullptr, &gSt.dslSgsr2Up) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateDescriptorSetLayout(gSt.vkDevice, &dslUpCi, nullptr, &gSt.dslSgsr2Up) != VK_SUCCESS) sgsr2Ok = false;
     VkPushConstantRange pcrU2 = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Sgsr2UpscalePush)};
     VkPipelineLayoutCreateInfo plU2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Up, 1, &pcrU2};
-    if (v.CreatePipelineLayout(gSt.vkDevice, &plU2Ci, nullptr, &gSt.plSgsr2Up) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreatePipelineLayout(gSt.vkDevice, &plU2Ci, nullptr, &gSt.plSgsr2Up) != VK_SUCCESS) sgsr2Ok = false;
 
     VkDescriptorSetLayoutBinding bComp[2] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslCompCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bComp};
-    if (v.CreateDescriptorSetLayout(gSt.vkDevice, &dslCompCi, nullptr, &gSt.dslSgsr2Comp) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateDescriptorSetLayout(gSt.vkDevice, &dslCompCi, nullptr, &gSt.dslSgsr2Comp) != VK_SUCCESS) sgsr2Ok = false;
     VkPushConstantRange pcrM2 = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Sgsr2CompositePush)};
     VkPipelineLayoutCreateInfo plM2Ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gSt.dslSgsr2Comp, 1, &pcrM2};
-    if (v.CreatePipelineLayout(gSt.vkDevice, &plM2Ci, nullptr, &gSt.plSgsr2Comp) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreatePipelineLayout(gSt.vkDevice, &plM2Ci, nullptr, &gSt.plSgsr2Comp) != VK_SUCCESS) sgsr2Ok = false;
 
     // Select 10-bit perceptual UNORM history (`4 B/px` Adreno UBWC, 4x finer than 8-bit, exact linear-in-perceptual filtering!)
     gSt.histFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1381,23 +1285,23 @@ static bool ensureVulkanPipeline(
     depsConv[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     depsConv[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     VkRenderPassCreateInfo rpConvCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attConv, 1, &sub, 2, depsConv};
-    if (v.CreateRenderPass(gSt.vkDevice, &rpConvCi, nullptr, &gSt.rpSgsr2Conv) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateRenderPass(gSt.vkDevice, &rpConvCi, nullptr, &gSt.rpSgsr2Conv) != VK_SUCCESS) sgsr2Ok = false;
 
     // Pass 2A RenderPass: 10-bit perceptual foveal history (scFovea GMEM tiles only) -> SHADER_READ_ONLY_OPTIMAL
     VkAttachmentDescription attHist = attConv;
     attHist.format = gSt.histFmt;
     VkRenderPassCreateInfo rpHistCi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &attHist, 1, &sub, 2, depsConv};
-    if (v.CreateRenderPass(gSt.vkDevice, &rpHistCi, nullptr, &gSt.rpSgsr2Hist) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateRenderPass(gSt.vkDevice, &rpHistCi, nullptr, &gSt.rpSgsr2Hist) != VK_SUCCESS) sgsr2Ok = false;
 
     stages[1].module = gSt.modSgsr2Conv;
     gpCi.layout = gSt.plSgsr2Conv;
     gpCi.renderPass = gSt.rpSgsr2Conv;
-    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Conv) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Conv) != VK_SUCCESS) sgsr2Ok = false;
 
     stages[1].module = gSt.modSgsr2Up;
     gpCi.layout = gSt.plSgsr2Up;
     gpCi.renderPass = gSt.rpSgsr2Hist;
-    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Up) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Up) != VK_SUCCESS) sgsr2Ok = false;
 
     // Pass 2B Zero-Copy Composite pipelines (compatible with both gSt.renderPass and gSt.zcRenderPass):
     //   kFoveaStage = 0 -> ultra-low-GPR fullscreen 1-tap peripheral bilinear into GMEM SRAM
@@ -1409,9 +1313,9 @@ static bool ensureVulkanPipeline(
     stages[1].pSpecializationInfo = &specInfo;
     gpCi.layout = gSt.plSgsr2Comp;
     gpCi.renderPass = gSt.renderPass;
-    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Periph) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Periph) != VK_SUCCESS) sgsr2Ok = false;
     specStageVal = 1;
-    if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Fovea) != VK_SUCCESS) return false;
+    if (sgsr2Ok && v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeSgsr2Fovea) != VK_SUCCESS) sgsr2Ok = false;
     stages[1].pSpecializationInfo = nullptr;
 
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512};
@@ -1429,19 +1333,25 @@ static bool ensureVulkanPipeline(
         gSt.histParity[e] = 0;
 
         for (uint32_t s = 0; s < kRing; s++) {
-            VkDescriptorSetAllocateInfo dsConvAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Conv};
-            VkDescriptorSetAllocateInfo dsUpAi   = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Up};
-            VkDescriptorSetAllocateInfo dsCompAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Comp};
-            if (v.AllocateDescriptorSets(gSt.vkDevice, &dsConvAi, &gSt.dsSgsr2Conv[e][s]) != VK_SUCCESS ||
-                v.AllocateDescriptorSets(gSt.vkDevice, &dsUpAi,   &gSt.dsSgsr2Up[e][s])   != VK_SUCCESS ||
-                v.AllocateDescriptorSets(gSt.vkDevice, &dsCompAi, &gSt.dsSgsr2Comp[e][s]) != VK_SUCCESS) return false;
+            if (sgsr2Ok) {
+                VkDescriptorSetAllocateInfo dsConvAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Conv};
+                VkDescriptorSetAllocateInfo dsUpAi   = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Up};
+                VkDescriptorSetAllocateInfo dsCompAi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, gSt.descPool, 1, &gSt.dslSgsr2Comp};
+                if (v.AllocateDescriptorSets(gSt.vkDevice, &dsConvAi, &gSt.dsSgsr2Conv[e][s]) != VK_SUCCESS ||
+                    v.AllocateDescriptorSets(gSt.vkDevice, &dsUpAi,   &gSt.dsSgsr2Up[e][s])   != VK_SUCCESS ||
+                    v.AllocateDescriptorSets(gSt.vkDevice, &dsCompAi, &gSt.dsSgsr2Comp[e][s]) != VK_SUCCESS) {
+                    sgsr2Ok = false;
+                }
+            }
 
             if (v.AllocateCommandBuffers(gSt.vkDevice, &cbAi, &gSt.cmdBufs[e][s]) != VK_SUCCESS) return false;
             if (v.CreateFence(gSt.vkDevice, &fenceCi, nullptr, &gSt.fences[e][s]) != VK_SUCCESS) return false;
         }
     }
-    logMsg("Initialized OpenVR zero-copy SGSRv1 + SGSRv2 pipelines: -> %ux%u fmt=%d histFmt=%d",
-           outW, outH, static_cast<int>(appFmt), static_cast<int>(gSt.histFmt));
+    gSt.sgsr2PipesReady = sgsr2Ok;
+    gSt.sgsr2PipesFailed = !sgsr2Ok;
+    logMsg("Initialized OpenVR zero-copy SGSRv1 + SGSRv2(%d) pipelines: -> %ux%u fmt=%d histFmt=%d",
+           sgsr2Ok ? 1 : 0, outW, outH, static_cast<int>(appFmt), static_cast<int>(gSt.histFmt));
     return true;
 }
 
@@ -1966,6 +1876,7 @@ static void publishSharedGazeLocked() {
     float radFrac = (0.5f * static_cast<float>((gSt.roiLowPx / 4) * 4) * 1.25f) / 1536.0f;
     radFrac = fmaxf(0.12f, fminf(0.75f, radFrac));
 
+    uint64_t tsNs = nowMonoNs();
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_store(&gSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
     __atomic_store(&gSharedGaze.srcUvX[1], &uvX[1], __ATOMIC_RELAXED);
@@ -1974,6 +1885,8 @@ static void publishSharedGazeLocked() {
     __atomic_store(&gSharedGaze.roiRadiusFrac, &radFrac, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.eyeTrackActive, gSt.eyeTrackActive ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.eyeTrackHwValid, gSt.eyeTrackHwValid ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    __atomic_store(&gSharedGaze.sampleMonoNs, &tsNs, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
 }
 
@@ -2122,9 +2035,13 @@ static void computeUvToPrevUv(
 
     float nearZ = (gSt.appNearZ > 0.005f) ? gSt.appNearZ : 0.07f;
     float farZ  = (gSt.appFarZ  > nearZ + 1.0f) ? gSt.appFarZ : 500.0f;
+    const bool allowSourceInchScale =
+        (gSt.engineProfile == SF_ENGINE_SOURCE_DXVK9) || (gSt.engineProfile == SF_ENGINE_GENERIC);
+    const float unitScaleThresh = (gSt.engineProfile == SF_ENGINE_SOURCE_DXVK9) ? 0.5f : 1.5f;
     float appUnitScale = 1.0f;
-    if (nearZ > 0.5f) {
-        // Source Engine passes nearZ/farZ in inches (~43-52.5 units/m) while OpenVR hmdPose is in meters!
+    if (allowSourceInchScale && nearZ > unitScaleThresh) {
+        // Source Engine passes nearZ/farZ in inches (~43 units/m) while OpenVR hmdPose is in meters!
+        // Unity/Unreal profiles explicitly lock appUnitScale = 1.0 (metric).
         appUnitScale = 43.0f;
         nearZ /= appUnitScale;
         farZ  /= appUnitScale;
@@ -2133,13 +2050,13 @@ static void computeUvToPrevUv(
     float invFar  = (farZ > nearZ * 2.0f) ? (1.0f / farZ) : 0.0f;
     const auto& P = depthInfo.mProjection;
     if (fabsf(P.m[2][2]) > 1e-4f && fabsf(P.m[2][3]) > 1e-4f && P.m[3][2] < -0.5f) {
-        // Normalize depthInfo.mProjection to meters as well: when P23/P22 > 0.5 (e.g. HL2VR P22=-1.0001, P23=-2.10),
+        // Normalize depthInfo.mProjection to meters as well: when P23/P22 > unitScaleThresh (e.g. HL2VR P22=-1.0001, P23=-2.10),
         // mProjection is in Source units and must be multiplied by 43.0 so 3D translation parallax is not 43x too small!
         float rawInvNear = P.m[2][2] / P.m[2][3];
         float rawInvFar  = (1.0f + P.m[2][2]) / P.m[2][3];
         if (rawInvNear > 1e-4f) {
             float rawNearUnits = 1.0f / rawInvNear;
-            float projUnitScale = (rawNearUnits > 0.5f) ? appUnitScale : 1.0f;
+            float projUnitScale = (allowSourceInchScale && rawNearUnits > unitScaleThresh) ? 43.0f : 1.0f;
             float candInvNear = rawInvNear * projUnitScale;
             float candInvFar  = rawInvFar  * projUnitScale;
             if (candInvNear > 0.01f && candInvNear < 500.0f && candInvFar >= 0.0f && candInvFar < candInvNear) {
@@ -2845,7 +2762,7 @@ static int hook_CompositorSubmit(
 
     uint32_t mdaTargetW = (eyeInW / 2u >= 64u) ? (eyeInW / 2u) : eyeInW;
     uint32_t mdaTargetH = (eyeInH / 2u >= 64u) ? (eyeInH / 2u) : eyeInH;
-    bool useSgsr2 = wantSgsr2 && (depthView != VK_NULL_HANDLE) &&
+    bool useSgsr2 = wantSgsr2 && gSt.sgsr2PipesReady && (depthView != VK_NULL_HANDLE) &&
                     ensureSgsr2MdaTarget(eEye, mdaTargetW, mdaTargetH) &&
                     ensureSgsr2HistoryTargets();
 
@@ -3333,9 +3250,13 @@ static int hook_CoreInit(void* self, int eAppType, const char* pStartupInfo) {
     using PFN_Init = int (*)(void*, int, const char*);
     auto orig = reinterpret_cast<PFN_Init>(gSt.origCoreVtbl[0]);
     int rc = orig(self, eAppType, pStartupInfo);
-    const char* en = getenv("ENABLE_SF_VR_UPSCALE");
-    const char* dis = getenv("DISABLE_SF_VR_UPSCALE");
-    bool enabled = (en && strcmp(en, "1") == 0) && (!dis || strcmp(dis, "1") != 0);
+    const char* enNew = getenv(kSfEnvEnableOpenVr);
+    const char* enLeg = getenv(kSfEnvLegacyEnable);
+    const char* disNew = getenv(kSfEnvDisableOpenVr);
+    const char* disLeg = getenv(kSfEnvLegacyDisable);
+    bool enOk = (enNew && strcmp(enNew, "1") == 0) || (enLeg && strcmp(enLeg, "1") == 0);
+    bool dis  = (disNew && strcmp(disNew, "1") == 0) || (disLeg && strcmp(disLeg, "1") == 0);
+    bool enabled = enOk && !dis;
     // EVRApplicationType_VRApplication_Scene == 1
     gSt.sceneActive = (rc == 0 && enabled && eAppType == 1);
     logMsg("CoreInit appType=%d rc=%d sceneActive=%d", eAppType, rc, gSt.sceneActive ? 1 : 0);
@@ -3481,9 +3402,13 @@ void* dlopen(const char* filename, int flags) {
         return realHandle;
     }
 
-    const char* en = getenv("ENABLE_SF_VR_UPSCALE");
-    const char* dis = getenv("DISABLE_SF_VR_UPSCALE");
-    if (!en || strcmp(en, "1") != 0 || (dis && strcmp(dis, "1") == 0)) {
+    const char* enNew  = getenv(kSfEnvEnableOpenVr);
+    const char* enLeg  = getenv(kSfEnvLegacyEnable);
+    const char* disNew = getenv(kSfEnvDisableOpenVr);
+    const char* disLeg = getenv(kSfEnvLegacyDisable);
+    bool enOk = (enNew && strcmp(enNew, "1") == 0) || (enLeg && strcmp(enLeg, "1") == 0);
+    bool dis  = (disNew && strcmp(disNew, "1") == 0) || (disLeg && strcmp(disLeg, "1") == 0);
+    if (!enOk || dis) {
         return realHandle;
     }
 

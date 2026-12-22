@@ -147,7 +147,8 @@ static void testLiveConfig() {
     paths.steamRoot = root;
     CHECK(writeLiveConfigs(paths, 885000, p, &err));
     CHECK_EQ(slurp(root + "/logs/sf-vr-openxr/live_885000.ini"), formatLiveIni(p));
-    CHECK_EQ(slurp(root + "/logs/sf-vr-openxr/live.ini"), formatLiveIni(p));
+    // Per-app write MUST NOT create or clobber global live.ini!
+    CHECK(!fileExists(root + "/logs/sf-vr-openxr/live.ini"));
     CHECK(!fileExists(root + "/logs/sf-vr-openxr/live_885000.ini.tmp"));
     struct stat st{};
     stat((root + "/logs/sf-vr-openxr/live_885000.ini").c_str(), &st);
@@ -213,23 +214,37 @@ static void testLaunchOptionsAndProfiles() {
     HudPaths p;
     CHECK_EQ(buildLaunchOptions(p, 885000, GameRuntime::LeptonAndroid),
              std::string("VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-                         "LEPTON_ENV_FOVE_LEVEL=0 LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1 "
+                         "LEPTON_ENV_FOVE_LEVEL=0 LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
                          "LEPTON_ENV_SF_VR_DAEMON_SOCK=/data/steamvr/logs/sf-vr-openxr/cdsp.sock "
                          "LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_885000.ini "
                          "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/data/steamvr/logs/sf-vr-openxr/telemetry_885000.json %command%"));
+    CHECK_EQ(buildLaunchOptions(p, 1079800, GameRuntime::LeptonAndroid, true, false, false, SF_ENGINE_UNITY, /*enableFdm=*/true),
+             std::string("ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
+                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/data/steamvr/logs/sf-vr-openxr/cdsp.sock "
+                         "LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_1079800.ini "
+                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/data/steamvr/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
     CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
-             std::string("ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
     CHECK_EQ(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
-                         "ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json taskset -c 2-7 %command%"));
+    // Non-Source OpenVR title (450390 The Lab): MUST NOT enable SF_VR_ENABLE_VK_OPT or source_dxvk9 by default!
+    CHECK_EQ(buildLaunchOptions(p, 450390, GameRuntime::OpenVrLegacy),
+             std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
+                         "SF_VR_ENABLE_OPENVR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_450390.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_450390.json taskset -c 2-7 %command%"));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 1, GameRuntime::LeptonAndroid)));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy)));
+    CHECK(launchOptionsEnabled("ENABLE_SF_VR_UPSCALE=1 %command%")); // legacy marker still recognized for clean migration
     CHECK(!launchOptionsEnabled("PROTON_LOG=1 %command%"));
 
     std::string root = makeTempDir();
@@ -281,7 +296,8 @@ static void testStaging() {
     CHECK_EQ(lepton.get("api_layer").get("library_path").asString(), std::string("/system/lib64/libXrApiLayer_SF_vr_upscale.so"));
     CHECK(Json::parse(slurp(p.hostImplicitManifest()), host));
     CHECK_EQ(host.get("api_layer").get("library_path").asString(), realPath(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so"));
-    CHECK_EQ(host.get("api_layer").get("enable_environment").asString(), std::string("ENABLE_SF_VR_UPSCALE"));
+    CHECK_EQ(host.get("api_layer").get("enable_environment").asString(), std::string("SF_VR_ENABLE_OPENXR"));
+    CHECK_EQ(vkM.get("layer").get("enable_environment").get("SF_VR_ENABLE_VK_OPT").asString(), std::string("1"));
     LiveConfig def = parseLiveIni(slurp(p.liveHost(0)));
     CHECK_EQ(def.roi, 384);
     CHECK_EQ(def.renderPx, 0);
@@ -558,6 +574,10 @@ struct FakeBridge : SteamVrBridge {
         value = it->second;
         return true;
     }
+    bool removeAppKey(uint32_t appid, const char* key, std::string&) override {
+        settings.erase(strfmt("steam.app.%u/%s", appid, key));
+        return true;
+    }
     uint32_t activeSceneAppId() override { return active; }
     bool launchApp(uint32_t appid, std::string&) override {
         launchedAppId = appid;
@@ -662,7 +682,7 @@ static void testHudApp() {
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3024);
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 90);
     CHECK_EQ(app.matchingPreset(), 1);
-    CHECK_EQ(slurp(p.liveHost(0)), slurp(p.liveHost(885000)));
+    CHECK(!fileExists(p.liveHost(0)));
 
     // Mode / A/B / Split HUD live under the Advanced settings toggle.
     d.frame();
@@ -1117,6 +1137,103 @@ static void testOpenVrMin() {
     CHECK(report.find("IVRSettings_003 MISMATCH") != std::string::npos);
 }
 
+static void testIsolationLeaseAndVerifyStock() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
+    put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_msrtss.so", "vk_msrtss");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_compositor.so", "vk_comp");
+    mkdirs(p.steamRoot + "/androidarm64");
+
+    // Seed global live.ini and HL2VR live_658920.ini; editing Moss (885000) MUST NOT touch either!
+    LiveConfig globalDef;
+    globalDef.roi = 512;
+    std::string err;
+    CHECK(writeLiveConfigs(p, 0, globalDef, &err));
+    LiveConfig hl2Cfg;
+    hl2Cfg.mode = "sgsr2";
+    hl2Cfg.renderPx = 1728;
+    hl2Cfg.setExtra("compfuse", "1");
+    CHECK(writeLiveConfigs(p, 658920, hl2Cfg, &err));
+
+    FakeBridge vr;
+    vr.active = 885000;
+    vr.settings["steam.app.885000/resolutionOverride"] = 2160; // stock user override
+    FakeLaunchOptions lo;
+    lo.opts[885000] = "%command%";
+    lo.opts[450390] = "%command%";
+
+    HudApp app(p, &vr, &lo, false);
+    app.onShown(1000.0);
+    app.waitJobs();
+    app.selectApp(885000);
+
+    // Change target resolution to 3024 & Hz to 120, enable compfuse=1, and enable 885000
+    app.setTargetPx(3024);
+    app.setHz(120);
+    LiveConfig mossCfg = app.live();
+    mossCfg.roi = 768;
+    mossCfg.setExtra("compfuse", "1");
+    app.setLive(mossCfg, true);
+    app.setEnabled(true);
+    app.waitJobs();
+
+    // Global live.ini and HL2VR live_658920.ini remain 100% untouched!
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(0))).roi, 512);
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(658920))).mode, std::string("sgsr2"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 768);
+
+    // Compositor lease is active for active scene 885000
+    std::string leaseBytes = slurp(p.compositorLeaseHost());
+    CHECK_EQ(leaseBytes.size(), sizeof(SfCompositorLeasePacket));
+    if (leaseBytes.size() == sizeof(SfCompositorLeasePacket)) {
+        SfCompositorLeasePacket pkt = {};
+        std::memcpy(&pkt, leaseBytes.data(), sizeof(pkt));
+        CHECK_EQ(pkt.activeAppId, 885000u);
+        CHECK_EQ(pkt.compFuse, 1u);
+    }
+
+    // verifyAppStockState detects active LaunchOptions + active lease while enabled
+    std::string stockRep;
+    CHECK(!verifyAppStockState(p, 885000, stockRep));
+
+    // Scene switch to disabled app 450390 immediately revokes compositor_lease.bin!
+    vr.active = 450390;
+    app.onSceneChanged(2000.0);
+    leaseBytes = slurp(p.compositorLeaseHost());
+    if (leaseBytes.size() == sizeof(SfCompositorLeasePacket)) {
+        SfCompositorLeasePacket pkt = {};
+        std::memcpy(&pkt, leaseBytes.data(), sizeof(pkt));
+        CHECK_EQ(pkt.compFuse, 0u);
+    }
+
+    // Switch back to 885000 and disable -> restores stock LaunchOptions, stock resolutionOverride=2160
+    // (from FakeBridge), and stock preferredRefreshRate=120 (from disk steamvr.vrsettings)!
+    vr.active = 885000;
+    app.onSceneChanged(2500.0);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[885000], std::string("%command%"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 2160);
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+    CHECK(verifyAppStockState(p, 885000, stockRep));
+
+    // App 450390 has NO original steamvr.vrsettings keys -> disabling erases injected overrides via removeAppKey!
+    app.selectApp(450390);
+    app.setTargetPx(2880);
+    app.setHz(80);
+    app.setEnabled(true);
+    app.waitJobs();
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2880);
+    CHECK_EQ(vr.settings["steam.app.450390/preferredRefreshRate"], 80);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
+    CHECK(vr.settings.find("steam.app.450390/preferredRefreshRate") == vr.settings.end());
+}
+
 int main() {
     struct {
         const char* name;
@@ -1135,6 +1252,7 @@ int main() {
         {"font_draw", testFontAndDraw},
         {"png_manifest", testPngAndManifest},
         {"openvr_min", testOpenVrMin},
+        {"isolation_lease_verify_stock", testIsolationLeaseAndVerifyStock},
     };
     for (auto& t : tests) {
         int before = gFailures;

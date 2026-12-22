@@ -16,10 +16,12 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <string>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "../core/config_schema.h"
 #include "sf_vr_shared_gaze.h"
 
 #define CHECK(cond)                                                                      \
@@ -223,7 +225,13 @@ int main(int argc, char** argv) {
 
     const char* livePath = "/tmp/sf_msrtss_test_live.ini";
     unlink(livePath);
-    writeText(livePath, "alphagaze=1\nmsrtss=2\n");
+    writeText(livePath, "engine=source_dxvk9\nalphagaze=1\nmsrtss=2\n");
+
+    auto monoNowNs = []() -> uint64_t {
+        timespec ts = {0, 0};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    };
 
     SfVrSharedGazeState gaze = {};
     gaze.magic          = kSfVrSharedGazeMagic;
@@ -232,11 +240,14 @@ int main(int argc, char** argv) {
     gaze.srcUvX[1]      = 0.75f; gaze.srcUvY[1] = 0.50f;
     gaze.roiRadiusFrac  = 0.30f;
     gaze.eyeTrackActive = 1u;
+    gaze.version        = kSfVrSharedGazeVersion;
+    gaze.sampleMonoNs   = monoNowNs();
 
     char gazeAddrAddr[64] = {};
     std::snprintf(gazeAddrAddr, sizeof(gazeAddrAddr), "0x%llx",
                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gaze)));
 
+    setenv(kSfEnvEngineProfile, "source_dxvk9", 1);
     setenv("SF_VR_LIVE_FILE", livePath, 1);
     setenv("SF_VR_GAZE_ADDR", gazeAddrAddr, 1);
     setenv("SF_VR_ALPHAGAZE", "1", 1);
@@ -416,9 +427,24 @@ int main(int argc, char** argv) {
     CHECK(gLastMsrtssSamples == VK_SAMPLE_COUNT_2_BIT);
 
     // Frame 1 Right Eye after SharedSky must STILL be eye 0 (432), proving SharedSky didn't invert eye parity!
+    gaze.sampleMonoNs = monoNowNs();
     runPass(skyView, 2592, 2592, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_CLEAR, 4);
     runPass(eyeView, 1728, 1728, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 50);
     CHECK(std::fabs(gLastPushedGazeX - (0.25f * 1728.0f)) < 0.5f);
+
+    // 3. Stale gaze timestamp (>250 ms old) MUST fall back to centered (0.5 * 1728 = 864)!
+    gaze.sampleMonoNs = monoNowNs() - 600000000ULL; // 600 ms stale
+    runPass(eyeView, 1728, 1728, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 50);
+    CHECK(std::fabs(gLastPushedGazeX - (0.50f * 1728.0f)) < 0.5f);
+
+    // 4. msrtss=0 MUST NOT tag VkImages with VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT (preserves Adreno UBWC)!
+    writeText(livePath, "engine=source_dxvk9\nalphagaze=1\nmsrtss=0\n");
+    timespec waitPoll = {0, 270000000L};
+    nanosleep(&waitPoll, nullptr);
+    VkImage ubwcEyeImg = VK_NULL_HANDLE;
+    VkImageView ubwcEyeView = VK_NULL_HANDLE;
+    CHECK(makeImgAndView(1728, 1728, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &ubwcEyeImg, &ubwcEyeView) == 0);
+    CHECK((gLastImageFlags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) == 0);
 
     pfnDestroyDev(dev, nullptr);
     pfnDestroyInst(inst, nullptr);

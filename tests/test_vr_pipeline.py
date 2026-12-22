@@ -5,12 +5,18 @@ import struct
 import tempfile
 import unittest
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # stdlib-only environment (e.g. SteamOS rootfs without numpy)
+    np = None
 
 from scripts import sf_vr_cdspd as daemon_mod
 from scripts import sf_vr_lepton as lepton_mod
 from scripts import vr_cdsp_kernel as vk
-from scripts import vr_s2d_train as train_mod
+if np is not None:
+    from scripts import vr_s2d_train as train_mod
+else:
+    train_mod = None
 
 
 def make_fake_hexagon_elf(payload=b"\x00\xc0\x00\x7f" * 8, *, entry=0x88FF0000, machine=164, bss_size=0):
@@ -42,6 +48,7 @@ class VrPipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "writable section"):
             vk.extract_elf32_section(make_fake_hexagon_elf(code, bss_size=16))
 
+    @unittest.skipIf(np is None, "numpy not installed")
     def test_default_weights_and_mock_session_preserve_flat_colors_and_match_emulator(self):
         weights = vk.make_default_weights()
         blob = vk.pack_vr_weights(weights)
@@ -72,6 +79,7 @@ class VrPipelineTests(unittest.TestCase):
         finally:
             sess.close()
 
+    @unittest.skipIf(np is None, "numpy not installed")
     def test_daemon_validates_bounds_and_signals_busy_for_fallback(self):
         weights = vk.make_default_weights()
         sess = daemon_mod._MockVrSession(weights)
@@ -122,15 +130,25 @@ class VrPipelineTests(unittest.TestCase):
             steam_root = root / "Steam"
             (steam_root / "androidarm64").mkdir(parents=True)
 
-            res = lepton_mod.install_lepton_layer(build_dir, steam_root, roi_size=384)
+            # Seed OpenVR shim + HL2VR profile in shared_host; uninstall MUST NEVER delete them!
+            shared_host = steam_root / "logs" / "sf-vr-openxr"
+            shared_host.mkdir(parents=True)
+            (shared_host / "libsf_vr_openvr_upscale.so").write_bytes(b"openvr")
+            (shared_host / "live_658920.ini").write_text("mode=sgsr2\n", encoding="utf-8")
+            (shared_host / "toolkit_profiles.json").write_text('{"658920":{"enabled":true}}\n', encoding="utf-8")
+
+            res = lepton_mod.install_lepton_layer(build_dir, steam_root, roi_size=384, fdm=True, eyetrack=1)
             self.assertTrue((steam_root / "androidarm64" / lepton_mod.LAYER_SO_NAME).is_file())
-            self.assertIn("LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1", res["steam_launch_options"])
+            self.assertIn("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1", res["steam_launch_options"])
+            self.assertIn("ENABLE_VULKAN_FDM_INJECTION_LAYER=1", res["steam_launch_options"])
 
             live_file = Path(res["live_config_host"])
             self.assertIn("mode=sgsr1\n", live_file.read_text(encoding="utf-8"))
+            self.assertIn("eyetrack=1\n", live_file.read_text(encoding="utf-8"))
+            self.assertIn("fdm=1\n", live_file.read_text(encoding="utf-8"))
 
             lepton_mod.write_live_config(
-                live_file, mode="sgsr1_split", compare="fgpu", roi_size=768, hud=1, render_px=1920, sharpness=0.45
+                live_file, mode="sgsr1_split", compare="fgpu", roi_size=768, hud=1, render_px=1920, sharpness=0.45, fxaa=1
             )
             txt = live_file.read_text(encoding="utf-8")
             self.assertIn("mode=sgsr1_split\n", txt)
@@ -138,8 +156,10 @@ class VrPipelineTests(unittest.TestCase):
             self.assertIn("scale=0.7143\n", txt)
             self.assertIn("render_px=1920\n", txt)
             self.assertIn("sharpness=0.45\n", txt)
+            self.assertIn("eyetrack=1\n", txt)
+            self.assertIn("fxaa=1\n", txt)
 
-            # Subsequent mode switch without --scale or --render-px preserves both.
+            # Subsequent mode switch without --scale or --render-px or --eyetrack preserves all of them!
             lepton_mod.write_live_config(live_file, mode="sgsr1", compare="bilinear", roi_size=768, hud=0)
             txt2 = live_file.read_text(encoding="utf-8")
             self.assertIn("mode=sgsr1\n", txt2)
@@ -148,11 +168,17 @@ class VrPipelineTests(unittest.TestCase):
             self.assertIn("sharpness=0.45\n", txt2)
             self.assertIn("roi=768\n", txt2)
             self.assertIn("hud=0\n", txt2)
+            self.assertIn("eyetrack=1\n", txt2)
+            self.assertIn("fxaa=1\n", txt2)
 
             rem = lepton_mod.uninstall_lepton_layer(steam_root)
-            self.assertEqual(len(rem["removed"]), 2)
             self.assertFalse((steam_root / "androidarm64" / lepton_mod.LAYER_SO_NAME).exists())
+            # Shared state directory and sibling OpenVR / HL2VR files MUST survive uninstall!
+            self.assertTrue((shared_host / "libsf_vr_openvr_upscale.so").is_file())
+            self.assertTrue((shared_host / "live_658920.ini").is_file())
+            self.assertTrue((shared_host / "toolkit_profiles.json").is_file())
 
+    @unittest.skipIf(np is None, "numpy not installed")
     def test_vrs2_scene_generator_metrics_and_json_roundtrip(self):
         lr_img, hr_img = train_mod.generate_vr_scene_pair(32, 32, seed=7, degradation="box")
         self.assertEqual(lr_img.shape, (32, 32, 3))

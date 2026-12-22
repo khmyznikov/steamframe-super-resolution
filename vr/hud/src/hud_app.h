@@ -24,6 +24,17 @@ public:
     virtual bool connected() const = 0;
     virtual bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) = 0;
     virtual bool getAppInt(uint32_t appid, const char* key, int& value) = 0;
+    virtual bool removeAppKey(uint32_t appid, const char* key, std::string& err) {
+        (void)appid;
+        (void)key;
+        err.clear();
+        return true;
+    }
+    virtual bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
+        (void)outLeftNdc;
+        (void)outRightNdc;
+        return false;
+    }
     virtual uint32_t activeSceneAppId() = 0;
     virtual uint32_t activeScenePid() { return 0; }
     virtual bool launchApp(uint32_t appid, std::string& err) {
@@ -112,6 +123,10 @@ private:
     void drainResults();
     void writeLiveNow();
     void refreshTelemetry(double nowMs);
+    void refreshCompositorLease(double nowMs, bool force = false);
+    void refreshGazeBroker(double nowMs);
+    void captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid);
+    void restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid);
 
     // Panel sections
     void drawBackground(Ui& ui);
@@ -161,6 +176,10 @@ private:
     uint32_t affinityTrackAppId_ = 0;
     double affinityTrackStartMs_ = -1e9;
     double affinityTrackNextMs_ = -1e9;
+    bool leasePublishedActive_ = false;
+    double lastLeaseWriteMs_ = -1e9;
+    uint64_t gazeBrokerSeq_ = 0;
+    double lastGazeBrokerMs_ = -1e9;
 
     double listScroll_ = 0.0;
     double listScrollTarget_ = 0.0;

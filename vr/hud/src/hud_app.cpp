@@ -97,6 +97,10 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
 
 HudApp::~HudApp() {
     flushLive();
+    if (leasePublishedActive_) {
+        revokeCompositorLease(paths_);
+        leasePublishedActive_ = false;
+    }
     jobs_.waitIdle();
 }
 
@@ -201,8 +205,42 @@ void HudApp::writeLiveNow() {
         return;
     }
     liveFromAppFile_ = selected_ != 0;
-    setStatus(StatusLine::Ok, selected_ ? strfmt("Live \xE2\x86\x92 live_%u.ini + live.ini (hot-reload \xE2\x89\xA4 250 ms)", selected_)
+    refreshCompositorLease(nowMs_, true);
+    setStatus(StatusLine::Ok, selected_ ? strfmt("Live \xE2\x86\x92 live_%u.ini (hot-reload \xE2\x89\xA4 250 ms)", selected_)
                                         : std::string("Live \xE2\x86\x92 live.ini (global default)"));
+}
+
+void HudApp::captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid) {
+    if (!appid || db.hasStockVideo(appid)) return;
+    int diskRes = 3024, diskHz = 90;
+    bool hadRes = false, hadHz = false;
+    readDiskSteamVrVideo(paths_, appid, diskRes, diskHz, &hadRes, &hadHz);
+    if (vr_ && vr_->connected()) {
+        int v = 0;
+        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
+            hadRes = true;
+            diskRes = v;
+        }
+        if (vr_->getAppInt(appid, "preferredRefreshRate", v) && v > 0) {
+            hadHz = true;
+            diskHz = v;
+        }
+    }
+    db.recordStockVideo(appid, hadRes, diskRes, hadHz, diskHz);
+}
+
+void HudApp::restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid) {
+    bool hadRes = false, hadHz = false;
+    int origRes = 0, origHz = 0;
+    if (!appid || !db.getStockVideo(appid, hadRes, origRes, hadHz, origHz)) return;
+    if (vr_ && vr_->connected()) {
+        std::string ignored;
+        if (hadRes && origRes > 0) vr_->setAppInt(appid, "resolutionOverride", origRes, ignored);
+        else vr_->removeAppKey(appid, "resolutionOverride", ignored);
+        if (hadHz && origHz > 0) vr_->setAppInt(appid, "preferredRefreshRate", origHz, ignored);
+        else vr_->removeAppKey(appid, "preferredRefreshRate", ignored);
+    }
+    db.clearStockVideo(appid);
 }
 
 void HudApp::setLive(const LiveConfig& c, bool final) {
@@ -222,6 +260,8 @@ void HudApp::setTargetPx(int px) {
         setStatus(StatusLine::Error, "Select a game to set its SteamVR resolutionOverride");
         return;
     }
+    captureStockVideoIfNeeded(db_, selected_);
+    db_.save(nullptr);
     std::string err = "SteamVR not connected";
     if (!vr_ || !vr_->connected() || !vr_->setAppInt(selected_, "resolutionOverride", px, err)) {
         setStatus(StatusLine::Error, "resolutionOverride not set: " + err);
@@ -237,6 +277,8 @@ void HudApp::setHz(int hz) {
         setStatus(StatusLine::Error, "Select a game to set its SteamVR preferredRefreshRate");
         return;
     }
+    captureStockVideoIfNeeded(db_, selected_);
+    db_.save(nullptr);
     std::string err = "SteamVR not connected";
     if (!vr_ || !vr_->connected() || !vr_->setAppInt(selected_, "preferredRefreshRate", hz, err)) {
         setStatus(StatusLine::Error, "preferredRefreshRate not set: " + err);
@@ -255,6 +297,8 @@ void HudApp::applyPreset(int index) {
     std::string vrNote;
     if (selected_) {
         if (vr_ && vr_->connected()) {
+            captureStockVideoIfNeeded(db_, selected_);
+            db_.save(nullptr);
             std::string e1, e2;
             bool ok1 = vr_->setAppInt(selected_, "resolutionOverride", p.targetPx, e1);
             bool ok2 = vr_->setAppInt(selected_, "preferredRefreshRate", p.hz, e2);
@@ -276,26 +320,39 @@ void HudApp::applyPreset(int index) {
                           std::string("Preset \xE2\x80\x9C") + p.title + "\xE2\x80\x9D applied" + vrNote);
 }
 
+static std::string buildAppLaunchOpts(const HudPaths& paths, uint32_t appid, GameRuntime runtime,
+                                      SfEngineProfile engineProfile, bool cpuAffinity, bool gameBoost,
+                                      bool fdm, const LiveConfig& live) {
+    bool enableVkOpt = (runtime == GameRuntime::OpenVrLegacy) &&
+                       (live.getExtraInt("msrtss", 0) >= 2 ||
+                        (engineProfile == SF_ENGINE_SOURCE_DXVK9 && live.getExtraInt("alphass", 1) != 0));
+    bool enableFdm = (runtime == GameRuntime::LeptonAndroid) && (fdm || live.getExtraInt("fdm", 0) != 0);
+    return buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost, enableVkOpt, engineProfile, enableFdm);
+}
+
 void HudApp::setEnabled(bool enable) {
     const GameInfo* g = selectedGame();
     if (!g || !g->supported() || enableBusy_) return;
     enableBusy_ = true;
-    setStatus(StatusLine::Info, enable ? "Enabling OpenXR layer\xE2\x80\xA6" : "Restoring original Launch Options\xE2\x80\xA6");
+    setStatus(StatusLine::Info, enable ? "Enabling VR layer\xE2\x80\xA6" : "Restoring stock Launch Options & SteamVR settings\xE2\x80\xA6");
     HudPaths paths = paths_;
     LiveConfig live = live_;
     uint32_t appid = g->appid;
     GameRuntime runtime = g->runtime;
+    SfEngineProfile engProf = g->engineProfile;
     bool cpuAffinity = g->cpuAffinity;
+    bool fdm = g->fdm;
     bool gameBoost = g->supportsBoostCfg && g->gameBoost;
     LaunchOptionsClient* lo = lo_;
-    post([this, paths, live, appid, runtime, cpuAffinity, gameBoost, lo, enable] {
+    post([this, paths, live, appid, runtime, engProf, cpuAffinity, fdm, gameBoost, lo, enable] {
         std::string err, verified;
         bool ok = false;
         ProfilesDb db(paths.profilesJson());
         db.load();
         if (enable) {
+            captureStockVideoIfNeeded(db, appid);
             StageResult st = ensureLayersStaged(paths);
-            std::string newOpts = buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost);
+            std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, fdm, live);
             std::string cur;
             if (!st.error.empty()) {
                 // Never point Launch Options at a layer that failed to stage.
@@ -319,6 +376,7 @@ void HudApp::setEnabled(bool enable) {
             } else if (lo->set(appid, orig, verified, err)) {
                 ok = true;
                 db.recordDisabled(appid);
+                restoreStockVideoIfRecorded(db, appid);
                 db.save(nullptr);
             }
         }
@@ -333,9 +391,22 @@ void HudApp::setEnabled(bool enable) {
                 game->launchOptions = verified;
                 game->launchOptionsKnown = true;
                 game->enabled = launchOptionsEnabled(verified);
+                if (!enable) {
+                    readDiskSteamVrVideo(paths_, appid, game->targetPx, game->hz);
+                    if (vr_ && vr_->connected()) {
+                        int v = 0;
+                        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) game->targetPx = v;
+                        if (vr_->getAppInt(appid, "preferredRefreshRate", v) && v > 0) game->hz = v;
+                    }
+                    if (selected_ == appid) {
+                        targetPx_ = game->targetPx;
+                        hz_ = game->hz;
+                    }
+                }
             }
+            refreshCompositorLease(nowMs_, true);
             setStatus(StatusLine::Ok, enable ? "Layer enabled \xC2\xB7 Launch Options set (takes effect on next game launch)"
-                                             : "Layer disabled \xC2\xB7 original Launch Options restored");
+                                             : "Layer disabled \xC2\xB7 original Launch Options & SteamVR settings restored");
         });
     });
 }
@@ -354,18 +425,21 @@ void HudApp::setCpuAffinity(bool enable) {
     HudPaths paths = paths_;
     uint32_t appid = g->appid;
     GameRuntime runtime = g->runtime;
+    SfEngineProfile engProf = g->engineProfile;
     bool layerEnabled = g->enabled;
+    bool fdm = g->fdm;
     bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    LiveConfig liveSnap = live_;
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
-    post([this, paths, appid, runtime, layerEnabled, enable, gameBoost, lo, vr] {
+    post([this, paths, appid, runtime, engProf, layerEnabled, enable, fdm, gameBoost, liveSnap, lo, vr] {
         std::string verified, loErr;
         bool updatedLo = false;
         if (layerEnabled && lo) {
             ProfilesDb db(paths.profilesJson());
             db.load();
             std::string cur;
-            std::string newOpts = buildLaunchOptions(paths, appid, runtime, enable, gameBoost);
+            std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, enable, gameBoost, fdm, liveSnap);
             if (lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verified, loErr)) {
                 db.recordEnabled(appid, cur, newOpts);
                 db.setCpuAffinity(appid, enable);
@@ -374,7 +448,7 @@ void HudApp::setCpuAffinity(bool enable) {
             }
         }
         bool liveApplied = false;
-        if (vr && vr->connected() && vr->activeSceneAppId() == appid) {
+        if (layerEnabled && vr && vr->connected() && vr->activeSceneAppId() == appid) {
             uint32_t pid = vr->activeScenePid();
             if (pid > 0) liveApplied = applyProcessThreadAffinity(pid, enable);
         }
@@ -407,11 +481,14 @@ void HudApp::setGameBoostPreset(GameBoostPreset preset) {
     uint32_t appid = g->appid;
     std::string installDir = g->installDir;
     GameRuntime runtime = g->runtime;
+    SfEngineProfile engProf = g->engineProfile;
     bool layerEnabled = g->enabled;
     bool cpuAffinity = g->cpuAffinity;
+    bool fdm = g->fdm;
+    LiveConfig liveSnap = live_;
     bool enable = (preset != GameBoostPreset::Off);
     LaunchOptionsClient* lo = lo_;
-    post([this, paths, appid, installDir, runtime, layerEnabled, cpuAffinity, preset, enable, lo] {
+    post([this, paths, appid, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, liveSnap, preset, enable, lo] {
         std::string err, verified;
         bool ok = applyGameBoostPreset(installDir, preset, &err);
         bool updatedLo = false;
@@ -421,7 +498,7 @@ void HudApp::setGameBoostPreset(GameBoostPreset preset) {
             db.setGameBoostPreset(appid, preset);
             if (layerEnabled && lo) {
                 std::string cur, loErr;
-                std::string newOpts = buildLaunchOptions(paths, appid, runtime, cpuAffinity, enable);
+                std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, enable, fdm, liveSnap);
                 if (lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verified, loErr)) {
                     db.recordEnabled(appid, cur, newOpts);
                     db.setGameBoostPreset(appid, preset);
@@ -468,8 +545,10 @@ void HudApp::launchSelected() {
     std::string name = g->name;
     std::string installDir = g->installDir;
     GameRuntime runtime = g->runtime;
+    SfEngineProfile engProf = g->engineProfile;
     bool layerEnabled = g->enabled;
     bool cpuAffinity = g->cpuAffinity;
+    bool fdm = g->fdm;
     bool supportsBoost = g->supportsBoostCfg;
     GameBoostPreset boostPreset = supportsBoost ? g->boostPreset : GameBoostPreset::Off;
     bool gameBoost = (boostPreset != GameBoostPreset::Off);
@@ -480,7 +559,7 @@ void HudApp::launchSelected() {
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
 
-    post([this, paths, appid, name, installDir, runtime, layerEnabled, cpuAffinity, supportsBoost, boostPreset, gameBoost, live, lo, vr] {
+    post([this, paths, appid, name, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, supportsBoost, boostPreset, gameBoost, live, lo, vr] {
         std::string err, verified;
         bool updatedLo = false;
         writeLiveConfigs(paths, appid, live, nullptr);
@@ -506,7 +585,7 @@ void HudApp::launchSelected() {
             }
             if (lo) {
                 std::string cur, loErr;
-                std::string wantOpts = buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost);
+                std::string wantOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, fdm, live);
                 if (lo->get(appid, cur, loErr) && cur != wantOpts && lo->set(appid, wantOpts, verified, loErr)) {
                     db.recordEnabled(appid, cur, wantOpts);
                     updatedLo = true;
@@ -528,7 +607,7 @@ void HudApp::launchSelected() {
         if (vr && vr->connected()) launched = vr->launchApp(appid, err);
         if (!launched && lo) launched = lo->launchGame(appid, err);
 
-        postResult([this, appid, name, runtime, cpuAffinity, supportsBoost, boostPreset, gameBoost, launched, err, updatedLo, verified] {
+        postResult([this, appid, name, runtime, layerEnabled, cpuAffinity, supportsBoost, boostPreset, gameBoost, launched, err, updatedLo, verified] {
             launchBusy_ = false;
             db_.load();
             if (updatedLo) {
@@ -541,13 +620,13 @@ void HudApp::launchSelected() {
                 setStatus(StatusLine::Error, "Launch failed: " + (err.empty() ? std::string("SteamVR/Steam unavailable") : err));
                 return;
             }
-            if (runtime != GameRuntime::LeptonAndroid) {
+            if (layerEnabled && runtime != GameRuntime::LeptonAndroid) {
                 affinityTrackAppId_ = appid;
                 affinityTrackStartMs_ = nowMs_;
                 affinityTrackNextMs_ = nowMs_ + 1500.0;
             }
             if (vr_) vr_->hideDashboardOverlay();
-            std::string note = (runtime != GameRuntime::LeptonAndroid)
+            std::string note = (layerEnabled && runtime != GameRuntime::LeptonAndroid)
                                    ? (cpuAffinity ? " \xC2\xB7 Affinity ON" : " \xC2\xB7 Affinity OFF")
                                    : "";
             if (supportsBoost) {
@@ -559,24 +638,87 @@ void HudApp::launchSelected() {
     });
 }
 
+void HudApp::refreshCompositorLease(double nowMs, bool force) {
+    if (!vr_ || !vr_->connected()) {
+        if (leasePublishedActive_) {
+            revokeCompositorLease(paths_);
+            leasePublishedActive_ = false;
+        }
+        return;
+    }
+    // Read live active scene WITHOUT mutating activeAppId_ (refreshTelemetry owns activeAppId_ transitions!)
+    uint32_t active = vr_->activeSceneAppId();
+    uint32_t pid = vr_->activeScenePid();
+
+    bool wantActive = false;
+    LiveConfig lc;
+    if (active != 0) {
+        const GameInfo* g = findGame(active);
+        bool isEnabled = g ? g->enabled : launchOptionsEnabled(db_.lastKnownLaunchOptions(active));
+        if (isEnabled) {
+            lc = (selected_ == active) ? live_ : readLiveConfig(paths_, active);
+            wantActive = (lc.getExtraInt("compfuse", 0) != 0) && (lc.mode != "off");
+        }
+    }
+
+    if (!wantActive) {
+        if (leasePublishedActive_ || (force && fileExists(paths_.compositorLeaseHost()))) {
+            revokeCompositorLease(paths_);
+            leasePublishedActive_ = false;
+            lastLeaseWriteMs_ = nowMs;
+        }
+        return;
+    }
+
+    if (!force && leasePublishedActive_ && (nowMs - lastLeaseWriteMs_) < 450.0) {
+        return;
+    }
+    lastLeaseWriteMs_ = nowMs;
+    leasePublishedActive_ = writeCompositorLease(
+        paths_, active, pid, true, lc.mode == "passthru",
+        lc.getExtraInt("fxaa", 1) != 0, lc.hud != 0, lc.sharpness);
+}
+
+void HudApp::refreshGazeBroker(double nowMs) {
+    if (!vr_ || !vr_->connected() || (nowMs - lastGazeBrokerMs_) < 11.0) return;
+    uint32_t active = activeAppId_;
+    if (!active) return;
+    const GameInfo* g = findGame(active);
+    if (!g || !g->enabled || g->runtime == GameRuntime::OpenVrLegacy) return;
+    LiveConfig lc = (selected_ == active) ? live_ : readLiveConfig(paths_, active);
+    if (lc.getExtraInt("eyetrack", 0) != 1) return;
+
+    float lNdc[2] = {0.0f, 0.0f}, rNdc[2] = {0.0f, 0.0f};
+    bool ok = vr_->sampleEyeGaze(lNdc, rNdc);
+    lastGazeBrokerMs_ = nowMs;
+    gazeBrokerSeq_ += 2u;
+    writeGazeBrokerPacket(paths_, gazeBrokerSeq_, ok, lNdc, rNdc);
+}
+
 void HudApp::onSceneChanged(double nowMs) {
     nowMs_ = nowMs;
     if (!vr_ || !vr_->connected()) return;
     uint32_t active = vr_->activeSceneAppId();
     activeAppId_ = active;
+    refreshCompositorLease(nowMs, true);
     if (!active) {
         affinityTrackAppId_ = 0;
         return;
     }
     const GameInfo* g = findGame(active);
-    if (!g || g->runtime != GameRuntime::LeptonAndroid) {
+    // CRITICAL ISOLATION: NEVER modify OS thread CPU affinity for disabled or unconfigured games!
+    if (g && g->enabled && g->runtime != GameRuntime::LeptonAndroid) {
         affinityTrackAppId_ = active;
         affinityTrackStartMs_ = nowMs;
         affinityTrackNextMs_ = nowMs + 1000.0;
+    } else {
+        affinityTrackAppId_ = 0;
     }
 }
 
 void HudApp::pollBackgroundAffinity(double nowMs) {
+    refreshCompositorLease(nowMs, false);
+    refreshGazeBroker(nowMs);
     if (!affinityTrackAppId_ || !vr_ || !vr_->connected()) return;
     if (nowMs - affinityTrackStartMs_ > 22000.0) {
         affinityTrackAppId_ = 0;
@@ -587,8 +729,13 @@ void HudApp::pollBackgroundAffinity(double nowMs) {
     uint32_t active = vr_->activeSceneAppId();
     uint32_t pid = vr_->activeScenePid();
     if (active == affinityTrackAppId_ && pid > 0) {
-        bool want = db_.cpuAffinity(active, true);
-        if (const GameInfo* g = findGame(active)) want = g->cpuAffinity;
+        const GameInfo* g = findGame(active);
+        bool isEnabled = g ? g->enabled : launchOptionsEnabled(db_.lastKnownLaunchOptions(active));
+        if (!isEnabled) {
+            affinityTrackAppId_ = 0;
+            return;
+        }
+        bool want = g ? g->cpuAffinity : db_.cpuAffinity(active, true);
         applyProcessThreadAffinity(pid, want);
     }
 }

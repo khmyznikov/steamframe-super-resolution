@@ -11,11 +11,15 @@
 #include <utility>
 #include <vector>
 
+#include "core/compositor_lease.h"
+#include "core/config_schema.h"
+#include "core/gaze_filter.h"
 #include "json.h"
+#include "source_boost.h"
 
 namespace sfhud {
 
-inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "passthru", "sgsr1_split", "sgsr2_split", "fgpu_split",
+inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "passthru", "off", "sgsr1_split", "sgsr2_split", "fgpu_split",
                                          "gpu", "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};
@@ -27,7 +31,7 @@ inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
 inline constexpr const char* kVkMsrtssSoName = "libVkLayer_SF_vr_msrtss.so";
 inline constexpr const char* kVkCompositorSoName = "libVkLayer_SF_vr_compositor.so";
 inline constexpr const char* kLayerManifestName = "XrApiLayer_SF_vr_upscale.json";
-inline constexpr const char* kEnableMarker = "ENABLE_SF_VR_UPSCALE=1";
+inline constexpr const char* kEnableMarker = "SF_VR_ENABLE_OPENXR=1";
 
 bool isValidMode(const std::string& m);
 bool isValidCompare(const std::string& c);
@@ -112,6 +116,9 @@ struct HudPaths {
     std::string telemetryHost(uint32_t appid) const;  // telemetry_<appid>.json, or telemetry.json
     std::string telemetryContainer(uint32_t appid) const;
     std::string profilesJson() const;
+    std::string compositorLeaseHost() const;
+    std::string gazeBrokerHost() const;
+    std::string gazeBrokerContainer() const;
     std::string sockHost() const;
     std::string sockContainer() const;
     std::string openvrShimHost() const;
@@ -123,34 +130,35 @@ struct HudPaths {
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
-// Writes live_<appid>.ini and the live.ini fallback atomically (0644), validating first.
+// Writes live_<appid>.ini (without clobbering global live.ini or other apps), or live.ini when appid == 0.
 bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c, std::string* err);
 LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFile = nullptr);
 
+// Fail-closed active-scene lease & optional cross-process gaze broker writers.
+bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t scenePid,
+                          bool compFuse, bool isPassthru, bool fxaa, bool hud, double sharpness,
+                          uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs);
+bool revokeCompositorLease(const HudPaths& paths);
+bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
+                           const float leftNdc[2], const float rightNdc[2]);
+
 enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy };
 const char* runtimeLabel(GameRuntime r);
-
-enum class GameBoostPreset : int {
-    Off      = 0,
-    Perf     = 1,
-    Balanced = 2,
-    Quality  = 3,
-};
-const char* gameBoostPresetId(GameBoostPreset p);
-const char* gameBoostPresetLabel(GameBoostPreset p);
-GameBoostPreset parseGameBoostPreset(const std::string& s, GameBoostPreset fallback = GameBoostPreset::Balanced);
+SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDir);
 
 struct GameInfo {
     uint32_t appid = 0;
     std::string name;
     std::string installDir;
     GameRuntime runtime = GameRuntime::HostProton;
+    SfEngineProfile engineProfile = SF_ENGINE_GENERIC;
     bool enabled = false;
     bool launchOptionsKnown = false;  // true when read live from Steam (CEF), false when from profiles DB
     std::string launchOptions;
     int targetPx = 3024;
     int hz = 90;
     bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
+    bool fdm = false;              // Lepton OpenXR: keep Valve eye-tracked FDM injection layer active
     bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)
     bool gameBoost = false;        // sf_vr_boost.cfg enabled (boostPreset != Off)
     GameBoostPreset boostPreset = GameBoostPreset::Off;
@@ -168,7 +176,8 @@ std::vector<std::string> steamLibraryRoots(const std::string& steamRoot);
 GameRuntime detectRuntime(const std::string& installPath);
 
 // Reads per-app resolutionOverride / preferredRefreshRate from steamvr.vrsettings on disk.
-void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz);
+void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz,
+                          bool* outHadRes = nullptr, bool* outHadHz = nullptr);
 
 class ProfilesDb {
 public:
@@ -180,9 +189,15 @@ public:
     std::string origLaunchOptions(uint32_t appid) const;
     void recordEnabled(uint32_t appid, const std::string& currentOptions, const std::string& newOptions);
     std::string recordDisabled(uint32_t appid);  // returns the restored launch options
+    bool hasStockVideo(uint32_t appid) const;
+    void recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz);
+    bool getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz) const;
+    void clearStockVideo(uint32_t appid);
     bool hasCpuAffinity(uint32_t appid) const;
     bool cpuAffinity(uint32_t appid, bool defaultVal = true) const;
     void setCpuAffinity(uint32_t appid, bool on);
+    bool fdm(uint32_t appid, bool defaultVal = false) const;
+    void setFdm(uint32_t appid, bool on);
     bool hasGameBoost(uint32_t appid) const;
     bool gameBoost(uint32_t appid, bool defaultVal = false) const;
     void setGameBoost(uint32_t appid, bool on);
@@ -200,14 +215,10 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime);
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost);
+std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false);
 bool launchOptionsEnabled(const std::string& opts);
-
-// Source VR mod boost config management (e.g. Half-Life 2: VR Mod hlvr/cfg/sf_vr_boost.cfg).
-std::string findSourceBoostCfgDir(const std::string& installDir);
-bool isGameBoostAppliedOnDisk(const std::string& installDir);
-GameBoostPreset detectGameBoostPresetOnDisk(const std::string& installDir);
-bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset, std::string* err = nullptr);
-bool applyGameBoostFiles(const std::string& installDir, bool enable, std::string* err = nullptr);
+bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report);
 
 // Per-thread Snapdragon 8 Gen 3 CPU affinity planner & applier (Main -> CPU 7 Prime, Render & dxvk-cs -> free
 // 3.15 GHz A720 cores avoiding softapmanager, helpers -> CPU 5-6; or 0-7 when disabled).

@@ -90,10 +90,13 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     SLOT(settings, kIVRSettingsMethods, SetInt32);
     SLOT(settings, kIVRSettingsMethods, GetInt32);
     SLOT(settings, kIVRSettingsMethods, GetFloat);
+    SLOT(settings, kIVRSettingsMethods, RemoveKeyInSection);
     SLOT(system, kIVRSystemMethods, GetOutputDevice);
     SLOT(system, kIVRSystemMethods, GetFloatTrackedDeviceProperty);
     SLOT(system, kIVRSystemMethods, PollNextEvent);
     SLOT(system, kIVRSystemMethods, AcknowledgeQuit_Exiting);
+    triedSys026_ = false;
+    fn.GetEyeTrackedFoveationCenter026 = nullptr;
     if (compositor) {
         SLOT(compositor, kIVRCompositorMethods, GetFrameTiming);
         SLOT(compositor, kIVRCompositorMethods, GetCumulativeStats);
@@ -142,6 +145,47 @@ bool OpenVrRuntime::getAppInt(uint32_t appid, const char* key, int& value) {
         }
     }
     return false;
+}
+
+bool OpenVrRuntime::removeAppKey(uint32_t appid, const char* key, std::string& err) {
+    if (!initialized_ || !fn.RemoveKeyInSection) {
+        err = "SteamVR not connected";
+        return false;
+    }
+    ovr::EVRSettingsError e = ovr::VRSettingsError_None;
+    fn.RemoveKeyInSection(strfmt("steam.app.%u", appid).c_str(), key, &e);
+    if (e != ovr::VRSettingsError_None && e != static_cast<ovr::EVRSettingsError>(2)) {
+        err = strfmt("IVRSettings::RemoveKeyInSection EVRSettingsError=%d", static_cast<int>(e));
+        return false;
+    }
+    return true;
+}
+
+bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
+    if (!initialized_) return false;
+    if (!triedSys026_) {
+        triedSys026_ = true;
+        if (getGenericInterface_ && interfaceVersionValid("IVRSystem_026")) {
+            ovr::EVRInitError ie26 = ovr::VRInitError_None;
+            void* sys26 = getGenericInterface_("FnTable:IVRSystem_026", &ie26);
+            if (sys26 && ie26 == ovr::VRInitError_None) {
+                fn.GetEyeTrackedFoveationCenter026 = reinterpret_cast<bool (*)(ovr::HmdVector2_t*, ovr::HmdVector2_t*)>(
+                    static_cast<void**>(sys26)[35]);
+            }
+        }
+    }
+    if (!fn.GetEyeTrackedFoveationCenter026) return false;
+    ovr::HmdVector2_t l = {{0.0f, 0.0f}};
+    ovr::HmdVector2_t r = {{0.0f, 0.0f}};
+    if (!fn.GetEyeTrackedFoveationCenter026(&l, &r)) return false;
+    if (!std::isfinite(l.v[0]) || !std::isfinite(l.v[1]) || !std::isfinite(r.v[0]) || !std::isfinite(r.v[1]) ||
+        std::fabs(l.v[0]) > 1.5f || std::fabs(l.v[1]) > 1.5f ||
+        std::fabs(r.v[0]) > 1.5f || std::fabs(r.v[1]) > 1.5f) {
+        return false;
+    }
+    outLeftNdc[0]  = l.v[0]; outLeftNdc[1]  = l.v[1];
+    outRightNdc[0] = r.v[0]; outRightNdc[1] = r.v[1];
+    return true;
 }
 
 uint32_t OpenVrRuntime::activeSceneAppId() {

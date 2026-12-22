@@ -1,0 +1,97 @@
+// Fail-closed, active-scene-scoped lease contract for VK_LAYER_SF_vr_compositor.
+//
+// Because SteamVR's vrcompositor is a single long-lived process serving SteamVR Home AND every game,
+// VK_LAYER_SF_vr_compositor MUST NEVER read a static global INI file that stays active across games!
+// Instead, sf_vr_hud --service publishes an atomic 64-byte lease packet every ~500 ms ONLY while the
+// currently active SteamVR scene AppID has both enabled=true and compfuse=1.
+// If the active scene exits, switches to an unconfigured game, disables the mod, or sf_vr_hud crashes
+// (heartbeat older than ttlNs), VK_LAYER_SF_vr_compositor fails closed to Valve's stock fsharp_vr_ps.spv.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+static constexpr uint32_t kSfCompositorLeaseMagic        = 0x5346434Cu; // 'SFCL'
+static constexpr uint32_t kSfCompositorLeaseVersion      = 1u;
+static constexpr uint64_t kSfCompositorLeaseDefaultTtlNs = 2500000000ULL; // 2.5 s
+static constexpr const char* kSfEnvCompositorLeaseFile   = "SF_VR_COMP_LEASE_FILE";
+
+struct SfCompositorLeasePacket {
+    uint32_t magic;            // kSfCompositorLeaseMagic
+    uint32_t version;          // kSfCompositorLeaseVersion
+    uint64_t seq;              // Monotonic sequence number
+    uint64_t heartbeatMonoNs;  // CLOCK_MONOTONIC timestamp in nanoseconds
+    uint64_t ttlNs;            // Validity window in nanoseconds (clamped <= 10 s)
+    uint32_t activeAppId;      // Active SteamVR scene AppID (must be != 0 when active)
+    uint32_t scenePid;         // Active scene process ID (0 if unknown / synthetic test)
+    uint8_t  compFuse;         // 1 = enable Calm fsharp replacement, 0 = stock Valve fsharp
+    uint8_t  fxaa;             // 1 = enable luma FXAA pre-filter
+    uint8_t  hud;              // 1 = show cyan indicator pip
+    uint8_t  sharpTier;        // 0 = 0.35, 1 = 0.45, 2 = 0.60, 3 = 0.00 (passthru)
+    uint8_t  isPassthru;       // 1 = passthru sharpness (0.00)
+    uint8_t  reserved[19];
+};
+
+static_assert(sizeof(SfCompositorLeasePacket) == 64, "SfCompositorLeasePacket ABI mismatch");
+static_assert(offsetof(SfCompositorLeasePacket, heartbeatMonoNs) == 16, "heartbeatMonoNs offset mismatch");
+static_assert(offsetof(SfCompositorLeasePacket, activeAppId) == 32, "activeAppId offset mismatch");
+static_assert(offsetof(SfCompositorLeasePacket, compFuse) == 40, "compFuse offset mismatch");
+
+// Packed atomic state word published by the background poller thread and read lock-free in vkCmdBindPipeline:
+//   bit 0:    active (1 = replace Valve fsharp_vr_ps, 0 = stock passthrough)
+//   bits 1-2: variantIdx (0..3)
+//   bit 3:    fxaa
+//   bit 4:    hud
+//   bit 5:    isPassthru
+static inline uint32_t sfPackCompositorState(
+    bool active, uint32_t sharpTier, bool fxaa, bool hud, bool isPassthru
+) {
+    if (!active) return 0u;
+    uint32_t tier = (sharpTier <= 3u) ? sharpTier : 1u;
+    uint32_t variantIdx = tier | ((fxaa ? 1u : 0u) << 2u) | ((hud ? 1u : 0u) << 3u);
+    return 1u |
+           ((variantIdx & 0xFu) << 1u) |
+           ((isPassthru ? 1u : 0u) << 5u);
+}
+
+static inline bool sfUnpackCompositorState(
+    uint32_t packed, uint32_t& outVariantIdx, bool& outIsPassthru
+) {
+    if ((packed & 1u) == 0u) {
+        outVariantIdx = 0u;
+        outIsPassthru = false;
+        return false;
+    }
+    outVariantIdx = (packed >> 1u) & 0xFu;
+    outIsPassthru = ((packed >> 5u) & 1u) != 0u;
+    return true;
+}
+
+static inline uint32_t sfSharpnessToTier(float sharpness, bool isPassthru) {
+    if (isPassthru || sharpness < 0.05f) return 3u;
+    if (sharpness < 0.40f) return 0u;
+    if (sharpness < 0.525f) return 1u;
+    return 2u;
+}
+
+static inline uint32_t sfEvaluateCompositorLease(const SfCompositorLeasePacket& pkt, uint64_t nowMonoNs) {
+    if (pkt.magic != kSfCompositorLeaseMagic || pkt.version != kSfCompositorLeaseVersion) {
+        return 0u;
+    }
+    if (pkt.compFuse == 0u || pkt.activeAppId == 0u) {
+        return 0u;
+    }
+    uint64_t ttl = pkt.ttlNs;
+    if (ttl == 0u) ttl = kSfCompositorLeaseDefaultTtlNs;
+    if (ttl > 10000000000ULL) ttl = 10000000000ULL;
+    // Reject future-skewed (>250 ms) or expired leases fail-closed.
+    if (pkt.heartbeatMonoNs > nowMonoNs + 250000000ULL) {
+        return 0u;
+    }
+    if (nowMonoNs > pkt.heartbeatMonoNs && (nowMonoNs - pkt.heartbeatMonoNs) > ttl) {
+        return 0u;
+    }
+    bool isPt = (pkt.isPassthru != 0u) || (pkt.sharpTier == 3u);
+    uint32_t tier = isPt ? 3u : ((pkt.sharpTier <= 3u) ? pkt.sharpTier : 1u);
+    return sfPackCompositorState(true, tier, pkt.fxaa != 0u, pkt.hud != 0u, isPt);
+}

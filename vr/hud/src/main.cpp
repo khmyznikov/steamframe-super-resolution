@@ -529,6 +529,7 @@ int main(int argc, char** argv) {
     std::string printLoRuntime;
     long setLiveAppid = -1;
     std::string setLiveSpec;
+    long verifyStockAppid = -1;
     std::string sharedDir;
 
     for (int i = 1; i < argc; ++i) {
@@ -582,6 +583,7 @@ int main(int argc, char** argv) {
         else if (a == "--binary") binaryPath = next();
         else if (a == "--print-launch-options" && parseInt(next(), printLoAppid)) printLoRuntime = next();
         else if (a == "--set-live" && parseInt(next(), setLiveAppid)) setLiveSpec = next();
+        else if (a == "--verify-stock" && parseInt(next(), verifyStockAppid) && verifyStockAppid > 0) {}
         else if (a == "--status") status = true;
         else if (a == "--list-presets") {
             for (const Preset& p : kPresets)
@@ -613,6 +615,12 @@ int main(int argc, char** argv) {
         bool ok = false;
         std::string path = verifyJson.empty() ? kDefaultOpenVrApiJson : verifyJson;
         std::printf("%s", verifyAbiAgainstJson(path, ok).c_str());
+        return ok ? 0 : 1;
+    }
+    if (verifyStockAppid > 0) {
+        std::string rep;
+        bool ok = verifyAppStockState(o.paths, static_cast<uint32_t>(verifyStockAppid), rep);
+        std::printf("%s", rep.c_str());
         return ok ? 0 : 1;
     }
     if (unregister) return runUnregister(o);

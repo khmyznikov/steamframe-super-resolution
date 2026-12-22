@@ -6,7 +6,7 @@
     "api_version": "1.0",
     "implementation_version": "1",
     "description": "Steam Frame zero-copy Hexagon v75 CDSP stereo VR super-resolution layer",
-    "enable_environment": "ENABLE_SF_VR_UPSCALE",
-    "disable_environment": "DISABLE_SF_VR_UPSCALE"
+    "enable_environment": "SF_VR_ENABLE_OPENXR",
+    "disable_environment": "SF_VR_DISABLE_OPENXR"
   }
 }

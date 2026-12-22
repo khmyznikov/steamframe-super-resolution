@@ -126,7 +126,7 @@ grep -qx 'mode=sgsr1' "$LIVE" && grep -qx 'roi=684' "$LIVE" && grep -qx 'render_
   || { cat "$LIVE"; fail "preset not written to live_885000.ini"; }
 SH="$(sed -n 's/^sharpness=//p' "$LIVE")"
 awk -v s="$SH" 'BEGIN { exit !(s >= 1.2 && s <= 1.5) }' || fail "sharpness click not applied ($SH)"
-cmp -s "$LIVE" "$SHARED/live.ini" || fail "live.ini fallback differs from live_885000.ini"
+[ ! -f "$SHARED/live.ini" ] || ! cmp -s "$LIVE" "$SHARED/live.ini" || fail "per-app edit unexpectedly clobbered global live.ini"
 SUMMARY="$(grep '^summary' "$L")"
 echo "      $SUMMARY"
 HIDDEN_AFTER="$(sed -E 's/.*textures_hidden_after_show=([0-9]+).*/\1/' <<< "$SUMMARY")"

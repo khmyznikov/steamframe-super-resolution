@@ -10,11 +10,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
 #include <vulkan/vulkan.h>
+
+#include "../core/compositor_lease.h"
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -65,12 +68,47 @@ int main(int argc, char** argv) {
     auto fsBytes = readBinFile(argv[2]);
     CHECK(!vsBytes.empty() && !fsBytes.empty());
 
-    const char* livePath   = "/tmp/sf_comp_test_live.ini";
+    const char* leasePath  = "/tmp/sf_comp_test_lease.bin";
     const char* statusPath = "/tmp/sf_comp_test_status.json";
-    unlink(livePath);
+    unlink(leasePath);
     unlink(statusPath);
-    setenv("SF_VR_LIVE_FILE", livePath, 1);
+    setenv(kSfEnvCompositorLeaseFile, leasePath, 1);
     setenv("SF_VR_COMP_STATUS_FILE", statusPath, 1);
+    unsetenv("SF_VR_COMP_ALLOW_HEURISTIC");
+
+    auto monoNowNs = []() -> uint64_t {
+        timespec ts = {0, 0};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    };
+
+    uint64_t seq = 1u;
+    auto writeLease = [&](uint32_t appId, uint32_t scenePid, uint64_t ttlNs,
+                          bool compfuse, bool isPassthru, bool fxaa, bool hud, uint8_t sharpTier) {
+        SfCompositorLeasePacket pkt = {};
+        pkt.magic           = kSfCompositorLeaseMagic;
+        pkt.version         = kSfCompositorLeaseVersion;
+        pkt.seq             = seq++;
+        pkt.heartbeatMonoNs = monoNowNs();
+        pkt.ttlNs           = ttlNs;
+        pkt.activeAppId     = appId;
+        pkt.scenePid        = scenePid;
+        pkt.compFuse        = compfuse ? 1u : 0u;
+        pkt.fxaa            = fxaa ? 1u : 0u;
+        pkt.hud             = hud ? 1u : 0u;
+        pkt.sharpTier       = sharpTier;
+        pkt.isPassthru      = isPassthru ? 1u : 0u;
+
+        std::string tmp = std::string(leasePath) + ".tmp";
+        int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(fd >= 0);
+        CHECK(write(fd, &pkt, sizeof(pkt)) == static_cast<ssize_t>(sizeof(pkt)));
+        close(fd);
+        CHECK(rename(tmp.c_str(), leasePath) == 0);
+        timespec ts = {0, 120000000L}; // > 60 ms background poller interval
+        nanosleep(&ts, nullptr);
+        return 0;
+    };
 
     // --- 1. Non-compositor process check: comm != "vrcompositor" and SF_VR_COMP_FORCE unset -> 0 interception ---
     unsetenv("SF_VR_COMP_FORCE");
@@ -101,20 +139,10 @@ int main(int argc, char** argv) {
         std::printf("Check 1 passed: non-compositor process completely unhooked.\n");
     }
 
-    // --- 2. Compositor mode (SF_VR_COMP_FORCE=1): negative checks + full pipeline & live swap test ---
+    // --- 2. Compositor mode (SF_VR_COMP_FORCE=1): negative checks + full pipeline & lease test ---
+    // Start with NO lease file -> fail-closed stock Valve fsharp_vr_ps.spv!
     setenv("SF_VR_COMP_FORCE", "1", 1);
-    auto writeLive = [&](const char* modeStr, int compfuse, int fxaa, int hud, float sharp) {
-        FILE* f = std::fopen(livePath, "wb");
-        if (f) {
-            std::fprintf(f, "mode=%s\ncompare=fgpu\nroi=448\nhud=%d\nscale=0.5079\nrender_px=1536\n"
-                            "sharpness=%.2f\ncompfuse=%d\nfxaa=%d\n",
-                         modeStr, hud, sharp, compfuse, fxaa);
-            std::fclose(f);
-        }
-        timespec ts = {0, 230000000};
-        nanosleep(&ts, nullptr);
-    };
-    writeLive("passthru", 0, 1, 0, 0.45f);
+    unlink(leasePath);
 
     const char* layerName = "VK_LAYER_SF_vr_compositor";
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "comp_test", 1, "comp_test", 1, VK_API_VERSION_1_2};
@@ -136,7 +164,7 @@ int main(int argc, char** argv) {
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, 0, 0, &queue);
 
-    // Negative check: fsharp_2d_ps.spv and fsharp_vr_depth_ps.spv MUST NOT match!
+    // Negative check: fsharp_2d_ps.spv, fsharp_vr_depth_ps.spv, AND padded/modified fsharp_vr_ps.spv (without heuristic opt-in) MUST NOT match!
     for (const char* negPath : {"/opt/steamvr/resources/shaders/vulkan/fsharp_2d_ps.spv",
                                 "/opt/steamvr/resources/shaders/vulkan/fsharp_vr_depth_ps.spv"}) {
         auto nb = readBinFile(negPath);
@@ -151,7 +179,21 @@ int main(int argc, char** argv) {
             vkDestroyShaderModule(dev, nm, nullptr);
         }
     }
-    std::printf("Check 2 passed: fsharp_2d_ps.spv & fsharp_vr_depth_ps.spv ignored cleanly.\n");
+    {
+        // Append a valid 1-word SPIR-V OpNop (0x00010000) to alter size/FNV-1a hash: exact-hash default MUST reject!
+        std::vector<uint8_t> padded = fsBytes;
+        const uint8_t nopWord[4] = {0x00, 0x00, 0x01, 0x00};
+        padded.insert(padded.end(), nopWord, nopWord + 4);
+        VkShaderModuleCreateInfo pci = {
+            VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+            padded.size(), reinterpret_cast<const uint32_t*>(padded.data())
+        };
+        VkShaderModule pm = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(dev, &pci, nullptr, &pm) == VK_SUCCESS);
+        CHECK(readTextFile(statusPath).empty());
+        vkDestroyShaderModule(dev, pm, nullptr);
+    }
+    std::printf("Check 2 passed: fsharp_2d_ps.spv, fsharp_vr_depth_ps.spv, & unapproved hash variants ignored cleanly.\n");
 
     // Positive check: load Valve's actual fsharp_vr_ps.spv + test VS
     VkShaderModuleCreateInfo vsCi = {
@@ -430,30 +472,53 @@ int main(int argc, char** argv) {
         return std::vector<uint8_t>(p, p + 128 * 128 * 4);
     };
 
-    // Pass A: compfuse=0 -> stock Valve fsharp_vr_ps.spv
+    // Pass A: NO lease file -> fail-closed stock Valve fsharp_vr_ps.spv!
     auto stockImg = renderOnce();
-    // Pass B: mode=passthru, compfuse=1, fxaa=1, hud=0 -> live swap to Calm SGSR v1 + Ridge FXAA!
-    writeLive("passthru", 1, 1, 0, 0.45f);
+    // Pass B: active lease (appid=658920, pid=self, passthru=1, compfuse=1, fxaa=1, hud=0) -> Calm SGSR v1 + Ridge FXAA!
+    CHECK(writeLease(658920u, static_cast<uint32_t>(getpid()), 2000000000ULL, true, true, true, false, 1u) == 0);
     auto fusedImg = renderOnce();
-    // Pass C: mode=passthru, compfuse=1, fxaa=1, hud=1 -> live swap to Debug Foveal Contour variant!
-    writeLive("passthru", 1, 1, 1, 0.45f);
-    timespec waitStat = {1, 50000000};
-    nanosleep(&waitStat, nullptr);
+    // Pass C: active lease with hud=1 -> Debug Foveal Contour variant!
+    CHECK(writeLease(658920u, static_cast<uint32_t>(getpid()), 2000000000ULL, true, true, true, true, 1u) == 0);
     auto hudImg = renderOnce();
+    timespec waitStat = {0, 120000000L};
+    nanosleep(&waitStat, nullptr);
 
     std::string stFinal = readTextFile(statusPath);
-    std::printf("Compositor status after live swaps:\n%s", stFinal.c_str());
+    std::printf("Compositor status after lease swaps:\n%s", stFinal.c_str());
+    CHECK(stFinal.find("\"lease_appid\": 658920") != std::string::npos);
     CHECK(stFinal.find("\"orig_binds\": 1") != std::string::npos);
     CHECK(stFinal.find("\"fused_binds\": 2") != std::string::npos);
     CHECK(stFinal.find("\"fxaa_on\": true") != std::string::npos);
 
-    // Pass D: mode=sgsr2 with fxaa=1 -> compositor MUST auto-disable redundant second FXAA pass!
-    writeLive("sgsr2", 1, 1, 0, 0.75f);
-    nanosleep(&waitStat, nullptr);
+    // Pass D: isPassthru=false (SGSR2/SGSR1 eye upscaler active) -> compositor MUST auto-disable redundant second FXAA pass!
+    CHECK(writeLease(658920u, static_cast<uint32_t>(getpid()), 2000000000ULL, true, false, true, false, 2u) == 0);
     (void)renderOnce();
+    nanosleep(&waitStat, nullptr);
     std::string stSgsr2 = readTextFile(statusPath);
     CHECK(stSgsr2.find("\"fxaa_on\": false") != std::string::npos);
     CHECK(stSgsr2.find("\"sharp_tier\": 2") != std::string::npos);
+    CHECK(stSgsr2.find("\"fused_binds\": 3") != std::string::npos);
+
+    // Pass E: Dead scenePid (99999999) -> immediate fail-closed fallback to stock fsharp_vr_ps.spv!
+    CHECK(writeLease(658920u, 99999999u, 2000000000ULL, true, true, true, false, 1u) == 0);
+    auto deadPidImg = renderOnce();
+    nanosleep(&waitStat, nullptr);
+    std::string stDeadPid = readTextFile(statusPath);
+    CHECK(stDeadPid.find("\"compfuse_on\": false") != std::string::npos);
+    CHECK(stDeadPid.find("\"orig_binds\": 2") != std::string::npos);
+    CHECK(deadPidImg == stockImg);
+
+    // Pass F: Expired lease TTL (150 ms TTL, wait 260 ms without heartbeat) -> fail-closed fallback to stock!
+    CHECK(writeLease(658920u, static_cast<uint32_t>(getpid()), 150000000ULL, true, true, true, false, 1u) == 0);
+    timespec waitExpire = {0, 260000000L};
+    nanosleep(&waitExpire, nullptr);
+    auto expiredImg = renderOnce();
+    nanosleep(&waitStat, nullptr);
+    std::string stExpired = readTextFile(statusPath);
+    CHECK(stExpired.find("\"compfuse_on\": false") != std::string::npos);
+    CHECK(stExpired.find("\"orig_binds\": 3") != std::string::npos);
+    CHECK(expiredImg == stockImg);
+    std::printf("Check 3 passed: lease TTL expiry & dead-PID both fail closed to stock Valve shader.\n");
 
     // Check sky flat region (x=96, y=32, inAlpha=1.0 at center/interior): exact brightness preservation
     int stockSkyG = stockImg[(32 * 128 + 96) * 4 + 1];
@@ -499,9 +564,9 @@ int main(int argc, char** argv) {
     vkDestroyShaderModule(dev, vsMod, nullptr);
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(inst, nullptr);
-    unlink(livePath);
+    unlink(leasePath);
     unlink(statusPath);
 
-    std::printf("PASS: Phase 4 VK_LAYER_SF_vr_compositor verified against Valve fsharp_vr_ps.spv on Vulkan hardware!\n");
+    std::printf("PASS: Phase 4 VK_LAYER_SF_vr_compositor fail-closed lease & shader verified on Vulkan hardware!\n");
     return 0;
 }

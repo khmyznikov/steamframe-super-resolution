@@ -17,11 +17,29 @@ DEFAULT_STEAM_ROOT = Path("/home/steamos/.local/share/Steam")
 LAYER_SO_NAME = "libXrApiLayer_SF_vr_upscale.so"
 MANIFEST_NAME = "XrApiLayer_SF_vr_upscale.json"
 
-MODES = ("sgsr1", "sgsr1_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "passthru", "gpu", "bilinear", "nearest", "split", "npu")
+MODES = ("sgsr1", "sgsr1_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "passthru", "off", "gpu", "bilinear", "nearest", "split", "npu")
 COMPARES = ("bilinear", "nearest", "catmull", "fgpu")
+KNOWN_EXTRA_KEYS = (
+    "alphass",
+    "alphagaze",
+    "eyetrack",
+    "gaze_x",
+    "gaze_y",
+    "zerocopy",
+    "compfuse",
+    "fxaa",
+    "affinity",
+    "fdm",
+    "engine",
+    "msrtss",
+    "conserv",
+    "jitter_sx",
+    "jitter_sy",
+    "jitter_ring_off",
+)
 
 
-def paths_for_steam(steam_root: Path):
+def paths_for_steam(steam_root: Path, appid: int | None = None):
     shared_host = steam_root / "logs" / "sf-vr-openxr"
     shared_container = Path("/data/steamvr/logs/sf-vr-openxr")
     android_lib_dir = steam_root / "androidarm64"
@@ -39,19 +57,22 @@ def paths_for_steam(steam_root: Path):
         / "api_layers"
         / "implicit.d"
     )
+    live_name = f"live_{int(appid)}.ini" if appid else "live.ini"
+    telem_name = f"telemetry_{int(appid)}.json" if appid else "telemetry.json"
     return {
         "shared_host": shared_host,
         "shared_container": shared_container,
         "android_so": android_lib_dir / LAYER_SO_NAME,
         "manifest_host": shared_host / MANIFEST_NAME,
         "implicit_manifest_host": lepton_implicit_dir / MANIFEST_NAME,
+        "profiles_json": shared_host / "toolkit_profiles.json",
         "sock_host": shared_host / "cdsp.sock",
         "sock_container": shared_container / "cdsp.sock",
-        "live_host": shared_host / "live.ini",
-        "live_container": shared_container / "live.ini",
-        "telemetry_host": shared_host / "telemetry.json",
-        "telemetry_container": shared_container / "telemetry.json",
-        "launch_options_file": shared_host / "launch_options.txt",
+        "live_host": shared_host / live_name,
+        "live_container": shared_container / live_name,
+        "telemetry_host": shared_host / telem_name,
+        "telemetry_container": shared_container / telem_name,
+        "launch_options_file": shared_host / (f"launch_options_{int(appid)}.txt" if appid else "launch_options.txt"),
     }
 
 
@@ -255,6 +276,9 @@ def write_live_config(
     scale: float | None = None,
     render_px: int | None = None,
     sharpness: float | None = None,
+    eyetrack: int | None = None,
+    fxaa: int | None = None,
+    fdm: int | None = None,
 ):
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -283,8 +307,8 @@ def write_live_config(
                 eff_px = 0
     else:
         eff_px = int(render_px)
-    if eff_px != 0 and (eff_px < 256 or eff_px > 2560 or (eff_px % 4) != 0):
-        raise ValueError("render_px must be 0 or a multiple of 4 in 256..2560")
+    if eff_px != 0 and (eff_px < 256 or eff_px > 2880 or (eff_px % 4) != 0):
+        raise ValueError("render_px must be 0 or a multiple of 4 in 256..2880")
 
     if sharpness is None:
         default_sh = 0.45 if mode in ("fgpu", "fgpu_split", "sgsr1", "sgsr1_split") else 0.0
@@ -295,6 +319,17 @@ def write_live_config(
     eff_sharp = float(sharpness)
     if not (0.0 <= eff_sharp <= 1.5):
         raise ValueError("sharpness must be in 0.0..1.5")
+
+    extras = {}
+    for k, v in existing.items():
+        if k in KNOWN_EXTRA_KEYS:
+            extras[k] = v
+    if eyetrack is not None:
+        extras["eyetrack"] = str(max(0, min(2, int(eyetrack))))
+    if fxaa is not None:
+        extras["fxaa"] = "1" if fxaa else "0"
+    if fdm is not None:
+        extras["fdm"] = "1" if fdm else "0"
 
     live_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = live_path.with_suffix(".ini.tmp")
@@ -307,9 +342,63 @@ def write_live_config(
         f"render_px={eff_px}\n"
         f"sharpness={eff_sharp:.2f}\n"
     )
+    for k, v in extras.items():
+        content += f"{k}={v}\n"
     tmp.write_text(content, encoding="utf-8")
     os.chmod(tmp, 0o644)
     tmp.replace(live_path)
+
+
+def _is_enabled_launch_options(opts: str) -> bool:
+    return any(
+        marker in (opts or "")
+        for marker in (
+            "SF_VR_ENABLE_OPENXR=1",
+            "SF_VR_ENABLE_OPENVR=1",
+            "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1",
+            "ENABLE_SF_VR_UPSCALE=1",
+            "XR_APILAYER_SF_vr_upscale",
+        )
+    )
+
+
+def _load_profiles_db(path: Path) -> dict:
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _save_profiles_db(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    tmp.replace(path)
+
+
+def build_lepton_launch_options(layout: dict, *, fdm: bool = False) -> str:
+    fdm_prefix = (
+        "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+        "LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+        if fdm
+        else "VK_INSTANCE_LAYERS=none "
+        "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 "
+        "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+        "LEPTON_ENV_FOVE_LEVEL=0 "
+    )
+    return (
+        f"{fdm_prefix}"
+        f"LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
+        f"LEPTON_ENV_SF_VR_DAEMON_SOCK={layout['sock_container'].as_posix()} "
+        f"LEPTON_ENV_SF_VR_LIVE_FILE={layout['live_container'].as_posix()} "
+        f"LEPTON_ENV_SF_VR_TELEMETRY_FILE={layout['telemetry_container'].as_posix()} "
+        f"%command%"
+    )
 
 
 def install_lepton_layer(
@@ -318,12 +407,14 @@ def install_lepton_layer(
     *,
     roi_size: int = 384,
     appid: int | None = None,
+    fdm: bool = False,
+    eyetrack: int | None = None,
     cdp_http: str = "http://127.0.0.1:8080/json",
 ):
     android_so_src = build_dir / "android" / LAYER_SO_NAME
     if not android_so_src.is_file():
         raise ValueError(f"missing Android Bionic layer binary: {android_so_src}")
-    layout = paths_for_steam(steam_root)
+    layout = paths_for_steam(steam_root, appid=appid)
     if not layout["android_so"].parent.is_dir():
         raise ValueError(f"Steam androidarm64 directory not found: {layout['android_so'].parent}")
 
@@ -344,16 +435,16 @@ def install_lepton_layer(
             "api_version": "1.1",
             "implementation_version": "1",
             "description": "Steam Frame zero-copy Hexagon v75 CDSP stereo VR super-resolution layer",
-            "_enable_environment": "ENABLE_SF_VR_UPSCALE",
-            "disable_environment": "DISABLE_SF_VR_UPSCALE",
+            "_enable_environment": "SF_VR_ENABLE_OPENXR",
+            "disable_environment": "SF_VR_DISABLE_OPENXR",
         },
     }
     manifest_text = json.dumps(manifest, indent=2) + "\n"
     layout["manifest_host"].write_text(manifest_text, encoding="utf-8")
     os.chmod(layout["manifest_host"], 0o644)
 
-    # Android OpenXR loader only scans /vendor/etc/openxr/1/api_layers/implicit.d/ (mapped from Lepton rootfs_overlay).
-    # The layer C++ entry point checks ENABLE_SF_VR_UPSCALE == "1" so it stays inert for all other games.
+    # Android OpenXR loader scans /vendor/etc/openxr/1/api_layers/implicit.d/ (mapped from Lepton rootfs_overlay).
+    # The layer C++ entry point checks SF_VR_ENABLE_OPENXR == "1" so it stays inert for all other games.
     lepton_root = steam_root / "steamapps" / "common" / "Lepton"
     if lepton_root.is_dir():
         layout["implicit_manifest_host"].parent.mkdir(parents=True, exist_ok=True)
@@ -369,28 +460,39 @@ def install_lepton_layer(
             hud=0,
             scale=5.0 / 7.0,
             sharpness=0.45,
+            eyetrack=eyetrack,
+            fdm=1 if fdm else None,
+        )
+    elif eyetrack is not None or fdm:
+        cur_kv = _read_existing_kv(layout["live_host"])
+        write_live_config(
+            layout["live_host"],
+            mode=cur_kv.get("mode", "sgsr1"),
+            compare=cur_kv.get("compare", "bilinear"),
+            roi_size=int(cur_kv.get("roi", roi_size)),
+            hud=int(cur_kv.get("hud", 0)),
+            eyetrack=eyetrack,
+            fdm=1 if fdm else None,
         )
 
-    launch_options = (
-        f"VK_INSTANCE_LAYERS=none "
-        f"ENABLE_VULKAN_FDM_INJECTION_LAYER=0 "
-        f"LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-        f"LEPTON_ENV_FOVE_LEVEL=0 "
-        f"LEPTON_ENV_ENABLE_SF_VR_UPSCALE=1 "
-        f"LEPTON_ENV_SF_VR_DAEMON_SOCK={layout['sock_container'].as_posix()} "
-        f"LEPTON_ENV_SF_VR_LIVE_FILE={layout['live_container'].as_posix()} "
-        f"LEPTON_ENV_SF_VR_TELEMETRY_FILE={layout['telemetry_container'].as_posix()} "
-        f"%command%"
-    )
+    launch_options = build_lepton_launch_options(layout, fdm=fdm)
     layout["launch_options_file"].write_text(launch_options + "\n", encoding="utf-8")
     os.chmod(layout["launch_options_file"], 0o644)
 
     steam_app_applied = None
     if appid is not None:
-        prev_file = layout["shared_host"] / f"prev_launch_{int(appid)}.txt"
+        key = str(int(appid))
+        db = _load_profiles_db(layout["profiles_json"])
+        rec = db.get(key) if isinstance(db.get(key), dict) else {}
         cur = get_steam_app_launch_options(appid, cdp_http=cdp_http)
-        if not prev_file.exists() and "XR_APILAYER_SF_vr_upscale" not in cur.get("launchOptions", ""):
-            prev_file.write_text(cur.get("launchOptions", ""), encoding="utf-8")
+        cur_opts = cur.get("launchOptions", "")
+        if not _is_enabled_launch_options(cur_opts) and "orig_launch_options" not in rec:
+            rec["orig_launch_options"] = cur_opts
+        rec["last_known_launch_options"] = launch_options
+        rec["enabled"] = True
+        rec["fdm"] = bool(fdm)
+        db[key] = rec
+        _save_profiles_db(layout["profiles_json"], db)
         steam_app_applied = set_steam_app_launch_options(appid, launch_options, cdp_http=cdp_http)
 
     daemon_cmd = (
@@ -420,26 +522,40 @@ def uninstall_lepton_layer(
     appid: int | None = None,
     cdp_http: str = "http://127.0.0.1:8080/json",
 ):
-    layout = paths_for_steam(steam_root)
-    restored_app = None
-    if appid is not None:
-        prev_file = layout["shared_host"] / f"prev_launch_{int(appid)}.txt"
-        prev_opts = prev_file.read_text(encoding="utf-8") if prev_file.is_file() else ""
-        restored_app = set_steam_app_launch_options(appid, prev_opts, cdp_http=cdp_http)
+    layout = paths_for_steam(steam_root, appid=appid)
     removed = []
-    if layout["implicit_manifest_host"].exists():
-        layout["implicit_manifest_host"].unlink()
-        removed.append(str(layout["implicit_manifest_host"]))
-    if layout["android_so"].exists():
-        layout["android_so"].unlink()
-        removed.append(str(layout["android_so"]))
-    if layout["shared_host"].exists():
-        shutil.rmtree(layout["shared_host"])
-        removed.append(str(layout["shared_host"]))
-    out = {"removed": removed}
-    if restored_app is not None:
-        out["steam_app_restored"] = restored_app
-    return out
+    if appid is not None:
+        key = str(int(appid))
+        db = _load_profiles_db(layout["profiles_json"])
+        rec = db.get(key) if isinstance(db.get(key), dict) else {}
+        prev_file = layout["shared_host"] / f"prev_launch_{int(appid)}.txt"
+        if "orig_launch_options" in rec:
+            prev_opts = str(rec["orig_launch_options"])
+        elif prev_file.is_file():
+            prev_opts = prev_file.read_text(encoding="utf-8")
+        else:
+            prev_opts = ""
+        restored_app = set_steam_app_launch_options(appid, prev_opts, cdp_http=cdp_http)
+        rec["last_known_launch_options"] = prev_opts
+        rec["enabled"] = False
+        db[key] = rec
+        _save_profiles_db(layout["profiles_json"], db)
+        if prev_file.is_file():
+            prev_file.unlink()
+            removed.append(str(prev_file))
+        if layout["launch_options_file"].is_file():
+            layout["launch_options_file"].unlink()
+            removed.append(str(layout["launch_options_file"]))
+        return {"removed": removed, "steam_app_restored": restored_app}
+
+    # Global unstage: remove ONLY Lepton Android OpenXR artifacts — NEVER rmtree shared_host
+    # (which holds toolkit_profiles.json, OpenVR/Vulkan .so files, and per-app live_<appid>.ini)!
+    for key_name in ("implicit_manifest_host", "android_so", "manifest_host", "launch_options_file"):
+        p = layout[key_name]
+        if p.is_file():
+            p.unlink()
+            removed.append(str(p))
+    return {"removed": removed}
 
 
 def main(argv=None):
@@ -454,32 +570,46 @@ def main(argv=None):
     inst.add_argument("--render-px", type=int, default=None, help="exact game render eye width (e.g. 1920 or 2160; 0=use scale)")
     inst.add_argument("--target-px", type=int, default=None, help="optional SteamVR resolutionOverride (e.g. 3024 or 3408; requires --appid)")
     inst.add_argument("--hz", type=int, default=None, help="optional SteamVR preferredRefreshRate (e.g. 90 or 120; requires --appid)")
-    inst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 885000) to configure live via Steam CEF")
+    inst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 1079800 or 885000) to configure live via Steam CEF")
+    inst.add_argument("--fdm", type=int, choices=(0, 1), default=0, help="1=keep Valve eye-tracked FDM layer active alongside OpenXR upscaler")
+    inst.add_argument("--eyetrack", type=int, choices=(0, 1, 2), default=None, help="1=live eye-tracked foveal ROI, 0=fixed lens center")
 
-    uninst = sub.add_parser("uninstall", help="remove staged Android Bionic OpenXR layer and shared config")
-    uninst.add_argument("--appid", type=int, default=None, help="optional Steam AppID (e.g. 885000) whose Launch Options should be restored")
+    uninst = sub.add_parser("uninstall", help="restore an app's Launch Options (--appid) or unstage Lepton Android OpenXR files")
+    uninst.add_argument("--appid", type=int, default=None, help="optional Steam AppID whose Launch Options should be restored (leaves shared state intact)")
 
     mode_cmd = sub.add_parser("mode", help="switch live VR upscaling mode on the fly (scale/render-px/target-px apply on next game launch)")
-    mode_cmd.add_argument("mode", choices=MODES, help="sgsr1 (default), sgsr1_split, fgpu, fgpu_split, gpu, bilinear, nearest, split (NPU), or npu")
+    mode_cmd.add_argument("mode", choices=MODES, help="sgsr1 (default), sgsr1_split, fgpu, fgpu_split, passthru, off, gpu, bilinear, nearest, split (NPU), or npu")
     mode_cmd.add_argument("--compare", choices=COMPARES, default="bilinear", help="left-side baseline in split / fgpu_split mode")
     mode_cmd.add_argument("--roi-size", "--roi", dest="roi_size", type=int, default=768, help="foveated low-res diameter/ROI (e.g. 768 for fgpu, 384/512 for npu)")
-    mode_cmd.add_argument("--hud", type=int, choices=(0, 1), default=0, help="1=show split/ROI indicator, 0=hide (default 0)")
+    mode_cmd.add_argument("--hud", type=int, choices=(0, 1), default=0, help="1=show split/ROI/gaze indicator, 0=hide (default 0)")
     mode_cmd.add_argument("--no-hud", action="store_true", help="hide split divider / ROI indicator ring")
     mode_cmd.add_argument("--scale", type=float, default=None, help="render scale for next launch (e.g. 0.7143 for 2160->3024, 0.67, 0.50)")
     mode_cmd.add_argument("--render-px", type=int, default=None, help="exact game render eye width for next launch (e.g. 1920 or 2160; 0=use scale)")
     mode_cmd.add_argument("--target-px", type=int, default=None, help="optional SteamVR resolutionOverride (e.g. 3024 or 3408; requires --appid)")
     mode_cmd.add_argument("--hz", type=int, default=None, help="optional SteamVR preferredRefreshRate (e.g. 90 or 120; requires --appid)")
-    mode_cmd.add_argument("--appid", type=int, default=None, help="Steam AppID when setting --target-px / --hz")
-    mode_cmd.add_argument("--sharpness", type=float, default=None, help="foveal RCAS micro-contrast sharpness 0.0..1.5 (default 0.45 for fgpu)")
+    mode_cmd.add_argument("--appid", type=int, default=None, help="Steam AppID for per-app live_<appid>.ini and SteamVR settings")
+    mode_cmd.add_argument("--sharpness", type=float, default=None, help="foveal micro-contrast sharpness 0.0..1.5 (default 0.45)")
+    mode_cmd.add_argument("--eyetrack", type=int, choices=(0, 1, 2), default=None, help="1=live eye-tracked foveal ROI, 0=fixed lens center")
+    mode_cmd.add_argument("--fxaa", type=int, choices=(0, 1), default=None, help="1=enable foveal ridge-aware FXAA, 0=disable")
+    mode_cmd.add_argument("--fdm", type=int, choices=(0, 1), default=None, help="record fdm=0|1 preference in live_<appid>.ini")
 
     stat_cmd = sub.add_parser("status", help="read live telemetry emitted by the OpenXR layer inside the game")
+    stat_cmd.add_argument("--appid", type=int, default=None, help="optional Steam AppID to read live_<appid>.ini & telemetry_<appid>.json")
     stat_cmd.add_argument("--watch", nargs="?", const=1.0, type=float, default=0.0, help="poll interval in seconds (default 1.0s when passed)")
 
     args = parser.parse_args(argv)
     try:
-        layout = paths_for_steam(args.steam_root)
+        app_arg = getattr(args, "appid", None)
+        layout = paths_for_steam(args.steam_root, appid=app_arg)
         if args.command == "install":
-            info = install_lepton_layer(args.build_dir, args.steam_root, roi_size=args.roi_size, appid=args.appid)
+            info = install_lepton_layer(
+                args.build_dir,
+                args.steam_root,
+                roi_size=args.roi_size,
+                appid=args.appid,
+                fdm=bool(args.fdm),
+                eyetrack=args.eyetrack,
+            )
             if args.scale is not None or args.render_px is not None:
                 write_live_config(
                     layout["live_host"],
@@ -489,6 +619,8 @@ def main(argv=None):
                     hud=0,
                     scale=args.scale,
                     render_px=args.render_px,
+                    eyetrack=args.eyetrack,
+                    fdm=args.fdm if args.fdm else None,
                 )
             if args.appid is not None and (args.target_px is not None or args.hz is not None):
                 info["steamvr_video"] = set_steamvr_app_video(
@@ -510,6 +642,9 @@ def main(argv=None):
                 scale=args.scale,
                 render_px=args.render_px,
                 sharpness=args.sharpness,
+                eyetrack=args.eyetrack,
+                fxaa=args.fxaa,
+                fdm=args.fdm,
             )
             if args.appid is not None and (args.target_px is not None or args.hz is not None):
                 vr_vid = set_steamvr_app_video(args.appid, resolution_override=args.target_px, refresh_rate=args.hz)

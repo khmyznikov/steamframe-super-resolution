@@ -12,9 +12,11 @@
 #define _GNU_SOURCE
 #endif
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +27,7 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "../core/compositor_lease.h"
 #include "fsharp_vr_calm_spv.h"
 
 namespace {
@@ -41,10 +44,10 @@ struct LockGuard {
     ~LockGuard() { lk.unlock(); }
 };
 
-static double nowMs() {
+static uint64_t nowMonoNs() {
     timespec ts = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) * 1e-6;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
 static inline void* dispatchKey(const void* obj) {
@@ -53,7 +56,7 @@ static inline void* dispatchKey(const void* obj) {
 
 static constexpr size_t   kValveFsharpVrPsBytes  = 13236u;
 static constexpr uint64_t kValveFsharpVrPsFnv1a  = 0x7ca37477b97e6d47ull;
-static constexpr const char* kDefaultLiveIni     = "/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live.ini";
+static constexpr const char* kDefaultLeaseBin    = "/home/steamos/.local/share/Steam/logs/sf-vr-openxr/compositor_lease.bin";
 static constexpr const char* kDefaultStatusJson  = "/home/steamos/.local/share/Steam/logs/sf-vr-openxr/compositor_status.json";
 
 static uint64_t fnv1a64(const void* data, size_t n) {
@@ -66,14 +69,15 @@ static uint64_t fnv1a64(const void* data, size_t n) {
     return h;
 }
 
-// Structural SPIR-V ABI verifier matching fsharp_vr_ps.spv uniquely:
-//   - Fragment entry point "PS_main" with 5 interface IDs (FragCoord, inLoc0, inLoc1, inLoc2, outLoc0)
-//   - DescriptorSet 0 Bindings {4, 5, 9, 25} and NO Binding 6 (excludes fsharp_vr_depth_ps.spv)
-//   - Member offsets (member 2 @ 80, member 3 @ 96 in FsharpBlock; member 6 @ 192 in CompositorBlock)
+// Exact-hash allowlist by default; structural SPIR-V fallback requires explicit SF_VR_COMP_ALLOW_HEURISTIC=1.
 static bool matchesFsharpVrPsAbi(const uint32_t* code, size_t byteSize) {
     if (!code || byteSize < 40u || (byteSize & 3u) != 0u) return false;
     if (byteSize == kValveFsharpVrPsBytes && fnv1a64(code, byteSize) == kValveFsharpVrPsFnv1a) {
         return true;
+    }
+    const char* allowHeur = getenv("SF_VR_COMP_ALLOW_HEURISTIC");
+    if (!allowHeur || strcmp(allowHeur, "1") != 0) {
+        return false;
     }
     const size_t wordCount = byteSize >> 2;
     if (code[0] != 0x07230203u) return false; // SPIR-V magic
@@ -138,28 +142,6 @@ static bool detectTargetCompositorProcess() {
     return strcmp(buf, "vrcompositor") == 0;
 }
 
-static float parseSimpleFloat(const char* s) {
-    while (*s == ' ' || *s == '\t') ++s;
-    float sign = 1.0f;
-    if (*s == '-') { sign = -1.0f; ++s; }
-    else if (*s == '+') { ++s; }
-    float val = 0.0f;
-    while (*s >= '0' && *s <= '9') {
-        val = val * 10.0f + static_cast<float>(*s - '0');
-        ++s;
-    }
-    if (*s == '.') {
-        ++s;
-        float place = 0.1f;
-        while (*s >= '0' && *s <= '9') {
-            val += static_cast<float>(*s - '0') * place;
-            place *= 0.1f;
-            ++s;
-        }
-    }
-    return sign * val;
-}
-
 struct InstanceSlot {
     void*                                    key = nullptr;
     VkInstance                               instance = VK_NULL_HANDLE;
@@ -209,106 +191,152 @@ static SpinLock     gLock;
 static InstanceSlot gInstances[kMaxInstances] = {};
 static DeviceSlot   gDevices[kMaxDevices] = {};
 
-struct RuntimeConfig {
-    bool     compFuseOn = false;
-    bool     fxaaOn = true;
-    bool     hudOn = false;
-    int      sharpTier = 1; // 0 = soft (0.60x), 1 = default (1.00x), 2 = crisp (1.35x)
-    double   lastPollMs = 0.0;
-    double   lastStatusMs = 0.0;
-    bool     shaderMatched = false;
-    uint32_t pipelinesReady = 0;
-    uint64_t origBinds = 0;
-    uint64_t fusedBinds = 0;
+struct RuntimeState {
+    volatile uint32_t packedLease    = 0u; // Lock-free packed state consumed by hook_CmdBindPipeline
+    volatile uint32_t leaseAppId     = 0u;
+    volatile uint32_t shaderMatched  = 0u;
+    volatile uint32_t pipelinesReady = 0u;
+    volatile uint64_t origBinds      = 0u;
+    volatile uint64_t fusedBinds     = 0u;
+    volatile uint32_t pollerStop     = 0u;
+    bool              pollerRunning  = false;
+    pthread_t         pollerTid      = 0;
 };
-static RuntimeConfig gCfg;
+static RuntimeState gRt;
 
-static void writeStatusJsonLocked(double now) {
-    gCfg.lastStatusMs = now;
+static bool isSceneProcessAlive(uint32_t scenePid) {
+    if (scenePid == 0u) return true;
+    if (kill(static_cast<pid_t>(scenePid), 0) == 0) return true;
+    return errno == EPERM;
+}
+
+static uint32_t pollCompositorLeaseOnce(uint32_t& outAppId) {
+    outAppId = 0u;
+    const char* path = getenv(kSfEnvCompositorLeaseFile);
+    if (!path || !path[0]) path = kDefaultLeaseBin;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0u;
+    SfCompositorLeasePacket pkt = {};
+    ssize_t n = read(fd, &pkt, sizeof(pkt));
+    close(fd);
+    if (n != static_cast<ssize_t>(sizeof(pkt))) return 0u;
+
+    uint64_t nowNs = nowMonoNs();
+    if (sfEvaluateCompositorLease(pkt, nowNs) == 0u) return 0u;
+    if (!isSceneProcessAlive(pkt.scenePid)) return 0u;
+
+    // Run compositor Ridge FXAA ONLY in mode=passthru (raw un-AA'd game buffers);
+    // skip double-FXAA texture softening when SGSR 1 or SGSR 2 already anti-aliased the eye image!
+    bool isPt = (pkt.isPassthru != 0u);
+    bool fxaaEff = (pkt.fxaa != 0u) && isPt;
+    uint32_t tier = (pkt.sharpTier <= 2u) ? pkt.sharpTier : 1u;
+    outAppId = pkt.activeAppId;
+    return sfPackCompositorState(true, tier, fxaaEff, pkt.hud != 0u, isPt);
+}
+
+// Writes status JSON strictly OFF-LOCK (called only from SCHED_OTHER worker threads, never SCHED_FIFO render thread).
+static void writeStatusJsonOffLock() {
+    uint32_t matched = __atomic_load_n(&gRt.shaderMatched, __ATOMIC_ACQUIRE);
+    uint32_t ready   = __atomic_load_n(&gRt.pipelinesReady, __ATOMIC_ACQUIRE);
+    if (matched == 0u && ready == 0u) return;
+
     const char* statusPath = getenv("SF_VR_COMP_STATUS_FILE");
     if (!statusPath || !statusPath[0]) statusPath = kDefaultStatusJson;
+
+    uint32_t packed  = __atomic_load_n(&gRt.packedLease, __ATOMIC_ACQUIRE);
+    uint32_t appId   = __atomic_load_n(&gRt.leaseAppId, __ATOMIC_ACQUIRE);
+    uint64_t origB   = __atomic_load_n(&gRt.origBinds, __ATOMIC_RELAXED);
+    uint64_t fusedB  = __atomic_load_n(&gRt.fusedBinds, __ATOMIC_RELAXED);
+
+    uint32_t varIdx = 0u;
+    bool isPt = false;
+    bool active = sfUnpackCompositorState(packed, varIdx, isPt);
+    uint32_t tier = active ? (varIdx & 3u) : 1u;
+    if (tier > 2u) tier = 1u;
+    bool fxaaOn = active && ((varIdx & 4u) != 0u);
+    bool hudOn  = active && ((varIdx & 8u) != 0u);
 
     char tmpPath[300] = {};
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", statusPath);
     int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    char buf[512] = {};
+    char buf[640] = {};
     int n = snprintf(
         buf, sizeof(buf),
         "{\n"
         "  \"pid\": %d,\n"
+        "  \"lease_appid\": %u,\n"
         "  \"shader_matched\": %s,\n"
         "  \"pipelines_ready\": %u,\n"
         "  \"compfuse_on\": %s,\n"
         "  \"fxaa_on\": %s,\n"
         "  \"hud_on\": %s,\n"
-        "  \"sharp_tier\": %d,\n"
+        "  \"sharp_tier\": %u,\n"
         "  \"orig_binds\": %llu,\n"
         "  \"fused_binds\": %llu\n"
         "}\n",
         static_cast<int>(getpid()),
-        gCfg.shaderMatched ? "true" : "false",
-        gCfg.pipelinesReady,
-        gCfg.compFuseOn ? "true" : "false",
-        gCfg.fxaaOn ? "true" : "false",
-        gCfg.hudOn ? "true" : "false",
-        gCfg.sharpTier,
-        static_cast<unsigned long long>(gCfg.origBinds),
-        static_cast<unsigned long long>(gCfg.fusedBinds));
+        appId,
+        matched ? "true" : "false",
+        ready,
+        active ? "true" : "false",
+        fxaaOn ? "true" : "false",
+        hudOn ? "true" : "false",
+        tier,
+        static_cast<unsigned long long>(origB),
+        static_cast<unsigned long long>(fusedB));
     if (n > 0) (void)write(fd, buf, static_cast<size_t>(n));
     close(fd);
     (void)rename(tmpPath, statusPath);
 }
 
-static void pollLiveConfigLocked(double now, bool force = false) {
-    if (!force && (now - gCfg.lastPollMs) < 200.0) return;
-    gCfg.lastPollMs = now;
-
-    const char* path = getenv("SF_VR_LIVE_FILE");
-    if (!path || !path[0]) path = kDefaultLiveIni;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[512] = {};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    bool compFuse = false;
-    bool fxaa = true;
-    bool isPassthru = false;
-    bool hud = false;
-    float sharp = 0.45f;
-
-    const char* p = buf;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        if (!*p) break;
-        const char* end = p;
-        while (*end && *end != '\n' && *end != '\r') ++end;
-
-        if (strncmp(p, "mode=", 5) == 0) {
-            const char* m = p + 5;
-            while (*m == ' ' || *m == '\t') ++m;
-            isPassthru = (strncmp(m, "passthru", 8) == 0);
-        } else if (strncmp(p, "compfuse=", 9) == 0) {
-            compFuse = (atoi(p + 9) != 0);
-        } else if (strncmp(p, "fxaa=", 5) == 0) {
-            fxaa = (atoi(p + 5) != 0);
-        } else if (strncmp(p, "hud=", 4) == 0) {
-            hud = (atoi(p + 4) != 0);
-        } else if (strncmp(p, "sharpness=", 10) == 0) {
-            sharp = parseSimpleFloat(p + 10);
-        }
-        p = (*end) ? (end + 1) : end;
+static void refreshLeaseSnapshotOffLock(bool forceWriteStatus) {
+    uint32_t appId = 0u;
+    uint32_t nextPacked = pollCompositorLeaseOnce(appId);
+    uint32_t prevPacked = __atomic_load_n(&gRt.packedLease, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRt.leaseAppId, appId, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRt.packedLease, nextPacked, __ATOMIC_RELEASE);
+    if (forceWriteStatus || nextPacked != prevPacked) {
+        writeStatusJsonOffLock();
     }
+}
 
-    gCfg.compFuseOn = compFuse;
-    // Run compositor Ridge FXAA ONLY in mode=passthru (raw un-AA'd game buffers);
-    // skip double-FXAA texture softening when SGSR 1 or SGSR 2 already anti-aliased the eye image!
-    gCfg.fxaaOn = fxaa && isPassthru;
-    gCfg.hudOn = hud;
-    gCfg.sharpTier = (sharp < 0.28f) ? 0 : ((sharp > 0.62f) ? 2 : 1);
+static void* leasePollerThread(void*) {
+    uint64_t lastStatusNs = 0u;
+    uint64_t lastOrigB    = 0u;
+    uint64_t lastFusedB   = 0u;
+    while (__atomic_load_n(&gRt.pollerStop, __ATOMIC_ACQUIRE) == 0u) {
+        uint64_t nowNs = nowMonoNs();
+        uint64_t curOrigB  = __atomic_load_n(&gRt.origBinds, __ATOMIC_RELAXED);
+        uint64_t curFusedB = __atomic_load_n(&gRt.fusedBinds, __ATOMIC_RELAXED);
+        bool countsChanged = (curOrigB != lastOrigB) || (curFusedB != lastFusedB);
+        bool periodic = countsChanged || ((nowNs - lastStatusNs) >= 500000000ULL);
+        if (periodic) {
+            lastStatusNs = nowNs;
+            lastOrigB    = curOrigB;
+            lastFusedB   = curFusedB;
+        }
+        refreshLeaseSnapshotOffLock(periodic);
+        timespec ts = {0, 60000000L}; // 60 ms off-lock SCHED_OTHER poll
+        nanosleep(&ts, nullptr);
+    }
+    return nullptr;
+}
+
+static void ensureLeasePollerStartedLocked() {
+    if (gRt.pollerRunning) return;
+    __atomic_store_n(&gRt.pollerStop, 0u, __ATOMIC_RELEASE);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    sched_param sp = {};
+    pthread_attr_setschedparam(&attr, &sp);
+    if (pthread_create(&gRt.pollerTid, &attr, &leasePollerThread, nullptr) == 0) {
+        gRt.pollerRunning = true;
+    }
+    pthread_attr_destroy(&attr);
 }
 
 static InstanceSlot* findInstance(const void* obj) {
@@ -371,10 +399,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateShaderModule(
                 };
                 (void)nextFn(device, &smCi, nullptr, &ds->calmMod);
             }
-            gCfg.shaderMatched = true;
-            pollLiveConfigLocked(nowMs(), true);
-            writeStatusJsonLocked(nowMs());
+            __atomic_store_n(&gRt.shaderMatched, 1u, __ATOMIC_RELEASE);
         }
+        refreshLeaseSnapshotOffLock(true);
     } else if (pCreateInfo->codeSize >= 20u && pCreateInfo->codeSize <= 65536u && (pCreateInfo->codeSize & 3u) == 0u &&
                pCreateInfo->pCode[0] == 0x07230203u) {
         // Cache small vertex SPIR-V modules (e.g. 5.4 KB distort_vs_reproject_fv.spv) so async SCHED_OTHER
@@ -545,9 +572,7 @@ static void* asyncCompileVariantsThread(void* arg) {
                                 if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE)
                                     ds->DestroyPipeline(job->device, ds->pipes[k].variants[fx][hd][st], nullptr);
                     memcpy(ds->pipes[k].variants, built, sizeof(built));
-                    gCfg.pipelinesReady = builtCount;
-                    pollLiveConfigLocked(nowMs(), true);
-                    writeStatusJsonLocked(nowMs());
+                    __atomic_store_n(&gRt.pipelinesReady, builtCount, __ATOMIC_RELEASE);
                     stored = true;
                     break;
                 }
@@ -563,6 +588,9 @@ static void* asyncCompileVariantsThread(void* arg) {
         if (ds && ds->pendingJobs > 0u) {
             ds->pendingJobs--;
         }
+    }
+    if (stored) {
+        refreshLeaseSnapshotOffLock(true);
     }
 
     free(job);
@@ -831,24 +859,23 @@ static VKAPI_ATTR void VKAPI_CALL hook_CmdBindPipeline(
             if (ds->active && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && pipeline != VK_NULL_HANDLE) {
                 for (int k = 0; k < 8; ++k) {
                     if (ds->pipes[k].orig == pipeline) {
-                        double t = nowMs();
-                        pollLiveConfigLocked(t, false);
-                        if (gCfg.compFuseOn) {
-                            int fx = gCfg.fxaaOn ? 1 : 0;
-                            int hd = gCfg.hudOn  ? 1 : 0;
-                            int st = gCfg.sharpTier;
+                        uint32_t packed = __atomic_load_n(&gRt.packedLease, __ATOMIC_ACQUIRE);
+                        uint32_t varIdx = 0u;
+                        bool isPt = false;
+                        if (sfUnpackCompositorState(packed, varIdx, isPt)) {
+                            int st = static_cast<int>(varIdx & 3u);
+                            if (st > 2) st = 1;
+                            int fx = ((varIdx & 4u) != 0u) ? 1 : 0;
+                            int hd = ((varIdx & 8u) != 0u) ? 1 : 0;
                             VkPipeline cand = ds->pipes[k].variants[fx][hd][st];
                             if (cand != VK_NULL_HANDLE) {
                                 bindPipe = cand;
-                                ++gCfg.fusedBinds;
+                                __atomic_fetch_add(&gRt.fusedBinds, 1ULL, __ATOMIC_RELAXED);
                             } else {
-                                ++gCfg.origBinds;
+                                __atomic_fetch_add(&gRt.origBinds, 1ULL, __ATOMIC_RELAXED);
                             }
                         } else {
-                            ++gCfg.origBinds;
-                        }
-                        if ((t - gCfg.lastStatusMs) >= 1000.0) {
-                            writeStatusJsonLocked(t);
+                            __atomic_fetch_add(&gRt.origBinds, 1ULL, __ATOMIC_RELAXED);
                         }
                         break;
                     }
@@ -971,6 +998,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
             ds.CreateGraphicsPipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(gdpa(*pDevice, "vkCreateGraphicsPipelines"));
             ds.DestroyPipeline         = reinterpret_cast<PFN_vkDestroyPipeline>(gdpa(*pDevice, "vkDestroyPipeline"));
             ds.CmdBindPipeline         = reinterpret_cast<PFN_vkCmdBindPipeline>(gdpa(*pDevice, "vkCmdBindPipeline"));
+            if (active) {
+                ensureLeasePollerStartedLocked();
+            }
             break;
         }
     }
@@ -979,6 +1009,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
 
 static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     PFN_vkDestroyDevice nextFn = nullptr;
+    bool stopPoller = false;
+    pthread_t pollerTid = 0;
     {
         LockGuard lk(gLock);
         DeviceSlot* ds = findDevice(device);
@@ -986,6 +1018,23 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAl
             ds->closing = true;
             ds->active = false;
         }
+        bool anyActive = false;
+        for (uint32_t i = 0; i < kMaxDevices; ++i) {
+            if (gDevices[i].key != nullptr && gDevices[i].active) {
+                anyActive = true;
+                break;
+            }
+        }
+        if (!anyActive && gRt.pollerRunning) {
+            __atomic_store_n(&gRt.pollerStop, 1u, __ATOMIC_RELEASE);
+            pollerTid = gRt.pollerTid;
+            gRt.pollerRunning = false;
+            gRt.pollerTid = 0;
+            stopPoller = true;
+        }
+    }
+    if (stopPoller) {
+        (void)pthread_join(pollerTid, nullptr);
     }
     // Drain any in-flight background SCHED_OTHER pipeline compile workers before destroying calmMod / VkDevice!
     for (;;) {

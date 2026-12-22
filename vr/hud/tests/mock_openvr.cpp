@@ -210,6 +210,11 @@ float GetFloat(const char*, const char*, EVRSettingsError* e) {
     if (e) *e = static_cast<EVRSettingsError>(2);
     return 0.0f;
 }
+void RemoveKeyInSection(const char* sec, const char* key, EVRSettingsError* e) {
+    gSettings.erase(std::string(sec) + "/" + key);
+    logf("removekey %s %s", sec, key);
+    if (e) *e = VRSettingsError_None;
+}
 
 // ---- IVRCompositor
 void GetCumulativeStats(Compositor_CumulativeStats* s, uint32_t size) {
@@ -324,6 +329,7 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     gSettingsTbl.set("SetInt32", &SetInt32);
     gSettingsTbl.set("GetInt32", &GetInt32);
     gSettingsTbl.set("GetFloat", &GetFloat);
+    gSettingsTbl.set("RemoveKeyInSection", &RemoveKeyInSection);
     gCompositor.set("GetCumulativeStats", &GetCumulativeStats);
     gCompositor.set("GetFrameTiming", &GetFrameTiming);
     gCompositor.set("GetVulkanInstanceExtensionsRequired", &GetVulkanInstanceExtensionsRequired);

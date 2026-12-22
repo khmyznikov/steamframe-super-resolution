@@ -31,6 +31,8 @@ public:
     bool connected() const override { return initialized_; }
     bool setAppInt(uint32_t appid, const char* key, int value, std::string& err) override;
     bool getAppInt(uint32_t appid, const char* key, int& value) override;
+    bool removeAppKey(uint32_t appid, const char* key, std::string& err) override;
+    bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) override;
     uint32_t activeSceneAppId() override;
     uint32_t activeScenePid() override;
     bool launchApp(uint32_t appid, std::string& err) override;
@@ -67,6 +69,8 @@ public:
         ovr::fn::SetInt32 SetInt32 = nullptr;
         ovr::fn::GetInt32 GetInt32 = nullptr;
         ovr::fn::GetFloat GetFloat = nullptr;
+        ovr::fn::RemoveKeyInSection RemoveKeyInSection = nullptr;
+        bool (*GetEyeTrackedFoveationCenter026)(ovr::HmdVector2_t*, ovr::HmdVector2_t*) = nullptr;
         ovr::fn::GetFrameTiming GetFrameTiming = nullptr;
         ovr::fn::GetCumulativeStats GetCumulativeStats = nullptr;
         ovr::fn::GetVulkanInstanceExtensionsRequired GetVulkanInstanceExtensionsRequired = nullptr;
@@ -86,6 +90,7 @@ private:
     ovr::fn::VR_IsInterfaceVersionValid isInterfaceVersionValid_ = nullptr;
     ovr::VROverlayHandle_t mainOverlay_ = 0;
     bool initialized_ = false;
+    bool triedSys026_ = false;
 };
 
 int findProcessByComm(const std::string& comm);

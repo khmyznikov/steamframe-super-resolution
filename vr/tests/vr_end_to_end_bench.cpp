@@ -60,9 +60,18 @@ struct MockRuntimeState {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice         dev = VK_NULL_HANDLE;
     uint64_t         nextId = 0x77000001ULL;
+    bool             sawFbFovExt = false;
+    bool             sawMetaEyeExt = false;
+    bool             eyeTrackValid = true;
+    float            gazeX = 0.35f;
+    float            gazeY = 0.20f;
+    uint32_t         eyeTrackQueries = 0;
+    int32_t          lastSubmittedX[2] = {0, 0};
+    int32_t          lastSubmittedY[2] = {0, 0};
     uint32_t         lastSubmittedW[2] = {0, 0};
     uint32_t         lastSubmittedH[2] = {0, 0};
     XrSwapchain      lastSubmittedSc[2] = {nullptr, nullptr};
+    XrSwapchain      lastQuadSc = nullptr;
     std::unordered_map<uint64_t, MockRuntimeSwapchain> swapchains;
 };
 
@@ -196,13 +205,39 @@ static XrResult XRAPI_CALL rt_xrAcquireSwapchainImage(XrSwapchain sc, const XrSw
 static XrResult XRAPI_CALL rt_xrWaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo*) { return XR_SUCCESS; }
 static XrResult XRAPI_CALL rt_xrReleaseSwapchainImage(XrSwapchain, const XrSwapchainImageReleaseInfo*) { return XR_SUCCESS; }
 
+static XrResult XRAPI_CALL rt_xrGetFoveationEyeTrackedStateMETA(
+    XrSession, XrFoveationEyeTrackedStateMETA* state
+) {
+    if (!state || state->type != XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META) return XR_ERROR_VALIDATION_FAILURE;
+    gRt.eyeTrackQueries++;
+    state->foveationCenter[0] = {gRt.gazeX, gRt.gazeY};
+    state->foveationCenter[1] = {gRt.gazeX, gRt.gazeY};
+    state->flags = gRt.eyeTrackValid ? XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META : 0ULL;
+    return XR_SUCCESS;
+}
+
 static XrResult XRAPI_CALL rt_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
-    if (fei && fei->layerCount > 0 && fei->layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(fei->layers[0]);
-        for (uint32_t i = 0; i < std::min<uint32_t>(2, proj->viewCount); i++) {
-            gRt.lastSubmittedW[i] = static_cast<uint32_t>(proj->views[i].subImage.imageRect.extent.width);
-            gRt.lastSubmittedH[i] = static_cast<uint32_t>(proj->views[i].subImage.imageRect.extent.height);
-            gRt.lastSubmittedSc[i] = proj->views[i].subImage.swapchain;
+    if (!fei) return XR_ERROR_VALIDATION_FAILURE;
+    for (uint32_t li = 0; li < fei->layerCount; li++) {
+        const XrCompositionLayerBaseHeader* hdr = fei->layers[li];
+        if (!hdr) continue;
+        if (hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(hdr);
+            for (uint32_t i = 0; i < std::min<uint32_t>(2, proj->viewCount); i++) {
+                uint64_t h = reinterpret_cast<uint64_t>(proj->views[i].subImage.swapchain);
+                if (gRt.swapchains.find(h) == gRt.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+                gRt.lastSubmittedX[i] = proj->views[i].subImage.imageRect.offset.x;
+                gRt.lastSubmittedY[i] = proj->views[i].subImage.imageRect.offset.y;
+                gRt.lastSubmittedW[i] = static_cast<uint32_t>(proj->views[i].subImage.imageRect.extent.width);
+                gRt.lastSubmittedH[i] = static_cast<uint32_t>(proj->views[i].subImage.imageRect.extent.height);
+                gRt.lastSubmittedSc[i] = proj->views[i].subImage.swapchain;
+            }
+        } else if (hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+            const auto* quad = reinterpret_cast<const XrCompositionLayerQuad*>(hdr);
+            uint64_t h = reinterpret_cast<uint64_t>(quad->subImage.swapchain);
+            // CRITICAL: Any synthetic/unregistered swapchain handle passed in a Quad layer MUST fail!
+            if (gRt.swapchains.find(h) == gRt.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+            gRt.lastQuadSc = quad->subImage.swapchain;
         }
     }
     return XR_SUCCESS;
@@ -223,14 +258,22 @@ static XrResult XRAPI_CALL rt_xrGetInstanceProcAddr(XrInstance, const char* name
     MAP_FN(xrWaitSwapchainImage)
     MAP_FN(xrReleaseSwapchainImage)
     MAP_FN(xrEndFrame)
+    MAP_FN(xrGetFoveationEyeTrackedStateMETA)
     #undef MAP_FN
     *fn = nullptr;
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
 static XrResult XRAPI_CALL rt_CreateApiLayerInstance(
-    const XrInstanceCreateInfo*, const XrApiLayerCreateInfo*, XrInstance* instance
+    const XrInstanceCreateInfo* ci, const XrApiLayerCreateInfo*, XrInstance* instance
 ) {
+    if (ci && ci->enabledExtensionNames) {
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+            if (!ci->enabledExtensionNames[i]) continue;
+            if (std::strcmp(ci->enabledExtensionNames[i], "XR_FB_foveation") == 0) gRt.sawFbFovExt = true;
+            if (std::strcmp(ci->enabledExtensionNames[i], "XR_META_foveation_eye_tracked") == 0) gRt.sawMetaEyeExt = true;
+        }
+    }
     *instance = reinterpret_cast<XrInstance>(0x55000001ULL);
     return XR_SUCCESS;
 }
@@ -374,6 +417,7 @@ int main(int argc, char** argv) {
     const char* dumpRgba = nullptr;
     const char* dumpRightRgba = nullptr;
     bool multiview = false;
+    bool runConformance = false;
     int warmup = 2;
     int repeats = 15;
 
@@ -382,6 +426,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dump-rgba") == 0 && i + 1 < argc) dumpRgba = argv[++i];
         else if (std::strcmp(argv[i], "--dump-right-rgba") == 0 && i + 1 < argc) dumpRightRgba = argv[++i];
         else if (std::strcmp(argv[i], "--multiview") == 0) multiview = true;
+        else if (std::strcmp(argv[i], "--conformance") == 0) runConformance = true;
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) repeats = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--eye-size") == 0 && i + 1 < argc) {
@@ -632,6 +677,137 @@ int main(int argc, char** argv) {
     } else {
         for (int e = 0; e < 2; e++) pfnDestroySc(eyeSc[e]);
     }
+
+    if (runConformance) {
+        #define CONF_CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CONFORMANCE FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); return 1; } } while (0)
+        // A. Verify XR_FB_foveation + XR_META_foveation_eye_tracked were injected in xrCreateApiLayerInstance
+        CONF_CHECK(gRt.sawFbFovExt && gRt.sawMetaEyeExt);
+
+        // B. Live INI hot-reload -> mode=sgsr1, hud=1, eyetrack=1 + XrCompositionLayerQuad UI overlay
+        const char* lf = getenv("SF_VR_LIVE_FILE");
+        if (lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            CONF_CHECK(f != nullptr);
+            std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=616\nhud=1\nfxaa=1\neyetrack=1\nsharpness=0.45\n");
+            std::fclose(f);
+            timespec ts = {0, 270000000L};
+            nanosleep(&ts, nullptr);
+
+            XrSwapchain projSc = nullptr, quadSc = nullptr;
+            XrSwapchainCreateInfo projCi = {
+                XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_FORMAT_R8G8B8A8_SRGB, 1, appW, appH, 1, 2, 1
+            };
+            XrSwapchainCreateInfo quadCi = {
+                XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_FORMAT_R8G8B8A8_SRGB, 1, 512, 512, 1, 1, 1
+            };
+            CONF_CHECK(pfnCreateSc(xrSess, &projCi, &projSc) == XR_SUCCESS);
+            CONF_CHECK(pfnCreateSc(xrSess, &quadCi, &quadSc) == XR_SUCCESS);
+
+            uint32_t ic = 0;
+            pfnEnumScImgs(projSc, 0, &ic, nullptr);
+            std::vector<XrSwapchainImageVulkanKHR> pImgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
+            pfnEnumScImgs(projSc, ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(pImgs.data()));
+            for (uint32_t k = 0; k < ic; k++) {
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[k].image, appW, appH, 0, 0);
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[k].image, appW, appH, 1, 1);
+            }
+
+            uint32_t acqIdx = 0;
+            XrSwapchainImageAcquireInfo acq = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
+            XrSwapchainImageWaitInfo wt = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+            XrSwapchainImageReleaseInfo rel = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+            CONF_CHECK(pfnAcqSc(projSc, &acq, &acqIdx) == XR_SUCCESS);
+            CONF_CHECK(pfnWaitSc(projSc, &wt) == XR_SUCCESS);
+            CONF_CHECK(pfnRelSc(projSc, &rel) == XR_SUCCESS);
+            CONF_CHECK(pfnAcqSc(quadSc, &acq, &acqIdx) == XR_SUCCESS);
+            CONF_CHECK(pfnWaitSc(quadSc, &wt) == XR_SUCCESS);
+            CONF_CHECK(pfnRelSc(quadSc, &rel) == XR_SUCCESS);
+
+            XrCompositionLayerProjectionView pv[2] = {};
+            for (int e = 0; e < 2; e++) {
+                pv[e].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+                pv[e].pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+                pv[e].fov = {-0.785398f, 0.785398f, 0.785398f, -0.785398f};
+                pv[e].subImage = {projSc, {{0, 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}}, static_cast<uint32_t>(e)};
+            }
+            XrCompositionLayerProjection projL = {XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, nullptr, 2, pv};
+            XrCompositionLayerQuad quadL = {
+                XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, nullptr, 0,
+                {quadSc, {{0, 0}, {512, 512}}, 0},
+                {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.5f}},
+                {1.0f, 1.0f}
+            };
+            const XrCompositionLayerBaseHeader* bothLayers[2] = {
+                reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projL),
+                reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quadL),
+            };
+            XrFrameEndInfo fei1 = {XR_TYPE_FRAME_END_INFO, nullptr, 900000000LL, 1, 2, bothLayers};
+            gRt.eyeTrackQueries = 0;
+            gRt.lastQuadSc = nullptr;
+            CONF_CHECK(pfnEndFrame(xrSess, &fei1) == XR_SUCCESS);
+            CONF_CHECK(gRt.eyeTrackQueries >= 1u);
+            CONF_CHECK(gRt.lastQuadSc == quadSc); // Quad layer received a real runtime swapchain!
+            CONF_CHECK(gRt.lastSubmittedW[0] == gRt.recEyeW && gRt.lastSubmittedH[0] == gRt.recEyeH);
+            CONF_CHECK(gRt.lastSubmittedSc[0] != projSc);
+
+            // C. mode=passthru -> submits real low-res projSc directly to runtime!
+            f = std::fopen(lf, "wb");
+            CONF_CHECK(f != nullptr);
+            std::fprintf(f, "mode=passthru\ncompare=fgpu\nroi=616\nhud=0\nsharpness=0.45\n");
+            std::fclose(f);
+            nanosleep(&ts, nullptr);
+            CONF_CHECK(pfnAcqSc(projSc, &acq, &acqIdx) == XR_SUCCESS);
+            CONF_CHECK(pfnWaitSc(projSc, &wt) == XR_SUCCESS);
+            CONF_CHECK(pfnRelSc(projSc, &rel) == XR_SUCCESS);
+            XrFrameEndInfo feiPt = {XR_TYPE_FRAME_END_INFO, nullptr, 916666666LL, 1, 1, bothLayers};
+            CONF_CHECK(pfnEndFrame(xrSess, &feiPt) == XR_SUCCESS);
+            CONF_CHECK(gRt.lastSubmittedSc[0] == projSc);
+            CONF_CHECK(gRt.lastSubmittedW[0] == appW && gRt.lastSubmittedH[0] == appH);
+
+            // D. Side-by-side stereo atlas swapchain (2*appW x appH, arraySize=1) -> 2*recEyeW x recEyeH subrects!
+            f = std::fopen(lf, "wb");
+            CONF_CHECK(f != nullptr);
+            std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=616\nhud=0\neyetrack=1\nsharpness=0.45\n");
+            std::fclose(f);
+            nanosleep(&ts, nullptr);
+
+            XrSwapchain atlasSc = nullptr;
+            XrSwapchainCreateInfo atlasCi = {
+                XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_FORMAT_R8G8B8A8_UNORM, 1, appW * 2u, appH, 1, 1, 1
+            };
+            CONF_CHECK(pfnCreateSc(xrSess, &atlasCi, &atlasSc) == XR_SUCCESS);
+            uint32_t aic = 0;
+            pfnEnumScImgs(atlasSc, 0, &aic, nullptr);
+            std::vector<XrSwapchainImageVulkanKHR> aImgs(aic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
+            pfnEnumScImgs(atlasSc, aic, &aic, reinterpret_cast<XrSwapchainImageBaseHeader*>(aImgs.data()));
+            for (uint32_t k = 0; k < aic; k++) {
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, aImgs[k].image, appW * 2u, appH, 0, 0);
+            }
+            CONF_CHECK(pfnAcqSc(atlasSc, &acq, &acqIdx) == XR_SUCCESS);
+            CONF_CHECK(pfnWaitSc(atlasSc, &wt) == XR_SUCCESS);
+            CONF_CHECK(pfnRelSc(atlasSc, &rel) == XR_SUCCESS);
+
+            pv[0].subImage = {atlasSc, {{0, 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}}, 0};
+            pv[1].subImage = {atlasSc, {{static_cast<int32_t>(appW), 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}}, 0};
+            XrFrameEndInfo feiAtlas = {XR_TYPE_FRAME_END_INFO, nullptr, 933333333LL, 1, 1, bothLayers};
+            CONF_CHECK(pfnEndFrame(xrSess, &feiAtlas) == XR_SUCCESS);
+            CONF_CHECK(gRt.lastSubmittedX[0] == 0 && gRt.lastSubmittedW[0] == gRt.recEyeW);
+            CONF_CHECK(gRt.lastSubmittedX[1] == static_cast<int32_t>(gRt.recEyeW) && gRt.lastSubmittedW[1] == gRt.recEyeW);
+
+            pfnDestroySc(atlasSc);
+            pfnDestroySc(quadSc);
+            pfnDestroySc(projSc);
+            std::fprintf(stderr, "PASS: OpenXR Step 2 conformance (XR_META_foveation_eye_tracked + Quad layer + passthru + side-by-side subrects)!\n");
+        }
+        #undef CONF_CHECK
+    }
+
     pfnDestroySession(xrSess);
     pfnDestroyInst(xrInst);
     vkDestroyDevice(vkDev, nullptr);

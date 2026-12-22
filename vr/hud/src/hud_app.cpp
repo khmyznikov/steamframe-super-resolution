@@ -1295,9 +1295,9 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         tooltip_.anchor = Rect{bx, y, rightW, optH};
         tooltip_.title = "Engine Boost Preset (sf_vr_boost.cfg)";
         tooltip_.text =
-            "Off: untouched stock cfgs.  Perf: fast opaque cubemap water + 1.5x crisp skybox rocks (max FPS).  "
-            "Bal: soft-edge refractive shoreline + 3D world-cubemap water (hlvr/custom VMT, 80/90 Hz) + 6x aniso + 1.5x skybox.  "
-            "Qual: full stereo planar water + 8x aniso + LUT (restart game when switching Bal <-> Qual).";
+            "Off: untouched stock cfgs.  Perf: fast opaque cubemap water + grass off + 1.5x crisp skybox (max FPS).  "
+            "Bal: refractive shoreline + 3D world-cubemap water + CPU-safe 800u grass (80/90 Hz) + 6x aniso + 1.5x skybox.  "
+            "Qual: full stereo planar water + full 1200u grass + 8x aniso + LUT (restart game when switching Bal <-> Qual).";
     }
     bool bstCapable = g && g->supportsBoostCfg;
     int bstSel = bstCapable ? static_cast<int>(g->boostPreset) : -1;

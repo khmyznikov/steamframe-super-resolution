@@ -880,6 +880,9 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 950") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 800") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 300") != std::string::npos);
 
     CHECK(d.click("game.boost.3"));
     app.waitJobs();
@@ -891,6 +894,9 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 1300") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_forceaniso 8") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_colorcorrection 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 1200") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 400") != std::string::npos);
     CHECK_EQ(detectGameBoostPresetOnDisk(labCfg + "/../.."), GameBoostPreset::Quality);
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);

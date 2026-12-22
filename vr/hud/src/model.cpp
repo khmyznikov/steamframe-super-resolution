@@ -755,10 +755,12 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 0\n"
-               "cl_detaildist 400\n";
+               "cl_detaildist 400\n"
+               "cl_detailfade 200\n";
     } else if (preset == GameBoostPreset::Balanced) {
         // Balanced keeps animated _rt_WaterRefraction ripples + _rt_WaterRefraction.a shoreline feathering
-        // while stripping planar $reflecttexture in favor of 3D world-locked env_cubemap reflections.
+        // while stripping planar $reflecttexture in favor of 3D world-locked env_cubemap reflections,
+        // plus CPU-safe 800u detail grass (keeps 80 Hz CPU p95 < 12.5 ms).
         out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
@@ -774,11 +776,12 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_shadowrendertotexture 0\n"
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
-               "r_drawdetailprops 0\n"
-               "cl_detaildist 500\n";
+               "r_drawdetailprops 1\n"
+               "cl_detaildist 800\n"
+               "cl_detailfade 300\n";
     } else {
         // Quality: full 3D stereo planar water reflections + refraction + 8x anisotropic filtering +
-        // 1.5x shared 3D skybox + HL2 LUT color correction + shore detail props & impact debris (best @ 72 Hz)
+        // 1.5x shared 3D skybox + HL2 LUT color correction + full 1200u PC grass & impact debris (best @ 72 Hz)
         out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 1\n"
                "r_waterforceexpensive 0\n"
@@ -795,7 +798,8 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_ejectbrass 1\n"
                "r_drawflecks 1\n"
                "r_drawdetailprops 1\n"
-               "cl_detaildist 600\n";
+               "cl_detaildist 1200\n"
+               "cl_detailfade 400\n";
     }
     return out;
 }

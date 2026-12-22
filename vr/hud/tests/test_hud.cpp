@@ -813,6 +813,8 @@ static void testHudApp() {
     app.waitJobs();
     d.frame();
     CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(fileExists(labCfg + "/../dxsupport_override.cfg"));
+    CHECK(slurp(labCfg + "/../dxsupport_override.cfg").find("\"NoUserClipPlanes\" \"1\"") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=perf") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
@@ -823,7 +825,9 @@ static void testHudApp() {
     {
         std::string vmtBody =
             "\"Water\"\n{\n\t\"$abovewater\" 1\n\t\"$forceexpensive\" 1\n"
-            "\t\"$reflecttexture\" \"_rt_WaterReflection\"\n\t\"$envmap\" \"env_cubemap\"\n"
+            "\t\"$reflecttexture\" \"_rt_WaterReflection\"\n"
+            "\t\"$refracttexture\" \"_rt_WaterRefraction\"\n"
+            "\t\"$envmap\" \"env_cubemap\"\n"
             "\t\"$envmaptint\" \"[ .2 .2 .2]\"\n}\n";
         std::string tree;
         auto pushStr = [&](const char* s) { tree.append(s, std::strlen(s) + 1); };
@@ -861,8 +865,8 @@ static void testHudApp() {
     d.frame();
     std::string customVmt = labCfg + "/../custom/sf_vr_boost/materials/nature/water_canals_test.vmt";
     CHECK(fileExists(customVmt));
-    CHECK(slurp(customVmt).find("$reflecttexture") == std::string::npos ||
-          slurp(customVmt).find("// sf_vr_boost balanced") != std::string::npos);
+    CHECK(slurp(customVmt).find("_rt_WaterReflection") == std::string::npos);
+    CHECK(slurp(customVmt).find("\"$refracttexture\" \"_rt_WaterRefraction\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$forceexpensive\" \"0\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$envmaptint\" \"[ .65 .65 .65]\"") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
@@ -871,6 +875,9 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterstart 450") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 950") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
 
@@ -888,7 +895,7 @@ static void testHudApp() {
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
-    CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") != std::string::npos);
+    CHECK(lo.opts[450390].find("-nouserclip +exec sf_vr_boost.cfg") != std::string::npos);
 
     // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));
@@ -897,15 +904,25 @@ static void testHudApp() {
     CHECK_EQ(vr.launchedAppId, 450390u);
     CHECK(vr.overlayHidden);
 
-    // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg and removes +exec sf_vr_boost.cfg
+    // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg and removes dxsupport_override.cfg + launch suffix
     CHECK(d.click("game.boost.0"));
     app.waitJobs();
     d.frame();
     CHECK(!fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(!fileExists(labCfg + "/../dxsupport_override.cfg"));
     CHECK(!fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK_EQ(slurp(labCfg + "/mobile.cfg"), std::string("mat_forceaniso 8\nr_waterdrawreflection 0\n"));
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"1\"") != std::string::npos);
     CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") == std::string::npos);
+    CHECK(lo.opts[450390].find("-nouserclip") == std::string::npos);
+
+    // User-authored dxsupport_override.cfg (without sf_vr_hud marker) must never be overwritten or deleted
+    put(labCfg + "/../dxsupport_override.cfg", "// custom user file\n\"dxsupport_override\" {}\n");
+    CHECK(applyGameBoostPreset(labCfg + "/../..", GameBoostPreset::Balanced));
+    CHECK_EQ(slurp(labCfg + "/../dxsupport_override.cfg"), std::string("// custom user file\n\"dxsupport_override\" {}\n"));
+    CHECK(applyGameBoostPreset(labCfg + "/../..", GameBoostPreset::Off));
+    CHECK_EQ(slurp(labCfg + "/../dxsupport_override.cfg"), std::string("// custom user file\n\"dxsupport_override\" {}\n"));
+    unlink((labCfg + "/../dxsupport_override.cfg").c_str());
 
     // Verify Snapdragon 8 Gen 3 thread-affinity planner steers around softapmanager on CPU 4
     {

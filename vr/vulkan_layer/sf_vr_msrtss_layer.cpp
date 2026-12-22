@@ -91,11 +91,15 @@ static constexpr uint64_t kTombstoneKey = ~0ull;
 struct ImgEntry {
     uint64_t handle = kEmptyKey;
     uint8_t  supportedMask = 0; // bitmask of VkSampleCountFlagBits supported with MSRTSS
+    uint16_t width = 0;
+    uint16_t height = 0;
 };
 
 struct ViewEntry {
     uint64_t handle = kEmptyKey;
     uint8_t  supportedMask = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
 
@@ -287,34 +291,39 @@ static DeviceSlot* findDeviceLocked(const void* obj) {
     return nullptr;
 }
 
-static void putImgLocked(DeviceSlot& d, uint64_t h, uint8_t mask) {
+static void putImgLocked(DeviceSlot& d, uint64_t h, uint8_t mask, uint16_t w, uint16_t hgt) {
     if (h == kEmptyKey || h == kTombstoneKey) return;
     uint32_t idx = hash64(h) & (kImgTableCap - 1u);
     int32_t firstTomb = -1;
     for (uint32_t probe = 0; probe < kImgTableCap; probe++) {
         uint32_t slot = (idx + probe) & (kImgTableCap - 1u);
         uint64_t cur = d.imgs[slot].handle;
-        if (cur == h) { d.imgs[slot].supportedMask = mask; return; }
+        if (cur == h) {
+            d.imgs[slot].supportedMask = mask;
+            d.imgs[slot].width = w;
+            d.imgs[slot].height = hgt;
+            return;
+        }
         if (cur == kTombstoneKey && firstTomb < 0) firstTomb = static_cast<int32_t>(slot);
         if (cur == kEmptyKey) {
             uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : slot;
-            d.imgs[dst] = {h, mask};
+            d.imgs[dst] = {h, mask, w, hgt};
             return;
         }
     }
-    if (firstTomb >= 0) d.imgs[firstTomb] = {h, mask};
+    if (firstTomb >= 0) d.imgs[firstTomb] = {h, mask, w, hgt};
 }
 
-static uint8_t getImgMaskLocked(const DeviceSlot& d, uint64_t h) {
-    if (h == kEmptyKey || h == kTombstoneKey) return 0;
+static const ImgEntry* getImgLocked(const DeviceSlot& d, uint64_t h) {
+    if (h == kEmptyKey || h == kTombstoneKey) return nullptr;
     uint32_t idx = hash64(h) & (kImgTableCap - 1u);
     for (uint32_t probe = 0; probe < kImgTableCap; probe++) {
         uint32_t slot = (idx + probe) & (kImgTableCap - 1u);
         uint64_t cur = d.imgs[slot].handle;
-        if (cur == h) return d.imgs[slot].supportedMask;
-        if (cur == kEmptyKey) return 0;
+        if (cur == h) return &d.imgs[slot];
+        if (cur == kEmptyKey) return nullptr;
     }
-    return 0;
+    return nullptr;
 }
 
 static void delImgLocked(DeviceSlot& d, uint64_t h) {
@@ -323,27 +332,33 @@ static void delImgLocked(DeviceSlot& d, uint64_t h) {
     for (uint32_t probe = 0; probe < kImgTableCap; probe++) {
         uint32_t slot = (idx + probe) & (kImgTableCap - 1u);
         uint64_t cur = d.imgs[slot].handle;
-        if (cur == h) { d.imgs[slot] = {kTombstoneKey, 0}; return; }
+        if (cur == h) { d.imgs[slot] = {kTombstoneKey, 0, 0, 0}; return; }
         if (cur == kEmptyKey) return;
     }
 }
 
-static void putViewLocked(DeviceSlot& d, uint64_t h, uint8_t mask, VkFormat fmt) {
+static void putViewLocked(DeviceSlot& d, uint64_t h, uint8_t mask, VkFormat fmt, uint16_t w, uint16_t hgt) {
     if (h == kEmptyKey || h == kTombstoneKey) return;
     uint32_t idx = hash64(h) & (kViewTableCap - 1u);
     int32_t firstTomb = -1;
     for (uint32_t probe = 0; probe < kViewTableCap; probe++) {
         uint32_t slot = (idx + probe) & (kViewTableCap - 1u);
         uint64_t cur = d.views[slot].handle;
-        if (cur == h) { d.views[slot].supportedMask = mask; d.views[slot].format = fmt; return; }
+        if (cur == h) {
+            d.views[slot].supportedMask = mask;
+            d.views[slot].width = w;
+            d.views[slot].height = hgt;
+            d.views[slot].format = fmt;
+            return;
+        }
         if (cur == kTombstoneKey && firstTomb < 0) firstTomb = static_cast<int32_t>(slot);
         if (cur == kEmptyKey) {
             uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : slot;
-            d.views[dst] = {h, mask, fmt};
+            d.views[dst] = {h, mask, w, hgt, fmt};
             return;
         }
     }
-    if (firstTomb >= 0) d.views[firstTomb] = {h, mask, fmt};
+    if (firstTomb >= 0) d.views[firstTomb] = {h, mask, w, hgt, fmt};
 }
 
 static const ViewEntry* getViewLocked(const DeviceSlot& d, uint64_t h) {
@@ -364,7 +379,7 @@ static void delViewLocked(DeviceSlot& d, uint64_t h) {
     for (uint32_t probe = 0; probe < kViewTableCap; probe++) {
         uint32_t slot = (idx + probe) & (kViewTableCap - 1u);
         uint64_t cur = d.views[slot].handle;
-        if (cur == h) { d.views[slot] = {kTombstoneKey, 0, VK_FORMAT_UNDEFINED}; return; }
+        if (cur == h) { d.views[slot] = {kTombstoneKey, 0, 0, 0, VK_FORMAT_UNDEFINED}; return; }
         if (cur == kEmptyKey) return;
     }
 }
@@ -1312,18 +1327,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
         d = findDeviceLocked(device);
         if (d) inst = d->inst;
     }
-    if (!d || !d->active || !pCreateInfo || !pImage) {
+    if (!d || !(d->active || d->isGameDev) || !pCreateInfo || !pImage) {
         return d ? d->CreateImage(device, pCreateInfo, pAllocator, pImage) : VK_ERROR_INITIALIZATION_FAILED;
     }
 
     VkImageCreateInfo modCi = *pCreateInfo;
     uint8_t sampleMask = 0;
     const VkImageUsageFlags attMask = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+    const bool isAtt2d = (pCreateInfo->imageType == VK_IMAGE_TYPE_2D) && ((pCreateInfo->usage & attMask) != 0);
+    // Only tag VR eye-sized color/depth attachments (1300..2200) or oversized shared depth attachments
+    // for MSRTSS; never tag 1024x1024 water refraction/reflection or 2592x2592 SharedSky color RTs.
+    const bool isDepthAtt = (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool eligibleMsrtssExtent =
+        (pCreateInfo->extent.width >= 1300 && pCreateInfo->extent.height >= 1000) &&
+        (isDepthAtt || (pCreateInfo->extent.width <= 2200 && pCreateInfo->extent.height <= 2200));
+
+    if (d->active && eligibleMsrtssExtent &&
+        pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
         pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
-        pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+        isAtt2d &&
         (pCreateInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0 &&
-        (pCreateInfo->usage & attMask) != 0 &&
         inst && inst->GetImgFmtProps2) {
 
         VkExternalMemoryHandleTypeFlagBits extType = static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
@@ -1371,16 +1394,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
         sampleMask = 0;
         res = d->CreateImage(device, pCreateInfo, pAllocator, pImage);
     }
-    if (res == VK_SUCCESS && sampleMask != 0) {
+    if (res == VK_SUCCESS && (sampleMask != 0 || isAtt2d)) {
+        uint16_t w16 = (pCreateInfo->extent.width > 65535u) ? 65535u : static_cast<uint16_t>(pCreateInfo->extent.width);
+        uint16_t h16 = (pCreateInfo->extent.height > 65535u) ? 65535u : static_cast<uint16_t>(pCreateInfo->extent.height);
         LockGuard lk(gLock);
         DeviceSlot* d2 = findDeviceLocked(device);
         if (d2) {
-            putImgLocked(*d2, reinterpret_cast<uint64_t>(*pImage), sampleMask);
-            d2->taggedImages++;
-            if (d2->taggedImages <= 12 && pCreateInfo->extent.width >= 512) {
-                logMsg("MSRTSS tagged VkImage %p (%ux%u fmt=%d flags=0x%x samplesMask=0x%x)",
-                       reinterpret_cast<void*>(*pImage), pCreateInfo->extent.width, pCreateInfo->extent.height,
-                       static_cast<int>(pCreateInfo->format), modCi.flags, sampleMask);
+            putImgLocked(*d2, reinterpret_cast<uint64_t>(*pImage), sampleMask, w16, h16);
+            if (sampleMask != 0) {
+                d2->taggedImages++;
+                if (d2->taggedImages <= 12 && pCreateInfo->extent.width >= 512) {
+                    logMsg("MSRTSS tagged VkImage %p (%ux%u fmt=%d flags=0x%x samplesMask=0x%x)",
+                           reinterpret_cast<void*>(*pImage), pCreateInfo->extent.width, pCreateInfo->extent.height,
+                           static_cast<int>(pCreateInfo->format), modCi.flags, sampleMask);
+                }
             }
         }
     }
@@ -1414,13 +1441,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImageView(
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult res = pfn(device, pCreateInfo, pAllocator, pView);
-    if (res == VK_SUCCESS && pCreateInfo && pView && pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D) {
+    if (res == VK_SUCCESS && pCreateInfo && pView &&
+        (pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D ||
+         pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
-        if (d && d->active) {
-            uint8_t mask = getImgMaskLocked(*d, reinterpret_cast<uint64_t>(pCreateInfo->image));
-            if (mask != 0) {
-                putViewLocked(*d, reinterpret_cast<uint64_t>(*pView), mask, pCreateInfo->format);
+        if (d && (d->active || d->isGameDev)) {
+            const ImgEntry* ie = getImgLocked(*d, reinterpret_cast<uint64_t>(pCreateInfo->image));
+            if (ie) {
+                uint32_t mip = pCreateInfo->subresourceRange.baseMipLevel;
+                uint16_t vw = (mip < 16u && (ie->width >> mip) > 0u) ? static_cast<uint16_t>(ie->width >> mip) : 1u;
+                uint16_t vh = (mip < 16u && (ie->height >> mip) > 0u) ? static_cast<uint16_t>(ie->height >> mip) : 1u;
+                putViewLocked(*d, reinterpret_cast<uint64_t>(*pView), ie->supportedMask, pCreateInfo->format, vw, vh);
             }
         }
     }
@@ -1963,7 +1995,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 pfnExtra = d->CmdSetConservExtra;
             }
 
-            // Match ONLY real 3D VR eye color-writing passes (skips 1280x720 desktop mirror AND skips
+            // Match ONLY real 3D VR eye color-writing passes (skips 1280x720 desktop mirror, skips
+            // >2200px _rt_VRSharedSky on Right Eye so nextEyeToggle never flips 3x/frame, and skips
             // r_fastzreject Z-prepasses where colAtt.storeOp == VK_ATTACHMENT_STORE_OP_NONE!)
             bool isVr3dColorPass =
                 pRenderingInfo->colorAttachmentCount == 1 &&
@@ -1975,7 +2008,19 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
                 pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE &&
                 pRenderingInfo->renderArea.extent.width >= 1300 &&
-                pRenderingInfo->renderArea.extent.height >= 1000;
+                pRenderingInfo->renderArea.extent.width <= 2200 &&
+                pRenderingInfo->renderArea.extent.height >= 1000 &&
+                pRenderingInfo->renderArea.extent.height <= 2200;
+
+            const ViewEntry* cv = (pRenderingInfo->colorAttachmentCount == 1 &&
+                                   pRenderingInfo->pColorAttachments != nullptr &&
+                                   pRenderingInfo->pColorAttachments[0].imageView != VK_NULL_HANDLE)
+                ? getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pColorAttachments[0].imageView))
+                : nullptr;
+            const ViewEntry* dv = (pRenderingInfo->pDepthAttachment != nullptr &&
+                                   pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE)
+                ? getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pDepthAttachment->imageView))
+                : nullptr;
 
             if (d->isGameDev) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
@@ -2012,8 +2057,6 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             if (d->active && gTargetMsrtss >= 2 && isVr3dColorPass &&
                 !hasVrsAttachmentInChain(pRenderingInfo->pNext)) {
 
-                const ViewEntry* cv = getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pColorAttachments[0].imageView));
-                const ViewEntry* dv = getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pDepthAttachment->imageView));
                 bool stenOk = true;
                 // Mask to 0x7 (1x, 2x, 4x) matching Adreno 750 framebufferColorSampleCounts
                 uint8_t commonMask = (cv && dv) ? ((cv->supportedMask & dv->supportedMask) & 0x7u) : 0;

@@ -659,6 +659,42 @@ void syncBalancedWaterCustomMod(const std::string& installDir, const std::string
     }
 }
 
+static constexpr const char* kManagedDxSupportMarker = "Managed by sf_vr_hud";
+
+// Source -vulkan (shaderapivk.dll) defaults mat_fastclip=0 (FCVAR_CHEAT) and routes water height
+// clipping through IDirect3DDevice9::SetClipPlane before CBaseWorldView::PushView pushes the
+// refraction view, intermittently slicing away shallow shoreline terrain on Right Eye.
+// Setting "NoUserClipPlanes" "1" in <mod>/dxsupport_override.cfg sets m_Caps.m_bUseFastClipping=1
+// natively at startup (no sv_cheats, immune to RevertAllCheatVars across map loads).
+bool syncSourceDxSupportOverride(const std::string& cfgDir, bool enable, std::string* err) {
+    std::string modDir = dirName(cfgDir);
+    if (modDir.empty()) return true;
+    std::string overridePath = joinPath(modDir, "dxsupport_override.cfg");
+    std::string existing;
+    bool hasExisting = readFile(overridePath, existing);
+    if (hasExisting && existing.find(kManagedDxSupportMarker) == std::string::npos) {
+        // Respect any user-authored dxsupport_override.cfg.
+        return true;
+    }
+    if (!enable) {
+        if (hasExisting) unlink(overridePath.c_str());
+        return true;
+    }
+    static const char* kBody =
+        "// Managed by sf_vr_hud (sf_vr_boost)\n"
+        "// Enables oblique near-plane FastClipping (m_bUseFastClipping=1) in shaderapivk.dll\n"
+        "// without FCVAR_CHEAT, preventing right-eye shoreline water refraction clipping.\n"
+        "\"dxsupport_override\"\n"
+        "{\n"
+        "\t\"0\"\n\t{\n\t\t\"name\" \"80\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
+        "\t\"1\"\n\t{\n\t\t\"name\" \"81\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
+        "\t\"2\"\n\t{\n\t\t\"name\" \"90\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
+        "\t\"3\"\n\t{\n\t\t\"name\" \"95\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
+        "\t\"4\"\n\t{\n\t\t\"name\" \"98\"\n\t\t\"NoUserClipPlanes\" \"1\"\n\t}\n"
+        "}\n";
+    return writeFileAtomic(overridePath, kBody, 0644, err);
+}
+
 std::string buildSfVrBoostCfg(GameBoostPreset preset) {
     const char* tag = gameBoostPresetId(preset);
     std::string out = strfmt(
@@ -674,9 +710,9 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "mat_reducefillrate 0\n\n";
     } else if (preset == GameBoostPreset::Balanced) {
         // Balanced pairs mat_reducefillrate 0 with hlvr/custom/sf_vr_boost water VMT overrides
-        // ($forceexpensive 0, $forcecheap 0, no $reflecttexture) so Water_DX90 calls
-        // DrawCheapWater(bBlend=true): Fresnel-transparent shoreline + 3D world-locked env_cubemap
-        // reflections with ZERO extra planar/refraction stereo camera passes at any distance!
+        // ($forceexpensive 0, $forcecheap 0, $refracttexture kept, $reflecttexture stripped) so
+        // Water_DX90 renders animated waterflow refraction + feathered shoreline (<950 u) blended
+        // with 3D world-locked env_cubemap reflections and zero planar reflection passes!
         out += "mat_forceaniso 6\n"
                "mat_reducefillrate 0\n\n";
     } else {
@@ -721,13 +757,13 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_drawdetailprops 0\n"
                "cl_detaildist 400\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        // r_WaterDrawRefraction 1 + $forceexpensive 0 activates watercheap_ps20b REFRACTALPHA (soft
-        // depth-feathered transparent shoreline border!) within 950 units (~22 m) for ~+0.7 ms GPU
-        // while auto-skipping CRefractionView completely when >22 m away and keeping 0 planar passes!
+        // Balanced keeps animated _rt_WaterRefraction ripples + _rt_WaterRefraction.a shoreline feathering
+        // while stripping planar $reflecttexture in favor of 3D world-locked env_cubemap reflections.
         out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
+               "r_ForceWaterLeaf 1\n"
                "r_cheapwaterstart 450\n"
                "r_cheapwaterend 950\n\n"
                "mat_disable_bloom 1\n"
@@ -830,6 +866,7 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
 
     if (preset != GameBoostPreset::Off) {
         if (!writeFileAtomic(boostPath, buildSfVrBoostCfg(preset), 0644, err)) return false;
+        if (!syncSourceDxSupportOverride(cfgDir, true, err)) return false;
         syncBalancedWaterCustomMod(installDir, cfgDir, preset);
         if (!updateHookCfgFile(autoexecPath, true, err)) return false;
         if (!updateHookCfgFile(gameCfgPath, true, err)) return false;
@@ -860,6 +897,7 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
     }
 
     syncBalancedWaterCustomMod(installDir, cfgDir, GameBoostPreset::Off);
+    syncSourceDxSupportOverride(cfgDir, false, nullptr);
     unlink(boostPath.c_str());
     if (!updateHookCfgFile(autoexecPath, false, err)) return false;
     if (!updateHookCfgFile(gameCfgPath, false, err)) return false;
@@ -1077,7 +1115,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
             paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
-    const char* boostSuffix = gameBoost ? " +exec sf_vr_boost.cfg" : "";
+    const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" ENABLE_SF_VR_UPSCALE=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "

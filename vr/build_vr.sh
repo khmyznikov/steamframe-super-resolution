@@ -110,6 +110,11 @@ g++ -std=c++17 -O2 \
   "$REPO_ROOT/vr/tests/openvr_shim_test.cpp" \
   -lvulkan -ldl -lpthread -o "$OUT_DIR/openvr_shim_test"
 
+g++ -std=c++17 -O2 \
+  -I"$REPO_ROOT/vr/include" \
+  "$REPO_ROOT/vr/tests/msrtss_layer_test.cpp" \
+  -ldl -lpthread -o "$OUT_DIR/msrtss_layer_test"
+
 # 6. Native SteamVR dashboard flyout (sf_vr_hud; C++17 + OpenVR overlay + Vulkan) -> $OUT_DIR/hud
 if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
   bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"

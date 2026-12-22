@@ -645,8 +645,12 @@ laser pointer.
     avoiding `softapmanager`, both live and on launch) and a 4-way **Boost**
     preset picker (`Off` / `Perf` / `Bal` / `Qual` — writes or cleanly restores
     Source VR `sf_vr_boost.cfg` with Adreno LRZ `r_fastzreject 0`, `45 Hz`
-    interpolated server ticks, `9×`-pixel `1.5×` shared 3D skybox, and tiered
-    HL2 water/aniso/LUT settings).
+    interpolated server ticks, `9×`-pixel `1.5×` shared 3D skybox, `Bal` VPK-extracted
+    `env_cubemap` + `_rt_WaterRefraction` shoreline water overrides, tiered
+    HL2 planar-water/aniso/LUT settings, and `<mod>/dxsupport_override.cfg`
+    `NoUserClipPlanes 1` / `-nouserclip` so `shaderapivk.dll` uses oblique
+    near-plane `FastClipping` across map loads without `sv_cheats`, avoiding
+    Right-Eye `IDirect3DDevice9::SetClipPlane` shoreline refraction clipping).
   - **Direct Launch button:** launches the selected VR game directly from the
     flyout (`IVRApplications::LaunchApplication("steam.app.<appid>")` with
     Steam CEF fallback), applying its current Upscaler, CPU Affinity, and Boost

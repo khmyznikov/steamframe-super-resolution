@@ -29,6 +29,7 @@
 
 #include "../core/compositor_lease.h"
 #include "fsharp_vr_calm_spv.h"
+#include "fsharp_vr_crisp_spv.h"
 
 namespace {
 
@@ -159,8 +160,10 @@ struct ShaderByteCache {
 
 struct FsharpPipeEntry {
     VkPipeline orig = VK_NULL_HANDLE;
-    // [fxaa: 0..1][hud: 0..1][sharpTier: 0..2]
+    // Calm variants: [fxaa: 0..1][hud: 0..1][sharpTier: 0..2] (12 pipelines)
     VkPipeline variants[2][2][3] = {};
+    // Crisp variants: [hud: 0..1][sharpTier: 0..2] (6 pipelines, FXAA always off)
+    VkPipeline crispVariants[2][3] = {};
 };
 
 struct DeviceSlot {
@@ -181,6 +184,7 @@ struct DeviceSlot {
     ShaderByteCache                  recentVertSpv[128] = {};
     uint32_t                         recentVertNext = 0;
     VkShaderModule                   calmMod = VK_NULL_HANDLE;
+    VkShaderModule                   crispMod = VK_NULL_HANDLE;
     FsharpPipeEntry                  pipes[8] = {};
 };
 
@@ -192,15 +196,16 @@ static InstanceSlot gInstances[kMaxInstances] = {};
 static DeviceSlot   gDevices[kMaxDevices] = {};
 
 struct RuntimeState {
-    volatile uint32_t packedLease    = 0u; // Lock-free packed state consumed by hook_CmdBindPipeline
-    volatile uint32_t leaseAppId     = 0u;
-    volatile uint32_t shaderMatched  = 0u;
-    volatile uint32_t pipelinesReady = 0u;
-    volatile uint64_t origBinds      = 0u;
-    volatile uint64_t fusedBinds     = 0u;
-    volatile uint32_t pollerStop     = 0u;
-    bool              pollerRunning  = false;
-    pthread_t         pollerTid      = 0;
+    volatile uint32_t packedLease         = 0u; // Lock-free packed state consumed by hook_CmdBindPipeline
+    volatile uint32_t leaseAppId          = 0u;
+    volatile uint32_t shaderMatched       = 0u;
+    volatile uint32_t pipelinesReady      = 0u;
+    volatile uint32_t crispPipelinesReady = 0u;
+    volatile uint64_t origBinds           = 0u;
+    volatile uint64_t fusedBinds          = 0u;
+    volatile uint32_t pollerStop          = 0u;
+    bool              pollerRunning       = false;
+    pthread_t         pollerTid           = 0;
 };
 static RuntimeState gRt;
 
@@ -229,17 +234,19 @@ static uint32_t pollCompositorLeaseOnce(uint32_t& outAppId) {
     // Run compositor Ridge FXAA ONLY in mode=passthru (raw un-AA'd game buffers);
     // skip double-FXAA texture softening when SGSR 1 or SGSR 2 already anti-aliased the eye image!
     bool isPt = (pkt.isPassthru != 0u);
-    bool fxaaEff = (pkt.fxaa != 0u) && isPt;
+    uint32_t algo = (pkt.compAlgo == SF_COMP_ALGO_CRISP) ? SF_COMP_ALGO_CRISP : SF_COMP_ALGO_CALM;
+    bool fxaaEff = (pkt.fxaa != 0u) && isPt && (algo == SF_COMP_ALGO_CALM);
     uint32_t tier = (pkt.sharpTier <= 2u) ? pkt.sharpTier : 1u;
     outAppId = pkt.activeAppId;
-    return sfPackCompositorState(true, tier, fxaaEff, pkt.hud != 0u, isPt);
+    return sfPackCompositorState(true, tier, fxaaEff, pkt.hud != 0u, isPt, algo);
 }
 
 // Writes status JSON strictly OFF-LOCK (called only from SCHED_OTHER worker threads, never SCHED_FIFO render thread).
 static void writeStatusJsonOffLock() {
-    uint32_t matched = __atomic_load_n(&gRt.shaderMatched, __ATOMIC_ACQUIRE);
-    uint32_t ready   = __atomic_load_n(&gRt.pipelinesReady, __ATOMIC_ACQUIRE);
-    if (matched == 0u && ready == 0u) return;
+    uint32_t matched    = __atomic_load_n(&gRt.shaderMatched, __ATOMIC_ACQUIRE);
+    uint32_t ready      = __atomic_load_n(&gRt.pipelinesReady, __ATOMIC_ACQUIRE);
+    uint32_t crispReady = __atomic_load_n(&gRt.crispPipelinesReady, __ATOMIC_ACQUIRE);
+    if (matched == 0u && ready == 0u && crispReady == 0u) return;
 
     const char* statusPath = getenv("SF_VR_COMP_STATUS_FILE");
     if (!statusPath || !statusPath[0]) statusPath = kDefaultStatusJson;
@@ -251,17 +258,19 @@ static void writeStatusJsonOffLock() {
 
     uint32_t varIdx = 0u;
     bool isPt = false;
-    bool active = sfUnpackCompositorState(packed, varIdx, isPt);
+    uint32_t compAlgo = 0u;
+    bool active = sfUnpackCompositorState(packed, varIdx, isPt, &compAlgo);
     uint32_t tier = active ? (varIdx & 3u) : 1u;
     if (tier > 2u) tier = 1u;
-    bool fxaaOn = active && ((varIdx & 4u) != 0u);
+    bool fxaaOn = active && ((varIdx & 4u) != 0u) && (compAlgo == SF_COMP_ALGO_CALM);
     bool hudOn  = active && ((varIdx & 8u) != 0u);
+    const char* algoStr = (active && compAlgo == SF_COMP_ALGO_CRISP) ? "crisp" : "calm";
 
     char tmpPath[300] = {};
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", statusPath);
     int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    char buf[640] = {};
+    char buf[768] = {};
     int n = snprintf(
         buf, sizeof(buf),
         "{\n"
@@ -269,7 +278,9 @@ static void writeStatusJsonOffLock() {
         "  \"lease_appid\": %u,\n"
         "  \"shader_matched\": %s,\n"
         "  \"pipelines_ready\": %u,\n"
+        "  \"crisp_pipelines_ready\": %u,\n"
         "  \"compfuse_on\": %s,\n"
+        "  \"comp_algo\": \"%s\",\n"
         "  \"fxaa_on\": %s,\n"
         "  \"hud_on\": %s,\n"
         "  \"sharp_tier\": %u,\n"
@@ -280,7 +291,9 @@ static void writeStatusJsonOffLock() {
         appId,
         matched ? "true" : "false",
         ready,
+        crispReady,
         active ? "true" : "false",
+        algoStr,
         fxaaOn ? "true" : "false",
         hudOn ? "true" : "false",
         tier,
@@ -399,6 +412,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateShaderModule(
                 };
                 (void)nextFn(device, &smCi, nullptr, &ds->calmMod);
             }
+            if (ds->crispMod == VK_NULL_HANDLE) {
+                VkShaderModuleCreateInfo smCi = {
+                    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                    sizeof(kFsharpVrCrispSpv), kFsharpVrCrispSpv
+                };
+                (void)nextFn(device, &smCi, nullptr, &ds->crispMod);
+            }
             __atomic_store_n(&gRt.shaderMatched, 1u, __ATOMIC_RELEASE);
         }
         refreshLeaseSnapshotOffLock(true);
@@ -462,6 +482,7 @@ struct AsyncPipeBuildJob {
     VkPipeline                       origPipe = VK_NULL_HANDLE;
     VkShaderModule                   vertCloneMod = VK_NULL_HANDLE;
     VkShaderModule                   calmMod = VK_NULL_HANDLE;
+    VkShaderModule                   crispMod = VK_NULL_HANDLE;
     char                             vertEntryName[64] = {};
 
     VkGraphicsPipelineCreateInfo            ci = {};
@@ -496,7 +517,9 @@ static void* asyncCompileVariantsThread(void* arg) {
     auto* job = static_cast<AsyncPipeBuildJob*>(arg);
 
     VkPipeline built[2][2][3] = {};
+    VkPipeline builtCrisp[2][3] = {};
     uint32_t builtCount = 0;
+    uint32_t builtCrispCount = 0;
     static constexpr float kSharpTiers[3] = {0.65f, 1.00f, 1.40f};
 
     struct SpecData {
@@ -555,6 +578,24 @@ static void* asyncCompileVariantsThread(void* arg) {
         }
     }
 
+    if (job->crispMod != VK_NULL_HANDLE) {
+        stages[1].module = job->crispMod;
+        for (int hd = 0; hd < 2; ++hd) {
+            for (int st = 0; st < 3; ++st) {
+                SpecData sd = {0, hd, kSharpTiers[st]};
+                VkSpecializationInfo specInfo = {3u, mapEntries, sizeof(sd), &sd};
+                stages[1].pSpecializationInfo = &specInfo;
+
+                VkPipeline vp = VK_NULL_HANDLE;
+                if (job->CreateGraphicsPipelines(job->device, VK_NULL_HANDLE, 1u, &modCi, nullptr, &vp) == VK_SUCCESS &&
+                    vp != VK_NULL_HANDLE) {
+                    builtCrisp[hd][st] = vp;
+                    ++builtCrispCount;
+                }
+            }
+        }
+    }
+
     if (job->vertCloneMod != VK_NULL_HANDLE && job->DestroyShaderModule) {
         job->DestroyShaderModule(job->device, job->vertCloneMod, nullptr);
     }
@@ -571,8 +612,14 @@ static void* asyncCompileVariantsThread(void* arg) {
                             for (int st = 0; st < 3; ++st)
                                 if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE)
                                     ds->DestroyPipeline(job->device, ds->pipes[k].variants[fx][hd][st], nullptr);
+                    for (int hd = 0; hd < 2; ++hd)
+                        for (int st = 0; st < 3; ++st)
+                            if (ds->pipes[k].crispVariants[hd][st] != VK_NULL_HANDLE)
+                                ds->DestroyPipeline(job->device, ds->pipes[k].crispVariants[hd][st], nullptr);
                     memcpy(ds->pipes[k].variants, built, sizeof(built));
+                    memcpy(ds->pipes[k].crispVariants, builtCrisp, sizeof(builtCrisp));
                     __atomic_store_n(&gRt.pipelinesReady, builtCount, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gRt.crispPipelinesReady, builtCrispCount, __ATOMIC_RELEASE);
                     stored = true;
                     break;
                 }
@@ -584,6 +631,10 @@ static void* asyncCompileVariantsThread(void* arg) {
                     for (int st = 0; st < 3; ++st)
                         if (built[fx][hd][st] != VK_NULL_HANDLE)
                             job->DestroyPipeline(job->device, built[fx][hd][st], nullptr);
+            for (int hd = 0; hd < 2; ++hd)
+                for (int st = 0; st < 3; ++st)
+                    if (builtCrisp[hd][st] != VK_NULL_HANDLE)
+                        job->DestroyPipeline(job->device, builtCrisp[hd][st], nullptr);
         }
         if (ds && ds->pendingJobs > 0u) {
             ds->pendingJobs--;
@@ -629,6 +680,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
         if (vertIdx < 0 || fragIdx < 0) continue;
 
         VkShaderModule calmMod = VK_NULL_HANDLE;
+        VkShaderModule crispMod = VK_NULL_HANDLE;
         VkShaderModule vertCloneMod = VK_NULL_HANDLE;
         PFN_vkCreateShaderModule createSmFn = nullptr;
         PFN_vkDestroyShaderModule destroySmFn = nullptr;
@@ -641,6 +693,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
             DeviceSlot* ds = findDevice(device);
             if (!ds || ds->closing || ds->calmMod == VK_NULL_HANDLE || !isTrackedOrigModule(*ds, ci.pStages[fragIdx].module)) continue;
             calmMod = ds->calmMod;
+            crispMod = ds->crispMod;
             createSmFn = ds->CreateShaderModule;
             destroySmFn = ds->DestroyShaderModule;
             destroyPipeFn = ds->DestroyPipeline;
@@ -670,6 +723,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
                                     ds->DestroyPipeline(device, ds->pipes[k].variants[fx][hd][st], nullptr);
                                     ds->pipes[k].variants[fx][hd][st] = VK_NULL_HANDLE;
                                 }
+                    for (int hd = 0; hd < 2; ++hd)
+                        for (int st = 0; st < 3; ++st)
+                            if (ds->pipes[k].crispVariants[hd][st] != VK_NULL_HANDLE) {
+                                ds->DestroyPipeline(device, ds->pipes[k].crispVariants[hd][st], nullptr);
+                                ds->pipes[k].crispVariants[hd][st] = VK_NULL_HANDLE;
+                            }
                     ds->pipes[k].orig = pPipelines[i];
                     break;
                 }
@@ -692,6 +751,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateGraphicsPipelines(
         job->origPipe = pPipelines[i];
         job->vertCloneMod = vertCloneMod;
         job->calmMod = calmMod;
+        job->crispMod = crispMod;
         strncpy(job->vertEntryName, ci.pStages[vertIdx].pName ? ci.pStages[vertIdx].pName : "main",
                 sizeof(job->vertEntryName) - 1);
         job->ci = ci;
@@ -813,7 +873,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyPipeline(
     VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator
 ) {
     PFN_vkDestroyPipeline nextFn = nullptr;
-    VkPipeline toDestroy[12] = {};
+    VkPipeline toDestroy[24] = {};
     uint32_t destroyCount = 0;
     {
         LockGuard lk(gLock);
@@ -827,10 +887,18 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyPipeline(
                         for (int fx = 0; fx < 2; ++fx) {
                             for (int hd = 0; hd < 2; ++hd) {
                                 for (int st = 0; st < 3; ++st) {
-                                    if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE) {
+                                    if (ds->pipes[k].variants[fx][hd][st] != VK_NULL_HANDLE && destroyCount < 24u) {
                                         toDestroy[destroyCount++] = ds->pipes[k].variants[fx][hd][st];
                                         ds->pipes[k].variants[fx][hd][st] = VK_NULL_HANDLE;
                                     }
+                                }
+                            }
+                        }
+                        for (int hd = 0; hd < 2; ++hd) {
+                            for (int st = 0; st < 3; ++st) {
+                                if (ds->pipes[k].crispVariants[hd][st] != VK_NULL_HANDLE && destroyCount < 24u) {
+                                    toDestroy[destroyCount++] = ds->pipes[k].crispVariants[hd][st];
+                                    ds->pipes[k].crispVariants[hd][st] = VK_NULL_HANDLE;
                                 }
                             }
                         }
@@ -862,12 +930,15 @@ static VKAPI_ATTR void VKAPI_CALL hook_CmdBindPipeline(
                         uint32_t packed = __atomic_load_n(&gRt.packedLease, __ATOMIC_ACQUIRE);
                         uint32_t varIdx = 0u;
                         bool isPt = false;
-                        if (sfUnpackCompositorState(packed, varIdx, isPt)) {
+                        uint32_t compAlgo = 0u;
+                        if (sfUnpackCompositorState(packed, varIdx, isPt, &compAlgo)) {
                             int st = static_cast<int>(varIdx & 3u);
                             if (st > 2) st = 1;
                             int fx = ((varIdx & 4u) != 0u) ? 1 : 0;
                             int hd = ((varIdx & 8u) != 0u) ? 1 : 0;
-                            VkPipeline cand = ds->pipes[k].variants[fx][hd][st];
+                            VkPipeline cand = (compAlgo == SF_COMP_ALGO_CRISP)
+                                ? ds->pipes[k].crispVariants[hd][st]
+                                : ds->pipes[k].variants[fx][hd][st];
                             if (cand != VK_NULL_HANDLE) {
                                 bindPipe = cand;
                                 __atomic_fetch_add(&gRt.fusedBinds, 1ULL, __ATOMIC_RELAXED);
@@ -1062,12 +1133,22 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAl
                         }
                     }
                 }
+                for (int hd = 0; hd < 2; ++hd) {
+                    for (int st = 0; st < 3; ++st) {
+                        if (ds->pipes[k].crispVariants[hd][st] != VK_NULL_HANDLE && ds->DestroyPipeline) {
+                            ds->DestroyPipeline(device, ds->pipes[k].crispVariants[hd][st], nullptr);
+                        }
+                    }
+                }
             }
             for (uint32_t v = 0; v < 128u; ++v) {
                 if (ds->recentVertSpv[v].words) free(ds->recentVertSpv[v].words);
             }
             if (ds->calmMod != VK_NULL_HANDLE && ds->DestroyShaderModule) {
                 ds->DestroyShaderModule(device, ds->calmMod, nullptr);
+            }
+            if (ds->crispMod != VK_NULL_HANDLE && ds->DestroyShaderModule) {
+                ds->DestroyShaderModule(device, ds->crispMod, nullptr);
             }
             *ds = DeviceSlot{};
         }

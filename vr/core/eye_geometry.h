@@ -78,3 +78,72 @@ static inline bool sfIsRigidMat34(const float m[3][4], float maxPosMeters = 1000
                 m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
     return det > 0.85f && det < 1.15f;
 }
+
+struct SfScissorRect2D {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+};
+
+// Computes a conservative 32x32 GMEM-tile-aligned bounding scissor rect in destination framebuffer coordinates
+// strictly enclosing the projected circular foveal ROI (`length(headTan - gaze) <= roiHalfTan * 1.18`).
+static inline SfScissorRect2D sfComputeFovealScissorRect(
+    int32_t dstOffX, int32_t dstOffY, int32_t dstW, int32_t dstH,
+    float gazeHeadTanX, float gazeHeadTanY, float roiHalfTan,
+    float tanL, float tanR, float tanY0, float tanY1,
+    const float R[9]
+) {
+    SfScissorRect2D full = {dstOffX, dstOffY, dstW, dstH};
+    if (dstW <= 0 || dstH <= 0 || roiHalfTan <= 0.0f) {
+        return {dstOffX, dstOffY, 0, 0};
+    }
+    float spanX = tanR - tanL;
+    float spanY = tanY1 - tanY0;
+    if (__builtin_fabsf(spanX) < 1e-4f || __builtin_fabsf(spanY) < 1e-4f) {
+        return full;
+    }
+
+    const float rBound = roiHalfTan * 1.18f * 1.04f + 0.006f;
+    float uMin = 1e9f, uMax = -1e9f, vMin = 1e9f, vMax = -1e9f;
+    for (int corner = 0; corner < 4; ++corner) {
+        float hx = gazeHeadTanX + ((corner & 1) ? rBound : -rBound);
+        float hy = gazeHeadTanY + ((corner & 2) ? rBound : -rBound);
+        // dEye = R^T * (hx, hy, -1)
+        float ex = R[0] * hx + R[3] * hy - R[6];
+        float ey = R[1] * hx + R[4] * hy - R[7];
+        float ez = R[2] * hx + R[5] * hy - R[8];
+        if (-ez <= 0.05f) {
+            return full;
+        }
+        float invNegZ = 1.0f / (-ez);
+        float u = ((ex * invNegZ) - tanL) / spanX;
+        float v = ((ey * invNegZ) - tanY0) / spanY;
+        if (u < uMin) uMin = u;
+        if (u > uMax) uMax = u;
+        if (v < vMin) vMin = v;
+        if (v > vMax) vMax = v;
+    }
+
+    int32_t lx0 = static_cast<int32_t>(__builtin_floorf(uMin * static_cast<float>(dstW))) - 8;
+    int32_t ly0 = static_cast<int32_t>(__builtin_floorf(vMin * static_cast<float>(dstH))) - 8;
+    int32_t lx1 = static_cast<int32_t>(__builtin_ceilf(uMax * static_cast<float>(dstW))) + 8;
+    int32_t ly1 = static_cast<int32_t>(__builtin_ceilf(vMax * static_cast<float>(dstH))) + 8;
+
+    if (lx0 < 0) lx0 = 0;
+    if (ly0 < 0) ly0 = 0;
+    if (lx1 > dstW) lx1 = dstW;
+    if (ly1 > dstH) ly1 = dstH;
+
+    // Snap outward to 32x32 Adreno GMEM tile boundaries
+    lx0 = lx0 & ~31;
+    ly0 = ly0 & ~31;
+    lx1 = (lx1 + 31) & ~31;
+    ly1 = (ly1 + 31) & ~31;
+    if (lx1 > dstW) lx1 = dstW;
+    if (ly1 > dstH) ly1 = dstH;
+    if (lx1 <= lx0 || ly1 <= ly0) {
+        return {dstOffX, dstOffY, 0, 0};
+    }
+    return {dstOffX + lx0, dstOffY + ly0, lx1 - lx0, ly1 - ly0};
+}

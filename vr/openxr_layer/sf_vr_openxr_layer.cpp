@@ -140,6 +140,8 @@ enum DispMode : int32_t {
     DISP_SGSR1_SPLIT = SF_DISP_SGSR1_SPLIT,
     DISP_OFF         = SF_DISP_OFF,
     DISP_PASSTHRU    = SF_DISP_PASSTHRU,
+    DISP_CRISP       = SF_DISP_CRISP,
+    DISP_CRISP_SPLIT = SF_DISP_CRISP_SPLIT,
 };
 
 enum CompareMode : int32_t {
@@ -419,6 +421,10 @@ struct SessionData {
     VkCommandBuffer          cmdBuf = VK_NULL_HANDLE;
     VkCommandBuffer          unpackCmdBufs[kFrameRing][kMaxArrayLayers] = {};
     VkFence                  unpackFences[kFrameRing][kMaxArrayLayers] = {};
+    VkQueryPool              gpuTimerPool = VK_NULL_HANDLE;
+    float                    gpuTimestampPeriodNs = 0.0f;
+    bool                     gpuTimerValid[kFrameRing] = {};
+    double                   lastGpuUpscaleMs = 0.0;
     VkFence                  packFence = VK_NULL_HANDLE;
     VkSemaphore              vkSemAppDone[kFrameRing][kMaxArrayLayers] = {};
     VkSemaphore              vkSemUnpackDone[kFrameRing][kMaxArrayLayers] = {};
@@ -472,6 +478,10 @@ struct SwapchainData {
     VkRenderPass             gfxLoadRenderPass = VK_NULL_HANDLE;
     VkPipeline               gfxPipeline = VK_NULL_HANDLE;
     VkPipeline               gfxLoadPipeline = VK_NULL_HANDLE;
+    VkPipeline               pipePeriphBilinear = VK_NULL_HANDLE;
+    VkPipeline               pipeFoveaSgsr1 = VK_NULL_HANDLE;
+    VkPipeline               pipeFoveaCrisp = VK_NULL_HANDLE;
+    VkPipeline               pipeFoveaCatmull = VK_NULL_HANDLE;
     uint32_t                 lowGlTex[kMaxScImages] = {};
     uint32_t                 bridgeLowGlTex[kMaxScImages] = {};
     uint32_t                 lowGlMem[kMaxScImages] = {};
@@ -570,6 +580,38 @@ static void pollLiveConfig(SessionData& sd, double now) {
     if (parsed.seenMask & SF_SEEN_GAZE_Y)    sd.synthGazeY = parsed.synthGazeY;
 }
 
+// Lepton container mount compatibility: older Lepton builds mounted Steam logs at /data/steamvr/logs,
+// while newer Lepton builds (liblepton/mounting.sh) mount ${STEAMVR_LOGPATH} at its exact host path
+// (/home/steamos/.local/share/Steam/logs) and export VR_LOG_PATH. Transparently rewrite legacy
+// /data/steamvr/logs/... paths whenever /data/steamvr/logs is absent inside the container!
+static void resolveContainerSharedPath(const char* raw, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+    strncpy(out, raw, cap - 1);
+    out[cap - 1] = '\0';
+
+    static constexpr const char* kLegacyPrefix = "/data/steamvr/logs/";
+    constexpr size_t kLegacyLen = 19u;
+    if (strncmp(raw, kLegacyPrefix, kLegacyLen) != 0) return;
+
+    int testFd = open("/data/steamvr/logs", O_RDONLY | O_CLOEXEC);
+    if (testFd >= 0) {
+        close(testFd);
+        return;
+    }
+
+    const char* altBase = getenv("VR_LOG_PATH");
+    if (!altBase || !altBase[0]) {
+        altBase = "/home/steamos/.local/share/Steam/logs";
+    }
+    int altFd = open(altBase, O_RDONLY | O_CLOEXEC);
+    if (altFd < 0) return;
+    close(altFd);
+
+    snprintf(out, cap, "%s/%s", altBase, raw + kLegacyLen);
+}
+
 static void readConfiguredRenderTarget(float& outScale, uint32_t& outRenderPx) {
     outScale = 5.0f / 7.0f; // Default milestone: 2160 -> 3024 (Factory Default -> Optical 1:1)
     outRenderPx = 0u;
@@ -583,8 +625,10 @@ static void readConfiguredRenderTarget(float& outScale, uint32_t& outRenderPx) {
         int px = sfParseInt(envPx);
         if (px >= 256 && px <= 2880) outRenderPx = static_cast<uint32_t>((px / 4) * 4);
     }
-    const char* livePath = getenv("SF_VR_LIVE_FILE");
-    if (livePath && livePath[0]) {
+    const char* liveEnv = getenv("SF_VR_LIVE_FILE");
+    char livePath[256] = {};
+    resolveContainerSharedPath(liveEnv, livePath, sizeof(livePath));
+    if (livePath[0]) {
         int fd = open(livePath, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             char buf[512] = {};
@@ -626,7 +670,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
     if (!sd.telemetryFilePath[0]) return;
     char tmpPath[280] = {};
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", sd.telemetryFilePath);
-    char out[896] = {};
+    char out[960] = {};
     int len = snprintf(
         out, sizeof(out),
         "{\n"
@@ -653,6 +697,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         "  \"last_pack_ms\": %.3f,\n"
         "  \"last_cdsp_ms\": %.3f,\n"
         "  \"last_unpack_ms\": %.3f,\n"
+        "  \"last_gpu_upscale_ms\": %.3f,\n"
         "  \"last_endframe_ms\": %.3f\n"
         "}\n",
         modeLabel(sd),
@@ -675,7 +720,7 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
         static_cast<unsigned long long>(st.frames),
         static_cast<unsigned long long>(st.npu_eyes),
         static_cast<unsigned long long>(st.fallback_eyes),
-        st.last_pack_ms, st.last_cdsp_ms, st.last_unpack_ms, st.last_endframe_ms
+        st.last_pack_ms, st.last_cdsp_ms, st.last_unpack_ms, sd.lastGpuUpscaleMs, st.last_endframe_ms
     );
     if (len <= 0) return;
     int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -688,7 +733,10 @@ static void flushTelemetry(SessionData& sd, double now, const SfVrLayerStats& st
 
 static bool connectDaemonAndHandshake(SessionData& sd) {
     const char* sockEnv = getenv("SF_VR_DAEMON_SOCK");
-    const char* sockPath = (sockEnv && sockEnv[0]) ? sockEnv : SF_VR_DEFAULT_SOCK;
+    char sockResolved[256] = {};
+    resolveContainerSharedPath((sockEnv && sockEnv[0]) ? sockEnv : SF_VR_DEFAULT_SOCK,
+                               sockResolved, sizeof(sockResolved));
+    const char* sockPath = sockResolved[0] ? sockResolved : SF_VR_DEFAULT_SOCK;
 
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return false;
@@ -1189,13 +1237,13 @@ static bool initVulkanPipelines(SessionData& sd) {
         sd.foveatedRoiLowPx = (atoi(roiEnv) / 4) * 4;
     }
     if (const char* lfEnv = getenv("SF_VR_LIVE_FILE"); lfEnv && lfEnv[0]) {
-        strncpy(sd.liveFilePath, lfEnv, sizeof(sd.liveFilePath) - 1);
+        resolveContainerSharedPath(lfEnv, sd.liveFilePath, sizeof(sd.liveFilePath));
     }
     if (const char* tfEnv = getenv("SF_VR_TELEMETRY_FILE"); tfEnv && tfEnv[0]) {
-        strncpy(sd.telemetryFilePath, tfEnv, sizeof(sd.telemetryFilePath) - 1);
+        resolveContainerSharedPath(tfEnv, sd.telemetryFilePath, sizeof(sd.telemetryFilePath));
     }
     if (const char* gbEnv = getenv(kSfEnvGazeBrokerFile); gbEnv && gbEnv[0]) {
-        strncpy(sd.gazeBrokerPath, gbEnv, sizeof(sd.gazeBrokerPath) - 1);
+        resolveContainerSharedPath(gbEnv, sd.gazeBrokerPath, sizeof(sd.gazeBrokerPath));
     } else if (sd.liveFilePath[0]) {
         // Derive sibling gaze_broker.bin in the same shared logs directory as live_<appid>.ini
         const char* slash = nullptr;
@@ -1323,6 +1371,20 @@ static bool initVulkanPipelines(SessionData& sd) {
         for (uint32_t l = 0; l < kMaxArrayLayers; l++) {
             if (vkAllocateCommandBuffers(sd.vkDevice, &cbAi, &sd.unpackCmdBufs[s][l]) != VK_SUCCESS) return false;
             if (vkCreateFence(sd.vkDevice, &sigFenceCi, nullptr, &sd.unpackFences[s][l]) != VK_SUCCESS) return false;
+        }
+    }
+
+    if (!sd.isGles && sd.vkPhys != VK_NULL_HANDLE) {
+        VkPhysicalDeviceProperties props = {};
+        vkGetPhysicalDeviceProperties(sd.vkPhys, &props);
+        if (props.limits.timestampComputeAndGraphics && props.limits.timestampPeriod > 0.0f) {
+            VkQueryPoolCreateInfo qpCi = {
+                VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                VK_QUERY_TYPE_TIMESTAMP, kFrameRing * 2u, 0
+            };
+            if (vkCreateQueryPool(sd.vkDevice, &qpCi, nullptr, &sd.gpuTimerPool) == VK_SUCCESS) {
+                sd.gpuTimestampPeriodNs = props.limits.timestampPeriod;
+            }
         }
     }
 
@@ -1841,24 +1903,15 @@ static void upscaleOneEyeGlesDirect(
                         (sd.fxaaOn ? kSfGfxFlagFxaa : 0) |
                         (eyeTrackActive ? kSfGfxFlagEyeTracked : 0);
 
-    // Note: in GLES gl_FragCoord.xy is window-space (includes dstRect.offset when rendering side-by-side);
-    // for side-by-side atlases (dstRect.offset != 0), uDims.zw carries dstRect.extent and gl_FragCoord - offset
-    // is handled when dstRect.offset == 0; when dstRect.offset != 0, adjust srcRect.offset proportionally.
-    int32_t adjSubX = srcRect.offset.x;
-    int32_t adjSubY = srcRect.offset.y;
-    int32_t shaderOutW = dstRect.extent.width;
-    int32_t shaderOutH = dstRect.extent.height;
-    if (dstRect.offset.x != 0 && dstRect.extent.width > 0) {
-        adjSubX -= (dstRect.offset.x * eyeInW) / dstRect.extent.width;
-    }
-    if (dstRect.offset.y != 0 && dstRect.extent.height > 0) {
-        adjSubY -= (dstRect.offset.y * eyeInH) / dstRect.extent.height;
-    }
+    int32_t dstOffX = (dstRect.offset.x > 0) ? dstRect.offset.x : 0;
+    int32_t dstOffY = (dstRect.offset.y > 0) ? dstRect.offset.y : 0;
+    int32_t dstOffPacked = (dstOffX & 0xFFFF) | ((dstOffY & 0xFFFF) << 16);
 
-    g.Uniform4i(pu.uDims, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH), shaderOutW, shaderOutH);
-    g.Uniform4i(pu.uFlags, baseFlags, static_cast<int32_t>(arrayLayer), sc.isSrgb ? 1 : 0, 0);
+    g.Uniform4i(pu.uDims, static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
+                dstRect.extent.width, dstRect.extent.height);
+    g.Uniform4i(pu.uFlags, baseFlags, static_cast<int32_t>(arrayLayer), sc.isSrgb ? 1 : 0, dstOffPacked);
     if (pu.uSrcRect >= 0) {
-        g.Uniform4i(pu.uSrcRect, adjSubX, adjSubY, eyeInW, eyeInH);
+        g.Uniform4i(pu.uSrcRect, srcRect.offset.x, srcRect.offset.y, eyeInW, eyeInH);
     }
     g.Uniform4f(pu.uFov, tL, tR, tD, tU);
     g.Uniform4f(pu.uParams, roiHalfTan, sd.sharpness, gazeTanX, gazeTanY);
@@ -1870,26 +1923,66 @@ static void upscaleOneEyeGlesDirect(
     unpackMsAcc += (nowMs() - t0);
 }
 
-static void upscaleOneEyeVulkanDirect(
-    SessionData& sd, SwapchainData& sc, uint32_t arrayLayer, uint32_t cmdEyeSlot, uint32_t ringSlot,
+struct VkDirectStereoBatch {
+    SessionData& sd;
+    uint32_t ringSlot = 0;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool active = false;
+    double tStartMs = 0.0;
+
+    explicit VkDirectStereoBatch(SessionData& s, uint32_t slot) : sd(s), ringSlot(slot) {}
+
+    VkCommandBuffer begin() {
+        if (active) return cb;
+        tStartMs = nowMs();
+        cb = sd.unpackCmdBufs[ringSlot][0];
+        fence = sd.unpackFences[ringSlot][0];
+        vkWaitForFences(sd.vkDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (sd.gpuTimerPool != VK_NULL_HANDLE && sd.gpuTimerValid[ringSlot]) {
+            uint64_t ts[2] = {};
+            if (vkGetQueryPoolResults(sd.vkDevice, sd.gpuTimerPool, ringSlot * 2u, 2u,
+                                      sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                ts[1] >= ts[0]) {
+                sd.lastGpuUpscaleMs = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(sd.gpuTimestampPeriodNs) * 1e-6;
+            }
+            sd.gpuTimerValid[ringSlot] = false;
+        }
+        vkResetFences(sd.vkDevice, 1, &fence);
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        vkBeginCommandBuffer(cb, &bi);
+        if (sd.gpuTimerPool != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(cb, sd.gpuTimerPool, ringSlot * 2u, 2u);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sd.gpuTimerPool, ringSlot * 2u);
+        }
+        active = true;
+        return cb;
+    }
+
+    double finishAndSubmit() {
+        if (!active) return 0.0;
+        active = false;
+        if (sd.gpuTimerPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sd.gpuTimerPool, ringSlot * 2u + 1u);
+            sd.gpuTimerValid[ringSlot] = true;
+        }
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+        vkQueueSubmit(sd.vkQueue, 1, &si, fence);
+        return nowMs() - tStartMs;
+    }
+};
+
+static void recordOneEyeVulkanDirect(
+    VkCommandBuffer cb, SessionData& sd, SwapchainData& sc, uint32_t arrayLayer,
     int32_t effDispMode, const XrRect2Di& srcRect, const XrRect2Di& dstRect, bool preserveExistingComp,
     float gazeTanX, float gazeTanY, bool eyeTrackActive,
-    const XrFovf& fov, const float R_eye_to_head[9], double& unpackMsAcc
+    const XrFovf& fov, const float R_eye_to_head[9]
 ) {
-    double t0 = nowMs();
     if (arrayLayer >= sc.arraySize) arrayLayer = 0;
-    if (cmdEyeSlot >= kMaxArrayLayers) cmdEyeSlot = arrayLayer;
     uint32_t lowIdx = sc.lastReleasedIdx;
     uint32_t compIdx = sc.activeCompIdx;
-
-    VkCommandBuffer cb = sd.unpackCmdBufs[ringSlot][cmdEyeSlot];
-    VkFence fence = sd.unpackFences[ringSlot][cmdEyeSlot];
-    vkWaitForFences(sd.vkDevice, 1, &fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(sd.vkDevice, 1, &fence);
-    vkResetCommandBuffer(cb, 0);
-
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    vkBeginCommandBuffer(cb, &bi);
 
     VkImageMemoryBarrier lowToRead = {};
     lowToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1907,9 +2000,9 @@ static void upscaleOneEyeVulkanDirect(
     VkRenderPass activeRp = (preserveExistingComp && sc.gfxLoadRenderPass != VK_NULL_HANDLE)
                                 ? sc.gfxLoadRenderPass
                                 : sc.gfxRenderPass;
-    VkPipeline activePipe = (preserveExistingComp && sc.gfxLoadPipeline != VK_NULL_HANDLE)
-                                ? sc.gfxLoadPipeline
-                                : sc.gfxPipeline;
+    VkPipeline uberPipe = (preserveExistingComp && sc.gfxLoadPipeline != VK_NULL_HANDLE)
+                              ? sc.gfxLoadPipeline
+                              : sc.gfxPipeline;
 
     VkRenderPassBeginInfo rpBi = {};
     rpBi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1921,7 +2014,6 @@ static void upscaleOneEyeVulkanDirect(
     };
     vkCmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
 
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sd.plGfx, 0, 1, &sc.dsGfx[lowIdx][arrayLayer], 0, nullptr);
 
     VkViewport vp = {
@@ -1931,9 +2023,7 @@ static void upscaleOneEyeVulkanDirect(
         static_cast<float>(dstRect.extent.height),
         0.0f, 1.0f
     };
-    VkRect2D scis = rpBi.renderArea;
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &scis);
 
     float tL = tanRad(fov.angleLeft);
     float tR = tanRad(fov.angleRight);
@@ -1948,14 +2038,9 @@ static void upscaleOneEyeVulkanDirect(
                        eyeInW != static_cast<int32_t>(sc.lowW) || eyeInH != static_cast<int32_t>(sc.lowH) ||
                        dstRect.offset.x != 0 || dstRect.offset.y != 0);
 
-    int32_t adjSubX = srcRect.offset.x;
-    int32_t adjSubY = srcRect.offset.y;
-    if (dstRect.offset.x != 0 && dstRect.extent.width > 0) {
-        adjSubX -= (dstRect.offset.x * eyeInW) / dstRect.extent.width;
-    }
-    if (dstRect.offset.y != 0 && dstRect.extent.height > 0) {
-        adjSubY -= (dstRect.offset.y * eyeInH) / dstRect.extent.height;
-    }
+    int32_t dstOffX = (dstRect.offset.x > 0) ? dstRect.offset.x : 0;
+    int32_t dstOffY = (dstRect.offset.y > 0) ? dstRect.offset.y : 0;
+    int32_t dstOffPacked = (dstOffX & 0xFFFF) | ((dstOffY & 0xFFFF) << 16);
 
     int32_t roiLowW = minI32(sd.foveatedRoiLowPx, eyeInW);
     roiLowW = (roiLowW / 4) * 4;
@@ -1973,11 +2058,11 @@ static void upscaleOneEyeVulkanDirect(
     PushUpscaleGfx pc = {
         static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
         dstRect.extent.width, dstRect.extent.height,
-        hasSubrect ? adjSubX : 0,
-        hasSubrect ? adjSubY : 0,
-        hasSubrect ? eyeInW  : dstRect.extent.width,
-        hasSubrect ? eyeInH  : dstRect.extent.height,
-        gazeTanX, gazeTanY, 0, flags,
+        hasSubrect ? srcRect.offset.x : 0,
+        hasSubrect ? srcRect.offset.y : 0,
+        hasSubrect ? eyeInW           : dstRect.extent.width,
+        hasSubrect ? eyeInH           : dstRect.extent.height,
+        gazeTanX, gazeTanY, dstOffPacked, flags,
         tL, tR, tU, tD,
         R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
         R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
@@ -1985,7 +2070,71 @@ static void upscaleOneEyeVulkanDirect(
         roiHalfTan, sd.sharpness
     };
     vkCmdPushConstants(cb, sd.plGfx, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-    vkCmdDraw(cb, 3, 1, 0, 0);
+
+    VkPipeline foveaPipe = (effDispMode == DISP_CRISP) ? sc.pipeFoveaCrisp
+                         : (effDispMode == DISP_SGSR1) ? sc.pipeFoveaSgsr1
+                         : (effDispMode == DISP_FGPU)  ? sc.pipeFoveaCatmull
+                                                       : VK_NULL_HANDLE;
+
+    if (!preserveExistingComp && !sd.hudOn && sc.pipePeriphBilinear != VK_NULL_HANDLE && foveaPipe != VK_NULL_HANDLE) {
+        // Zero-overdraw specialized 5-scissor GMEM split:
+        //  1) 4-GPR peripheral bilinear shader on up to 4 disjoint outer strips (0 matrix math, max wave occupancy)
+        //  2) Specialized foveal shader (Crisp / SGSR1 / Catmull) strictly inside 32x32-aligned scFovea!
+        SfScissorRect2D fovSc = sfComputeFovealScissorRect(
+            dstRect.offset.x, dstRect.offset.y, dstRect.extent.width, dstRect.extent.height,
+            gazeTanX, gazeTanY, roiHalfTan, tL, tR, tU, tD, R_eye_to_head);
+
+        const int32_t dX0 = dstRect.offset.x;
+        const int32_t dY0 = dstRect.offset.y;
+        const int32_t dX1 = dX0 + dstRect.extent.width;
+        const int32_t dY1 = dY0 + dstRect.extent.height;
+        const int32_t fX0 = fovSc.x;
+        const int32_t fY0 = fovSc.y;
+        const int32_t fX1 = fovSc.x + fovSc.w;
+        const int32_t fY1 = fovSc.y + fovSc.h;
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.pipePeriphBilinear);
+        if (fovSc.w <= 0 || fovSc.h <= 0) {
+            VkRect2D fullSc = rpBi.renderArea;
+            vkCmdSetScissor(cb, 0, 1, &fullSc);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        } else {
+            if (fY0 > dY0) {
+                VkRect2D topSc = {{dX0, dY0}, {static_cast<uint32_t>(dX1 - dX0), static_cast<uint32_t>(fY0 - dY0)}};
+                vkCmdSetScissor(cb, 0, 1, &topSc);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            if (fY1 < dY1) {
+                VkRect2D botSc = {{dX0, fY1}, {static_cast<uint32_t>(dX1 - dX0), static_cast<uint32_t>(dY1 - fY1)}};
+                vkCmdSetScissor(cb, 0, 1, &botSc);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            if (fX0 > dX0 && fY1 > fY0) {
+                VkRect2D leftSc = {{dX0, fY0}, {static_cast<uint32_t>(fX0 - dX0), static_cast<uint32_t>(fY1 - fY0)}};
+                vkCmdSetScissor(cb, 0, 1, &leftSc);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            if (fX1 < dX1 && fY1 > fY0) {
+                VkRect2D rightSc = {{fX1, fY0}, {static_cast<uint32_t>(dX1 - fX1), static_cast<uint32_t>(fY1 - fY0)}};
+                vkCmdSetScissor(cb, 0, 1, &rightSc);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, foveaPipe);
+            VkRect2D vkFovSc = {{fovSc.x, fovSc.y}, {static_cast<uint32_t>(fovSc.w), static_cast<uint32_t>(fovSc.h)}};
+            vkCmdSetScissor(cb, 0, 1, &vkFovSc);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
+    } else if (!preserveExistingComp && !sd.hudOn && effDispMode == DISP_BILINEAR && sc.pipePeriphBilinear != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.pipePeriphBilinear);
+        VkRect2D scis = rpBi.renderArea;
+        vkCmdSetScissor(cb, 0, 1, &scis);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    } else {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, uberPipe);
+        VkRect2D scis = rpBi.renderArea;
+        vkCmdSetScissor(cb, 0, 1, &scis);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    }
     vkCmdEndRenderPass(cb);
 
     VkImageMemoryBarrier lowToAtt = {};
@@ -2000,11 +2149,6 @@ static void upscaleOneEyeVulkanDirect(
     lowToAtt.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &lowToAtt);
-
-    vkEndCommandBuffer(cb);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
-    vkQueueSubmit(sd.vkQueue, 1, &si, fence);
-    unpackMsAcc += (nowMs() - t0);
 }
 
 // Lazily allocates CDSP compute staging images (~70-89 MiB) ONLY when a session actually enters
@@ -2204,7 +2348,10 @@ static void upscaleOneEyeView(
     VkDescriptorSet dsPack = sc.dsPack[lowIdx][arrayLayer];
     VkDescriptorSet dsUnpack = sc.dsUnpack[lowIdx][arrayLayer];
 
-    int32_t baseFlags = (sd.dispMode & 15) |
+    int32_t compDispMode = (sd.dispMode == DISP_CRISP)       ? DISP_SGSR1
+                         : (sd.dispMode == DISP_CRISP_SPLIT) ? DISP_SGSR1_SPLIT
+                                                             : sd.dispMode;
+    int32_t baseFlags = (compDispMode & 15) |
                         (sd.hudOn ? kSfCompFlagHud : 0) |
                         (sc.swapRB ? kSfCompFlagSwapRB : 0) |
                         ((sd.compareMode & 3) << kSfCompFlagCompareShift);
@@ -2688,6 +2835,7 @@ static XrResult XRAPI_CALL layer_xrDestroySession(XrSession session) {
                 if (sd.unpackFences[s][l])    vkDestroyFence(sd.vkDevice, sd.unpackFences[s][l], nullptr);
             }
         }
+        if (sd.gpuTimerPool)  vkDestroyQueryPool(sd.vkDevice, sd.gpuTimerPool, nullptr);
         if (sd.packFence)     vkDestroyFence(sd.vkDevice, sd.packFence, nullptr);
         if (sd.cmdPool)       vkDestroyCommandPool(sd.vkDevice, sd.cmdPool, nullptr);
         if (sd.descPool)      vkDestroyDescriptorPool(sd.vkDevice, sd.descPool, nullptr);
@@ -3059,7 +3207,22 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
             if (sc.gfxLoadRenderPass != VK_NULL_HANDLE) {
                 gpCi.renderPass = sc.gfxLoadRenderPass;
                 vkCreateGraphicsPipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &sc.gfxLoadPipeline);
+                gpCi.renderPass = sc.gfxRenderPass;
             }
+
+            // Build specialized peripheral (kSpecMode=0) and foveal (kSpecMode=1..3) pipelines so peripheral tiles
+            // run a 4-GPR 1-tap shader with zero matrix math and foveal tiles compile only the active algorithm!
+            VkSpecializationMapEntry specMap = {0u, 0u, sizeof(int32_t)};
+            auto buildSpecPipe = [&](int32_t specMode, VkPipeline* outPipe) {
+                VkSpecializationInfo specInfo = {1u, &specMap, sizeof(specMode), &specMode};
+                stages[1].pSpecializationInfo = &specInfo;
+                vkCreateGraphicsPipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, outPipe);
+                stages[1].pSpecializationInfo = nullptr;
+            };
+            buildSpecPipe(0, &sc.pipePeriphBilinear);
+            buildSpecPipe(1, &sc.pipeFoveaSgsr1);
+            buildSpecPipe(2, &sc.pipeFoveaCrisp);
+            buildSpecPipe(3, &sc.pipeFoveaCatmull);
         }
 
         // Bind exact appFormat views on real appSwapchain VkImages (preserves Adreno UBWC + avoids double-sRGB gamma!)
@@ -3204,8 +3367,12 @@ static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
                 if (sc.lowMems[i])   vkFreeMemory(sd.vkDevice, sc.lowMems[i], nullptr);
             }
         }
-        if (sc.gfxLoadPipeline)   vkDestroyPipeline(sd.vkDevice, sc.gfxLoadPipeline, nullptr);
-        if (sc.gfxPipeline)       vkDestroyPipeline(sd.vkDevice, sc.gfxPipeline, nullptr);
+        if (sc.pipeFoveaCatmull)   vkDestroyPipeline(sd.vkDevice, sc.pipeFoveaCatmull, nullptr);
+        if (sc.pipeFoveaCrisp)     vkDestroyPipeline(sd.vkDevice, sc.pipeFoveaCrisp, nullptr);
+        if (sc.pipeFoveaSgsr1)     vkDestroyPipeline(sd.vkDevice, sc.pipeFoveaSgsr1, nullptr);
+        if (sc.pipePeriphBilinear) vkDestroyPipeline(sd.vkDevice, sc.pipePeriphBilinear, nullptr);
+        if (sc.gfxLoadPipeline)    vkDestroyPipeline(sd.vkDevice, sc.gfxLoadPipeline, nullptr);
+        if (sc.gfxPipeline)        vkDestroyPipeline(sd.vkDevice, sc.gfxPipeline, nullptr);
         if (sc.gfxLoadRenderPass) vkDestroyRenderPass(sd.vkDevice, sc.gfxLoadRenderPass, nullptr);
         if (sc.gfxRenderPass)     vkDestroyRenderPass(sd.vkDevice, sc.gfxRenderPass, nullptr);
     }
@@ -3339,6 +3506,30 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
     if (sdPtr->dispMode == DISP_PASSTHRU || sdPtr->dispMode == DISP_OFF) {
         sdPtr->lastUsedGlDirect = false;
         sdPtr->lastUsedVkDirect = false;
+        sdPtr->lastGpuUpscaleMs = 0.0;
+        if (sdPtr->dispMode == DISP_PASSTHRU && sdPtr->eyeTrackMode != 0) {
+            bool hwOk = false;
+            float rawL[2] = {0.0f, 0.0f}, rawR[2] = {0.0f, 0.0f};
+            if (sdPtr->eyeTrackMode == 1) {
+                if (id.nextGetFoveationEyeTrackedState) {
+                    XrFoveationEyeTrackedStateMETA eyeState = {};
+                    eyeState.type = XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META;
+                    if (id.nextGetFoveationEyeTrackedState(session, &eyeState) == XR_SUCCESS &&
+                        (eyeState.flags & XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META) != 0ULL) {
+                        rawL[0] =  eyeState.foveationCenter[0].x;
+                        rawL[1] = -eyeState.foveationCenter[0].y;
+                        rawR[0] =  eyeState.foveationCenter[1].x;
+                        rawR[1] = -eyeState.foveationCenter[1].y;
+                        hwOk = true;
+                    }
+                }
+                if (!hwOk) {
+                    hwOk = sampleCrossProcessGazeBroker(sdPtr->gazeBrokerPath, rawL, rawR);
+                }
+            }
+            sdPtr->gaze.updateFrame(sdPtr->eyeTrackMode, hwOk, rawL, rawR,
+                                    sdPtr->synthGazeX, sdPtr->synthGazeY, sdPtr->eyeGeom);
+        }
         XrResult passthruRes = id.nextEndFrame(session, frameEndInfo);
         double tNow = nowMs();
         SfVrLayerStats snap = {};
@@ -3378,6 +3569,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
     uint32_t ringSlot = static_cast<uint32_t>(sdPtr->frameRingCounter++ & (kFrameRing - 1u));
     bool flushedGlesApp = false;
     GlesDirectStateGuard glDirectGuard(*sdPtr);
+    VkDirectStereoBatch vkStereoBatch(*sdPtr, ringSlot);
 
     const XrCompositionLayerBaseHeader* modLayers[kMaxEndLayers] = {};
     XrCompositionLayerProjection modProjections[kMaxEndLayers] = {};
@@ -3437,10 +3629,12 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                         eyeState.type = XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META;
                         if (id.nextGetFoveationEyeTrackedState(session, &eyeState) == XR_SUCCESS &&
                             (eyeState.flags & XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META) != 0ULL) {
-                            rawL[0] = eyeState.foveationCenter[0].x;
-                            rawL[1] = eyeState.foveationCenter[0].y;
-                            rawR[0] = eyeState.foveationCenter[1].x;
-                            rawR[1] = eyeState.foveationCenter[1].y;
+                            // SteamVR vrclient.so (CSxrSession::GetFoveationEyeTrackedStateMETA @ 0x6a4d04)
+                            // negates Y (`fneg s0, s0`, +Y down); negate back to +Y up for SfStereoGazeFilter!
+                            rawL[0] =  eyeState.foveationCenter[0].x;
+                            rawL[1] = -eyeState.foveationCenter[0].y;
+                            rawR[0] =  eyeState.foveationCenter[1].x;
+                            rawR[1] = -eyeState.foveationCenter[1].y;
                             hwOk = true;
                         }
                     }
@@ -3528,11 +3722,11 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                                             modViews[li][vi].fov, viewR[vi], unpackMs);
                 } else if (allowDirectVk && scPtr->gfxPipeline != VK_NULL_HANDLE) {
                     sdPtr->lastUsedVkDirect = true;
-                    upscaleOneEyeVulkanDirect(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
-                                              vi & 1u, ringSlot, effDispMode,
-                                              srcRect, dstRect, priorViewUsedSameLayer,
-                                              gazeX, gazeY, sdPtr->gaze.active,
-                                              modViews[li][vi].fov, viewR[vi], unpackMs);
+                    VkCommandBuffer cb = vkStereoBatch.begin();
+                    recordOneEyeVulkanDirect(cb, *sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex,
+                                             effDispMode, srcRect, dstRect, priorViewUsedSameLayer,
+                                             gazeX, gazeY, sdPtr->gaze.active,
+                                             modViews[li][vi].fov, viewR[vi]);
                 } else {
                     upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
                                       gazeX, gazeY, modViews[li][vi].fov, viewR[vi],
@@ -3553,6 +3747,10 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                 modLayers[li] = hdr;
             }
         }
+    }
+
+    if (vkStereoBatch.active) {
+        unpackMs += vkStereoBatch.finishAndSubmit();
     }
 
     if (useDirectGles) {
@@ -3800,6 +3998,17 @@ void sf_vr_layer_get_stats(SfVrLayerStats* outStats, int reset) {
     SpinGuard lk;
     if (outStats) *outStats = gStats;
     if (reset) gStats = {};
+}
+
+__attribute__((visibility("default")))
+double sf_vr_layer_get_last_gpu_ms(void) {
+    SpinGuard lk;
+    for (uint32_t i = 0; i < kMaxSessions; i++) {
+        if (gSessions[i].used && gSessions[i].lastGpuUpscaleMs > 0.0) {
+            return gSessions[i].lastGpuUpscaleMs;
+        }
+    }
+    return 0.0;
 }
 
 } // extern "C"

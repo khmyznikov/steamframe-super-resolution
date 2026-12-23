@@ -448,7 +448,8 @@ int runVr(const Options& o, char** argv) {
                         app.pollBackgroundAffinity(now);
                     }
                     wasVisible = false;
-                    usleep(static_cast<useconds_t>(o.hiddenPollMs * 1000.0));
+                    double bgSleepMs = app.needsFastBackgroundPoll() ? std::min(o.hiddenPollMs, 10.0) : o.hiddenPollMs;
+                    usleep(static_cast<useconds_t>(bgSleepMs * 1000.0));
                     continue;
                 }
                 if (!wasVisible) {

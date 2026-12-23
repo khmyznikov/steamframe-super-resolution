@@ -88,7 +88,7 @@ struct SfPushUpscaleGfx {
     int32_t roiOutH;      // subH when (modeFlags & kSfModeFlagSubrect) != 0
     float   gazeHeadTanX; // Dynamic eye-tracked gaze center in head tangent space (+X right)
     float   gazeHeadTanY; // Dynamic eye-tracked gaze center in head tangent space (+Y up)
-    int32_t featherPx;
+    int32_t featherPx;    // Packed destination viewport offset: (dstOffX & 0xFFFF) | ((dstOffY & 0xFFFF) << 16)
     int32_t modeFlags;
     float   tanL;
     float   tanR;

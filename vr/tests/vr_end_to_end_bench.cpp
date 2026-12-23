@@ -210,8 +210,8 @@ static XrResult XRAPI_CALL rt_xrGetFoveationEyeTrackedStateMETA(
 ) {
     if (!state || state->type != XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META) return XR_ERROR_VALIDATION_FAILURE;
     gRt.eyeTrackQueries++;
-    state->foveationCenter[0] = {gRt.gazeX, gRt.gazeY};
-    state->foveationCenter[1] = {gRt.gazeX, gRt.gazeY};
+    state->foveationCenter[0] = {gRt.gazeX, -gRt.gazeY};
+    state->foveationCenter[1] = {gRt.gazeX, -gRt.gazeY};
     state->flags = gRt.eyeTrackValid ? XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META : 0ULL;
     return XR_SUCCESS;
 }
@@ -447,6 +447,8 @@ int main(int argc, char** argv) {
         dlsym(dl, "xrNegotiateLoaderApiLayerInterface"));
     auto getStats = reinterpret_cast<void (*)(SfVrLayerStats*, int)>(
         dlsym(dl, "sf_vr_layer_get_stats"));
+    auto getLastGpuMs = reinterpret_cast<double (*)(void)>(
+        dlsym(dl, "sf_vr_layer_get_last_gpu_ms"));
     if (!negotiate || !getStats) {
         std::fprintf(stderr, "missing OpenXR layer symbols\n");
         return 1;
@@ -579,7 +581,7 @@ int main(int argc, char** argv) {
     }
 
     // 4. Stereo xrEndFrame timing loop
-    std::vector<double> stereoEndMs, packMs, cdspMs, unpackMs;
+    std::vector<double> stereoEndMs, packMs, cdspMs, unpackMs, gpuHwMs;
     SfVrLayerStats dummyStats = {};
     for (int f = 0; f < warmup + repeats; f++) {
         if (f == warmup) getStats(&dummyStats, 1);
@@ -598,6 +600,8 @@ int main(int argc, char** argv) {
         XrCompositionLayerProjectionView pViews[2] = {};
         for (int e = 0; e < 2; e++) {
             pViews[e].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            pViews[e].pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+            pViews[e].fov = {-0.785398f, 0.785398f, 0.785398f, -0.785398f};
             pViews[e].subImage = {
                 eyeSc[e],
                 {{0, 0}, {static_cast<int32_t>(appW), static_cast<int32_t>(appH)}},
@@ -623,6 +627,10 @@ int main(int argc, char** argv) {
             packMs.push_back(st.last_pack_ms);
             cdspMs.push_back(st.last_cdsp_ms);
             unpackMs.push_back(st.last_unpack_ms);
+            if (getLastGpuMs) {
+                double gms = getLastGpuMs();
+                if (gms > 0.0) gpuHwMs.push_back(gms);
+            }
         }
     }
 
@@ -661,6 +669,7 @@ int main(int argc, char** argv) {
         "  \"stereo_gpu_pack_ms_median\": %.3f,\n"
         "  \"stereo_cdsp_ipc_npu_ms_median\": %.3f,\n"
         "  \"stereo_gpu_unpack_ms_median\": %.3f,\n"
+        "  \"stereo_gpu_hw_timestamp_ms_median\": %.3f,\n"
         "  \"stereo_endframe_ms_median\": %.3f,\n"
         "  \"stereo_endframe_ms_p95\": %.3f\n"
         "}\n",
@@ -669,7 +678,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(finalStats.frames),
         static_cast<unsigned long long>(finalStats.npu_eyes),
         static_cast<unsigned long long>(finalStats.fallback_eyes),
-        med(packMs), med(cdspMs), med(unpackMs), med(stereoEndMs), p95(stereoEndMs)
+        med(packMs), med(cdspMs), med(unpackMs), med(gpuHwMs), med(stereoEndMs), p95(stereoEndMs)
     );
 
     if (multiview) {
@@ -768,10 +777,10 @@ int main(int argc, char** argv) {
             CONF_CHECK(gRt.lastSubmittedSc[0] == projSc);
             CONF_CHECK(gRt.lastSubmittedW[0] == appW && gRt.lastSubmittedH[0] == appH);
 
-            // D. Side-by-side stereo atlas swapchain (2*appW x appH, arraySize=1) -> 2*recEyeW x recEyeH subrects!
+            // D. Side-by-side stereo atlas swapchain (2*appW x appH, arraySize=1) -> 2*recEyeW x recEyeH subrects in Crisp mode!
             f = std::fopen(lf, "wb");
             CONF_CHECK(f != nullptr);
-            std::fprintf(f, "mode=sgsr1\ncompare=fgpu\nroi=616\nhud=0\neyetrack=1\nsharpness=0.45\n");
+            std::fprintf(f, "mode=crisp\ncompare=fgpu\nroi=616\nhud=0\neyetrack=1\nsharpness=0.65\n");
             std::fclose(f);
             nanosleep(&ts, nullptr);
 

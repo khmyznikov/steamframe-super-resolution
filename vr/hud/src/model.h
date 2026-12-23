@@ -19,7 +19,8 @@
 
 namespace sfhud {
 
-inline constexpr const char* kModes[] = {"sgsr1", "sgsr2", "fgpu", "passthru", "off", "sgsr1_split", "sgsr2_split", "fgpu_split",
+inline constexpr const char* kModes[] = {"sgsr1", "crisp", "sgsr2", "fgpu", "passthru", "off",
+                                         "sgsr1_split", "crisp_split", "sgsr2_split", "fgpu_split",
                                          "gpu", "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};
@@ -64,6 +65,13 @@ struct LiveConfig {
         return defVal;
     }
 
+    std::string getExtraStr(const std::string& k, const std::string& defVal = "") const {
+        for (const auto& kv : extra) {
+            if (kv.first == k) return kv.second;
+        }
+        return defVal;
+    }
+
     bool operator==(const LiveConfig& o) const {
         return mode == o.mode && compare == o.compare && roi == o.roi && hud == o.hud && renderPx == o.renderPx &&
                std::fabs(scale - o.scale) < 1e-4 && std::fabs(sharpness - o.sharpness) < 1e-3 && extra == o.extra;
@@ -103,7 +111,7 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base);
 
 struct HudPaths {
     std::string steamRoot = "/home/steamos/.local/share/Steam";
-    std::string sharedContainer = "/data/steamvr/logs/sf-vr-openxr";
+    std::string sharedContainer;  // empty -> defaults to sharedHost() (matches Lepton liblepton/mounting.sh STEAMVR_LOGPATH)
     std::string sysfsRoot;  // prefix prepended to /sys/... paths (tests use a fake tree)
     std::string layerBuildDir = "/home/steamos/sf-vr-upscale/build";
     std::string hostOpenxrDir;     // default ~/.local/share/openxr/1/api_layers/implicit.d
@@ -137,7 +145,8 @@ LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFi
 // Fail-closed active-scene lease & optional cross-process gaze broker writers.
 bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t scenePid,
                           bool compFuse, bool isPassthru, bool fxaa, bool hud, double sharpness,
-                          uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs);
+                          uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs,
+                          uint8_t compAlgo = SF_COMP_ALGO_CALM);
 bool revokeCompositorLease(const HudPaths& paths);
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]);

@@ -28,7 +28,7 @@ bool isValidCompare(const std::string& c) {
 }
 
 bool modeIsSplit(const std::string& m) {
-    return m == "sgsr1_split" || m == "sgsr2_split" || m == "fgpu_split" || m == "split";
+    return m == "sgsr1_split" || m == "crisp_split" || m == "sgsr2_split" || m == "fgpu_split" || m == "split";
 }
 
 bool validateLiveConfig(const LiveConfig& c, std::string* err) {
@@ -37,7 +37,7 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
         return false;
     };
     if (!isValidMode(c.mode))
-        return bad("mode must be one of sgsr1/sgsr2/fgpu/sgsr1_split/sgsr2_split/fgpu_split/gpu/bilinear/nearest/npu/split");
+        return bad("mode must be one of sgsr1/crisp/sgsr2/fgpu/passthru/off/sgsr1_split/crisp_split/sgsr2_split/fgpu_split/gpu/bilinear/nearest/npu/split");
     if (!isValidCompare(c.compare)) return bad("compare must be one of fgpu/bilinear/catmull/nearest");
     if (c.roi < 128 || c.roi > 1536 || (c.roi % 4) != 0) return bad("roi must be a multiple of 4 in 128..1536");
     if (!(c.scale >= 0.35 && c.scale <= 0.90)) return bad("scale must be in 0.35..0.90");
@@ -49,8 +49,8 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 
 static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
-           k == "zerocopy" || k == "compfuse" || k == "fxaa" || k == "affinity" || k == "fdm" || k == "engine" ||
-           k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+           k == "zerocopy" || k == "compfuse" || k == "compalgo" || k == "fxaa" || k == "affinity" || k == "fdm" ||
+           k == "engine" || k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
 std::string formatLiveIni(const LiveConfig& c) {
@@ -121,13 +121,15 @@ std::string HudPaths::liveHost(uint32_t appid) const {
     return joinPath(sharedHost(), appid ? strfmt("live_%u.ini", appid) : std::string("live.ini"));
 }
 std::string HudPaths::liveContainer(uint32_t appid) const {
-    return joinPath(sharedContainer, appid ? strfmt("live_%u.ini", appid) : std::string("live.ini"));
+    const std::string base = sharedContainer.empty() ? sharedHost() : sharedContainer;
+    return joinPath(base, appid ? strfmt("live_%u.ini", appid) : std::string("live.ini"));
 }
 std::string HudPaths::telemetryHost(uint32_t appid) const {
     return joinPath(sharedHost(), appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
 }
 std::string HudPaths::telemetryContainer(uint32_t appid) const {
-    return joinPath(sharedContainer, appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
+    const std::string base = sharedContainer.empty() ? sharedHost() : sharedContainer;
+    return joinPath(base, appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
 }
 std::string HudPaths::profilesJson() const { return joinPath(sharedHost(), "toolkit_profiles.json"); }
 std::string HudPaths::compositorLeaseHost() const {
@@ -138,9 +140,15 @@ std::string HudPaths::gazeBrokerHost() const {
     if (const char* envP = getenv(kSfEnvGazeBrokerFile); envP && envP[0]) return envP;
     return joinPath(sharedHost(), "gaze_broker.bin");
 }
-std::string HudPaths::gazeBrokerContainer() const { return joinPath(sharedContainer, "gaze_broker.bin"); }
+std::string HudPaths::gazeBrokerContainer() const {
+    const std::string base = sharedContainer.empty() ? sharedHost() : sharedContainer;
+    return joinPath(base, "gaze_broker.bin");
+}
 std::string HudPaths::sockHost() const { return joinPath(sharedHost(), "cdsp.sock"); }
-std::string HudPaths::sockContainer() const { return joinPath(sharedContainer, "cdsp.sock"); }
+std::string HudPaths::sockContainer() const {
+    const std::string base = sharedContainer.empty() ? sharedHost() : sharedContainer;
+    return joinPath(base, "cdsp.sock");
+}
 std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
 std::string HudPaths::vkMsrtssSoHost() const { return joinPath(sharedHost(), kVkMsrtssSoName); }
 std::string HudPaths::vkCompositorSoHost() const { return joinPath(sharedHost(), kVkCompositorSoName); }
@@ -237,7 +245,7 @@ bool writeBinaryPacketAtomic(const std::string& path, const void* data, size_t n
 
 bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t scenePid,
                           bool compFuse, bool isPassthru, bool fxaa, bool hud, double sharpness,
-                          uint64_t ttlNs) {
+                          uint64_t ttlNs, uint8_t compAlgo) {
     static uint64_t sLeaseSeq = 1u;
     SfCompositorLeasePacket pkt = {};
     pkt.magic           = kSfCompositorLeaseMagic;
@@ -251,6 +259,7 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
     pkt.fxaa            = fxaa ? 1u : 0u;
     pkt.hud             = hud ? 1u : 0u;
     pkt.isPassthru      = isPassthru ? 1u : 0u;
+    pkt.compAlgo        = (compAlgo == SF_COMP_ALGO_CRISP) ? SF_COMP_ALGO_CRISP : SF_COMP_ALGO_CALM;
     pkt.sharpTier       = static_cast<uint8_t>((sharpness < 0.28) ? 0u : ((sharpness > 0.62) ? 2u : 1u));
     return writeBinaryPacketAtomic(paths.compositorLeaseHost(), &pkt, sizeof(pkt), 0644);
 }
@@ -773,11 +782,13 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     if (runtime == GameRuntime::LeptonAndroid) {
         const char* fdmPrefix = enableFdm
             ? "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            : "VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_FOVE_LEVEL=0 ";
+            : "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_FOVE_LEVEL=0 ";
+        const char* cmdSuffix = enableFdm ? "%command%" : "env -u VK_INSTANCE_LAYERS %command%";
         return strfmt(
             "%sLEPTON_ENV_SF_VR_ENABLE_OPENXR=1 LEPTON_ENV_SF_VR_DAEMON_SOCK=%s "
-            "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %%command%%",
-            fdmPrefix, paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(), paths.telemetryContainer(appid).c_str());
+            "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %s",
+            fdmPrefix, paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(),
+            paths.telemetryContainer(appid).c_str(), cmdSuffix);
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";

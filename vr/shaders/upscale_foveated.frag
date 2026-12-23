@@ -8,6 +8,14 @@
 layout(set = 0, binding = 0) uniform sampler2D uLowResEye;
 layout(location = 0) out vec4 outColor;
 
+// Optional pipeline specialization constant:
+//  -1 = dynamic uber-shader (default; used by OpenVR, HUD debug rings, and A/B split modes)
+//   0 = dedicated 4-GPR peripheral 1-tap bilinear shader (zero foveal matrix / upscaler code)
+//   1 = dedicated foveal SGSR 1 shader
+//   2 = dedicated foveal Crisp Vector shader (FXAA bypassed)
+//   3 = dedicated foveal Catmull-Rom + RCAS shader
+layout(constant_id = 0) const int kSpecMode = -1;
+
 layout(push_constant) uniform PushConsts {
     int inW;
     int inH;
@@ -193,6 +201,121 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
 }
 
+// Crisp / Vector spatial upscaler (SF_DISP_CRISP = 13 / SF_DISP_CRISP_SPLIT = 14)
+// Purpose-built for geometric / cel-shaded / high-contrast font VR games (Pistol Whip, SUPERHOT VR, Beat Saber):
+// - Full 3-channel RGB structure tensor (handles isoluminant neon boundaries & 1-px font stems)
+// - Bilinearly blended per-vertex 5-tap envelopes + windowed anisotropic Lanczos2 (C0-continuous across texel cells)
+// - Rotation-invariant 2nd-difference Laplacian ramp gate (preserves smooth spotlight/sky gradients)
+// - Collinear L-infinity box steepening (zero hue shift, zero overshoot halos, FXAA bypassed)
+f16vec3 crispFetch(ivec2 p, ivec2 lo, ivec2 hi) {
+    return f16vec3(toPercep(texelFetch(uLowResEye, clamp(p, lo, hi), 0).rgb));
+}
+
+void crispAccVertex(f16vec3 c16, f16vec3 l16, f16vec3 r16, f16vec3 u16, f16vec3 d16, float wt,
+                    inout vec3 J, inout float curvAcc, inout f16vec3 lo, inout f16vec3 hi) {
+    vec3 c = vec3(c16), l = vec3(l16), r = vec3(r16), u = vec3(u16), d = vec3(d16);
+    vec3 a = r - c, b = c - l, e = d - c, hp = c - u;
+    float gxSq = 0.5 * (dot(a, a) + dot(b, b));
+    float gySq = 0.5 * (dot(e, e) + dot(hp, hp));
+    J += wt * vec3(gxSq, gySq, 0.25 * dot(a + b, e + hp));
+    vec3 lapX = a - b, lapY = e - hp;
+    float lapE = 0.25 * (dot(lapX, lapX) + dot(lapY, lapY));
+    curvAcc += wt * (lapE / (gxSq + gySq + 1e-5));
+    float16_t w16 = float16_t(wt);
+    lo += w16 * min(c16, min(min(l16, r16), min(u16, d16)));
+    hi += w16 * max(c16, max(max(l16, r16), max(u16, d16)));
+}
+
+void crispAddTap(f16vec3 c16, vec2 d, vec3 m, inout vec4 s) {
+    vec2 d2 = d * d;
+    float r = min(m.x * (d2.x + d2.y) + m.y * (d2.x - d2.y) + m.z * 2.0 * d.x * d.y, 4.0);
+    float q = r - 4.0;
+    vec2 b = clamp(1.0 - d2, 0.0, 1.0);
+    vec2 e = clamp(2.0 - abs(d), 0.0, 1.0);
+    float w = (r - 1.0) * q * q * q * (1.0 / 64.0) * (b.x + b.y - b.x * b.y) * e.x * e.y;
+    s += vec4(vec3(c16) * w, w);
+}
+
+vec3 sampleCrispVector(vec2 uv, float sharpness, ivec2 subOrigin, ivec2 subSize) {
+    if (subSize.x < 4 || subSize.y < 4) {
+        return sampleBilinear(uv);
+    }
+    vec2 pos = uv * vec2(float(pc.inW), float(pc.inH)) - 0.5;
+    vec2 fl = floor(pos);
+    vec2 f = pos - fl;
+    ivec2 p = ivec2(fl);
+    ivec2 loIdx = subOrigin;
+    ivec2 hiIdx = subOrigin + subSize - ivec2(1);
+
+    f16vec3 c00 = crispFetch(p,                loIdx, hiIdx);
+    f16vec3 c10 = crispFetch(p + ivec2(1, 0),  loIdx, hiIdx);
+    f16vec3 c01 = crispFetch(p + ivec2(0, 1),  loIdx, hiIdx);
+    f16vec3 c11 = crispFetch(p + ivec2(1, 1),  loIdx, hiIdx);
+
+    vec4 W = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                  (1.0 - f.x) * f.y,         f.x * f.y);
+    vec3 bil = W.x * vec3(c00) + W.y * vec3(c10) + W.z * vec3(c01) + W.w * vec3(c11);
+
+    vec3 e0 = vec3(c00) - bil, e1 = vec3(c10) - bil, e2 = vec3(c01) - bil, e3 = vec3(c11) - bil;
+    float varSq = dot(W, vec4(dot(e0, e0), dot(e1, e1), dot(e2, e2), dot(e3, e3)));
+    const float kMinVarSq = (3.5 / 255.0) * (3.5 / 255.0);
+    if (varSq <= kMinVarSq) {
+        return fromPercep(bil);
+    }
+    float sdFade = smoothstep(3.5 / 255.0, 14.0 / 255.0, sqrt(varSq));
+
+    f16vec3 u0 = crispFetch(p + ivec2( 0, -1), loIdx, hiIdx);
+    f16vec3 u1 = crispFetch(p + ivec2( 1, -1), loIdx, hiIdx);
+    f16vec3 d0 = crispFetch(p + ivec2( 0,  2), loIdx, hiIdx);
+    f16vec3 d1 = crispFetch(p + ivec2( 1,  2), loIdx, hiIdx);
+    f16vec3 l0 = crispFetch(p + ivec2(-1,  0), loIdx, hiIdx);
+    f16vec3 l1 = crispFetch(p + ivec2(-1,  1), loIdx, hiIdx);
+    f16vec3 r0 = crispFetch(p + ivec2( 2,  0), loIdx, hiIdx);
+    f16vec3 r1 = crispFetch(p + ivec2( 2,  1), loIdx, hiIdx);
+
+    vec3 J = vec3(0.0);
+    f16vec3 lo = f16vec3(0.0), hi = f16vec3(0.0);
+    float curvAcc = 0.0;
+    crispAccVertex(c00, l0,  c10, u0,  c01, W.x, J, curvAcc, lo, hi);
+    crispAccVertex(c10, c00, r0,  u1,  c11, W.y, J, curvAcc, lo, hi);
+    crispAccVertex(c01, l1,  c11, c00, d0,  W.z, J, curvAcc, lo, hi);
+    crispAccVertex(c11, c01, r1,  c10, d1,  W.w, J, curvAcc, lo, hi);
+
+    float edgeGate = smoothstep(0.06, 0.28, curvAcc);
+    if (edgeGate <= 0.0) {
+        return fromPercep(bil);
+    }
+
+    vec2 g = vec2(J.x - J.y, 2.0 * J.z) / (J.x + J.y + 1e-5);
+    float coh = length(g);
+    float ax = abs(g.x);
+    float lt = 1.0 - 0.75 * coh;
+    float ln = 1.0 + coh * (coh - ax) / (coh + ax + 1e-3);
+    vec3 m = vec3(0.5 * (ln + lt), 0.5 * (ln - lt) * (g / max(coh, 1e-3)));
+
+    vec4 s = vec4(0.0);
+    crispAddTap(c00,               - f, m, s); crispAddTap(c10, vec2( 1.0,  0.0) - f, m, s);
+    crispAddTap(c01, vec2( 0.0,  1.0) - f, m, s); crispAddTap(c11, vec2( 1.0,  1.0) - f, m, s);
+    crispAddTap(u0,  vec2( 0.0, -1.0) - f, m, s); crispAddTap(u1,  vec2( 1.0, -1.0) - f, m, s);
+    crispAddTap(d0,  vec2( 0.0,  2.0) - f, m, s); crispAddTap(d1,  vec2( 1.0,  2.0) - f, m, s);
+    crispAddTap(l0,  vec2(-1.0,  0.0) - f, m, s); crispAddTap(l1,  vec2(-1.0,  1.0) - f, m, s);
+    crispAddTap(r0,  vec2( 2.0,  0.0) - f, m, s); crispAddTap(r1,  vec2( 2.0,  1.0) - f, m, s);
+    vec3 v = s.rgb / max(s.w, 1e-4);
+
+    float sh = clamp(sharpness, 0.0, 1.5);
+    float k = 1.0 + edgeGate * min(0.30 + sh * 1.25, 1.55);
+    vec3 lo3 = vec3(lo), hi3 = vec3(hi);
+    vec3 mid = 0.5 * (lo3 + hi3);
+    vec3 dv = v - mid;
+    vec3 halfSpan = 0.5 * (hi3 - lo3);
+    vec3 safeHalf = mix(vec3(1.0), halfSpan, greaterThan(halfSpan, vec3(1e-4)));
+    vec3 normDv = mix(vec3(0.0), abs(dv) / safeHalf, greaterThan(halfSpan, vec3(1e-4)));
+    float a = max(normDv.r, max(normDv.g, normDv.b));
+    v = mid + dv * (k / ((1.0 + (k - 1.0) * min(a, 1.0)) * max(a, 1.0)));
+    v = mix(bil, v, sdFade * edgeGate);
+    return fromPercep(clamp(v, 0.0, 1.0));
+}
+
 // Fast 1-pass FXAA 3.11 Console/Mobile directional + ridge-aware sub-pixel anti-aliasing on low-res eye input:
 // - Snaps neighborhood luma probes to exact input texel centers (preventing 8:13 upscaling phase shimmer)
 // - Uses curvature vs net-gradient ridge detection to soften 1-px bold $alphatest bars without blurring wall textures
@@ -277,9 +400,11 @@ void writeOut(vec3 col) {
 }
 
 void main() {
-    int ox = int(gl_FragCoord.x);
-    int oy = int(gl_FragCoord.y);
-    vec2 uv = gl_FragCoord.xy / vec2(float(pc.outW), float(pc.outH));
+    vec2 dstOff = vec2(float(pc.featherPx & 0xFFFF), float((pc.featherPx >> 16) & 0xFFFF));
+    vec2 fragLocal = gl_FragCoord.xy - dstOff;
+    int ox = int(fragLocal.x);
+    int oy = int(fragLocal.y);
+    vec2 uv = fragLocal / vec2(float(pc.outW), float(pc.outH));
 
     ivec2 subOrigin = ((pc.modeFlags & 4096) != 0) ? ivec2(pc.roiOutX, pc.roiOutY) : ivec2(0, 0);
     ivec2 subSize   = ((pc.modeFlags & 4096) != 0) ? ivec2(pc.roiOutW, pc.roiOutH) : ivec2(pc.inW, pc.inH);
@@ -288,13 +413,21 @@ void main() {
     vec2 uvHi       = (vec2(subOrigin + subSize) - vec2(0.5)) * invSize;
     vec2 srcUv      = clamp((vec2(subOrigin) + uv * vec2(subSize)) * invSize, uvLo, uvHi);
 
+    // Specialized 4-GPR peripheral bilinear pipeline (zero 3D matrix / upscaler register pressure!)
+    if (kSpecMode == 0) {
+        writeOut(sampleBilinear(srcUv));
+        return;
+    }
+
     int  dispMode    = pc.modeFlags & 15;
     bool hudOn       = (pc.modeFlags & 16) != 0;
     int  compareMode = (pc.modeFlags >> 7) & 3;
 
-    if (dispMode == 3) { writeOut(sampleNearest(ox, oy, subOrigin, subSize)); return; }
-    if (dispMode == 4) { writeOut(sampleBilinear(srcUv)); return; }
-    if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi)); return; }
+    if (kSpecMode < 0) {
+        if (dispMode == 3) { writeOut(sampleNearest(ox, oy, subOrigin, subSize)); return; }
+        if (dispMode == 4) { writeOut(sampleBilinear(srcUv)); return; }
+        if (dispMode == 2) { writeOut(sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi)); return; }
+    }
 
     vec3 dEye = vec3(mix(pc.tanL, pc.tanR, uv.x), mix(pc.tanY0, pc.tanY1, uv.y), -1.0);
     vec3 dHead = vec3(
@@ -307,8 +440,37 @@ void main() {
     float r = length(gazeDelta);
     float rOuter = pc.roiHalfTan * 1.18;
 
-    bool isSplit = (dispMode == 6 || dispMode == 8);
-    bool useSgsr = (dispMode == 7 || dispMode == 8);
+    if (kSpecMode > 0) {
+        if (r >= rOuter) {
+            writeOut(sampleBilinear(srcUv));
+            return;
+        }
+        vec3 specCol;
+        if (kSpecMode == 2) {
+            specCol = sampleCrispVector(srcUv, pc.sharpness, subOrigin, subSize);
+        } else if (kSpecMode == 1) {
+            specCol = sampleSgsr1Edge(srcUv, pc.sharpness, uvLo, uvHi);
+            if ((pc.modeFlags & 8192) != 0) {
+                specCol = applyFxaaEdges(specCol, srcUv, uvLo, uvHi);
+            }
+        } else {
+            specCol = sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
+            if ((pc.modeFlags & 8192) != 0) {
+                specCol = applyFxaaEdges(specCol, srcUv, uvLo, uvHi);
+            }
+        }
+        float rIn = rOuter * 0.80;
+        if (r <= rIn) {
+            writeOut(specCol);
+            return;
+        }
+        writeOut(mix(specCol, sampleBilinear(srcUv), smoothstep(rIn, rOuter, r)));
+        return;
+    }
+
+    bool isSplit  = (dispMode == 6 || dispMode == 8 || dispMode == 14);
+    bool useCrisp = (dispMode == 13 || dispMode == 14);
+    bool useSgsr  = (dispMode == 7 || dispMode == 8);
     bool eyeTracked = (pc.modeFlags & 16384) != 0;
 
     if (isSplit && hudOn && abs(headTan.x) <= 0.0025) {
@@ -337,9 +499,10 @@ void main() {
         return;
     }
 
-    vec3 fovCol = useSgsr ? sampleSgsr1Edge(srcUv, pc.sharpness, uvLo, uvHi)
-                          : sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
-    if ((pc.modeFlags & 8192) != 0) {
+    vec3 fovCol = useCrisp ? sampleCrispVector(srcUv, pc.sharpness, subOrigin, subSize)
+                : useSgsr  ? sampleSgsr1Edge(srcUv, pc.sharpness, uvLo, uvHi)
+                           : sampleCatmullRom5Rcas(srcUv, pc.sharpness, uvLo, uvHi);
+    if (!useCrisp && (pc.modeFlags & 8192) != 0) {
         fovCol = applyFxaaEdges(fovCol, srcUv, uvLo, uvHi);
     }
     float rInner = rOuter * 0.80;

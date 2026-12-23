@@ -16,6 +16,11 @@ static constexpr uint32_t kSfCompositorLeaseVersion      = 1u;
 static constexpr uint64_t kSfCompositorLeaseDefaultTtlNs = 2500000000ULL; // 2.5 s
 static constexpr const char* kSfEnvCompositorLeaseFile   = "SF_VR_COMP_LEASE_FILE";
 
+enum SfCompAlgo : uint8_t {
+    SF_COMP_ALGO_CALM  = 0u, // Default Calm silhouette-damped SGSR v1 (+ optional Ridge FXAA) for HL2VR / realistic titles
+    SF_COMP_ALGO_CRISP = 1u, // Full-RGB Crisp vector edge reconstruction (FXAA off) for geometric / stylized VR titles
+};
+
 struct SfCompositorLeasePacket {
     uint32_t magic;            // kSfCompositorLeaseMagic
     uint32_t version;          // kSfCompositorLeaseVersion
@@ -24,46 +29,53 @@ struct SfCompositorLeasePacket {
     uint64_t ttlNs;            // Validity window in nanoseconds (clamped <= 10 s)
     uint32_t activeAppId;      // Active SteamVR scene AppID (must be != 0 when active)
     uint32_t scenePid;         // Active scene process ID (0 if unknown / synthetic test)
-    uint8_t  compFuse;         // 1 = enable Calm fsharp replacement, 0 = stock Valve fsharp
-    uint8_t  fxaa;             // 1 = enable luma FXAA pre-filter
-    uint8_t  hud;              // 1 = show cyan indicator pip
+    uint8_t  compFuse;         // 1 = enable fsharp replacement, 0 = stock Valve fsharp
+    uint8_t  fxaa;             // 1 = enable luma FXAA pre-filter (Calm mode only)
+    uint8_t  hud;              // 1 = show foveal mesh contour indicator
     uint8_t  sharpTier;        // 0 = 0.35, 1 = 0.45, 2 = 0.60, 3 = 0.00 (passthru)
-    uint8_t  isPassthru;       // 1 = passthru sharpness (0.00)
-    uint8_t  reserved[19];
+    uint8_t  isPassthru;       // 1 = passthru input (low-res buffer directly submitted)
+    uint8_t  compAlgo;         // SfCompAlgo: 0 = Calm (default), 1 = Crisp
+    uint8_t  reserved[18];
 };
 
 static_assert(sizeof(SfCompositorLeasePacket) == 64, "SfCompositorLeasePacket ABI mismatch");
 static_assert(offsetof(SfCompositorLeasePacket, heartbeatMonoNs) == 16, "heartbeatMonoNs offset mismatch");
 static_assert(offsetof(SfCompositorLeasePacket, activeAppId) == 32, "activeAppId offset mismatch");
 static_assert(offsetof(SfCompositorLeasePacket, compFuse) == 40, "compFuse offset mismatch");
+static_assert(offsetof(SfCompositorLeasePacket, compAlgo) == 45, "compAlgo offset mismatch");
 
 // Packed atomic state word published by the background poller thread and read lock-free in vkCmdBindPipeline:
 //   bit 0:    active (1 = replace Valve fsharp_vr_ps, 0 = stock passthrough)
-//   bits 1-2: variantIdx (0..3)
+//   bits 1-2: sharpTier (0..3)
 //   bit 3:    fxaa
 //   bit 4:    hud
 //   bit 5:    isPassthru
+//   bit 6:    compAlgo (0 = Calm, 1 = Crisp)
 static inline uint32_t sfPackCompositorState(
-    bool active, uint32_t sharpTier, bool fxaa, bool hud, bool isPassthru
+    bool active, uint32_t sharpTier, bool fxaa, bool hud, bool isPassthru, uint32_t compAlgo = 0u
 ) {
     if (!active) return 0u;
     uint32_t tier = (sharpTier <= 3u) ? sharpTier : 1u;
-    uint32_t variantIdx = tier | ((fxaa ? 1u : 0u) << 2u) | ((hud ? 1u : 0u) << 3u);
+    uint32_t effFxaa = (compAlgo == SF_COMP_ALGO_CRISP) ? 0u : (fxaa ? 1u : 0u);
+    uint32_t variantIdx = tier | (effFxaa << 2u) | ((hud ? 1u : 0u) << 3u);
     return 1u |
            ((variantIdx & 0xFu) << 1u) |
-           ((isPassthru ? 1u : 0u) << 5u);
+           ((isPassthru ? 1u : 0u) << 5u) |
+           (((compAlgo == SF_COMP_ALGO_CRISP) ? 1u : 0u) << 6u);
 }
 
 static inline bool sfUnpackCompositorState(
-    uint32_t packed, uint32_t& outVariantIdx, bool& outIsPassthru
+    uint32_t packed, uint32_t& outVariantIdx, bool& outIsPassthru, uint32_t* outCompAlgo = nullptr
 ) {
     if ((packed & 1u) == 0u) {
         outVariantIdx = 0u;
         outIsPassthru = false;
+        if (outCompAlgo) *outCompAlgo = 0u;
         return false;
     }
     outVariantIdx = (packed >> 1u) & 0xFu;
     outIsPassthru = ((packed >> 5u) & 1u) != 0u;
+    if (outCompAlgo) *outCompAlgo = (packed >> 6u) & 1u;
     return true;
 }
 
@@ -93,5 +105,6 @@ static inline uint32_t sfEvaluateCompositorLease(const SfCompositorLeasePacket& 
     }
     bool isPt = (pkt.isPassthru != 0u) || (pkt.sharpTier == 3u);
     uint32_t tier = isPt ? 3u : ((pkt.sharpTier <= 3u) ? pkt.sharpTier : 1u);
-    return sfPackCompositorState(true, tier, pkt.fxaa != 0u, pkt.hud != 0u, isPt);
+    uint32_t algo = (pkt.compAlgo == SF_COMP_ALGO_CRISP) ? SF_COMP_ALGO_CRISP : SF_COMP_ALGO_CALM;
+    return sfPackCompositorState(true, tier, pkt.fxaa != 0u, pkt.hud != 0u, isPt, algo);
 }

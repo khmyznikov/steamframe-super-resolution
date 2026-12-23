@@ -97,6 +97,7 @@ public:
     void launchSelected();
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);
+    bool needsFastBackgroundPoll() const { return fastGazeNeeded_; }
     void waitJobs() { jobs_.waitIdle(); drainResults(); }
     // Writes any throttled live change immediately (hide / quit / shutdown).
     void flushLive() {
@@ -125,6 +126,7 @@ private:
     void refreshTelemetry(double nowMs);
     void refreshCompositorLease(double nowMs, bool force = false);
     void refreshGazeBroker(double nowMs);
+    const LiveConfig& activeSceneLiveCached(uint32_t activeAppId, double nowMs);
     void captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid);
     void restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid);
 
@@ -142,7 +144,7 @@ private:
 
     // Widgets
     int segmented(Ui& ui, const std::string& id, const Rect& r, const std::vector<std::string>& labels, int selected,
-                  bool enabled = true);
+                  bool enabled = true, uint32_t disabledMask = 0);
     bool toggle(Ui& ui, const std::string& id, const Rect& r, bool on, bool enabled = true);
     bool slider(Ui& ui, const std::string& id, const Rect& r, double& value, double lo, double hi, double step,
                 bool enabled, bool& released);
@@ -177,9 +179,15 @@ private:
     double affinityTrackStartMs_ = -1e9;
     double affinityTrackNextMs_ = -1e9;
     bool leasePublishedActive_ = false;
+    uint8_t lastLeaseAlgo_ = 0;
     double lastLeaseWriteMs_ = -1e9;
     uint64_t gazeBrokerSeq_ = 0;
     double lastGazeBrokerMs_ = -1e9;
+    bool fastGazeNeeded_ = false;
+    uint32_t bgCacheAppId_ = 0;
+    uint64_t bgCacheMtimeNs_ = 0;
+    double bgCacheLastStatMs_ = -1e9;
+    LiveConfig bgCacheLive_;
 
     double listScroll_ = 0.0;
     double listScrollTarget_ = 0.0;

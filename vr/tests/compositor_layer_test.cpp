@@ -84,7 +84,8 @@ int main(int argc, char** argv) {
 
     uint64_t seq = 1u;
     auto writeLease = [&](uint32_t appId, uint32_t scenePid, uint64_t ttlNs,
-                          bool compfuse, bool isPassthru, bool fxaa, bool hud, uint8_t sharpTier) {
+                          bool compfuse, bool isPassthru, bool fxaa, bool hud, uint8_t sharpTier,
+                          uint8_t compAlgo = 0u) {
         SfCompositorLeasePacket pkt = {};
         pkt.magic           = kSfCompositorLeaseMagic;
         pkt.version         = kSfCompositorLeaseVersion;
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
         pkt.hud             = hud ? 1u : 0u;
         pkt.sharpTier       = sharpTier;
         pkt.isPassthru      = isPassthru ? 1u : 0u;
+        pkt.compAlgo        = compAlgo;
 
         std::string tmp = std::string(leasePath) + ".tmp";
         int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -519,6 +521,17 @@ int main(int argc, char** argv) {
     CHECK(stExpired.find("\"orig_binds\": 3") != std::string::npos);
     CHECK(expiredImg == stockImg);
     std::printf("Check 3 passed: lease TTL expiry & dead-PID both fail closed to stock Valve shader.\n");
+
+    // Pass G: Compositor-Fused Crisp variant (appid=1079800, compAlgo=SF_COMP_ALGO_CRISP) -> FXAA forced off & crisp_pipelines_ready == 6!
+    CHECK(writeLease(1079800u, static_cast<uint32_t>(getpid()), 2000000000ULL, true, true, true, false, 2u, SF_COMP_ALGO_CRISP) == 0);
+    auto crispCompImg = renderOnce();
+    nanosleep(&waitStat, nullptr);
+    std::string stCrisp = readTextFile(statusPath);
+    CHECK(stCrisp.find("\"crisp_pipelines_ready\": 6") != std::string::npos);
+    CHECK(stCrisp.find("\"comp_algo\": \"crisp\"") != std::string::npos);
+    CHECK(stCrisp.find("\"fxaa_on\": false") != std::string::npos);
+    CHECK(crispCompImg != stockImg);
+    CHECK(crispCompImg != fusedImg);
 
     // Check sky flat region (x=96, y=32, inAlpha=1.0 at center/interior): exact brightness preservation
     int stockSkyG = stockImg[(32 * 128 + 96) * 4 + 1];

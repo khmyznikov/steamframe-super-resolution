@@ -54,6 +54,8 @@ enum DispMode : int32_t {
     DISP_SGSR2_SPLIT = 10,
     DISP_OFF         = 11,
     DISP_PASSTHRU    = 12,
+    DISP_CRISP       = 13,
+    DISP_CRISP_SPLIT = 14,
 };
 
 enum CompareMode : int32_t {
@@ -632,6 +634,8 @@ static void parseMode(const char* val) {
     else if (strncmp(val, "sgsr2", 5) == 0)        gSt.dispMode = DISP_SGSR2;
     else if (strncmp(val, "sgsr1_split", 11) == 0) gSt.dispMode = DISP_SGSR1_SPLIT;
     else if (strncmp(val, "sgsr1", 5) == 0)        gSt.dispMode = DISP_SGSR1;
+    else if (strncmp(val, "crisp_split", 11) == 0) gSt.dispMode = DISP_CRISP_SPLIT;
+    else if (strncmp(val, "crisp", 5) == 0)        gSt.dispMode = DISP_CRISP;
     else if (strncmp(val, "fgpu_split", 10) == 0)  gSt.dispMode = DISP_FGPU_SPLIT;
     else if (strncmp(val, "fgpu", 4) == 0)         gSt.dispMode = DISP_FGPU;
     else if (strncmp(val, "bilinear", 8) == 0)     gSt.dispMode = DISP_BILINEAR;
@@ -656,6 +660,8 @@ static const char* modeLabel() {
         case DISP_SGSR2:       return "sgsr2";
         case DISP_SGSR1_SPLIT: return "sgsr1_split";
         case DISP_SGSR1:       return "sgsr1";
+        case DISP_CRISP_SPLIT: return "crisp_split";
+        case DISP_CRISP:       return "crisp";
         case DISP_FGPU_SPLIT:  return "fgpu_split";
         case DISP_FGPU:        return "fgpu";
         case DISP_BILINEAR:    return "bilinear";

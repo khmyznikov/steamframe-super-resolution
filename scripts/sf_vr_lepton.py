@@ -17,7 +17,7 @@ DEFAULT_STEAM_ROOT = Path("/home/steamos/.local/share/Steam")
 LAYER_SO_NAME = "libXrApiLayer_SF_vr_upscale.so"
 MANIFEST_NAME = "XrApiLayer_SF_vr_upscale.json"
 
-MODES = ("sgsr1", "sgsr1_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "passthru", "off", "gpu", "bilinear", "nearest", "split", "npu")
+MODES = ("sgsr1", "sgsr1_split", "crisp", "crisp_split", "sgsr2", "sgsr2_split", "fgpu", "fgpu_split", "passthru", "off", "gpu", "bilinear", "nearest", "split", "npu")
 COMPARES = ("bilinear", "nearest", "catmull", "fgpu")
 KNOWN_EXTRA_KEYS = (
     "alphass",
@@ -27,6 +27,7 @@ KNOWN_EXTRA_KEYS = (
     "gaze_y",
     "zerocopy",
     "compfuse",
+    "compalgo",
     "fxaa",
     "affinity",
     "fdm",
@@ -41,7 +42,8 @@ KNOWN_EXTRA_KEYS = (
 
 def paths_for_steam(steam_root: Path, appid: int | None = None):
     shared_host = steam_root / "logs" / "sf-vr-openxr"
-    shared_container = Path("/data/steamvr/logs/sf-vr-openxr")
+    # Lepton (liblepton/mounting.sh) bind-mounts ${STEAMVR_LOGPATH} at its exact host path inside the container
+    shared_container = shared_host
     android_lib_dir = steam_root / "androidarm64"
     lepton_implicit_dir = (
         steam_root
@@ -311,7 +313,7 @@ def write_live_config(
         raise ValueError("render_px must be 0 or a multiple of 4 in 256..2880")
 
     if sharpness is None:
-        default_sh = 0.45 if mode in ("fgpu", "fgpu_split", "sgsr1", "sgsr1_split") else 0.0
+        default_sh = 0.60 if mode in ("crisp", "crisp_split") else (0.45 if mode in ("fgpu", "fgpu_split", "sgsr1", "sgsr1_split") else 0.0)
         try:
             sharpness = float(existing["sharpness"]) if "sharpness" in existing else default_sh
         except ValueError:
@@ -386,18 +388,18 @@ def build_lepton_launch_options(layout: dict, *, fdm: bool = False) -> str:
         "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
         "LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
         if fdm
-        else "VK_INSTANCE_LAYERS=none "
-        "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 "
+        else "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 "
         "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
         "LEPTON_ENV_FOVE_LEVEL=0 "
     )
+    cmd_suffix = "%command%" if fdm else "env -u VK_INSTANCE_LAYERS %command%"
     return (
         f"{fdm_prefix}"
         f"LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
         f"LEPTON_ENV_SF_VR_DAEMON_SOCK={layout['sock_container'].as_posix()} "
         f"LEPTON_ENV_SF_VR_LIVE_FILE={layout['live_container'].as_posix()} "
         f"LEPTON_ENV_SF_VR_TELEMETRY_FILE={layout['telemetry_container'].as_posix()} "
-        f"%command%"
+        f"{cmd_suffix}"
     )
 
 

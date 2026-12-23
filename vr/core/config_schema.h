@@ -33,6 +33,8 @@ enum SfDispMode : int32_t {
     SF_DISP_SGSR2_SPLIT = 10,
     SF_DISP_OFF         = 11,
     SF_DISP_PASSTHRU    = 12,
+    SF_DISP_CRISP       = 13,
+    SF_DISP_CRISP_SPLIT = 14,
 };
 
 enum SfCompareMode : int32_t {
@@ -226,6 +228,10 @@ static inline void sfParseDispMode(
         outMode = SF_DISP_SGSR1_SPLIT;
     } else if (sfTokenEq(val, "sgsr1")) {
         outMode = SF_DISP_SGSR1;
+    } else if (sfTokenEq(val, "crisp_split") || sfTokenEq(val, "vector_split")) {
+        outMode = SF_DISP_CRISP_SPLIT;
+    } else if (sfTokenEq(val, "crisp") || sfTokenEq(val, "vector")) {
+        outMode = SF_DISP_CRISP;
     } else if (sfTokenEq(val, "fgpu_split")) {
         outMode = SF_DISP_FGPU_SPLIT;
     } else if (sfTokenEq(val, "fgpu") || sfTokenEq(val, "foveated_gpu")) {
@@ -273,6 +279,8 @@ static inline const char* sfDispModeLabel(int32_t mode, bool fullEye = false) {
         case SF_DISP_SGSR1_SPLIT: return "sgsr1_split";
         case SF_DISP_SGSR2:       return "sgsr2";
         case SF_DISP_SGSR2_SPLIT: return "sgsr2_split";
+        case SF_DISP_CRISP:       return "crisp";
+        case SF_DISP_CRISP_SPLIT: return "crisp_split";
         case SF_DISP_PASSTHRU:    return "passthru";
         case SF_DISP_OFF:         return "off";
         default:                  return "sgsr1";

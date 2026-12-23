@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sys/stat.h>
 
 #include "util.h"
 
@@ -76,12 +77,13 @@ int indexOf(const T (&arr)[N], const T& v) {
     return -1;
 }
 
-const std::vector<std::string> kModeOpts{"SGSR 1", "Catmull", "SGSR 2", "Pass"};
+const std::vector<std::string> kModeOpts{"SGSR 1", "Crisp", "Catmull", "SGSR 2", "Pass"};
 const std::vector<std::string> kAbOpts{"Off", "Split"};
 const std::vector<std::string> kHzOpts{"72", "80", "90", "120 Hz"};
 
 std::string baseMode(const std::string& mode) {
     if (mode == "sgsr1_split") return "sgsr1";
+    if (mode == "crisp_split") return "crisp";
     if (mode == "sgsr2_split") return "sgsr2";
     if (mode == "fgpu_split") return "fgpu";
     return mode;
@@ -638,6 +640,33 @@ void HudApp::launchSelected() {
     });
 }
 
+const LiveConfig& HudApp::activeSceneLiveCached(uint32_t activeAppId, double nowMs) {
+    if (!activeAppId) return live_;
+    if (selected_ == activeAppId && liveDirty_) {
+        bgCacheAppId_ = activeAppId;
+        bgCacheLive_ = live_;
+        return bgCacheLive_;
+    }
+    if (bgCacheAppId_ != activeAppId || (nowMs - bgCacheLastStatMs_) >= 200.0) {
+        bgCacheLastStatMs_ = nowMs;
+        struct stat st = {};
+        uint64_t mtimeNs = 0;
+        if (stat(paths_.liveHost(activeAppId).c_str(), &st) == 0) {
+            mtimeNs = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
+                      static_cast<uint64_t>(st.st_mtim.tv_nsec);
+        }
+        if (bgCacheAppId_ != activeAppId || mtimeNs != bgCacheMtimeNs_) {
+            bgCacheAppId_ = activeAppId;
+            bgCacheMtimeNs_ = mtimeNs;
+            bgCacheLive_ = readLiveConfig(paths_, activeAppId);
+            if (selected_ == activeAppId && !liveDirty_) {
+                live_ = bgCacheLive_;
+            }
+        }
+    }
+    return bgCacheLive_;
+}
+
 void HudApp::refreshCompositorLease(double nowMs, bool force) {
     if (!vr_ || !vr_->connected()) {
         if (leasePublishedActive_) {
@@ -656,7 +685,7 @@ void HudApp::refreshCompositorLease(double nowMs, bool force) {
         const GameInfo* g = findGame(active);
         bool isEnabled = g ? g->enabled : launchOptionsEnabled(db_.lastKnownLaunchOptions(active));
         if (isEnabled) {
-            lc = (selected_ == active) ? live_ : readLiveConfig(paths_, active);
+            lc = activeSceneLiveCached(active, nowMs);
             wantActive = (lc.getExtraInt("compfuse", 0) != 0) && (lc.mode != "off");
         }
     }
@@ -670,23 +699,54 @@ void HudApp::refreshCompositorLease(double nowMs, bool force) {
         return;
     }
 
-    if (!force && leasePublishedActive_ && (nowMs - lastLeaseWriteMs_) < 450.0) {
+    std::string algoExtra = lc.getExtraStr("compalgo");
+    uint8_t compAlgo = (lc.mode == "crisp" || lc.mode == "crisp_split" || algoExtra == "crisp")
+                           ? SF_COMP_ALGO_CRISP
+                           : SF_COMP_ALGO_CALM;
+    if (!force && leasePublishedActive_ && lastLeaseAlgo_ == compAlgo && (nowMs - lastLeaseWriteMs_) < 450.0) {
         return;
     }
     lastLeaseWriteMs_ = nowMs;
+    lastLeaseAlgo_ = compAlgo;
     leasePublishedActive_ = writeCompositorLease(
         paths_, active, pid, true, lc.mode == "passthru",
-        lc.getExtraInt("fxaa", 1) != 0, lc.hud != 0, lc.sharpness);
+        lc.getExtraInt("fxaa", 1) != 0, lc.hud != 0, lc.sharpness,
+        kSfCompositorLeaseDefaultTtlNs, compAlgo);
 }
 
 void HudApp::refreshGazeBroker(double nowMs) {
-    if (!vr_ || !vr_->connected() || (nowMs - lastGazeBrokerMs_) < 11.0) return;
-    uint32_t active = activeAppId_;
-    if (!active) return;
+    if (!vr_ || !vr_->connected()) {
+        fastGazeNeeded_ = false;
+        return;
+    }
+    // Read live active scene WITHOUT mutating activeAppId_ (refreshTelemetry owns activeAppId_ transitions!)
+    uint32_t active = vr_->activeSceneAppId();
+    if (!active) {
+        fastGazeNeeded_ = false;
+        return;
+    }
     const GameInfo* g = findGame(active);
-    if (!g || !g->enabled || g->runtime == GameRuntime::OpenVrLegacy) return;
-    LiveConfig lc = (selected_ == active) ? live_ : readLiveConfig(paths_, active);
-    if (lc.getExtraInt("eyetrack", 0) != 1) return;
+    bool isOpenXrEnabled = false;
+    if (g) {
+        isOpenXrEnabled = g->enabled && (g->runtime != GameRuntime::OpenVrLegacy);
+    } else {
+        // Support immediate 90-100 Hz gaze broker even before the user opens the dashboard for the first time!
+        std::string lo = db_.lastKnownLaunchOptions(active);
+        isOpenXrEnabled = (lo.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+                           lo.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos);
+    }
+    if (!isOpenXrEnabled) {
+        fastGazeNeeded_ = false;
+        return;
+    }
+    const LiveConfig& lc = activeSceneLiveCached(active, nowMs);
+    if (lc.getExtraInt("eyetrack", 0) != 1) {
+        fastGazeNeeded_ = false;
+        return;
+    }
+
+    fastGazeNeeded_ = true;
+    if ((nowMs - lastGazeBrokerMs_) < 9.5) return;
 
     float lNdc[2] = {0.0f, 0.0f}, rNdc[2] = {0.0f, 0.0f};
     bool ok = vr_->sampleEyeGaze(lNdc, rNdc);
@@ -810,7 +870,7 @@ bool HudApp::tick(double nowMs, bool visible) {
 // Widgets
 
 int HudApp::segmented(Ui& ui, const std::string& id, const Rect& r, const std::vector<std::string>& labels, int selected,
-                      bool enabled) {
+                      bool enabled, uint32_t disabledMask) {
     const Theme& t = ui.theme;
     float rad = std::min(14.0f, r.h * 0.5f);
     ui.dl.rrect(r, rad, t.well);
@@ -827,13 +887,14 @@ int HudApp::segmented(Ui& ui, const std::string& id, const Rect& r, const std::v
     }
     int clicked = -1;
     for (int i = 0; i < n; ++i) {
+        bool itemEnabled = enabled && ((disabledMask & (1u << static_cast<uint32_t>(i))) == 0u);
         Rect c{r.x + pad + cw * static_cast<float>(i), r.y + pad, cw, r.h - 2 * pad};
-        Ui::Hit h = ui.interact(id + "." + std::to_string(i), c, enabled);
+        Ui::Hit h = ui.interact(id + "." + std::to_string(i), c, itemEnabled);
         float hv = ui.anim(id + "." + std::to_string(i) + "#hover", h.hovered && i != selected ? 1.0f : 0.0f);
         if (hv > 0.01f) ui.dl.rrect(c, rad - 3, rgb(0xFFFFFF, 0.07f * hv));
         if (i > 0 && i != selected && i - 1 != selected)
             ui.dl.rrect(Rect{c.x - 0.5f, c.y + 11, 1, c.h - 22}, 0.5f, withAlpha(t.stroke, 0.8f));
-        Color tc = i == selected ? rgb(0xFFFFFF) : (enabled ? t.text : t.faint);
+        Color tc = i == selected ? rgb(0xFFFFFF) : (itemEnabled ? t.text : t.faint);
         ui.dl.textIn(ui.font, c.inset(4), kBody, tc, labels[static_cast<size_t>(i)], Align::Center, i == selected ? 0.35f : 0.1f);
         if (h.clicked && i != selected) clicked = i;
     }
@@ -1247,24 +1308,37 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
 
     if (!advanced_) return;
 
-    // Advanced: mode (SGSR 1 | Catmull | SGSR 2), A/B compare (Off | Split) and the split HUD
+    // Advanced: mode (SGSR 1 | Catmull | SGSR 2 | Pass), A/B compare (Off | Split) and per-runtime capability gating
     y += rowH + 10;
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.8f));
     y += 10;
+    bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
+    bool isSourceEngine = !g || g->supportsBoostCfg || (g->engineProfile == SF_ENGINE_SOURCE_DXVK9);
     std::string base = baseMode(live_.mode);
     bool split = modeIsSplit(live_.mode);
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Mode");
-    int modeIdx = base == "sgsr1" ? 0 : base == "fgpu" ? 1 : base == "sgsr2" ? 2 : base == "passthru" ? 3 : -1;
-    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, 540, rowH - 4}, kModeOpts, modeIdx, enabled);
-    if (modeIdx < 0)
-        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + 552, y, cw - 552, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
+    int modeIdx = base == "sgsr1"    ? 0
+                : base == "crisp"    ? 1
+                : base == "fgpu"     ? 2
+                : base == "sgsr2"    ? (isOpenVr ? 3 : 0) // OpenXR lacks depth submission -> runs SGSR 1
+                : base == "passthru" ? 4 : -1;
+    uint32_t modeDisabledMask = isOpenVr ? 0u : (1u << 3u); // SGSR 2 requires OpenVR depth + projection
+    float modeBarW = std::min(580.0f, cw);
+    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, modeBarW, rowH - 4}, kModeOpts, modeIdx, enabled, modeDisabledMask);
+    if (modeIdx < 0 && cw > modeBarW + 12.0f)
+        ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + modeBarW + 8.0f, y, cw - modeBarW - 8.0f, rowH}, kSmall, t.faint, "current: " + live_.mode, Align::Left);
     if (nm >= 0) {
         LiveConfig c = live_;
-        if (nm == 3) {
+        if (nm == 4) {
             c.mode = "passthru";
         } else {
-            std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "fgpu" : "sgsr2";
+            std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "crisp" : nm == 2 ? "fgpu" : "sgsr2";
             c.mode = split ? nb + "_split" : nb;
+            if (nm == 1) {
+                c.setExtra("compalgo", "crisp");
+            } else if (!c.getExtraStr("compalgo").empty()) {
+                c.setExtra("compalgo", "calm");
+            }
         }
         setLive(c, true);
     }
@@ -1275,7 +1349,8 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     int na = segmented(ui, "live.ab", Rect{r.x + x0 + lw, y + 2, 260, rowH - 4}, kAbOpts, abIdx, enabled && base != "passthru");
     if (na >= 0) {
         LiveConfig c = live_;
-        std::string b = (base == "sgsr1" || base == "fgpu" || base == "sgsr2") ? base : std::string("sgsr1");
+        std::string b = (base == "sgsr1" || base == "crisp" || base == "fgpu" || (base == "sgsr2" && isOpenVr))
+                            ? base : std::string("sgsr1");
         if (na == 0) {
             c.mode = b;
         } else {
@@ -1304,10 +1379,12 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     ui.dl.textIn(ui.font, Rect{etSw.right() + 12, y, 180, rowH}, kSmall, eyeTrackOn ? t.good : t.dim,
                  eyeTrackOn ? "Dynamic Gaze ROI" : "Fixed Lens Center", Align::Left, 0.2f);
 
-    bool alphaGazeOn = live_.getExtraInt("alphagaze", 0) != 0;
+    bool alphaCapable = enabled && isSourceEngine;
+    bool alphaGazeOn = alphaCapable && (live_.getExtraInt("alphagaze", 0) != 0);
     Rect agSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
-    ui.dl.textIn(ui.font, Rect{agSw.x - 178, y, 166, rowH}, kBody, t.dim, "Gaze AlphaSS", Align::Right, 0.15f);
-    if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
+    ui.dl.textIn(ui.font, Rect{agSw.x - 186, y, 174, rowH}, kBody, alphaCapable ? (alphaGazeOn ? t.good : t.dim) : t.faint,
+                 isSourceEngine ? "Gaze AlphaSS" : "AlphaSS (Source)", Align::Right, 0.15f);
+    if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, alphaCapable)) {
         LiveConfig c = live_;
         c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
         setLive(c, true);
@@ -1315,15 +1392,18 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
 
     y += rowH + 8;
     rowLabel(ui, Rect{r.x + x0, y, lw, rowH}, "Zero-Copy");
-    bool zeroCopyOn = live_.getExtraInt("zerocopy", 0) != 0;
+    bool zcToggleable = enabled && isOpenVr;
+    bool zeroCopyOn = isOpenVr ? (live_.getExtraInt("zerocopy", 0) != 0) : true; // OpenXR swapchain virtualization is always 0-copy
     Rect zcSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
-    if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, enabled)) {
+    if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, zcToggleable)) {
         LiveConfig c = live_;
         c.setExtra("zerocopy", zeroCopyOn ? "0" : "1");
         setLive(c, true);
     }
-    ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 185, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
-                 zeroCopyOn ? "Direct Submit (0 copy)" : "Internal Ring + Copy", Align::Left, 0.2f);
+    const char* zcDesc = !isOpenVr ? "Always Direct (OpenXR)"
+                       : zeroCopyOn ? "Direct Submit (0 copy)" : "Internal Ring + Copy";
+    ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 195, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
+                 zcDesc, Align::Left, 0.2f);
 
     bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0;
     Rect cfSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
@@ -1336,9 +1416,11 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
 
     y += rowH + 8;
     std::string splitDesc = base == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"
+                          : base == "crisp" ? "A/B: left half Catmull, right half Crisp (vector)"
                           : base == "fgpu"  ? "A/B: left half Catmull, right half Catmull + RCAS"
                                             : "A/B: left half Catmull, right half SGSR 1";
     std::string singleDesc = base == "passthru" ? "Low-res passthrough (0 app upscale \xC2\xB7 SteamVR foveated sharpen)"
+                           : base == "crisp"    ? "Crisp RGB vector reconstruction (geometric VR & fonts \xC2\xB7 FXAA bypassed)"
                                                 : "Single upscaler across the view";
     ui.dl.textIn(ui.font, Rect{r.x + x0, y, r.w - 2 * x0, 18}, kCaps, t.faint,
                  (split ? splitDesc : singleDesc) +

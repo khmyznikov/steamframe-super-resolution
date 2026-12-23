@@ -23,6 +23,7 @@ glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_convert.frag"     
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"            -o "$OUT_DIR/spv/sgsr2_upscale.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"            -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"           -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"               -o "$OUT_DIR/spv/fsharp_test_vert.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
@@ -39,6 +40,7 @@ for spv_name, hdr_name, sym in [
     ("sgsr2_upscale.spv",   "sgsr2_upscale_frag_spv.h",       "kSgsr2UpscaleSpv"),
     ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
     ("fsharp_vr_calm.spv",  "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
+    ("fsharp_vr_crisp.spv", "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
 ]:
     raw = (spv_dir / spv_name).read_bytes()
     words = struct.unpack(f"<{len(raw)//4}I", raw)

@@ -213,17 +213,18 @@ static void testDiscovery() {
 static void testLaunchOptionsAndProfiles() {
     HudPaths p;
     CHECK_EQ(buildLaunchOptions(p, 885000, GameRuntime::LeptonAndroid),
-             std::string("VK_INSTANCE_LAYERS=none ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+             std::string("ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "LEPTON_ENV_FOVE_LEVEL=0 LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
-                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/data/steamvr/logs/sf-vr-openxr/cdsp.sock "
-                         "LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_885000.ini "
-                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/data/steamvr/logs/sf-vr-openxr/telemetry_885000.json %command%"));
+                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_885000.ini "
+                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_885000.json "
+                         "env -u VK_INSTANCE_LAYERS %command%"));
     CHECK_EQ(buildLaunchOptions(p, 1079800, GameRuntime::LeptonAndroid, true, false, false, SF_ENGINE_UNITY, /*enableFdm=*/true),
              std::string("ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
-                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/data/steamvr/logs/sf-vr-openxr/cdsp.sock "
-                         "LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_1079800.ini "
-                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/data/steamvr/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
+                         "LEPTON_ENV_SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_1079800.ini "
+                         "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
     CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
              std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
@@ -301,7 +302,8 @@ static void testStaging() {
     LiveConfig def = parseLiveIni(slurp(p.liveHost(0)));
     CHECK_EQ(def.roi, 384);
     CHECK_EQ(def.renderPx, 0);
-    CHECK(startsWith(slurp(p.sharedHost() + "/launch_options.txt"), "VK_INSTANCE_LAYERS=none"));
+    CHECK(startsWith(slurp(p.sharedHost() + "/launch_options.txt"), "ENABLE_VULKAN_FDM_INJECTION_LAYER=0"));
+    CHECK(slurp(p.sharedHost() + "/launch_options.txt").find("env -u VK_INSTANCE_LAYERS %command%") != std::string::npos);
     struct stat st{};
     stat(p.sharedHost().c_str(), &st);
     CHECK_EQ(st.st_mode & 07777, 01777u);
@@ -690,7 +692,7 @@ static void testHudApp() {
     CHECK(d.click("live.advanced"));
     CHECK(app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
-    CHECK(d.click("live.mode.1"));
+    CHECK(d.click("live.mode.2"));  // Catmull (index 2)
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("fgpu"));
     CHECK(d.click("live.ab.1"));
     CHECK(d.click("live.hud"));
@@ -699,30 +701,35 @@ static void testHudApp() {
     CHECK_EQ(live.compare, std::string("catmull"));
     CHECK_EQ(live.hud, 1);
     CHECK_EQ(app.matchingPreset(), -1);
-    CHECK(d.click("live.mode.0"));  // switching the mode keeps the A/B split
+    CHECK(d.click("live.mode.1"));  // Crisp (index 1) keeps the A/B split -> crisp_split!
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
+    CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0) keeps the A/B split -> sgsr1_split
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
-    CHECK(d.click("live.mode.2"));  // SGSR 2 temporal keeps split -> sgsr2_split
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2_split"));
+    // OpenXR (885000 LeptonAndroid) gates SGSR 2 (index 3, disabled), Gaze AlphaSS (disabled), and Zero-Copy (locked ON)!
+    CHECK(d.click("live.mode.3"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split")); // unchanged!
+    CHECK(d.click("live.mode.1"));  // switch back to crisp_split, then turn A/B off -> crisp!
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
     CHECK(d.click("live.ab.0"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr2"));
-    CHECK(d.click("live.mode.3"));  // passthru never attaches _split
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
+    CHECK(d.click("live.mode.4"));  // passthru (index 4) never attaches _split
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("passthru"));
     CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.alphagaze"));
+    CHECK(d.click("live.alphagaze")); // gated off on non-Source OpenXR!
+    CHECK(d.click("live.zerocopy"));  // locked Always Direct on OpenXR!
+    CHECK(d.click("live.compfuse"));  // Comp Fuse IS supported on OpenXR!
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 1);
-    CHECK_EQ(live.getExtraInt("alphagaze", 0), 1);
+    CHECK_EQ(live.getExtraInt("alphagaze", 0), 0);
+    CHECK_EQ(live.getExtraInt("zerocopy", 0), 0);
+    CHECK_EQ(live.getExtraInt("compfuse", 0), 1);
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.alphagaze"));
+    CHECK(d.click("live.compfuse"));
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 0);
-    CHECK_EQ(live.getExtraInt("alphagaze", 0), 0);
-    CHECK(d.click("live.zerocopy"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).getExtraInt("zerocopy", 0), 1);
-    CHECK(d.click("live.zerocopy"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).getExtraInt("zerocopy", 0), 0);
+    CHECK_EQ(live.getExtraInt("compfuse", 0), 0);
     CHECK(d.click("live.advanced"));
     CHECK(!app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();
@@ -778,7 +785,8 @@ static void testHudApp() {
     app.waitJobs();
     d.frame();
     CHECK(launchOptionsEnabled(lo.opts[885000]));
-    CHECK(lo.opts[885000].find("LEPTON_ENV_SF_VR_LIVE_FILE=/data/steamvr/logs/sf-vr-openxr/live_885000.ini") != std::string::npos);
+    CHECK(lo.opts[885000].find("LEPTON_ENV_SF_VR_LIVE_FILE=" + p.liveContainer(885000)) != std::string::npos);
+    CHECK(lo.opts[885000].find("env -u VK_INSTANCE_LAYERS %command%") != std::string::npos);
     ProfilesDb db(p.profilesJson());
     db.load();
     CHECK_EQ(db.origLaunchOptions(885000), std::string("PROTON_LOG=1 %command%"));
@@ -828,6 +836,19 @@ static void testHudApp() {
     CHECK(d.click("library.refresh"));
     app.waitJobs();
     d.frame();
+    // On OpenVR + Source (450390 with hlvr/cfg), SGSR 2 (index 3), Gaze AlphaSS, and Zero-Copy ARE enabled!
+    CHECK(d.click("live.advanced"));
+    for (int i = 0; i < 60; ++i) d.frame();
+    CHECK(d.click("live.mode.3"));
+    CHECK(d.click("live.alphagaze"));
+    CHECK(d.click("live.zerocopy"));
+    LiveConfig ovrLive = parseLiveIni(slurp(p.liveHost(450390)));
+    CHECK_EQ(ovrLive.mode, std::string("sgsr2"));
+    CHECK_EQ(ovrLive.getExtraInt("alphagaze", 0), 1);
+    CHECK_EQ(ovrLive.getExtraInt("zerocopy", 0), 1);
+    CHECK(d.click("live.advanced"));
+    for (int i = 0; i < 60; ++i) d.frame();
+
     // Test all 4 Boost presets: Perf (1) -> Bal (2) -> Qual (3) -> Off (0)
     CHECK(d.click("game.boost.1"));
     app.waitJobs();
@@ -1029,6 +1050,35 @@ static void testReviewRegressions() {
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 512);
     app.flushLive();
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 768);
+
+    // Hidden 90-100 Hz gaze broker eligibility + Compositor-Fused Crisp lease check (even before discoverGames runs!)
+    {
+        ProfilesDb pdb(p.profilesJson());
+        pdb.load();
+        pdb.recordEnabled(885000, "", "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 %command%");
+        CHECK(pdb.save(nullptr));
+        put(p.liveHost(885000), "mode=passthru\ncompare=catmull\nroi=448\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.65\neyetrack=1\ncompfuse=1\ncompalgo=crisp\n");
+
+        FakeBridge vr2;
+        vr2.active = 885000;
+        HudApp bgApp(p, &vr2, &lo, false);
+        CHECK(!bgApp.needsFastBackgroundPoll());
+        bgApp.pollBackgroundAffinity(20000.0);
+        CHECK(bgApp.needsFastBackgroundPoll()); // Active OpenXR + eyetrack=1 triggers 10ms hidden poll!
+        CHECK(fileExists(p.gazeBrokerHost()));
+        std::string leaseRaw = slurp(p.compositorLeaseHost());
+        CHECK_EQ(leaseRaw.size(), sizeof(SfCompositorLeasePacket));
+        if (leaseRaw.size() == sizeof(SfCompositorLeasePacket)) {
+            SfCompositorLeasePacket lpkt = {};
+            std::memcpy(&lpkt, leaseRaw.data(), sizeof(lpkt));
+            CHECK_EQ(lpkt.compAlgo, uint8_t(SF_COMP_ALGO_CRISP));
+            CHECK_EQ(lpkt.isPassthru, uint8_t(1));
+        }
+        // When scene exits, fast poll immediately turns OFF so hidden HUD returns to 250ms 0.00% CPU sleep!
+        vr2.active = 0;
+        bgApp.pollBackgroundAffinity(20500.0);
+        CHECK(!bgApp.needsFastBackgroundPoll());
+    }
 }
 
 static void testScrollAndDrag() {

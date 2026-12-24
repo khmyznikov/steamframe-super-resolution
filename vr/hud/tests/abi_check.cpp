@@ -39,7 +39,11 @@ static_assert((int)ovr::VROverlayFlags_SendVRSmoothScrollEvents == (int)vr::VROv
 static_assert((int)ovr::VROverlayError_KeyInUse == (int)vr::VROverlayError_KeyInUse, "error enum");
 static_assert((int)ovr::Prop_DisplayFrequency_Float == (int)vr::Prop_DisplayFrequency_Float, "prop enum");
 
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, CreateOverlay);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, CreateDashboardOverlay);
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayAlpha);
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayTransformTrackedDeviceRelative);
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, ShowOverlay);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayTexture);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayFromFile);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayInputMethod);

@@ -16,6 +16,7 @@ inline constexpr const char* kDefaultOpenVrLib = "/opt/steamvr/bin/linuxarm64/li
 inline constexpr const char* kDefaultOpenVrApiJson = "/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers/openvr_api.json";
 inline constexpr const char* kAppKey = "steamframe.sf_vr_hud";
 inline constexpr const char* kOverlayKey = "steamframe.sf_vr_hud.flyout";
+inline constexpr const char* kPerfOverlayKey = "steamframe.sf_vr_hud.perf_bar";
 inline constexpr const char* kImportedEnvKeys[] = {"VR_OVERRIDE", "OPENVR_CONFIG_PATH", "XDG_RUNTIME_DIR", "STEAM_RUNTIME",
                                                    "LD_LIBRARY_PATH", "PATH", "HOME"};
 
@@ -47,14 +48,18 @@ public:
     std::string overlayErrorName(ovr::EVROverlayError e);
 
     struct {
+        ovr::fn::CreateOverlay CreateOverlay = nullptr;
         ovr::fn::CreateDashboardOverlay CreateDashboardOverlay = nullptr;
         ovr::fn::DestroyOverlay DestroyOverlay = nullptr;
+        ovr::fn::SetOverlayAlpha SetOverlayAlpha = nullptr;
         ovr::fn::SetOverlayTexture SetOverlayTexture = nullptr;
         ovr::fn::SetOverlayFromFile SetOverlayFromFile = nullptr;
         ovr::fn::SetOverlayInputMethod SetOverlayInputMethod = nullptr;
         ovr::fn::SetOverlayMouseScale SetOverlayMouseScale = nullptr;
         ovr::fn::SetOverlayFlag SetOverlayFlag = nullptr;
         ovr::fn::SetOverlayWidthInMeters SetOverlayWidthInMeters = nullptr;
+        ovr::fn::SetOverlayTransformTrackedDeviceRelative SetOverlayTransformTrackedDeviceRelative = nullptr;
+        ovr::fn::ShowOverlay ShowOverlay = nullptr;
         ovr::fn::HideOverlay HideOverlay = nullptr;
         ovr::fn::IsOverlayVisible IsOverlayVisible = nullptr;
         ovr::fn::PollNextOverlayEvent PollNextOverlayEvent = nullptr;

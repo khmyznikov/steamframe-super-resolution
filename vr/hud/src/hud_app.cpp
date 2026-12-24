@@ -105,6 +105,7 @@ std::string effectiveAlgoForLive(const LiveConfig& live, bool isOpenVr) {
 HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs)
     : paths_(std::move(paths)), vr_(vr), lo_(launchOptions), db_(paths_.profilesJson()), jobs_(asyncJobs) {
     db_.load();
+    perfOverlay_ = db_.perfOverlay(false);
     live_ = readLiveConfig(paths_, 0, nullptr);
 }
 
@@ -581,6 +582,58 @@ void HudApp::setFdm(bool enable) {
                              : "Hardware FDM OFF \xC2\xB7 Full-rate peripheral shading on next launch");
         });
     });
+}
+
+void HudApp::setPerfOverlay(bool enable) {
+    perfOverlay_ = enable;
+    db_.setPerfOverlay(enable);
+    db_.save(nullptr);
+    if (!enable) {
+        perfPrev_ = CompositorSample{};
+        perfRates_ = CompositorRates{};
+        perfHistory_.clear();
+    } else {
+        lastPerfTickMs_ = -1e9;
+    }
+    setStatus(StatusLine::Ok,
+              enable ? "In-Game Perf HUD ON \xC2\xB7 Bottom-center FPS, reprojection & frame-time graph active"
+                     : "In-Game Perf HUD OFF");
+}
+
+bool HudApp::tickPerfOverlay(double nowMs, bool force) {
+    nowMs_ = nowMs;
+    if (!force && (nowMs - lastPerfTickMs_) < 250.0) return false;
+    lastPerfTickMs_ = nowMs;
+
+    hw_ = readHwTelemetry(paths_.sysfsRoot);
+    uint32_t active = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : selected_;
+    activeAppId_ = active;
+    layerTelem_ = readLayerTelemetry(paths_, active ? active : selected_);
+    if (vr_ && vr_->connected()) {
+        float hz = vr_->displayHz();
+        if (hz > 1.0f) displayHz_ = hz;
+        CompositorSample s;
+        if (vr_->sampleCompositor(s)) {
+            s.tMs = nowMs;
+            CompositorRates r = computeRates(perfPrev_, s);
+            if (r.valid) {
+                perfRates_ = r;
+                double denom = std::max(r.appFps + r.reprojFps, 1.0);
+                float reprojPct = static_cast<float>(std::min(100.0, std::max(0.0, 100.0 * r.reprojFps / denom)));
+                PerfSample ps;
+                ps.fps = static_cast<float>(r.appFps);
+                ps.gpuMs = std::max(0.0f, s.gpuMs);
+                ps.reprojPct = reprojPct;
+                ps.dropped = (r.droppedPerSec > 0.05);
+                perfHistory_.push_back(ps);
+                while (perfHistory_.size() > 96) perfHistory_.pop_front();
+            } else if (!perfPrev_.valid || s.pid != perfPrev_.pid) {
+                perfRates_ = r;
+            }
+            perfPrev_ = s;
+        }
+    }
+    return true;
 }
 
 void HudApp::setGameBoost(bool enable) {
@@ -1181,6 +1234,99 @@ void HudApp::drawBackground(Ui& ui) {
     ui.dl.shadow(Rect{W - 420, H - 160, 560, 360}, 180, 160, withAlpha(t.npu, 0.05f));
 }
 
+void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, float height) const {
+    const Theme t;
+    Rect pill{4.0f, 4.0f, width - 8.0f, height - 8.0f};
+
+    double hzRef = displayHz_ > 1.0f ? static_cast<double>(displayHz_) : 90.0;
+    double budgetMs = 1000.0 / hzRef;
+    const CompositorRates& rt = perfRates_.valid ? perfRates_ : rates_;
+    double appFps = rt.valid ? rt.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN);
+    double reprojPct = NAN;
+    if (rt.valid) {
+        double denom = std::max(rt.appFps + rt.reprojFps, 1.0);
+        reprojPct = std::min(100.0, std::max(0.0, 100.0 * rt.reprojFps / denom));
+    }
+    double gpuMs = rt.valid && rt.gpuMs > 0.0 ? rt.gpuMs : NAN;
+    bool hasDrops = rt.valid && rt.droppedPerSec > 0.05;
+    bool hasReproj = std::isfinite(reprojPct) && reprojPct >= 1.0;
+
+    Color statusCol = hasDrops ? t.bad : (hasReproj ? t.warn : (std::isfinite(appFps) ? t.good : t.accentHi));
+
+    dl.rrect(pill, 22.0f, rgb(0x0B1118, 0.90f), rgb(0x060A0F, 0.92f));
+    dl.stroke(pill, 22.0f, 1.5f, withAlpha(statusCol, 0.65f));
+
+    // Left panel: Fovea mini-mark + Big FPS + Reproj % + GPU ms + Power/Temp summary
+    Rect markBox{pill.x + 16.0f, pill.y + 16.0f, 22.0f, 22.0f};
+    drawSrlFoveaMark(dl, markBox);
+
+    std::string fpsVal = std::isfinite(appFps) ? strfmt("%.0f", appFps) : std::string("\xE2\x80\x94");
+    Color fpsCol = hasDrops ? t.bad : (hasReproj ? t.warn : (std::isfinite(appFps) ? t.good : t.text));
+    dl.textIn(font, Rect{pill.x + 46.0f, pill.y + 8.0f, 88.0f, 40.0f}, 34.0f, fpsCol, fpsVal, Align::Left, 0.6f);
+    float fpsW = std::min(84.0f, font.measure(fpsVal, 34.0f));
+    dl.textIn(font, Rect{pill.x + 48.0f + fpsW, pill.y + 20.0f, 44.0f, 24.0f}, 15.0f, t.dim, "FPS", Align::Left, 0.3f);
+
+    std::string repStr = std::isfinite(reprojPct) ? strfmt("%.1f%% rep", reprojPct) : std::string("\xE2\x80\x94 rep");
+    Color repCol = hasDrops ? t.bad : (hasReproj ? t.warn : t.good);
+    dl.textIn(font, Rect{pill.x + 154.0f, pill.y + 14.0f, 104.0f, 30.0f}, 19.0f,
+              std::isfinite(reprojPct) ? repCol : t.dim, repStr, Align::Left, 0.35f);
+
+    std::string gpuStr = std::isfinite(gpuMs) ? strfmt("%.1f ms", gpuMs) : std::string("\xE2\x80\x94 ms");
+    Color gpuCol = (std::isfinite(gpuMs) && gpuMs > budgetMs * 0.92) ? t.warn : t.accentHi;
+    dl.textIn(font, Rect{pill.x + 260.0f, pill.y + 14.0f, 92.0f, 30.0f}, 19.0f,
+              std::isfinite(gpuMs) ? gpuCol : t.dim, gpuStr, Align::Left, 0.35f);
+
+    // Bottom-left detail line: SRL eye res + wattage + GPU temp + drops
+    std::string subLine;
+    if (layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW > 0) {
+        if (layerTelem_.mode == "passthru") {
+            subLine = strfmt("%u\xC2\xB2 1-Pass", layerTelem_.appW);
+        } else {
+            subLine = strfmt("%u\xC2\xB2\xE2\x86\x92%u\xC2\xB2", layerTelem_.appW, layerTelem_.outW);
+        }
+    } else {
+        subLine = strfmt("%.0f Hz", hzRef);
+    }
+    if (std::isfinite(hw_.totalW)) subLine += strfmt("  \xC2\xB7  %.1f W", hw_.totalW);
+    if (std::isfinite(hw_.gpuTempC)) subLine += strfmt("  \xC2\xB7  %.0f\xC2\xB0" "C", hw_.gpuTempC);
+    if (hasDrops) subLine += strfmt("  \xC2\xB7  %.1f drop/s", rt.droppedPerSec);
+    dl.textIn(font, Rect{pill.x + 16.0f, pill.bottom() - 36.0f, 332.0f, 24.0f}, 16.0f, t.dim, subLine, Align::Left, 0.15f);
+
+    // Right panel: rolling 96-sample (~24s @ 4 Hz) GPU frame-time + reprojection sparkline bar graph
+    Rect gbox{pill.x + 354.0f, pill.y + 12.0f, pill.right() - (pill.x + 354.0f) - 14.0f, pill.h - 24.0f};
+    dl.rrect(gbox, 12.0f, rgb(0x04070B, 0.88f));
+    dl.stroke(gbox, 12.0f, 1.0f, withAlpha(t.strokeHi, 0.65f));
+
+    const float padX = 8.0f, padY = 8.0f;
+    float plotX = gbox.x + padX, plotY = gbox.y + padY;
+    float plotW = gbox.w - 2.0f * padX, plotH = gbox.h - 2.0f * padY;
+    float maxScaleMs = static_cast<float>(budgetMs * 1.5);  // VSync budget sits at 66.7% height
+
+    // VSync budget reference line (at 2/3 height from bottom -> y = plotY + plotH * (1 - 1/1.5) = plotY + plotH/3)
+    float budgetY = plotY + plotH * (1.0f - static_cast<float>(budgetMs) / maxScaleMs);
+    dl.rrect(Rect{plotX, budgetY, plotW, 1.2f}, 0.5f, withAlpha(t.accentHi, 0.40f));
+
+    constexpr int kMaxBars = 96;
+    float step = plotW / static_cast<float>(kMaxBars);
+    float barW = std::max(1.6f, step - 1.0f);
+    int count = static_cast<int>(perfHistory_.size());
+    int startSlot = kMaxBars - count;
+    for (int i = 0; i < count; ++i) {
+        const PerfSample& ps = perfHistory_[static_cast<size_t>(i)];
+        float frac = maxScaleMs > 0.1f ? std::min(1.0f, std::max(0.06f, ps.gpuMs / maxScaleMs)) : 0.1f;
+        float bh = frac * plotH;
+        float bx = plotX + static_cast<float>(startSlot + i) * step;
+        float by = plotY + plotH - bh;
+        Color bc = ps.dropped ? t.bad
+                 : (ps.reprojPct >= 1.0f || ps.gpuMs > static_cast<float>(budgetMs * 0.92)) ? t.warn
+                                                                                             : t.good;
+        dl.rrect(Rect{bx, by, barW, bh}, 1.0f, withAlpha(bc, 0.92f));
+    }
+
+    dl.textIn(font, Rect{gbox.x + 8.0f, gbox.y + 3.0f, gbox.w - 16.0f, 16.0f}, 12.0f, withAlpha(t.dim, 0.85f),
+              strfmt("GPU ms (%.1f ms @ %.0f Hz)", budgetMs, hzRef), Align::Right, 0.2f);
+}
+
 void HudApp::drawHeader(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
     card(ui, r, "", "");
@@ -1189,7 +1335,18 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     ui.dl.rrect(badge, 12, rgb(0x05070A), rgb(0x000000));
     ui.dl.stroke(badge, 12, 1.2f, withAlpha(t.strokeHi, 0.8f));
     drawSrlFoveaMark(ui.dl, badge.inset(10.0f));
-    ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 420, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+    ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 280, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+
+    // In-game Perf HUD toggle + (i) tooltip right in the header bar
+    float pfX = r.x + 368.0f;
+    rowLabelInfo(ui, "header.perfhud.info", Rect{pfX, r.y + 14, 124, 48}, "Perf HUD",
+                 "In-Game Performance & Graph Overlay",
+                 "Displays a compact translucent strip low in your peripheral view during gameplay with live FPS, "
+                 "reprojection %, GPU ms, wattage, and a color-coded 24-second GPU frame-time graph.");
+    Rect pfSw{pfX + 128.0f, r.y + 22.0f, 60.0f, 32.0f};
+    if (toggle(ui, "header.perfhud", pfSw, perfOverlay_)) {
+        setPerfOverlay(!perfOverlay_);
+    }
 
     // Status pills (right aligned): running game + display refresh
     std::string running = "No VR game running";

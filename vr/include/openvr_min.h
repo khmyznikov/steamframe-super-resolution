@@ -230,15 +230,19 @@ static_assert(sizeof(VREvent_t) == 60, "VREvent_t ABI (Linux pack 4)");
 // ---- C FnTable function-pointer signatures (no `this`; see openvr_capi.h) ----
 namespace fn {
 // IVROverlay
+typedef EVROverlayError (*CreateOverlay)(const char*, const char*, VROverlayHandle_t*);
 typedef EVROverlayError (*CreateDashboardOverlay)(const char*, const char*, VROverlayHandle_t*, VROverlayHandle_t*);
 typedef EVROverlayError (*FindOverlay)(const char*, VROverlayHandle_t*);
 typedef EVROverlayError (*DestroyOverlay)(VROverlayHandle_t);
+typedef EVROverlayError (*SetOverlayAlpha)(VROverlayHandle_t, float);
 typedef EVROverlayError (*SetOverlayTexture)(VROverlayHandle_t, const Texture_t*);
 typedef EVROverlayError (*SetOverlayFromFile)(VROverlayHandle_t, const char*);
 typedef EVROverlayError (*SetOverlayInputMethod)(VROverlayHandle_t, EVROverlayInputMethod);
 typedef EVROverlayError (*SetOverlayMouseScale)(VROverlayHandle_t, const HmdVector2_t*);
 typedef EVROverlayError (*SetOverlayFlag)(VROverlayHandle_t, EVROverlayFlags, bool);
 typedef EVROverlayError (*SetOverlayWidthInMeters)(VROverlayHandle_t, float);
+typedef EVROverlayError (*SetOverlayTransformTrackedDeviceRelative)(VROverlayHandle_t, TrackedDeviceIndex_t, const HmdMatrix34_t*);
+typedef EVROverlayError (*ShowOverlay)(VROverlayHandle_t);
 typedef EVROverlayError (*HideOverlay)(VROverlayHandle_t);
 typedef bool (*IsOverlayVisible)(VROverlayHandle_t);
 typedef bool (*PollNextOverlayEvent)(VROverlayHandle_t, VREvent_t*, uint32_t);
@@ -376,6 +380,10 @@ constexpr int methodIndex(const char* const (&table)[N], const char* name) {
 }
 
 // Compile-time slot checks for every method the HUD calls.
+static_assert(methodIndex(kIVROverlayMethods, "CreateOverlay") == 1, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "SetOverlayAlpha") == 15, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTransformTrackedDeviceRelative") == 34, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "ShowOverlay") == 41, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTexture") == 58, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "CreateDashboardOverlay") == 65, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "PollNextOverlayEvent") == 46, "IVROverlay_027 slot");

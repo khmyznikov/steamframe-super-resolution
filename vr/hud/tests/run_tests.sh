@@ -31,6 +31,7 @@ mkacf() {
   printf '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"name"\t\t"%s"\n\t"installdir"\t\t"%s"\n}\n' "$1" "$2" "$3" > "$SA/appmanifest_$1.acf"
 }
 mkacf 885000 "Moss Book II" MossBookII && touch "$SA/common/MossBookII/moss_book_ii.apk"
+mkacf 1079800 "Pistol Whip" "Pistol Whip" && touch "$SA/common/Pistol Whip/pistol_whip.apk"
 mkacf 620980 "Beat Saber" "Beat Saber" && mkdir -p "$SA/common/Beat Saber/Plugins/x86_64" && touch "$SA/common/Beat Saber/Plugins/x86_64/openxr_loader.dll"
 mkacf 1533390 "Gorilla Tag" "Gorilla Tag" && touch "$SA/common/Gorilla Tag/gorillatag.apk"
 mkacf 450390 "The Lab" "The Lab" && mkdir -p "$SA/common/The Lab/bin" && touch "$SA/common/The Lab/bin/openvr_api.dll"
@@ -96,12 +97,15 @@ need '"total_vph_w": 7.84' "$WORK/status.json"
 need '"runtime": "OpenVR · Proton"' "$WORK/status.json"
 pass "--status discovery + telemetry"
 
-echo "== mock OpenVR runtime session (scripted laser click on preset 0)"
-"$HUD" --dump-layout "${COMMON[@]}" --select 885000 > "$WORK/layout.txt"
-read -r PX PY < <(awk '$1 == "preset.0" { printf "%d %d\n", $2 + $4 / 2, $3 + $5 / 2 }' "$WORK/layout.txt")
+"$HUD" --perf-png "$WORK/perf.png" "${COMMON[@]}" --select 1079800 > /dev/null
+[ "$(stat -c %s "$WORK/perf.png")" -gt $((680 * 128 * 4)) ] || fail "perf.png too small"
+
+echo "== mock OpenVR runtime session (scripted laser click on curated preset 1)"
+"$HUD" --dump-layout "${COMMON[@]}" --select 1079800 > "$WORK/layout.txt"
+read -r PX PY < <(awk '$1 == "preset.1" { printf "%d %d\n", $2 + $4 / 2, $3 + $5 / 2 }' "$WORK/layout.txt")
 read -r SX SY < <(awk '$1 == "live.sharpness" { printf "%d %d\n", $2 + $4 * 0.9, $3 + $5 / 2 }' "$WORK/layout.txt")
-[ -n "${PX:-}" ] || fail "preset.0 not found in --dump-layout"
-export SF_MOCK_LOG="$WORK/mock.log" SF_MOCK_SCENE_APPID=885000
+[ -n "${PX:-}" ] || fail "preset.1 not found in --dump-layout"
+export SF_MOCK_LOG="$WORK/mock.log" SF_MOCK_SCENE_APPID=1079800
 export SF_MOCK_SCRIPT="wait:300;show;wait:700;click:$PX,$PY;wait:400;click:$SX,$SY;wait:400;scroll:-3;wait:300;hide;wait:1500;quit"
 timeout 60 "$HUD" --no-wait --openvr-lib "$MOCK" "${COMMON[@]}" --manifest "$WORK/sf_vr_hud.vrmanifest" \
   --icon "$WORK/icon.png" --no-cdp --hidden-poll-ms 50 2> "$WORK/hud.stderr" || { cat "$WORK/hud.stderr"; fail "VR session exit code"; }
@@ -117,13 +121,13 @@ need '^mousescale 1280 800$' "$L"
 need '^flag 131072 1$' "$L"
 need '^outputdevice type=2 instance=1$' "$L"
 need 'texture overlay=1001 visible=1 type=2 w=1280 h=800 fmt=37 samples=1 image=1 device=1 queue=1' "$L"
-need '^setint32 steam\.app\.885000 resolutionOverride 3024$' "$L"
-need '^setint32 steam\.app\.885000 preferredRefreshRate 120$' "$L"
+need '^setint32 steam\.app\.1079800 resolutionOverride 3024$' "$L"
+need '^setint32 steam\.app\.1079800 preferredRefreshRate 90$' "$L"
 need '^quit-ack$' "$L"
 ! grep -q '^ERROR' "$L" || fail "mock reported ABI errors: $(grep '^ERROR' "$L")"
-LIVE="$SHARED/live_885000.ini"
-grep -qx 'mode=sgsr1' "$LIVE" && grep -qx 'roi=684' "$LIVE" && grep -qx 'render_px=1920' "$LIVE" && grep -qx 'hud=0' "$LIVE" \
-  || { cat "$LIVE"; fail "preset not written to live_885000.ini"; }
+LIVE="$SHARED/live_1079800.ini"
+grep -qx 'mode=crisp' "$LIVE" && grep -qx 'roi=512' "$LIVE" && grep -qx 'render_px=1728' "$LIVE" && grep -qx 'hud=0' "$LIVE" \
+  || { cat "$LIVE"; fail "preset not written to live_1079800.ini"; }
 SH="$(sed -n 's/^sharpness=//p' "$LIVE")"
 awk -v s="$SH" 'BEGIN { exit !(s >= 1.2 && s <= 1.5) }' || fail "sharpness click not applied ($SH)"
 [ ! -f "$SHARED/live.ini" ] || ! cmp -s "$LIVE" "$SHARED/live.ini" || fail "per-app edit unexpectedly clobbered global live.ini"

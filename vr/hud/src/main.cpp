@@ -78,6 +78,7 @@ void usage() {
         "      --use-cdp          query Steam CEF for Launch Options in headless mode\n"
         "  --dump-layout          print interactive widget rects (id x y w h) for the current state\n"
         "  --write-icon OUT [--icon-size N]   render the bottom-bar icon PNG\n"
+        "  --perf-png OUT         render a 680x128 preview PNG of the in-game bottom-center Perf HUD\n"
         "  --write-manifest OUT --binary PATH --icon PATH\n"
         "  --print-launch-options APPID lepton|host|openvr\n"
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
@@ -117,6 +118,54 @@ bool renderIconPng(GpuContext& gpu, const FontAtlas& font, const HudApp& app, ui
     app.drawIcon(dl, font, static_cast<float>(size));
     std::vector<uint8_t> px;
     bool ok = r.render(dl, Color{0, 0, 0, 0}, err) && r.readback(px, err) && writePng(out, size, size, px, &err);
+    r.destroy();
+    return ok;
+}
+
+bool renderPerfPng(GpuContext& gpu, const FontAtlas& font, const Options& o, const std::string& out, std::string& err) {
+    struct PreviewBridge : SteamVrBridge {
+        uint32_t step = 0;
+        uint32_t subs = 1000, pres = 1000, rep = 0;
+        bool connected() const override { return true; }
+        bool setAppInt(uint32_t, const char*, int, std::string&) override { return true; }
+        bool getAppInt(uint32_t, const char*, int&) override { return false; }
+        uint32_t activeSceneAppId() override { return 1079800; }
+        bool sampleCompositor(CompositorSample& s) override {
+            ++step;
+            bool spike = (step >= 38 && step <= 41);
+            subs += spike ? 28u : 30u;
+            pres += 30u;
+            if (spike) rep += 4u;
+            s.valid = true;
+            s.pid = 4242;
+            s.submits = subs;
+            s.presents = pres;
+            s.reprojected = rep;
+            s.dropped = 0;
+            s.gpuMs = spike ? 8.15f : static_cast<float>(5.55 + 0.35 * std::sin(step * 0.45));
+            return true;
+        }
+        float displayHz() override { return 120.0f; }
+    } previewVr;
+
+    constexpr uint32_t kW = 680, kH = 128;
+    UiRenderer r;
+    if (!r.init(gpu, kW, kH, font, err)) {
+        r.destroy();
+        return false;
+    }
+    HudApp app(o.paths, &previewVr, nullptr, false);
+    if (o.selectSet) app.selectApp(o.selectApp);
+    double t = 1000.0;
+    for (int i = 0; i < 64; ++i) {
+        t += 260.0;
+        app.tickPerfOverlay(t, true);
+    }
+    DrawList dl;
+    dl.clear(static_cast<float>(kW), static_cast<float>(kH));
+    app.drawPerfOverlay(dl, font, static_cast<float>(kW), static_cast<float>(kH));
+    std::vector<uint8_t> px;
+    bool ok = r.render(dl, Color{0, 0, 0, 0}, err) && r.readback(px, err) && writePng(out, kW, kH, px, &err);
     r.destroy();
     return ok;
 }
@@ -361,6 +410,50 @@ int runVr(const Options& o, char** argv) {
             bool wasVisible = false;
             bool dirty = true;
             double start = monoMs();
+
+            constexpr uint32_t kPerfW = 680, kPerfH = 128;
+            UiRenderer perfRenderer;
+            bool perfRendererReady = false;
+            ovr::VROverlayHandle_t perfOv = 0;
+            bool perfShown = false;
+            DrawList perfDl;
+            ovr::VRVulkanTextureData_t perfVkData = vkData;
+            perfVkData.m_nWidth = kPerfW;
+            perfVkData.m_nHeight = kPerfH;
+
+            auto ensurePerfOverlay = [&]() -> bool {
+                if (perfOv && perfRendererReady) return true;
+                if (!vr.fn.CreateOverlay || !vr.fn.SetOverlayTransformTrackedDeviceRelative) return false;
+                if (!perfRendererReady) {
+                    if (!perfRenderer.init(gpu, kPerfW, kPerfH, font, err)) {
+                        std::fprintf(stderr, "sf_vr_hud: perf renderer init failed: %s\n", err.c_str());
+                        return false;
+                    }
+                    perfVkData.m_nFormat = static_cast<uint32_t>(perfRenderer.format());
+                    perfRendererReady = true;
+                }
+                if (!perfOv) {
+                    ovr::EVROverlayError pe = vr.fn.CreateOverlay(kPerfOverlayKey, "SRL Perf HUD", &perfOv);
+                    if (pe != ovr::VROverlayError_None) {
+                        std::fprintf(stderr, "sf_vr_hud: CreateOverlay(perf) failed: %s\n", vr.overlayErrorName(pe).c_str());
+                        perfOv = 0;
+                        return false;
+                    }
+                    if (vr.fn.SetOverlayWidthInMeters) vr.fn.SetOverlayWidthInMeters(perfOv, 0.36f);
+                    if (vr.fn.SetOverlayAlpha) vr.fn.SetOverlayAlpha(perfOv, 0.92f);
+                    if (vr.fn.SetOverlayInputMethod) vr.fn.SetOverlayInputMethod(perfOv, ovr::VROverlayInputMethod_None);
+                    // Bottom-center HMD-relative placement: 1.05m forward, 0.34m below eye level (~18 deg down), tilted 18 deg up.
+                    const float rad = -18.0f * 3.14159265f / 180.0f;
+                    const float ca = std::cos(rad), sa = std::sin(rad);
+                    ovr::HmdMatrix34_t xf{};
+                    xf.m[0][0] = 1.0f; xf.m[0][1] = 0.0f; xf.m[0][2] =  0.0f; xf.m[0][3] =  0.00f;
+                    xf.m[1][0] = 0.0f; xf.m[1][1] =   ca; xf.m[1][2] =   -sa; xf.m[1][3] = -0.34f;
+                    xf.m[2][0] = 0.0f; xf.m[2][1] =   sa; xf.m[2][2] =    ca; xf.m[2][3] = -1.05f;
+                    vr.fn.SetOverlayTransformTrackedDeviceRelative(perfOv, ovr::k_unTrackedDeviceIndex_Hmd, &xf);
+                }
+                return true;
+            };
+
             auto submit = [&](double now) {
                 buildFrame(ui, app, in, now, o.width, o.height);
                 in.pressed = in.released = false;
@@ -448,9 +541,33 @@ int runVr(const Options& o, char** argv) {
                         app.pollBackgroundAffinity(now);
                     }
                     wasVisible = false;
+                    if (app.perfOverlayEnabled()) {
+                        if (ensurePerfOverlay()) {
+                            if (app.tickPerfOverlay(now, !perfShown)) {
+                                perfDl.clear(static_cast<float>(kPerfW), static_cast<float>(kPerfH));
+                                app.drawPerfOverlay(perfDl, font, static_cast<float>(kPerfW), static_cast<float>(kPerfH));
+                                if (perfRenderer.render(perfDl, Color{0, 0, 0, 0}, err)) {
+                                    perfVkData.m_nImage = reinterpret_cast<uint64_t>(perfRenderer.currentImage());
+                                    ovr::Texture_t ptex{&perfVkData, ovr::TextureType_Vulkan, ovr::ColorSpace_Auto};
+                                    vr.fn.SetOverlayTexture(perfOv, &ptex);
+                                }
+                            }
+                            if (!perfShown && vr.fn.ShowOverlay) {
+                                vr.fn.ShowOverlay(perfOv);
+                                perfShown = true;
+                            }
+                        }
+                    } else if (perfShown && perfOv && vr.fn.HideOverlay) {
+                        vr.fn.HideOverlay(perfOv);
+                        perfShown = false;
+                    }
                     double bgSleepMs = app.needsFastBackgroundPoll() ? std::min(o.hiddenPollMs, 10.0) : o.hiddenPollMs;
                     usleep(static_cast<useconds_t>(bgSleepMs * 1000.0));
                     continue;
+                }
+                if (perfShown && perfOv && vr.fn.HideOverlay) {
+                    vr.fn.HideOverlay(perfOv);
+                    perfShown = false;
                 }
                 if (!wasVisible) {
                     app.onShown(now);
@@ -465,6 +582,8 @@ int runVr(const Options& o, char** argv) {
                 usleep(ui.animating() || in.down ? 11000 : 16000);
             }
             app.flushLive();
+            if (perfOv && vr.fn.DestroyOverlay) vr.fn.DestroyOverlay(perfOv);
+            if (perfRendererReady) perfRenderer.destroy();
             vr.fn.DestroyOverlay(main);
             std::fprintf(stderr, "sf_vr_hud: session ended (%llu frames rendered)\n",
                          static_cast<unsigned long long>(renderer.framesRendered()));
@@ -523,7 +642,7 @@ bool parseLiveSpec(const std::string& spec, LiveConfig& c) {
 
 int main(int argc, char** argv) {
     Options o;
-    std::string writeIcon, writeManifest, binaryPath, verifyJson;
+    std::string writeIcon, writePerfPng, writeManifest, binaryPath, verifyJson;
     uint32_t iconSize = 256;
     bool dumpLayout = false, status = false, verifyAbi = false, unregister = false;
     long printLoAppid = -1;
@@ -579,6 +698,7 @@ int main(int argc, char** argv) {
         else if (a == "--use-cdp") o.useCdpHeadless = true;
         else if (a == "--dump-layout") dumpLayout = true;
         else if (a == "--write-icon") writeIcon = next();
+        else if (a == "--perf-png") writePerfPng = next();
         else if (a == "--icon-size" && parseInt(next(), v)) iconSize = static_cast<uint32_t>(std::max(32L, std::min(1024L, v)));
         else if (a == "--write-manifest") writeManifest = next();
         else if (a == "--binary") binaryPath = next();
@@ -666,6 +786,20 @@ int main(int argc, char** argv) {
             return 3;
         }
         std::printf("%s\n", writeIcon.c_str());
+        return 0;
+    }
+    if (!writePerfPng.empty()) {
+        FontAtlas font;
+        loadBestFont(font, o.font, o.paths.steamRoot);
+        GpuContext gpu;
+        std::string err;
+        bool ok = gpu.create({}, nullptr, nullptr, err) && renderPerfPng(gpu, font, o, writePerfPng, err);
+        gpu.destroy();
+        if (!ok) {
+            std::fprintf(stderr, "sf_vr_hud: --perf-png failed: %s\n", err.c_str());
+            return 3;
+        }
+        std::printf("%s\n", writePerfPng.c_str());
         return 0;
     }
     if (dumpLayout) return runDumpLayout(o);

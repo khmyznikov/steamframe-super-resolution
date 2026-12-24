@@ -566,6 +566,18 @@ void ProfilesDb::setFdm(uint32_t appid, bool on) {
     rec(appid).set("fdm", Json::boolean(on));
 }
 
+bool ProfilesDb::perfOverlay(bool defaultVal) const {
+    const Json& r = db_.get("_hud");
+    return r.has("perf_overlay") ? r.get("perf_overlay").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setPerfOverlay(bool on) {
+    if (!db_.isObject()) db_ = Json::object();
+    Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
+    sub.set("perf_overlay", Json::boolean(on));
+    db_.set("_hud", std::move(sub));
+}
+
 bool ProfilesDb::hasGameBoost(uint32_t appid) const {
     const Json& r = db_.get(strfmt("%u", appid));
     return r.has("boost_preset") || r.has("game_boost");

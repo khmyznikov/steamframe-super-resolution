@@ -236,6 +236,8 @@ public:
     void setCpuAffinity(uint32_t appid, bool on);
     bool fdm(uint32_t appid, bool defaultVal = false) const;
     void setFdm(uint32_t appid, bool on);
+    bool perfOverlay(bool defaultVal = false) const;
+    void setPerfOverlay(bool on);
     bool hasGameBoost(uint32_t appid) const;
     bool gameBoost(uint32_t appid, bool defaultVal = false) const;
     void setGameBoost(uint32_t appid, bool on);

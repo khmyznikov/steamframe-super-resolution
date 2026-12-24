@@ -83,6 +83,7 @@ public:
     bool tick(double nowMs, bool visible);
     void build(Ui& ui);
     void drawIcon(DrawList& dl, const FontAtlas& font, float size) const;
+    void drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, float height) const;
 
     // Actions (also used by tests / CLI)
     void selectApp(uint32_t appid);
@@ -93,6 +94,10 @@ public:
     void setEnabled(bool enable);
     void setCpuAffinity(bool enable);
     void setFdm(bool enable);
+    void setPerfOverlay(bool enable);
+    bool perfOverlayEnabled() const { return perfOverlay_; }
+    // Samples telemetry at 4 Hz (250 ms) for the in-game bottom-center perf bar; returns true when redrawn needed.
+    bool tickPerfOverlay(double nowMs, bool force = false);
     void setGameBoost(bool enable);
     void setGameBoostPreset(GameBoostPreset preset);
     void launchSelected();
@@ -213,6 +218,18 @@ private:
     CompositorRates rates_;
     float displayHz_ = 0.0f;
     double lastTelemetryMs_ = -1e9;
+
+    struct PerfSample {
+        float fps = 0.0f;
+        float gpuMs = 0.0f;
+        float reprojPct = 0.0f;
+        bool dropped = false;
+    };
+    bool perfOverlay_ = false;
+    double lastPerfTickMs_ = -1e9;
+    CompositorSample perfPrev_;
+    CompositorRates perfRates_;
+    std::deque<PerfSample> perfHistory_;
 
     StatusLine status_;
 };

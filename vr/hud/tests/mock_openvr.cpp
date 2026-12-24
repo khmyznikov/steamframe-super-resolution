@@ -105,6 +105,11 @@ void advanceScript() {
 uint64_t stub0() { return 0; }
 
 // ---- IVROverlay
+EVROverlayError CreateOverlay(const char* key, const char* name, VROverlayHandle_t* handle) {
+    logf("create-overlay %s name=%s", key, name);
+    *handle = 0x1003;
+    return VROverlayError_None;
+}
 EVROverlayError CreateDashboardOverlay(const char* key, const char* name, VROverlayHandle_t* main, VROverlayHandle_t* thumb) {
     logf("overlay %s name=%s", key, name);
     *main = 0x1001;
@@ -113,6 +118,18 @@ EVROverlayError CreateDashboardOverlay(const char* key, const char* name, VROver
 }
 EVROverlayError DestroyOverlay(VROverlayHandle_t h) {
     logf("destroy %llx", static_cast<unsigned long long>(h));
+    return VROverlayError_None;
+}
+EVROverlayError SetOverlayAlpha(VROverlayHandle_t h, float a) {
+    logf("alpha %llx %.2f", static_cast<unsigned long long>(h), a);
+    return VROverlayError_None;
+}
+EVROverlayError SetOverlayTransformTrackedDeviceRelative(VROverlayHandle_t h, TrackedDeviceIndex_t dev, const HmdMatrix34_t*) {
+    logf("transform-rel %llx dev=%u", static_cast<unsigned long long>(h), dev);
+    return VROverlayError_None;
+}
+EVROverlayError ShowOverlay(VROverlayHandle_t h) {
+    logf("show-overlay %llx", static_cast<unsigned long long>(h));
     return VROverlayError_None;
 }
 EVROverlayError SetOverlayTexture(VROverlayHandle_t h, const Texture_t* t) {
@@ -175,7 +192,7 @@ EVRApplicationError LaunchApplication(const char* key) {
     return VRApplicationError_None;
 }
 EVROverlayError HideOverlay(VROverlayHandle_t h) {
-    gVisible = false;
+    if (h == 0x1001) gVisible = false;
     logf("hide-overlay %llx", static_cast<unsigned long long>(h));
     return VROverlayError_None;
 }
@@ -307,8 +324,12 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
         }
         if (!cur.empty()) gScript.push_back(cur);
     }
+    gOverlay.set("CreateOverlay", &CreateOverlay);
     gOverlay.set("CreateDashboardOverlay", &CreateDashboardOverlay);
     gOverlay.set("DestroyOverlay", &DestroyOverlay);
+    gOverlay.set("SetOverlayAlpha", &SetOverlayAlpha);
+    gOverlay.set("SetOverlayTransformTrackedDeviceRelative", &SetOverlayTransformTrackedDeviceRelative);
+    gOverlay.set("ShowOverlay", &ShowOverlay);
     gOverlay.set("SetOverlayTexture", &SetOverlayTexture);
     gOverlay.set("SetOverlayFromFile", &SetOverlayFromFile);
     gOverlay.set("SetOverlayInputMethod", &SetOverlayInputMethod);

@@ -68,14 +68,18 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     using ovr::kIVRCompositorMethods;
     using ovr::kIVRSystemMethods;
 #define SLOT(tbl, names, name) fn.name = ovr::fnSlot<ovr::fn::name>(tbl, names, #name)
+    SLOT(overlay, kIVROverlayMethods, CreateOverlay);
     SLOT(overlay, kIVROverlayMethods, CreateDashboardOverlay);
     SLOT(overlay, kIVROverlayMethods, DestroyOverlay);
+    SLOT(overlay, kIVROverlayMethods, SetOverlayAlpha);
     SLOT(overlay, kIVROverlayMethods, SetOverlayTexture);
     SLOT(overlay, kIVROverlayMethods, SetOverlayFromFile);
     SLOT(overlay, kIVROverlayMethods, SetOverlayInputMethod);
     SLOT(overlay, kIVROverlayMethods, SetOverlayMouseScale);
     SLOT(overlay, kIVROverlayMethods, SetOverlayFlag);
     SLOT(overlay, kIVROverlayMethods, SetOverlayWidthInMeters);
+    SLOT(overlay, kIVROverlayMethods, SetOverlayTransformTrackedDeviceRelative);
+    SLOT(overlay, kIVROverlayMethods, ShowOverlay);
     SLOT(overlay, kIVROverlayMethods, HideOverlay);
     SLOT(overlay, kIVROverlayMethods, IsOverlayVisible);
     SLOT(overlay, kIVROverlayMethods, PollNextOverlayEvent);

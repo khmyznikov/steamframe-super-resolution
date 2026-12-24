@@ -1060,6 +1060,28 @@ static void testHudApp() {
     CHECK(lo.opts[1079800].find("LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos);
     CHECK_EQ(app.matchingPreset(), 1);
 
+    // In-game Perf HUD toggle + 4 Hz rolling graph rendering + persistence in ProfilesDb
+    CHECK(!app.perfOverlayEnabled());
+    CHECK(findWidget(ui, "header.perfhud.info").w > 0);
+    CHECK(d.click("header.perfhud"));
+    CHECK(app.perfOverlayEnabled());
+    {
+        ProfilesDb reloadedDb(p.profilesJson());
+        reloadedDb.load();
+        CHECK(reloadedDb.perfOverlay(false));
+    }
+    CHECK(app.tickPerfOverlay(5000.0, true));
+    CHECK(!app.tickPerfOverlay(5100.0, false));  // rate-limited to 250 ms (4 Hz)
+    CHECK(app.tickPerfOverlay(5300.0, false));
+    {
+        DrawList pdl;
+        pdl.clear(680.0f, 128.0f);
+        app.drawPerfOverlay(pdl, font, 680.0f, 128.0f);
+        CHECK(pdl.instances().size() > 15u);
+    }
+    CHECK(d.click("header.perfhud"));
+    CHECK(!app.perfOverlayEnabled());
+
     // Widget ids recorded for --dump-layout / integration tests
     d.frame();
     CHECK(findWidget(ui, "library.refresh").w > 0);

@@ -100,6 +100,15 @@ double clampSharpness(double sh) {
     return std::round(sh * 100.0) / 100.0;
 }
 
+std::vector<const Preset*> curatedPresetsForApp(uint32_t appid) {
+    std::vector<const Preset*> out;
+    if (!appid) return out;
+    for (const Preset& p : kCuratedPresets) {
+        if (p.appid == appid) out.push_back(&p);
+    }
+    return out;
+}
+
 LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     LiveConfig c = base;
     c.mode = p.mode;
@@ -108,6 +117,18 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     c.sharpness = p.sharpness;
     c.hud = p.hud;
     c.renderPx = p.renderPx;
+    if (p.renderPx > 0 && p.targetPx > 0) {
+        c.scale = std::round((static_cast<double>(p.renderPx) / static_cast<double>(p.targetPx)) * 10000.0) / 10000.0;
+    }
+    if (p.eyetrack >= 0)  c.setExtra("eyetrack",  p.eyetrack  ? "1" : "0");
+    if (p.fxaa >= 0)      c.setExtra("fxaa",      p.fxaa      ? "1" : "0");
+    if (p.compfuse >= 0)  c.setExtra("compfuse",  p.compfuse  ? "1" : "0");
+    if (p.compalgo && p.compalgo[0]) c.setExtra("compalgo", p.compalgo);
+    if (p.fdm >= 0)       c.setExtra("fdm",       p.fdm       ? "1" : "0");
+    if (p.zerocopy >= 0)  c.setExtra("zerocopy",  p.zerocopy  ? "1" : "0");
+    if (p.alphass >= 0)   c.setExtra("alphass",   p.alphass   ? "1" : "0");
+    if (p.alphagaze >= 0) c.setExtra("alphagaze", p.alphagaze ? "1" : "0");
+    if (p.affinity >= 0)  c.setExtra("affinity",  p.affinity  ? "1" : "0");
     return c;
 }
 
@@ -782,6 +803,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     if (runtime == GameRuntime::LeptonAndroid) {
         const char* fdmPrefix = enableFdm
             ? "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+              "LEPTON_ENV_FDM_DEBUG=enable LEPTON_ENV_FOVE_LEVEL=med "
             : "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_FOVE_LEVEL=0 ";
         const char* cmdSuffix = enableFdm ? "%command%" : "env -u VK_INSTANCE_LAYERS %command%";
         return strfmt(

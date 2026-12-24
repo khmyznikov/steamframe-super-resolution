@@ -1,9 +1,0 @@
-[submodule "upstream/framenpu"]
-	path = upstream/framenpu
-	url = https://github.com/NatTheDyke/framenpu.git
-[submodule "upstream/framenpu-cdsp"]
-	path = upstream/framenpu-cdsp
-	url = https://github.com/NatTheDyke/framenpu-cdsp.git
-[submodule "upstream/vela"]
-	path = upstream/vela
-	url = https://github.com/zrprod9-cmyk/vela.git

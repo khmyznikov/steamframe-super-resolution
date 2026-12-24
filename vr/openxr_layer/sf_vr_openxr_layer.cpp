@@ -20,8 +20,10 @@
 #include "../include/openxr_min.h"
 #include "../include/sf_vr_proto.h"
 #include "../shaders/sgsr1_calm_gles.h"
+#if defined(SF_ENABLE_NPU_PROTOTYPE)
 #include "pack_eye_s2d4_u8_spv.h"
 #include "unpack_eye_foveated_u8_spv.h"
+#endif
 #include "upscale_fullscreen_vert_spv.h"
 #include "upscale_foveated_frag_spv.h"
 
@@ -1274,6 +1276,7 @@ static bool initVulkanPipelines(SessionData& sd) {
     sampCi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(sd.vkDevice, &sampCi, nullptr, &sd.linearSampler) != VK_SUCCESS) return false;
 
+#if defined(SF_ENABLE_NPU_PROTOTYPE)
     VkShaderModuleCreateInfo smPack = {};
     smPack.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smPack.codeSize = sizeof(kPackEyeSpv);
@@ -1328,6 +1331,7 @@ static bool initVulkanPipelines(SessionData& sd) {
     cpUnpack.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sd.modUnpack, "main", nullptr};
     cpUnpack.layout = sd.plUnpack;
     if (vkCreateComputePipelines(sd.vkDevice, VK_NULL_HANDLE, 1, &cpUnpack, nullptr, &sd.pipeUnpack) != VK_SUCCESS) return false;
+#endif
 
     if (!sd.isGles) {
         VkShaderModuleCreateInfo smVert = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kUpscaleVertSpv), kUpscaleVertSpv};
@@ -3727,10 +3731,14 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                                              effDispMode, srcRect, dstRect, priorViewUsedSameLayer,
                                              gazeX, gazeY, sdPtr->gaze.active,
                                              modViews[li][vi].fov, viewR[vi]);
-                } else {
+                } else if (sdPtr->pipeUnpack != VK_NULL_HANDLE) {
                     upscaleOneEyeView(*sdPtr, *scPtr, modViews[li][vi].subImage.imageArrayIndex, ringSlot, asyncSem,
                                       gazeX, gazeY, modViews[li][vi].fov, viewR[vi],
                                       packMs, cdspMs, unpackMs, usedNpu);
+                } else {
+                    modViews[li][vi].subImage.swapchain = scPtr->appHandle;
+                    modViews[li][vi].subImage.imageRect = srcRect;
+                    continue;
                 }
                 if (usedNpu) npuEyes++; else fbEyes++;
 

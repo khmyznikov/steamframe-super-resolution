@@ -23,8 +23,8 @@ from scripts import steamframe_cdsp as cdsp
 VR_MAGIC = 0x56525332  # "VRS2"
 VR_OPCODE = 110
 VR_WGT_BYTES = 1216 * 128  # 155,648 bytes (64-ch, 2-block signed-residual VRS2)
-KERNEL_SRC = REPO_ROOT / "vr" / "kernels" / "vr_s2d_u8.c"
-KERNEL_LD = REPO_ROOT / "vr" / "kernels" / "vr_s2d_u8.ld"
+KERNEL_SRC = REPO_ROOT / "kernels" / "vr_s2d_u8.c"
+KERNEL_LD = REPO_ROOT / "kernels" / "vr_s2d_u8.ld"
 SDK_INCLUDE = REPO_ROOT / "upstream" / "framenpu-cdsp" / "src" / "framenpu_cdsp" / "sdk" / "include"
 
 HEXAGON_FLAGS = (

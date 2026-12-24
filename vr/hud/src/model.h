@@ -86,10 +86,11 @@ int clampRoi(int roi);
 double clampSharpness(double sh);
 
 struct Preset {
+    uint32_t appid;       // Steam AppID this curated preset was hardware-validated on
     const char* id;
     const char* title;
-    const char* caption;  // short tile caption, e.g. "120 Hz"
-    const char* name;     // tile name without the refresh rate
+    const char* caption;  // short tile caption, e.g. "120 Hz · PERF"
+    const char* name;     // tile name, e.g. "Performance"
     const char* detail;
     const char* mode;
     const char* compare;
@@ -99,14 +100,42 @@ struct Preset {
     int renderPx;
     int targetPx;
     int hz;
+    int eyetrack;         // -1 = leave untouched, 0 = off, 1 = on
+    int fxaa;             // -1 = leave untouched, 0 = off, 1 = on
+    int compfuse;         // -1 = leave untouched, 0 = off, 1 = on
+    const char* compalgo; // "" = leave untouched, or "crisp" / "calm"
+    int fdm;              // -1 = leave untouched, 0 = off, 1 = on (Lepton hardware Adreno FDM)
+    int zerocopy;         // -1 = leave untouched, 0 = off, 1 = on (OpenVR zero-copy)
+    int alphass;          // -1 = leave untouched, 0 = off, 1 = on (Source AlphaSS)
+    int alphagaze;        // -1 = leave untouched, 0 = off, 1 = on
+    int affinity;         // -1 = leave untouched, 0 = off, 1 = on
+    bool hasBoostPreset;
+    GameBoostPreset boostPreset;
 };
-inline constexpr Preset kPresets[] = {
-    {"120hz_optical", "120 Hz Optical 1:1", "120 Hz", "Optical 1:1", "1920 \xE2\x86\x92 3024 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3024, 120},
-    {"90hz_battery", "90 Hz Battery Saver", "90 Hz", "Battery Saver", "1920 \xE2\x86\x92 3024 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3024, 90},
-    {"90hz_heavy_vk", "90 Hz Heavy Vulkan / UE4", "90 Hz", "Heavy Vulkan / UE4", "1728 \xE2\x86\x92 3024 \xC2\xB7 ROI 616", "sgsr1", "bilinear", 616, 0.45, 0, 1728, 3024, 90},
-    {"90hz_clarity_3408", "90 Hz Max Clarity 3408", "90 Hz", "Max Clarity 3408", "1920 \xE2\x86\x92 3408 \xC2\xB7 SGSR1", "sgsr1", "fgpu", 684, 0.45, 0, 1920, 3408, 90},
+
+// Hardware-validated per-title curated presets (no global dummy presets).
+inline constexpr Preset kCuratedPresets[] = {
+    // Half-Life 2: VR Mod (658920)
+    {658920u, "hl2vr_perf", "HL2VR 90 Hz Performance", "90 Hz \xC2\xB7 PERF", "Performance",
+     "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
+     1, 1, 0, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Perf},
+    {658920u, "hl2vr_bal", "HL2VR 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
+     "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Bal", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 80,
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Balanced},
+    {658920u, "hl2vr_qual", "HL2VR 72 Hz Quality", "72 Hz \xC2\xB7 QUAL", "Quality",
+     "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Full Grass", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Quality},
+
+    // Pistol Whip (1079800)
+    {1079800u, "pw_perf", "Pistol Whip 120 Hz Performance", "120 Hz \xC2\xB7 PERF", "Performance",
+     "1728 \xC2\xB7 1-Pass Crisp + FDM", "passthru", "catmull", 512, 1.00, 0, 1728, 2880, 120,
+     1, 0, 1, "crisp", 1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+    {1079800u, "pw_bal", "Pistol Whip 90 Hz Balanced", "90 Hz \xC2\xB7 BAL", "Balanced",
+     "1728 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "catmull", 512, 1.00, 0, 1728, 3024, 90,
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, false, GameBoostPreset::Off},
 };
-inline constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
+inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
+std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);
 LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base);
 
 struct HudPaths {

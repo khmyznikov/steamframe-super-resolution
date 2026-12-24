@@ -92,6 +92,7 @@ public:
     void setHz(int hz);
     void setEnabled(bool enable);
     void setCpuAffinity(bool enable);
+    void setFdm(bool enable);
     void setGameBoost(bool enable);
     void setGameBoostPreset(GameBoostPreset preset);
     void launchSelected();
@@ -137,6 +138,7 @@ private:
     void drawGameHeader(Ui& ui, const Rect& r);
     void drawPresets(Ui& ui, const Rect& r);
     float liveCardHeight() const;
+    float nextLaunchCardHeight() const;
     void drawLive(Ui& ui, const Rect& r);
     void drawNextLaunch(Ui& ui, const Rect& r);
     void drawToast(Ui& ui);
@@ -151,6 +153,10 @@ private:
     bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true);
     void card(Ui& ui, const Rect& r, const std::string& title, const std::string& hint);
     void rowLabel(Ui& ui, const Rect& r, const std::string& text);
+    void rowLabelInfo(Ui& ui, const std::string& id, const Rect& r, const std::string& text,
+                      const std::string& tipTitle, const std::string& tipBody);
+    void rightLabelInfo(Ui& ui, const std::string& id, const Rect& r, const std::string& text, Color col,
+                        const std::string& tipTitle, const std::string& tipBody);
 
     HudPaths paths_;
     SteamVrBridge* vr_;

@@ -1,7 +1,10 @@
+.env
 /assets/
+/build/
 /captures/
 /qairt/
 __pycache__/
+*.pyc
 *.bin
 *.dlc
 *.encodings

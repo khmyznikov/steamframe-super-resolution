@@ -91,8 +91,9 @@ void main() {
         return;
     }
 
-    // Keep fb.edgeSharpness live at +96 in FsharpBlock so Turnip UBO push layout matches vrcompositor!
-    float valveBase = (fb.edgeSharpness > 0.05) ? min(fb.edgeSharpness, 2.0) : 2.0;
+    // Keep fb.edgeSharpness (+96) live in FsharpBlock so Turnip UBO push layout matches vrcompositor,
+    // without letting SteamVR's internal hwSharpening scalar dilute our HUD sharpness tier!
+    float uboAnchor = clamp(fb.edgeSharpness, 0.0, 2.0) * 1e-4;
 
     // Strictly bound Crisp work to DrawSceneFoveated's eye-tracked foveal mesh (inAlpha > 0.02)!
     if (inAlpha <= 0.02) {
@@ -172,8 +173,9 @@ void main() {
     crispAddTap(r0,  vec2( 2.0,  0.0) - f, m, s); crispAddTap(r1,  vec2( 2.0,  1.0) - f, m, s);
     vec3 v = s.rgb / max(s.w, 1e-4);
 
-    // Restrained steepening (k <= 1.95) so continuous 80-120 Hz IMU async reprojection never stair-steps!
-    float k = 1.0 + edgeGate * clamp(0.32 * valveBase * kSharpMult, 0.15, 0.95);
+    // Match In-Layer Crisp's steepening curve across Low/Med/High kSharpMult = {0.65, 1.00, 1.40}
+    // (tier 0 -> k=1.72, tier 1 -> k=2.10, tier 2 -> k=2.54 vs In-Layer Crisp's 2.55).
+    float k = 1.0 + edgeGate * clamp(1.10 * kSharpMult + uboAnchor, 0.30, 1.55);
     vec3 mid = 0.5 * (lo + hi);
     vec3 dv = v - mid;
     vec3 halfSpan = 0.5 * (hi - lo);
@@ -182,7 +184,7 @@ void main() {
     float a = max(normDv.r, max(normDv.g, normDv.b));
     v = mid + dv * (k / ((1.0 + (k - 1.0) * min(a, 1.0)) * max(a, 1.0)));
 
-    float meshBlend = smoothstep(0.02, 0.22, inAlpha);
+    float meshBlend = smoothstep(0.02, 0.08, inAlpha);
     v = mix(bil, v, sdFade * edgeGate * meshBlend);
     outColor = vec4(fromPercep(v) * cb.colorScale.rgb, inAlpha);
 }

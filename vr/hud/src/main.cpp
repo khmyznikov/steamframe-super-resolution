@@ -81,7 +81,7 @@ void usage() {
         "  --write-manifest OUT --binary PATH --icon PATH\n"
         "  --print-launch-options APPID lepton|host|openvr\n"
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
-        "  --list-presets         print the 1-click presets (id mode compare roi sharpness hud render_px target_px hz)\n"
+        "  --list-presets         print curated per-game presets (appid id mode compare roi sharpness hud render_px target_px hz)\n"
         "  --status               print discovered games + telemetry as JSON\n"
         "  --verify-abi [JSON]    check pinned FnTables against a runtime openvr_api.json\n"
         "  --unregister           (SteamVR running) disable auto-launch + RemoveApplicationManifest\n",
@@ -587,9 +587,9 @@ int main(int argc, char** argv) {
         else if (a == "--verify-stock" && parseInt(next(), verifyStockAppid) && verifyStockAppid > 0) {}
         else if (a == "--status") status = true;
         else if (a == "--list-presets") {
-            for (const Preset& p : kPresets)
-                std::printf("%s %s %s %d %.2f %d %d %d %d\n", p.id, p.mode, p.compare, p.roi, p.sharpness, p.hud, p.renderPx,
-                            p.targetPx, p.hz);
+            for (const Preset& p : kCuratedPresets)
+                std::printf("%u %s %s %s %d %.2f %d %d %d %d\n", p.appid, p.id, p.mode, p.compare, p.roi, p.sharpness,
+                            p.hud, p.renderPx, p.targetPx, p.hz);
             return 0;
         }
         else if (a == "--unregister") unregister = true;

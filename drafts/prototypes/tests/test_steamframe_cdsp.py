@@ -55,7 +55,10 @@ def build_fake_qcom_elf(*, include_sequencer=True):
 class CdspProbeTests(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        cdsp.ensure_upstream_paths()
+        try:
+            cdsp.ensure_upstream_paths()
+        except ValueError as exc:
+            self.skipTest(str(exc))
         from framenpu_cdsp.profile import PROFILE
 
         self.real_profile = PROFILE
@@ -159,7 +162,10 @@ class CdspSmokeTests(unittest.TestCase):
                 self.assertEqual(exc.exception.code, 2)
 
     def test_smoke_checks_known_answers_and_reports_busy_without_cpu_fallback(self):
-        cdsp.ensure_upstream_paths()
+        try:
+            cdsp.ensure_upstream_paths()
+        except ValueError as exc:
+            self.skipTest(str(exc))
         import framenpu_cdsp
 
         a, b, bias, expected = cdsp.expected_hmx_tile()
@@ -186,7 +192,10 @@ class CdspSmokeTests(unittest.TestCase):
             self.assertIn("BUSY CDSP", stderr.getvalue())
 
     def test_coexist_interleave_yields_on_busy_without_failing(self):
-        cdsp.ensure_upstream_paths()
+        try:
+            cdsp.ensure_upstream_paths()
+        except ValueError as exc:
+            self.skipTest(str(exc))
         import framenpu_cdsp
 
         _, _, _, expected = cdsp.expected_hmx_tile()

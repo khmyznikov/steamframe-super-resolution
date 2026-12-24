@@ -387,6 +387,8 @@ def build_lepton_launch_options(layout: dict, *, fdm: bool = False) -> str:
     fdm_prefix = (
         "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
         "LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+        "LEPTON_ENV_FDM_DEBUG=enable "
+        "LEPTON_ENV_FOVE_LEVEL=med "
         if fdm
         else "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 "
         "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -497,17 +499,9 @@ def install_lepton_layer(
         _save_profiles_db(layout["profiles_json"], db)
         steam_app_applied = set_steam_app_launch_options(appid, launch_options, cdp_http=cdp_http)
 
-    daemon_cmd = (
-        f"sudo FNPU_HMX_MHZ=499.2 FNPU_AXI_MHZ=748.8 python3 -m scripts.sf_vr_cdspd "
-        f"--run-on-device --socket {layout['sock_host'].as_posix()} "
-        f"--kernel {(build_dir / 'vr_s2d_u8.bin').as_posix()} "
-        f"--weights {(build_dir / 'vr_s2d_u8.weights').as_posix()}"
-    )
     result = {
         "installed_android_so": str(layout["android_so"]),
         "manifest": str(layout["manifest_host"]),
-        "daemon_socket_host": str(layout["sock_host"]),
-        "daemon_start_cmd": daemon_cmd,
         "live_config_host": str(layout["live_host"]),
         "telemetry_host": str(layout["telemetry_host"]),
         "launch_options_file": str(layout["launch_options_file"]),

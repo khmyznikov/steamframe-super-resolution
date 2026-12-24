@@ -533,6 +533,17 @@ int main(int argc, char** argv) {
     CHECK(crispCompImg != stockImg);
     CHECK(crispCompImg != fusedImg);
 
+    // Verify Crisp steepening gain is governed by HUD sharpTier (not diluted when SteamVR edgeSharpness is low, e.g. 0.25f)
+    u5f[96 / 4] = 0.25f;
+    auto crispLowValveImg = renderOnce();
+    u5f[96 / 4] = 2.0f;
+    int maxValveDrift = 0;
+    for (int i = 0; i < 128 * 128 * 4; ++i) {
+        maxValveDrift = std::max(maxValveDrift, std::abs(int(crispCompImg[i]) - int(crispLowValveImg[i])));
+    }
+    std::printf("Crisp max pixel drift across edgeSharpness 2.0 vs 0.25: %d\n", maxValveDrift);
+    CHECK(maxValveDrift <= 1);
+
     // Check sky flat region (x=96, y=32, inAlpha=1.0 at center/interior): exact brightness preservation
     int stockSkyG = stockImg[(32 * 128 + 96) * 4 + 1];
     int fusedSkyG = fusedImg[(32 * 128 + 96) * 4 + 1];

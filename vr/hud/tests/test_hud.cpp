@@ -171,12 +171,16 @@ static void testLiveConfig() {
     CHECK_EQ(reloaded.extra.size(), 4u);
     CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\n") != std::string::npos);
 
-    CHECK_EQ(kPresetCount, 4);
-    for (const Preset& pr : kPresets) CHECK(!modeIsSplit(pr.mode));  // debug/split preset removed from the flyout
-    CHECK_EQ(kPresets[2].renderPx, 1728);
-    CHECK_EQ(kPresets[2].roi, 616);
-    CHECK_EQ(kPresets[3].targetPx, 3408);
-    CHECK_EQ(kPresets[0].hz, 120);
+    CHECK_EQ(kCuratedPresetCount, 5);
+    for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
+    CHECK(curatedPresetsForApp(0).empty());
+    CHECK(curatedPresetsForApp(885000).empty());
+    CHECK_EQ(curatedPresetsForApp(658920).size(), size_t(3));
+    CHECK_EQ(curatedPresetsForApp(1079800).size(), size_t(2));
+    CHECK_EQ(curatedPresetsForApp(1079800)[0]->hz, 120);
+    CHECK_EQ(curatedPresetsForApp(1079800)[0]->fdm, 1);
+    CHECK_EQ(curatedPresetsForApp(1079800)[1]->hz, 90);
+    CHECK_EQ(curatedPresetsForApp(1079800)[1]->fdm, 0);
 }
 
 static void testDiscovery() {
@@ -221,6 +225,7 @@ static void testLaunchOptionsAndProfiles() {
                          "env -u VK_INSTANCE_LAYERS %command%"));
     CHECK_EQ(buildLaunchOptions(p, 1079800, GameRuntime::LeptonAndroid, true, false, false, SF_ENGINE_UNITY, /*enableFdm=*/true),
              std::string("ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+                         "LEPTON_ENV_FDM_DEBUG=enable LEPTON_ENV_FOVE_LEVEL=med "
                          "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 "
                          "LEPTON_ENV_SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_1079800.ini "
@@ -675,16 +680,11 @@ static void testHudApp() {
         if (g.appid == 438100) vrchatEnabled = g.enabled && g.launchOptionsKnown;
     CHECK(vrchatEnabled);
 
-    // 1-click preset through the real layout: "90 Hz Battery Saver"
-    CHECK(d.click("preset.1"));
-    LiveConfig live = parseLiveIni(slurp(p.liveHost(885000)));
-    CHECK_EQ(live.mode, std::string("sgsr1"));
-    CHECK_EQ(live.roi, 684);
-    CHECK_EQ(live.renderPx, 1920);
-    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3024);
-    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 90);
-    CHECK_EQ(app.matchingPreset(), 1);
-    CHECK(!fileExists(p.liveHost(0)));
+    // Uncurated title (885000): zero dummy preset tiles rendered.
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w <= 0);
+    CHECK_EQ(app.matchingPreset(), -1);
+    LiveConfig live;
 
     // Mode / A/B / Split HUD live under the Advanced settings toggle.
     d.frame();
@@ -692,8 +692,10 @@ static void testHudApp() {
     CHECK(d.click("live.advanced"));
     CHECK(app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
-    CHECK(d.click("live.mode.2"));  // Catmull (index 2)
+    CHECK(d.click("live.mode.2"));  // bRCAS (index 2)
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("fgpu"));
+    d.frame();
+    CHECK(findWidget(ui, "live.compfuse").w <= 0);  // bRCAS runs in-layer only -> 1-Pass Fuse hidden!
     CHECK(d.click("live.ab.1"));
     CHECK(d.click("live.hud"));
     live = parseLiveIni(slurp(p.liveHost(885000)));
@@ -705,34 +707,50 @@ static void testHudApp() {
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
     CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0) keeps the A/B split -> sgsr1_split
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
-    // OpenXR (885000 LeptonAndroid) gates SGSR 2 (index 3, disabled), Gaze AlphaSS (disabled), and Zero-Copy (locked ON)!
-    CHECK(d.click("live.mode.3"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split")); // unchanged!
+    // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Gaze AlphaSS, Zero-Copy, CPU Affinity, and Boost!
+    d.frame();
+    CHECK(findWidget(ui, "live.mode.3").w <= 0);
+    CHECK(findWidget(ui, "live.mode.4").w <= 0);
+    CHECK(findWidget(ui, "live.alphagaze").w <= 0);
+    CHECK(findWidget(ui, "live.zerocopy").w <= 0);
+    CHECK(findWidget(ui, "game.affinity").w <= 0);
+    CHECK(findWidget(ui, "game.boost.0").w <= 0);
+    CHECK(findWidget(ui, "live.sharpness.info").w > 0);
+    CHECK(findWidget(ui, "live.mode.info").w > 0);
+    CHECK(findWidget(ui, "live.compfuse.info").w > 0);
     CHECK(d.click("live.mode.1"));  // switch back to crisp_split, then turn A/B off -> crisp!
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
     CHECK(d.click("live.ab.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
-    CHECK(d.click("live.mode.4"));  // passthru (index 4) never attaches _split
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("passthru"));
-    CHECK(d.click("live.mode.0"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.alphagaze")); // gated off on non-Source OpenXR!
-    CHECK(d.click("live.zerocopy"));  // locked Always Direct on OpenXR!
-    CHECK(d.click("live.compfuse"));  // Comp Fuse IS supported on OpenXR!
+    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse ON on Crisp -> passthru + compfuse=1 + compalgo=crisp!
     live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.mode, std::string("passthru"));
+    CHECK_EQ(live.getExtraStr("compalgo"), std::string("crisp"));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 1);
-    CHECK_EQ(live.getExtraInt("alphagaze", 0), 0);
-    CHECK_EQ(live.getExtraInt("zerocopy", 0), 0);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 1);
+    d.frame();
+    CHECK(findWidget(ui, "live.roi").w <= 0);  // ROI hidden while 1-Pass Fuse uses SteamVR's compositor mesh!
+    CHECK(findWidget(ui, "live.ab.0").w <= 0); // A/B hidden in 1-Pass Fuse!
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.compfuse"));
+    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse OFF -> back to 2-Pass In-Layer crisp!
     live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.mode, std::string("crisp"));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 0);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 0);
+    CHECK(d.click("live.mode.0"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.advanced"));
     CHECK(!app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();
+
+    d.frame();
+    CHECK(findWidget(ui, "next.render.info").w > 0);
+    CHECK(findWidget(ui, "next.target.info").w > 0);
+    CHECK(findWidget(ui, "game.fdm").w > 0);
+    CHECK(findWidget(ui, "game.fdm.info").w > 0);
+    CHECK(findWidget(ui, "game.affinity").w <= 0);
+    CHECK(findWidget(ui, "game.boost.0").w <= 0);
 
     // ROI hover description
     d.frame();
@@ -1001,14 +1019,49 @@ static void testHudApp() {
 
     CHECK(d.click("game.0"));
     CHECK_EQ(app.selectedAppId(), 0u);
-    CHECK(d.click("preset.0"));
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(0))).renderPx, 1920);
-    CHECK_EQ(app.matchingPreset(), 0);  // global entry ignores per-app SteamVR settings
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w <= 0);  // no global dummy presets on All games
+    CHECK_EQ(app.matchingPreset(), -1);
+
+    // Add curated Pistol Whip (1079800) APK and verify 120 Hz Performance (fdm=1) <-> 90 Hz Balanced (fdm=0) switching.
+    put(p.steamRoot + "/steamapps/appmanifest_1079800.acf", acf(1079800, "Pistol Whip", "Pistol Whip"));
+    put(p.steamRoot + "/steamapps/common/Pistol Whip/Pistol Whip.apk", "apk");
+    lo.opts[1079800] = "ENABLE_VULKAN_FDM_INJECTION_LAYER=0 LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 %command%";
+    CHECK(d.click("library.refresh"));
+    app.waitJobs();
+    d.frame();
+    app.selectApp(1079800);
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w > 0);
+    CHECK(findWidget(ui, "preset.1").w > 0);
+    CHECK(findWidget(ui, "preset.2").w <= 0);
+    CHECK(d.click("preset.0"));  // 120 Hz Performance: 1-Pass Passthru + Comp Fuse Crisp + Hardware FDM
+    app.waitJobs();
+    LiveConfig pwPerf = parseLiveIni(slurp(p.liveHost(1079800)));
+    CHECK_EQ(pwPerf.mode, std::string("passthru"));
+    CHECK_EQ(pwPerf.renderPx, 1728);
+    CHECK_EQ(pwPerf.getExtraInt("compfuse", 0), 1);
+    CHECK_EQ(pwPerf.getExtraStr("compalgo"), std::string("crisp"));
+    CHECK_EQ(pwPerf.getExtraInt("fdm", 0), 1);
+    CHECK_EQ(vr.settings["steam.app.1079800/resolutionOverride"], 2880);
+    CHECK_EQ(vr.settings["steam.app.1079800/preferredRefreshRate"], 120);
+    CHECK(lo.opts[1079800].find("LEPTON_ENV_FDM_DEBUG=enable LEPTON_ENV_FOVE_LEVEL=med") != std::string::npos);
+    CHECK_EQ(app.matchingPreset(), 0);
+
+    CHECK(d.click("preset.1"));  // 90 Hz Balanced: In-Layer Crisp, fdm=0
+    app.waitJobs();
+    LiveConfig pwBal = parseLiveIni(slurp(p.liveHost(1079800)));
+    CHECK_EQ(pwBal.mode, std::string("crisp"));
+    CHECK_EQ(pwBal.renderPx, 1728);
+    CHECK_EQ(pwBal.getExtraInt("compfuse", 1), 0);
+    CHECK_EQ(pwBal.getExtraInt("fdm", 1), 0);
+    CHECK_EQ(vr.settings["steam.app.1079800/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.1079800/preferredRefreshRate"], 90);
+    CHECK(lo.opts[1079800].find("LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos);
+    CHECK_EQ(app.matchingPreset(), 1);
 
     // Widget ids recorded for --dump-layout / integration tests
     d.frame();
-    CHECK(findWidget(ui, "preset.3").w > 0);
-    CHECK(findWidget(ui, "preset.4").w <= 0);
     CHECK(findWidget(ui, "library.refresh").w > 0);
     for (const auto& kv : ui.layout) {
         CHECK(kv.second.x >= 0 && kv.second.y >= 0);

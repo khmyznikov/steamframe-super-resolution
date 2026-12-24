@@ -1,13 +1,15 @@
 # steamframe-generator
 
-Research port of Vela upscaling and frame generation to Valve Steam Frame.
-This wrapper provides read-only SteamOS FastRPC and stock-firmware CDSP probes,
-opt-in QNN HTP and CDSP dispatch smoke tests, [offline 2× upscaler conformance
-and model splitting](#offline-quicksrnet-2-conformance), [stock-firmware CDSP
-trunk execution](#stock-firmware-cdsp-trunk-execution), and an [end-to-end
-Immersive VR OpenXR + zero-copy CDSP prototype](#end-to-end-immersive-vr-openxr-prototype).
-It uses prototype YCbCr/bilinear-initialized weights (VR-trained neural weights
-are not included).
+Eye-tracked VR super-resolution, compositor-fused upscaling, and a native SteamVR
+dashboard HUD (`sf_vr_hud`) for Valve Steam Frame (`Snapdragon 8 Gen 3` /
+`Adreno 750` / `SteamOS arm64`), supporting **Lepton Android OpenXR**, **Host /
+Proton OpenXR**, and **Proton / Legacy OpenVR** titles.
+
+> **Archived NPU Research:** Early Hexagon v75 CDSP (`@dsp_service`) / QuickSRNet /
+> `VRS2` super-resolution experiments and standalone tests live under
+> [`drafts/prototypes/`](./drafts/prototypes). The main [`vr/`](./vr) stack
+> builds purely with `g++`/`gcc`, `clang++` (Bionic), and `glslc` with zero
+> external submodules or Python ML dependencies.
 
 ## What is and isn't shared
 
@@ -584,7 +586,7 @@ python3 -m scripts.sf_vr_lepton uninstall --appid 885000
    | AppID | Installed Title | Runtime / Engine | Graphics & XR Binding | Status |
    | --- | --- | --- | --- | --- |
    | `885000` | *Synth Riders* | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `GL_SRGB8_ALPHA8`, `arraySize=2`) | **Verified (`120.1 FPS` @ `3024²`)** — reference Direct GLES 3.2 FBO title |
-   | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | **`XR_KHR_vulkan_enable2`** (`VK_FORMAT_R8G8B8A8_SRGB`, `arraySize=2`, offscreen Vulkan swapchain) | **Verified (`vk_direct: true`, `1728² → 3024² @ 90 Hz`, `10.07 ms` GPU, `17.36 W` `VPH`, `0` drops)** — zero-copy `VkRenderPass` (`2.19 ms` / `457 FPS` bench) |
+   | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | **`XR_KHR_vulkan_enable2`** (`VK_FORMAT_R8G8B8A8_SRGB`, `arraySize=2`, offscreen Vulkan swapchain) | **Verified @ `120.0 FPS / 0.1% reproj` (`1728²` 1-Pass `Comp Fuse Crisp` + Hardware Adreno Eye-Tracked FDM [`5.80 ms` GPU, `3.27 W` GPU, `0` drops], *Performance*) & `90.0 FPS / 0.0% reproj` (`1728² → 3024²` 5-Scissor FP16 In-Layer `Crisp` [`8.62 ms` GPU, `0` drops], *Balanced*)** |
    | `846470` | ***Moss VR*** | Lepton Android (`arm64`) / **Unreal Engine 4** | **`VulkanRHI` + OpenXR** (`XR_KHR_vulkan_enable`) | **Verified (`vk_direct: true`, `50 µs` draw, `0` drops)** — UE4 per-frame `xrEnumerateViewConfigurationViews` cached (`1920²/2160² → 3024² @ 90 Hz` sweet spot vs `2160²` stock) |
    | `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ `wineopenxr.so` $\to$ **Host Linux `XR_KHR_vulkan_enable(2)`** | **Verified (`vk_direct: true`, `1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`, `0` drops)** — Host `glibc` + Proton 11 ARM64 via `~/.local/share/openxr/1/api_layers/implicit.d/` |
    | `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `openvr_api.dll` $\to$ **`IVRCompositor_029` Vulkan (`BGRA8_SRGB` `2W×H` atlas)** | **Verified (`90.0 FPS`, `0%` reproj, `0` drops @ `1536² → 3024²` [`5.94 ms` GPU] & `3408²` [`6.80 ms` GPU] @ `90 Hz`)** — Zero-Copy `GetSubmitTexture` + Eye-Tracked `SGSR v1` via `sf_vr_hud` |
@@ -633,23 +635,29 @@ laser pointer.
   on input or animation and otherwise at the `2 Hz` telemetry rate.
 - **Controls:** The live ini is byte-identical to `scripts/sf_vr_lepton.py`
   (test-enforced):
-  - **Live (instant):** foveal ROI (hover the ⓘ for an explanation) and
-    sharpness. An **Advanced settings** toggle reveals the mode (SGSR →
-    `sgsr1`, Catmull → `fgpu`), A/B compare (Off, or Catmull on the left
-    half → `<mode>_split` + `compare=catmull`) and the split HUD. Per-app
+  - **Live (instant):** foveal ROI and sharpness, each with hoverable `(i)`
+    tooltips. An **Advanced settings** toggle reveals only the controls supported
+    by the selected game's runtime/engine: **Mode** (`SGSR 1` | `Crisp` | `bRCAS`,
+    plus `SGSR 2` on OpenVR titles), **A/B compare** (`Off` | `Split`),
+    **Split / Foveal HUD**, **Eye Track**, **Gaze AlphaSS** (Source Engine only),
+    **Zero-Copy** (OpenVR only — OpenXR is always direct), and **1-Pass Fuse**
+    (fuses `SGSR 1` / `Crisp` directly into SteamVR `vrcompositor`'s final lens
+    warp in 1 pass, or applies `Calm` lens reconstruction on `SGSR 2`). Per-app
     changes are written atomically (`tmp` + `rename`, `0644`) to isolated
     `live_<appid>.ini` files without mutating global `live.ini`, and disabling
     a game restores both its original Steam `LaunchOptions` and its original
     SteamVR `resolutionOverride` / `preferredRefreshRate` (`sf_vr_hud --verify-stock <appid>`
     audits 100% stock restoration). Source Engine boost logic is isolated in
     [`vr/engines/source/`](./vr/engines/source).
-  - **Next launch:** `render_px` (`1440`–`2160`) plus SteamVR
-    `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`
-    (`2160` / `2496` / `2880` / `3024` / `3408` px, `72` / `80` / `90` / `120` Hz), plus
-    per-title **CPU Affinity** (pins main thread to Cortex-X4 Prime `CPU 7` and
-    balances critical render / DXVK threads across Cortex-A720 `CPU 2–6`
-    avoiding `softapmanager`, both live and on launch) and a 4-way **Boost**
-    preset picker (`Off` / `Perf` / `Bal` / `Qual` — writes or cleanly restores
+  - **Next launch & per-runtime optimizations:** `render_px` (`1440`–`2160`) plus
+    SteamVR `IVRSettings::SetInt32("steam.app.<appid>", "resolutionOverride" | "preferredRefreshRate")`
+    (`2160` / `2496` / `2880` / `3024` / `3408` px, `72` / `80` / `90` / `120` Hz),
+    plus **Hardware FDM** on Lepton Android titles (`ENABLE_VULKAN_FDM_INJECTION_LAYER=1`
+    + `LEPTON_ENV_FDM_DEBUG=enable` + `LEPTON_ENV_FOVE_LEVEL=med` eye-tracked Adreno
+    Fragment Density Map), **CPU Affinity** on Host/Proton Linux titles (pins main
+    thread to Cortex-X4 Prime `CPU 7` and balances critical render / DXVK threads
+    across Cortex-A720 `CPU 2–6` avoiding `softapmanager`), and a 4-way **Boost**
+    preset picker on Source Engine titles (`Off` / `Perf` / `Bal` / `Qual` — writes or cleanly restores
     Source VR `sf_vr_boost.cfg` with Adreno LRZ `r_fastzreject 0`, `45 Hz`
     interpolated server ticks, `9×`-pixel `1.5×` shared 3D skybox, `Bal` VPK-extracted
     `env_cubemap` + `_rt_WaterRefraction` shoreline water overrides, tiered
@@ -663,8 +671,12 @@ laser pointer.
     Steam CEF fallback), applying its current Upscaler, CPU Affinity, and Boost
     Config toggles beforehand. (`sudo ./vr/hud/pin_softap_lp.sh` optionally
     confines `softapmanager` to LP efficiency cores `0–1` across reboots.)
-  - **One-click presets:** 120 Hz Optical 1:1, 90 Hz Battery Saver, 90 Hz
-    Heavy Vulkan / UE4 and 90 Hz Max Clarity 3408.
+  - **Curated per-title presets & user preset roadmap:** Untested global placeholder
+    presets have been removed. `sf_vr_hud` now shows **Curated Presets** only for
+    real-life hardware-validated titles:
+    - ***Half-Life 2: VR Mod* (`658920`):** `90 Hz Performance` (`1536² → 2880²`, `SGSR 1` + Boost `Perf`), `80 Hz Balanced` (`1728² → 2880²`, `SGSR 2` + Boost `Bal` CPU-safe grass & Fresnel shoreline water), and `72 Hz Quality` (`1728² → 2880²`, `SGSR 2` + Boost `Qual` full `1200u` grass & planar reflections).
+    - ***Pistol Whip* (`1079800`):** `120 Hz Performance` (`1728²` 1-pass `passthru` + Compositor-Fused `Crisp` + Hardware Adreno Eye-Tracked FDM `FDM_DEBUG=enable / FOVE_LEVEL=med` — `119.99 FPS`, `5.80 ms` GPU, `3.27 W`) and `90 Hz Balanced` (`1728² → 3024²` 5-scissor FP16 In-Layer `Crisp`, `fdm=0` — `89.98 FPS`, `0.0%` reproj).
+    - **Roadmap — User-Savable Presets (3 per-game slots):** Add 3 persistent per-AppID user preset slots (`Slot 1`–`Slot 3`) in `toolkit_profiles.json` (`user_presets.<appid>[0..2]`) so users can snapshot, rename, load, or clear any custom combination of `LiveConfig` + `target_px` + `hz` + `fdm` + `boost_preset` on any VR title directly from `sf_vr_hud`.
   - **Per-game layer toggle:** stages the Lepton Bionic layer, host glibc OpenXR
     layer, Proton/host OpenVR `libsf_vr_openvr_upscale.so` shim, and implicit
     Vulkan `libVkLayer_SF_vr_msrtss.so` layer (`VkLayer_SF_vr_msrtss.json`),
@@ -729,18 +741,16 @@ needs only glibc ≤ 2.43, which matches SteamOS `0.5.11`. The generated
 ### Host-only checks
 
 ```sh
-# FastRPC, stock-firmware CDSP, and VR bridge probes/mocked runners (no extra dependencies)
-python3 -m unittest discover -s tests -p 'test_steamframe_*.py' -v
-# All 39 tests, including CDSP Hexagon lane-oracle parity, s2d4 RS_TILES, VR VRS2/daemon/ELF/Lepton, and ONNX fixtures
-python3 -m pip install -r requirements-quicksrnet.txt
+# Lepton installer & live-config Python tests (stdlib only)
 python3 -m unittest discover -s tests -v
 # Native SteamVR flyout: C++ unit tests + headless Vulkan + mock-OpenVR session (needs g++, glslc, Vulkan headers)
 ./vr/hud/build_hud.sh /tmp/sf-vr-build/hud --test
+# Optional archived Hexagon v75 CDSP / QuickSRNet prototype tests
+PYTHONPATH=drafts/prototypes python3 -m unittest discover -s drafts/prototypes/tests -v
 ```
 
-These tests never load QAIRT or open devices. The three upstream repositories
-remain pinned git submodules; no build products, firmware, weights, models,
-or reference captures are added to this wrapper.
+No build products, firmware, weights, models, or reference captures are tracked
+in the repository.
 
 [vela-daemon]: https://github.com/zrprod9-cmyk/vela/blob/e1a70d9a4fce218abeb9988c2907c8424f219576/npu/src/fsr4npud.cpp
 [vela-checker]: https://github.com/zrprod9-cmyk/vela/blob/e1a70d9a4fce218abeb9988c2907c8424f219576/npu/src/fsr4npu_check.c

@@ -1,39 +1,40 @@
 #!/usr/bin/env bash
-# Build the Steam Frame Immersive VR CDSP + OpenXR layer + benchmark + native HUD flyout bundle into OUT_DIR.
+# Build the Steam Frame VR Upscaler (OpenXR + OpenVR + Compositor layers) + native HUD flyout bundle into OUT_DIR.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-/tmp/sf-vr-build}"
 mkdir -p "$OUT_DIR/spv"
 
-# 1. Compile Hexagon v75 cached uint8 s2d4 kernel + default weight blob (preserving trained VRS2 weights if present)
-PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel build \
-  --output "$OUT_DIR/vr_s2d_u8.bin" >/dev/null
-if [ ! -f "$OUT_DIR/vr_s2d_u8.weights" ] || [ "$(wc -c < "$OUT_DIR/vr_s2d_u8.weights")" -ne 155648 ] || [ "${SF_RESET_DEFAULT_WEIGHTS:-0}" = "1" ]; then
-  PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT" python3 -B -m scripts.vr_cdsp_kernel pack-weights \
-    --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
+NPU_CFLAGS=""
+if [ "${SF_ENABLE_NPU_PROTOTYPE:-0}" = "1" ]; then
+  NPU_CFLAGS="-DSF_ENABLE_NPU_PROTOTYPE=1"
+  PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT/drafts/prototypes" python3 -B -m scripts.vr_cdsp_kernel build \
+    --output "$OUT_DIR/vr_s2d_u8.bin" >/dev/null
+  if [ ! -f "$OUT_DIR/vr_s2d_u8.weights" ] || [ "$(wc -c < "$OUT_DIR/vr_s2d_u8.weights")" -ne 155648 ] || [ "${SF_RESET_DEFAULT_WEIGHTS:-0}" = "1" ]; then
+    PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$REPO_ROOT/drafts/prototypes" python3 -B -m scripts.vr_cdsp_kernel pack-weights \
+      --output "$OUT_DIR/vr_s2d_u8.weights" >/dev/null
+  fi
+  glslc -fshader-stage=compute -O "$REPO_ROOT/drafts/prototypes/shaders/pack_eye_s2d4_u8.comp"       -o "$OUT_DIR/spv/pack.spv"
+  glslc -fshader-stage=compute -O "$REPO_ROOT/drafts/prototypes/shaders/unpack_eye_foveated_u8.comp" -o "$OUT_DIR/spv/unpack.spv"
 fi
 
-# 2. Compile Turnip GLSL compute & graphics shaders -> SPIR-V -> C uint32 headers
-glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/pack_eye_s2d4_u8.comp"         -o "$OUT_DIR/spv/pack.spv"
-glslc -fshader-stage=compute  -O "$REPO_ROOT/vr/shaders/unpack_eye_foveated_u8.comp"   -o "$OUT_DIR/spv/unpack.spv"
+# 1. Compile Turnip GLSL graphics shaders -> SPIR-V -> C uint32 headers
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/upscale_fullscreen.vert"       -o "$OUT_DIR/spv/upscale_vert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/upscale_foveated.frag"         -o "$OUT_DIR/spv/upscale_frag.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_convert.frag"            -o "$OUT_DIR/spv/sgsr2_convert.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"            -o "$OUT_DIR/spv/sgsr2_upscale.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
-glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"            -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
-glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"           -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
-glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"               -o "$OUT_DIR/spv/fsharp_test_vert.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"           -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"          -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
+glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"              -o "$OUT_DIR/spv/fsharp_test_vert.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
 import struct, sys
 from pathlib import Path
 
 spv_dir = Path(sys.argv[1])
-for spv_name, hdr_name, sym in [
-    ("pack.spv",            "pack_eye_s2d4_u8_spv.h",         "kPackEyeSpv"),
-    ("unpack.spv",          "unpack_eye_foveated_u8_spv.h",   "kUnpackEyeSpv"),
+items = [
     ("upscale_vert.spv",    "upscale_fullscreen_vert_spv.h",  "kUpscaleVertSpv"),
     ("upscale_frag.spv",    "upscale_foveated_frag_spv.h",    "kUpscaleFragSpv"),
     ("sgsr2_convert.spv",   "sgsr2_convert_frag_spv.h",       "kSgsr2ConvertSpv"),
@@ -41,15 +42,21 @@ for spv_name, hdr_name, sym in [
     ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
     ("fsharp_vr_calm.spv",  "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
     ("fsharp_vr_crisp.spv", "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
-]:
+]
+if (spv_dir / "pack.spv").is_file() and (spv_dir / "unpack.spv").is_file():
+    items += [
+        ("pack.spv",   "pack_eye_s2d4_u8_spv.h",        "kPackEyeSpv"),
+        ("unpack.spv", "unpack_eye_foveated_u8_spv.h",  "kUnpackEyeSpv"),
+    ]
+for spv_name, hdr_name, sym in items:
     raw = (spv_dir / spv_name).read_bytes()
     words = struct.unpack(f"<{len(raw)//4}I", raw)
     body = ", ".join(f"0x{w:08x}u" for w in words)
     (spv_dir / hdr_name).write_text(f"#pragma once\n#include <stdint.h>\nstatic const uint32_t {sym}[] = {{{body}}};\n", encoding="utf-8")
 PY
 
-# 3. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
-g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti \
+# 2. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
+g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
   -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
   -lvulkan -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
@@ -84,7 +91,7 @@ if [ -f "$LEPTON_BIONIC_LIB/libc.so" ] && command -v clang++ >/dev/null 2>&1 && 
   mkdir -p "$OUT_DIR/android"
   CLANG_RES_INC="$(clang++ -print-resource-dir)/include"
   clang++ --target=aarch64-linux-android29 -march=armv8.2-a -mno-outline-atomics -std=c++17 -O3 -fPIC -fvisibility=hidden \
-    -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 \
+    -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 $NPU_CFLAGS \
     -nostdinc -isystem "$CLANG_RES_INC" -I/usr/include -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
     -c "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
     -o "$OUT_DIR/android/sf_vr_openxr_layer.o"

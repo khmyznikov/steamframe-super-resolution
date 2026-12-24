@@ -1,0 +1,129 @@
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+
+from scripts import sf_vr_capture as cap_mod
+from scripts import sf_vr_deploy as dep_mod
+from scripts import sf_vr_inspect_game as ins_mod
+
+
+class ContributorToolsTests(unittest.TestCase):
+    def test_deploy_source_tarball_includes_vr_and_excludes_drafts_and_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "vr" / "hud").mkdir(parents=True)
+            (root / "vr" / "build_vr.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "scripts").mkdir()
+            (root / "scripts" / "sf_vr_lepton.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "drafts" / "prototypes").mkdir(parents=True)
+            (root / "drafts" / "prototypes" / "old.py").write_text("y = 2\n", encoding="utf-8")
+            (root / "vr" / "build").mkdir()
+            (root / "vr" / "build" / "artifact.so").write_bytes(b"123")
+            (root / "README.md").write_text("# hi\n", encoding="utf-8")
+
+            raw = dep_mod.build_source_tarball(root)
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+                names = set(tf.getnames())
+                sh_info = tf.getmember("vr/build_vr.sh")
+                self.assertEqual(sh_info.mode, 0o755)
+            self.assertIn("vr/build_vr.sh", names)
+            self.assertIn("scripts/sf_vr_lepton.py", names)
+            self.assertIn("README.md", names)
+            self.assertFalse(any(n.startswith("drafts/") for n in names))
+            self.assertFalse(any("artifact.so" in n for n in names))
+
+    def test_capture_compare_generates_pr_markdown_with_stock_deltas(self):
+        stock = {
+            "appid": 1079800,
+            "label": "stock_90hz",
+            "vrsettings": {"resolutionOverride": 2160, "preferredRefreshRate": 90},
+            "summary": {
+                "fps": 89.9,
+                "reproj_pct": 0.0,
+                "dropped_frames": 0,
+                "app_gpu_ms": 6.79,
+                "layer_gpu_ms": None,
+                "comp_gpu_ms": 0.70,
+                "gpu_w": 4.50,
+                "total_vph_w": 18.80,
+                "gpu_temp_c": 81.2,
+                "fan_rpm": 10800,
+            },
+        }
+        perf = {
+            "appid": 1079800,
+            "label": "perf_120hz",
+            "vrsettings": {"resolutionOverride": 2880, "preferredRefreshRate": 120},
+            "layer_telemetry_end": {
+                "mode": "passthru",
+                "app_eye": [1728, 1728],
+                "compositor_eye": [2880, 2880],
+            },
+            "compositor_status_end": {"compfuse_on": True, "comp_algo": "crisp"},
+            "summary": {
+                "fps": 119.99,
+                "reproj_pct": 0.10,
+                "dropped_frames": 0,
+                "app_gpu_ms": 5.80,
+                "layer_gpu_ms": 0.0,
+                "comp_gpu_ms": 0.92,
+                "gpu_w": 3.27,
+                "total_vph_w": 16.31,
+                "gpu_temp_c": 78.3,
+                "fan_rpm": 9440,
+                "delta_orig_binds": 0,
+                "delta_fused_binds": 1926,
+            },
+        }
+        md = cap_mod.generate_comparison_markdown([stock, perf])
+        self.assertIn("`stock_90hz` *(base)*", md)
+        self.assertIn("1728² (1-Pass crisp) @ 120 Hz", md)
+        self.assertIn("FPS `+30.09`", md)
+        self.assertIn("GPU Power `-1.23 W`", md)
+        self.assertIn("1-Pass Fused Binds `1926`", md)
+
+    def test_inspect_markdown_renders_pipeline_and_warnings(self):
+        rep = {
+            "game": {
+                "appid": 1079800,
+                "name": "Pistol Whip",
+                "runtime": "lepton_android",
+                "engine": "unity",
+                "install_dir": "/home/steamos/.local/share/Steam/steamapps/common/Pistol Whip",
+                "apks": ["Pistol Whip.apk"],
+                "key_dlls": [],
+                "android_playerprefs": ["/data/prefs.xml"],
+                "vrsettings": {"resolutionOverride": 2880, "preferredRefreshRate": 120},
+            },
+            "running_processes": [
+                {
+                    "pid": 14403,
+                    "cmdline": "com.cloudheadgames.pistolwhip",
+                    "detected_graphics_stack": "vulkan_turnip",
+                    "relevant_env": {"FDM_DEBUG": "enable", "FOVE_LEVEL": "med"},
+                    "mapped_xr_and_layers": ["/system/lib64/libXrApiLayer_SF_vr_upscale.so"],
+                    "top_threads": [{"tid": 14420, "comm": "UnityGfxDeviceW", "cpu_core": 4, "ticks": 900}],
+                }
+            ],
+            "telemetry": {
+                "mode": "passthru",
+                "app_eye": [1728, 1728],
+                "compositor_eye": [2880, 2880],
+                "vk_direct": False,
+                "gles_direct": False,
+                "eyetrack_hw": True,
+            },
+            "warnings": ["Example warning"],
+        }
+        md = ins_mod.format_inspection_markdown(rep)
+        self.assertIn("Pipeline Inspection: Pistol Whip (`1079800`)", md)
+        self.assertIn("`vulkan_turnip`", md)
+        self.assertIn("UnityGfxDeviceW[CPU 4]", md)
+        self.assertIn("**WARNING:** Example warning", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

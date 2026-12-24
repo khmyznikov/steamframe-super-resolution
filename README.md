@@ -81,6 +81,7 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/sf-vr-upscale/build" \
 
 ## Further Documentation
 
+* [**Contributing & Optimizing New Games (Human + AI Agent Guide)**](./CONTRIBUTING.md) — Helper scripts, repository Agent Skills, and PR workflow for adding new VR titles.
 * [**Benchmarks & Tested Game Matrix**](./docs/BENCHMARKS.md) — Detailed FPS, GPU frame times, reprojection rates, and hardware power-rail measurements.
 * [**Architecture & Developer Guide**](./docs/ARCHITECTURE.md) — OpenXR/OpenVR/Vulkan layer design, shader math, eye-tracking plumbing, CLI flags, and test suites.
 * [**Archived Prototypes & NPU Experiments**](./drafts/prototypes/README.md) — Early Snapdragon Hexagon v75 CDSP / QuickSRNet / `VRS2` NPU research and retired shader experiments.

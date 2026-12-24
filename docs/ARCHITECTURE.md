@@ -24,7 +24,10 @@ vr/
 ├── hud/              # Native OpenVR overlay + Vulkan SDF dashboard UI (sf_vr_hud)
 └── tests/            # Hardware Vulkan/OpenXR/OpenVR/Compositor conformance & benchmark suites
 scripts/
-└── sf_vr_lepton.py   # CLI helper for Lepton Android staging, LaunchOptions, & live INI edits
+├── sf_vr_deploy.py        # Cross-platform sync, build, hardware test, & atomic headset deployer
+├── sf_vr_inspect_game.py  # Game runtime, engine, XR/graphics stack, & process inspector
+├── sf_vr_capture.py       # Standardized IVRCompositor + MAX34417 telemetry/log capturer & PR table builder
+└── sf_vr_lepton.py        # CLI helper for Lepton Android staging, LaunchOptions, & live INI edits
 drafts/prototypes/    # Archived Hexagon v75 CDSP / QuickSRNet / VRS2 NPU research
 ```
 

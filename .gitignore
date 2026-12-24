@@ -1,4 +1,5 @@
 .env
+/artifacts/
 /assets/
 /build/
 /captures/

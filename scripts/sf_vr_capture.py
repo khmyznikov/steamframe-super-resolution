@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""Capture standardized VR gameplay telemetry, power rails, and log artifacts on Steam Frame,
+and generate PR-ready Markdown comparison tables across Stock vs Curated Preset runs.
+
+Examples:
+  # Capture 10s (5x2s windows) of Stock baseline in a live level/track:
+  python scripts/sf_vr_capture.py capture --ssh steamos@10.86.200.233 --appid 1079800 \\
+    --label stock --duration 10 --output-dir artifacts/1079800
+
+  # Capture 10s of a candidate preset in the exact same level/track:
+  python scripts/sf_vr_capture.py capture --ssh steamos@10.86.200.233 --appid 1079800 \\
+    --label perf_120hz --duration 10 --output-dir artifacts/1079800
+
+  # Build a PR-ready Markdown A/B table comparing Stock vs presets:
+  python scripts/sf_vr_capture.py compare artifacts/1079800/stock.json \\
+    artifacts/1079800/perf_120hz.json --markdown artifacts/1079800/SUMMARY.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+REMOTE_CAPTURE_PY = r'''
+import ctypes, glob, json, math, os, subprocess, sys, time, struct
+
+req = json.loads(sys.stdin.read())
+appid = int(req["appid"])
+label = req["label"]
+duration = float(req["duration"])
+win_sec = float(req["window"])
+notes = req.get("notes") or ""
+steam_root = os.path.expanduser(req.get("steam_root") or "~/.local/share/Steam")
+shared_dir = os.path.join(steam_root, "logs", "sf-vr-openxr")
+
+def read_json_if(p):
+    if not os.path.isfile(p):
+        return None
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return None
+
+def read_text_if(p):
+    return open(p, encoding="utf-8", errors="ignore").read().strip() if os.path.isfile(p) else None
+
+def sample_hw():
+    def rnum(p):
+        try:
+            return float(open(p).read().strip())
+        except Exception:
+            return None
+
+    def sum_uw(paths):
+        vals = [rnum(p) for p in paths]
+        return round(sum(vals) * 1e-6, 3) if all(v is not None for v in vals) else None
+
+    fan_path, temp_path = None, None
+    for hm in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        nm = (read_text_if(os.path.join(hm, "name")) or "").lower()
+        if not fan_path and ("fan" in nm or "pwm" in nm) and os.path.isfile(os.path.join(hm, "fan1_input")):
+            fan_path = os.path.join(hm, "fan1_input")
+        if not temp_path and ("gpu" in nm or "gpuss" in nm) and os.path.isfile(os.path.join(hm, "temp1_input")):
+            temp_path = os.path.join(hm, "temp1_input")
+
+    gf = rnum("/sys/class/devfreq/3d00000.gpu/cur_freq")
+    gt = rnum(temp_path or "/sys/class/hwmon/hwmon29/temp1_input")
+    fn = rnum(fan_path or "/sys/class/hwmon/hwmon50/fan1_input")
+    return {
+        "total_vph_w": sum_uw(["/sys/class/hwmon/hwmon53/power1_input"]),
+        "gpu_w": sum_uw(["/sys/class/hwmon/hwmon52/power1_input"]),
+        "cpu_w": sum_uw([
+            "/sys/class/hwmon/hwmon51/power1_input",
+            "/sys/class/hwmon/hwmon51/power2_input",
+            "/sys/class/hwmon/hwmon51/power3_input",
+        ]),
+        "npu_w": sum_uw([
+            "/sys/class/hwmon/hwmon51/power4_input",
+            "/sys/class/hwmon/hwmon52/power2_input",
+        ]),
+        "gpu_mhz": int(gf // 1000000) if gf is not None else None,
+        "gpu_temp_c": round(gt / 1000.0, 1) if gt is not None else None,
+        "fan_rpm": int(fn) if fn is not None else None,
+    }
+
+cs_start = read_json_if(os.path.join(shared_dir, "compositor_status.json"))
+telem_start = read_json_if(os.path.join(shared_dir, f"telemetry_{appid}.json"))
+live_ini = read_text_if(os.path.join(shared_dir, f"live_{appid}.ini"))
+
+lib = ctypes.CDLL("/opt/steamvr/bin/linuxarm64/libopenvr_api.so")
+VR_InitInternal2 = lib.VR_InitInternal2
+VR_InitInternal2.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_char_p]
+VR_InitInternal2.restype = ctypes.c_uint32
+VR_ShutdownInternal = lib.VR_ShutdownInternal
+VR_GetGenericInterface = lib.VR_GetGenericInterface
+VR_GetGenericInterface.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+VR_GetGenericInterface.restype = ctypes.c_void_p
+
+err = ctypes.c_int(0)
+VR_InitInternal2(ctypes.byref(err), 2, None)
+if err.value != 0:
+    print(json.dumps({"error": f"VR_InitInternal2 failed with EVRInitError={err.value} (is SteamVR running?)"}))
+    sys.exit(1)
+
+windows = []
+hw_samples = []
+try:
+    comp = VR_GetGenericInterface(b"FnTable:IVRCompositor_027", ctypes.byref(err))
+    vt_c = ctypes.cast(comp, ctypes.POINTER(ctypes.c_void_p))
+    GetCumulativeStats = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)(vt_c[11])
+
+    n_win = max(1, int(round(duration / max(win_sec, 0.25))))
+    b0 = ctypes.create_string_buffer(112)
+    GetCumulativeStats(b0, 112)
+    t0 = time.monotonic()
+    prev_b, prev_t = b0, t0
+
+    for idx in range(1, n_win + 1):
+        time.sleep(win_sec)
+        bn = ctypes.create_string_buffer(112)
+        GetCumulativeStats(bn, 112)
+        tn = time.monotonic()
+        hw = sample_hw()
+        hw_samples.append(hw)
+        v1 = struct.unpack("<16I5dI4x", prev_b.raw)
+        v2 = struct.unpack("<16I5dI4x", bn.raw)
+        dt = max(tn - prev_t, 1e-6)
+        ds = v2[15] - v1[15]
+        dp = max(v2[1] - v1[1], 1)
+        denom_s = max(ds, 1)
+        windows.append({
+            "window": idx,
+            "dt_s": round(dt, 3),
+            "submits": int(ds),
+            "presents": int(v2[1] - v1[1]),
+            "fps": round(ds / dt, 2),
+            "app_gpu_ms": round((v2[20] - v1[20]) / denom_s, 3),
+            "app_cpu_ms": round((v2[19] - v1[19]) / denom_s, 3),
+            "comp_gpu_ms": round((v2[17] - v1[17]) / denom_s, 3),
+            "comp_cpu_ms": round((v2[16] - v1[16]) / denom_s, 3),
+            "reprojected": int(v2[3] - v1[3]),
+            "reproj_pct": round(100.0 * (v2[3] - v1[3]) / dp, 2),
+            "drops": int(v2[2] - v1[2]),
+            "gpu_mhz": hw["gpu_mhz"],
+        })
+        prev_b, prev_t = bn, tn
+
+    va = struct.unpack("<16I5dI4x", b0.raw)
+    vb = struct.unpack("<16I5dI4x", prev_b.raw)
+    total_dt = max(prev_t - t0, 1e-6)
+    total_sub = vb[15] - va[15]
+    total_pres = max(vb[1] - va[1], 1)
+    denom_sub = max(total_sub, 1)
+finally:
+    VR_ShutdownInternal()
+
+cs_end = read_json_if(os.path.join(shared_dir, "compositor_status.json"))
+telem_end = read_json_if(os.path.join(shared_dir, f"telemetry_{appid}.json"))
+
+def avg_key(k):
+    vals = [h[k] for h in hw_samples if h.get(k) is not None]
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+vrs = {}
+for vp in (
+    os.path.expanduser("~/.config/openvr/steamvr.vrsettings"),
+    os.path.expanduser("~/.config/openvr/config/steamvr.vrsettings"),
+    os.path.join(steam_root, "config", "steamvr.vrsettings"),
+):
+    d = read_json_if(vp)
+    if isinstance(d, dict):
+        vrs = d.get(f"steam.app.{appid}", {})
+        break
+
+delta_orig_binds = None
+delta_fused_binds = None
+if cs_start and cs_end and cs_start.get("pid") == cs_end.get("pid"):
+    delta_orig_binds = int(cs_end.get("orig_binds", 0)) - int(cs_start.get("orig_binds", 0))
+    delta_fused_binds = int(cs_end.get("fused_binds", 0)) - int(cs_start.get("fused_binds", 0))
+
+def tail_cmd(cmd):
+    p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+    return p.stdout.strip()
+
+logs_bundle = "\n".join([
+    "=== sf-vr-hud journal (last 30 lines) ===",
+    tail_cmd("journalctl --user -u sf-vr-hud -n 30 --no-pager 2>/dev/null || true"),
+    "",
+    "=== vrcompositor.txt (last 30 lines) ===",
+    tail_cmd(f"tail -n 30 {shlex.quote(os.path.join(steam_root, 'logs', 'vrcompositor.txt'))} 2>/dev/null || true"),
+]) if "shlex" in globals() else ""
+
+summary = {
+    "duration_s": round(total_dt, 2),
+    "frames_submitted": int(total_sub),
+    "frames_presented": int(vb[1] - va[1]),
+    "fps": round(total_sub / total_dt, 2),
+    "reprojected_frames": int(vb[3] - va[3]),
+    "reproj_pct": round(100.0 * (vb[3] - va[3]) / total_pres, 2),
+    "dropped_frames": int(vb[2] - va[2]),
+    "app_gpu_ms": round((vb[20] - va[20]) / denom_sub, 3),
+    "app_cpu_ms": round((vb[19] - va[19]) / denom_sub, 3),
+    "comp_gpu_ms": round((vb[17] - va[17]) / denom_sub, 3),
+    "comp_cpu_ms": round((vb[16] - va[16]) / denom_sub, 3),
+    "layer_gpu_ms": telem_end.get("last_gpu_upscale_ms") if isinstance(telem_end, dict) else None,
+    "total_vph_w": avg_key("total_vph_w"),
+    "gpu_w": avg_key("gpu_w"),
+    "cpu_w": avg_key("cpu_w"),
+    "npu_w": avg_key("npu_w"),
+    "gpu_mhz": int(round(avg_key("gpu_mhz"))) if avg_key("gpu_mhz") is not None else None,
+    "gpu_temp_c": avg_key("gpu_temp_c"),
+    "fan_rpm": int(round(avg_key("fan_rpm"))) if avg_key("fan_rpm") is not None else None,
+    "delta_orig_binds": delta_orig_binds,
+    "delta_fused_binds": delta_fused_binds,
+}
+
+j_hud = subprocess.run(["journalctl", "--user", "-u", "sf-vr-hud", "-n", "30", "--no-pager"], text=True, capture_output=True).stdout.strip()
+vrc_log = os.path.join(steam_root, "logs", "vrcompositor.txt")
+vrc_tail = "\n".join((read_text_if(vrc_log) or "").splitlines()[-30:])
+
+result = {
+    "schema_version": 1,
+    "appid": appid,
+    "label": label,
+    "notes": notes,
+    "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "vrsettings": vrs,
+    "live_ini": live_ini,
+    "summary": summary,
+    "windows": windows,
+    "layer_telemetry_start": telem_start,
+    "layer_telemetry_end": telem_end,
+    "compositor_status_start": cs_start,
+    "compositor_status_end": cs_end,
+    "logs": {
+        "sf_vr_hud_journal": j_hud,
+        "vrcompositor_tail": vrc_tail,
+    },
+}
+print(json.dumps(result, indent=2))
+'''
+
+
+def sanitize_label(label: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", label.strip())
+    if not clean:
+        raise ValueError("capture label must not be empty")
+    return clean
+
+
+def _fmt_val(v, suffix: str = "", fmt: str = ".2f") -> str:
+    if v is None:
+        return "—"
+    if isinstance(v, float):
+        return f"{v:{fmt}}{suffix}"
+    return f"{v}{suffix}"
+
+
+def format_resolution_tag(rec: dict) -> str:
+    telem = rec.get("layer_telemetry_end") or {}
+    vrs = rec.get("vrsettings") or {}
+    hz = vrs.get("preferredRefreshRate")
+    hz_s = f" @ {int(hz)} Hz" if hz else ""
+    app_eye = telem.get("app_eye")
+    comp_eye = telem.get("compositor_eye")
+    mode = telem.get("mode")
+    cs = rec.get("compositor_status_end") or {}
+    if app_eye and comp_eye:
+        if mode == "passthru" and cs.get("compfuse_on"):
+            return f"{app_eye[0]}² (1-Pass {cs.get('comp_algo', 'fuse')}){hz_s}"
+        return f"{app_eye[0]}² → {comp_eye[0]}² ({mode}){hz_s}"
+    res_ov = vrs.get("resolutionOverride")
+    return f"{res_ov}² stock{hz_s}" if res_ov else f"stock{hz_s}"
+
+
+def generate_comparison_markdown(captures: list[dict], *, baseline_label: str | None = None) -> str:
+    if not captures:
+        raise ValueError("at least one capture JSON is required")
+
+    base = None
+    if baseline_label:
+        base = next((c for c in captures if c.get("label") == baseline_label), None)
+    if base is None:
+        base = next((c for c in captures if "stock" in str(c.get("label", "")).lower()), captures[0])
+
+    appid = captures[0].get("appid", "?")
+    lines = [
+        f"## Hardware Telemetry Comparison (AppID `{appid}`)",
+        "",
+        "| Run / Preset | Pipeline & Hz | Real FPS | Reproj % | Drops | App GPU | Layer GPU | Comp GPU | GPU W | Total `VPH` | Temp / Fan |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for c in captures:
+        s = c["summary"]
+        lbl = f"**`{c['label']}`**" if c is not base else f"`{c['label']}` *(base)*"
+        tf = f"{_fmt_val(s.get('gpu_temp_c'), ' °C', '.1f')} / {_fmt_val(s.get('fan_rpm'), ' RPM')}"
+        lines.append(
+            f"| {lbl} | {format_resolution_tag(c)} "
+            f"| {_fmt_val(s.get('fps'))} "
+            f"| {_fmt_val(s.get('reproj_pct'), '%')} "
+            f"| {_fmt_val(s.get('dropped_frames'))} "
+            f"| {_fmt_val(s.get('app_gpu_ms'), ' ms')} "
+            f"| {_fmt_val(s.get('layer_gpu_ms'), ' ms')} "
+            f"| {_fmt_val(s.get('comp_gpu_ms'), ' ms')} "
+            f"| {_fmt_val(s.get('gpu_w'), ' W')} "
+            f"| {_fmt_val(s.get('total_vph_w'), ' W')} "
+            f"| {tf} |"
+        )
+
+    if len(captures) > 1 and base in captures:
+        bs = base["summary"]
+        lines += ["", f"### Deltas vs `{base['label']}`"]
+        for c in captures:
+            if c is base:
+                continue
+            s = c["summary"]
+            parts = []
+            if s.get("fps") is not None and bs.get("fps") is not None:
+                parts.append(f"FPS `{s['fps'] - bs['fps']:+.2f}`")
+            if s.get("reproj_pct") is not None and bs.get("reproj_pct") is not None:
+                parts.append(f"Reproj `{s['reproj_pct'] - bs['reproj_pct']:+.2f}%`")
+            if s.get("app_gpu_ms") is not None and bs.get("app_gpu_ms") is not None:
+                parts.append(f"App GPU `{s['app_gpu_ms'] - bs['app_gpu_ms']:+.2f} ms`")
+            if s.get("gpu_w") is not None and bs.get("gpu_w") is not None:
+                parts.append(f"GPU Power `{s['gpu_w'] - bs['gpu_w']:+.2f} W`")
+            if s.get("total_vph_w") is not None and bs.get("total_vph_w") is not None:
+                parts.append(f"Total VPH `{s['total_vph_w'] - bs['total_vph_w']:+.2f} W`")
+            if s.get("delta_fused_binds"):
+                parts.append(f"1-Pass Fused Binds `{s['delta_fused_binds']}` (`orig={s.get('delta_orig_binds', 0)}`)")
+            lines.append(f"- **`{c['label']}`:** " + ", ".join(parts))
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _run_remote_capture(payload: dict, *, ssh: str | None, ssh_key: str | None) -> dict:
+    if ssh:
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        if ssh_key:
+            cmd += ["-i", os.path.expanduser(ssh_key)]
+        cmd += [ssh, f"python3 -c {shlex.quote(REMOTE_CAPTURE_PY)}"]
+        proc = subprocess.run(cmd, input=json.dumps(payload).encode("utf-8"), capture_output=True, check=False)
+    else:
+        proc = subprocess.run(
+            [sys.executable, "-c", REMOTE_CAPTURE_PY],
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 and not out:
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+        raise RuntimeError(f"capture failed (rc={proc.returncode})")
+    return json.loads(out)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Capture Steam Frame VR telemetry/log artifacts and build PR comparison tables.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    cap = sub.add_parser("capture", help="Sample passive IVRCompositor + MAX34417 telemetry & logs on Steam Frame")
+    target = cap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--ssh", help="SSH target, e.g. steamos@10.86.200.233")
+    target.add_argument("--local", action="store_true", help="Run directly on the Steam Frame")
+    cap.add_argument("--ssh-key", default=None, help="Optional SSH private key path")
+    cap.add_argument("--appid", type=int, required=True, help="Steam AppID being profiled")
+    cap.add_argument("--label", required=True, help="Artifact label, e.g. stock, perf_120hz, bal_90hz")
+    cap.add_argument("--duration", type=float, default=8.0, help="Total capture duration in seconds (default 8.0)")
+    cap.add_argument("--window", type=float, default=2.0, help="Per-window interval in seconds (default 2.0)")
+    cap.add_argument("--notes", default="", help="Scene/map/track description stored in artifact metadata")
+    cap.add_argument("--steam-root", default="~/.local/share/Steam", help="Steam root on target")
+    cap.add_argument("--output-dir", type=Path, required=True, help="Local folder to write <label>.json and <label>.logs.txt")
+
+    cmp_p = sub.add_parser("compare", help="Generate a PR-ready Markdown comparison table from capture JSON files")
+    cmp_p.add_argument("files", nargs="+", type=Path, help="Capture JSON files (e.g. stock.json perf_120hz.json bal_90hz.json)")
+    cmp_p.add_argument("--baseline", default=None, help="Explicit baseline label (defaults to first '*stock*' label or first file)")
+    cmp_p.add_argument("--markdown", type=Path, default=None, help="Optional output path to save the Markdown table")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.cmd == "capture":
+        lbl = sanitize_label(args.label)
+        ssh = args.ssh if not args.local else None
+        data = _run_remote_capture(
+            {
+                "appid": args.appid,
+                "label": lbl,
+                "duration": args.duration,
+                "window": args.window,
+                "notes": args.notes,
+                "steam_root": args.steam_root,
+            },
+            ssh=ssh,
+            ssh_key=args.ssh_key,
+        )
+        if "error" in data:
+            sys.stderr.write(json.dumps(data, indent=2) + "\n")
+            return 1
+
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        logs = data.pop("logs", {})
+        json_path = args.output_dir / f"{lbl}.json"
+        log_path = args.output_dir / f"{lbl}.logs.txt"
+        json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        log_body = (
+            "=== sf-vr-hud journal (last 30 lines) ===\n"
+            + (logs.get("sf_vr_hud_journal") or "(empty)")
+            + "\n\n=== vrcompositor.txt (last 30 lines) ===\n"
+            + (logs.get("vrcompositor_tail") or "(empty)")
+            + "\n"
+        )
+        log_path.write_text(log_body, encoding="utf-8")
+        print(generate_comparison_markdown([data]))
+        print(f"Saved {json_path} and {log_path}")
+        return 0
+
+    if args.cmd == "compare":
+        captures = [json.loads(p.read_text(encoding="utf-8")) for p in args.files]
+        md = generate_comparison_markdown(captures, baseline_label=args.baseline)
+        if args.markdown:
+            args.markdown.parent.mkdir(parents=True, exist_ok=True)
+            args.markdown.write_text(md, encoding="utf-8")
+        sys.stdout.write(md)
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

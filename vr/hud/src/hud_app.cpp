@@ -1142,26 +1142,35 @@ void HudApp::rightLabelInfo(Ui& ui, const std::string& id, const Rect& r, const 
 // ---------------------------------------------------------------------------------------------
 // Layout
 
+namespace {
+
+void drawSrlFoveaMark(DrawList& dl, const Rect& g) {
+    const Color white = rgb(0xFFFFFF);
+    const Color steamBlue = rgb(0x1A9FFF);
+    const float arm = g.w * 0.64f;
+    const float th = g.w * 0.19f;
+    // Upper-left Steam Frame bracket (┌)
+    dl.rrect(Rect{g.x, g.y, arm, th}, 0.0f, white);
+    dl.rrect(Rect{g.x, g.y, th, arm}, 0.0f, white);
+    // Lower-right opposing bracket (┘)
+    dl.rrect(Rect{g.right() - arm, g.bottom() - th, arm, th}, 0.0f, white);
+    dl.rrect(Rect{g.right() - th, g.bottom() - arm, th, arm}, 0.0f, white);
+    // Centered eye-tracked pupil
+    dl.circle(g.cx(), g.cy(), g.w * 0.205f, steamBlue);
+}
+
+}  // namespace
+
 void HudApp::drawIcon(DrawList& dl, const FontAtlas& font, float size) const {
+    (void)font;
     const Theme t;
     float s = size / 256.0f;
     Rect bg{8 * s, 8 * s, 240 * s, 240 * s};
-    dl.shadow(Rect{bg.x, bg.y + 4 * s, bg.w, bg.h}, 56 * s, 8 * s, rgb(0x000000, 0.5f));
-    dl.rrect(bg, 56 * s, rgb(0x22344A), rgb(0x0C131B));
-    dl.stroke(bg, 56 * s, 3 * s, withAlpha(t.accentHi, 0.55f));
-    float th = 14 * s;
-    float a = 62 * s, b = 194 * s, l = 34 * s;
-    Color c = t.accentHi;
-    dl.line(a, a, a + l, a, th, c);
-    dl.line(a, a, a, a + l, th, c);
-    dl.line(b, a, b - l, a, th, c);
-    dl.line(b, a, b, a + l, th, c);
-    dl.line(a, b, a + l, b, th, c);
-    dl.line(a, b, a, b - l, th, c);
-    dl.line(b, b, b - l, b, th, c);
-    dl.line(b, b, b, b - l, th, c);
-    dl.textIn(font, Rect{0, 92 * s, size, 72 * s}, 78 * s, rgb(0xFFFFFF), "SR", Align::Center, 1.4f * s);
-    dl.rrect(Rect{100 * s, 176 * s, 56 * s, 8 * s}, 4 * s, t.accent);
+    dl.shadow(Rect{bg.x, bg.y + 4 * s, bg.w, bg.h}, 54 * s, 8 * s, rgb(0x000000, 0.55f));
+    dl.rrect(bg, 54 * s, rgb(0x05070A), rgb(0x000000));
+    dl.stroke(bg, 54 * s, 2.5f * s, withAlpha(t.strokeHi, 0.75f));
+    float pad = 54 * s;
+    drawSrlFoveaMark(dl, Rect{pad, pad, size - 2.0f * pad, size - 2.0f * pad});
 }
 
 void HudApp::drawBackground(Ui& ui) {
@@ -1176,10 +1185,11 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
     card(ui, r, "", "");
     Rect badge{r.x + 18, r.y + 14, 48, 48};
-    ui.dl.shadow(Rect{badge.x, badge.y + 3, badge.w, badge.h}, 14, 6, withAlpha(t.accent, 0.35f));
-    ui.dl.rrect(badge, 14, t.accentHi, t.accentDeep);
-    ui.dl.textIn(ui.font, badge, 20, rgb(0xFFFFFF), "SR", Align::Center, 0.7f);
-    ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 360, 48}, kTitle, t.text, "Upscaler", Align::Left, 0.45f);
+    ui.dl.shadow(Rect{badge.x, badge.y + 3, badge.w, badge.h}, 12, 6, rgb(0x000000, 0.45f));
+    ui.dl.rrect(badge, 12, rgb(0x05070A), rgb(0x000000));
+    ui.dl.stroke(badge, 12, 1.2f, withAlpha(t.strokeHi, 0.8f));
+    drawSrlFoveaMark(ui.dl, badge.inset(10.0f));
+    ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 420, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
 
     // Status pills (right aligned): running game + display refresh
     std::string running = "No VR game running";

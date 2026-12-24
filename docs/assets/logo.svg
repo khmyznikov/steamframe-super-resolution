@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="96" height="96" role="img" aria-label="SteamFrame Super Resolution Layer (SRL)">
+  <rect x="4" y="4" width="152" height="152" rx="34" fill="#000000" stroke="#223040" stroke-width="2.5"/>
+  <g transform="translate(34, 34) scale(0.92)">
+    <!-- Upper-left Steam Frame bracket -->
+    <path fill="#FFFFFF" d="M0 0H64V19H19V64H0Z"/>
+    <!-- Lower-right opposing bracket -->
+    <path fill="#FFFFFF" d="M100 100H36V81H81V36H100Z"/>
+    <!-- Eye-tracked focal pupil -->
+    <circle fill="#1A9FFF" cx="50" cy="50" r="20.5"/>
+  </g>
+</svg>

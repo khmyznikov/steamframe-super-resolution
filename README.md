@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./docs/assets/logo.svg" width="84" height="84" alt="SRL Logo" />
+</p>
+
 # SteamFrame Super Resolution Layer (SRL)
 
 Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.

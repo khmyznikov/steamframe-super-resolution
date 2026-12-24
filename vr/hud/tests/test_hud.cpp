@@ -240,14 +240,14 @@ static void testLaunchOptionsAndProfiles() {
                          "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json taskset -c 2-7 %command%"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
     // Non-Source OpenVR title (450390 The Lab): MUST NOT enable SF_VR_ENABLE_VK_OPT or source_dxvk9 by default!
     CHECK_EQ(buildLaunchOptions(p, 450390, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_450390.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_450390.json taskset -c 2-7 %command%"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_450390.json PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 1, GameRuntime::LeptonAndroid)));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy)));
     CHECK(launchOptionsEnabled("ENABLE_SF_VR_UPSCALE=1 %command%")); // legacy marker still recognized for clean migration
@@ -999,6 +999,7 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
     CHECK(lo.opts[450390].find("-nouserclip +exec sf_vr_boost.cfg") != std::string::npos);
+    CHECK(lo.opts[450390].find("PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
 
     // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));
@@ -1047,9 +1048,9 @@ static void testHudApp() {
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
-        CHECK(planOn[5002] == std::vector<int>({2, 3, 5, 6}));
-        CHECK(planOn[5003] == std::vector<int>({2, 3, 5, 6}));
-        CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));
+        CHECK(planOn[5002] == std::vector<int>({2, 3}));        // 3.15 GHz fastPool minus softapCore(4)
+        CHECK(planOn[5003] == std::vector<int>({2, 3}));        // dxvk-cs on 3.15 GHz fastPool minus softapCore(4)
+        CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across full A720 renderPool
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));

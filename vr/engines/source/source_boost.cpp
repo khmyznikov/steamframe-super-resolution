@@ -279,7 +279,7 @@ void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::s
                 if (!wantDir || entryLen > (256u << 10)) continue;
 
                 std::string relKey = pathLo + "/" + toLower(fn) + ".vmt";
-                if (!seenVmts.insert(relKey).second) continue;
+                if (seenVmts.find(relKey) != seenVmts.end()) continue;
 
                 std::string raw = preload;
                 if (entryLen > 0) {
@@ -300,6 +300,7 @@ void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::s
                         raw += tail;
                     }
                 }
+                seenVmts.insert(relKey);
 
                 std::string rewritten;
                 if (rewriteWaterVmtForBalanced(raw, rewritten)) {

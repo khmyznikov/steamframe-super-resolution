@@ -464,14 +464,45 @@ int main(int argc, char** argv) {
     runPass(eyeView, 1728, 1728, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 50);
     CHECK(std::fabs(gLastPushedGazeX - (0.50f * 1728.0f)) < 0.5f);
 
-    // 4. msrtss=0 MUST NOT tag VkImages with VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT (preserves Adreno UBWC)!
-    writeText(livePath, "engine=source_dxvk9\nalphagaze=1\nmsrtss=0\n");
+    // 4. Verify command-buffer reuse resets stale non-default app VRS state AND suppresses gaze push outside rendering!
+    auto pfnSetFsr  = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(nli.pfnGetDeviceProcAddr(dev, "vkCmdSetFragmentShadingRateKHR"));
+    auto pfnResetCb = reinterpret_cast<PFN_vkResetCommandBuffer>(nli.pfnGetDeviceProcAddr(dev, "vkResetCommandBuffer"));
+    CHECK(pfnSetFsr && pfnResetCb);
+    {
+        VkExtent2D stale4x4 = {4u, 4u};
+        VkFragmentShadingRateCombinerOpKHR repOps[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR
+        };
+        pfnSetFsr(cb, &stale4x4, repOps);
+        CHECK(gCurFragRate.width == 4u && gCurFragRate.height == 4u);
+
+        // Reset + BeginCommandBuffer MUST initialize shading rate back to 1x1 and clear stale 4x4 appFragSize!
+        CHECK(pfnResetCb(cb, 0) == VK_SUCCESS);
+        CHECK(pfnBeginCb(cb, &cbbi) == VK_SUCCESS);
+        CHECK(gCurFragRate.width == 1u && gCurFragRate.height == 1u);
+
+        // Binding descriptors OUTSIDE BeginRendering..EndRendering must NOT push auxiliary gaze constants!
+        gLastPushedGazeX = -999.0f;
+        pfnBindDs(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 0, nullptr, 0, nullptr);
+        CHECK(std::fabs(gLastPushedGazeX - (-999.0f)) < 0.01f);
+
+        // Water pass after reset must shade at 2x2 and restore 1x1 (NOT stale 4x4!) on EndRendering!
+        runPass(waterView, 1024, 1024, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 8);
+        CHECK(gFragRateDuringPass.width == 2u && gFragRateDuringPass.height == 2u);
+        CHECK(gCurFragRate.width == 1u && gCurFragRate.height == 1u);
+    }
+
+    // 5. msrtss=0 MUST NOT tag VkImages with MSRTSS bit (preserves Adreno UBWC), and watervrs=0 disables 2x2 water VRS!
+    writeText(livePath, "engine=source_dxvk9\nalphagaze=1\nmsrtss=0\nwatervrs=0\n");
     timespec waitPoll = {0, 270000000L};
     nanosleep(&waitPoll, nullptr);
     VkImage ubwcEyeImg = VK_NULL_HANDLE;
     VkImageView ubwcEyeView = VK_NULL_HANDLE;
     CHECK(makeImgAndView(1728, 1728, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &ubwcEyeImg, &ubwcEyeView) == 0);
     CHECK((gLastImageFlags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) == 0);
+    runPass(waterView, 1024, 1024, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 4);
+    CHECK(gFragRateDuringPass.width == 1u && gFragRateDuringPass.height == 1u);
 
     pfnDestroyDev(dev, nullptr);
     pfnDestroyInst(inst, nullptr);

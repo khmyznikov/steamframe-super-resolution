@@ -89,6 +89,88 @@ def sample_hw():
         "fan_rpm": int(fn) if fn is not None else None,
     }
 
+def sample_proc_kernel_stats(pid):
+    if not pid or pid <= 0 or not os.path.isdir(f"/proc/{pid}"):
+        return None
+    drm_clients = {}
+    for fd_p in glob.glob(f"/proc/{pid}/fdinfo/*"):
+        try:
+            txt = open(fd_p, encoding="utf-8", errors="ignore").read()
+            if "drm-engine-gpu:" not in txt:
+                continue
+            cid = fd_p
+            eng_ns = None
+            for ln in txt.splitlines():
+                if ln.startswith("drm-client-id:"):
+                    cid = ln.split(":", 1)[1].strip()
+                elif ln.startswith("drm-engine-gpu:"):
+                    parts = ln.split(":", 1)[1].strip().split()
+                    if parts:
+                        eng_ns = int(parts[0])
+            if eng_ns is not None:
+                drm_clients[cid] = max(drm_clients.get(cid, 0), eng_ns)
+        except Exception:
+            pass
+    gpu_busy_ns = sum(drm_clients.values()) if drm_clients else None
+
+    main_comm = read_text_if(f"/proc/{pid}/comm") or ""
+    threads = {}
+    best_worker_tid = None
+    best_worker_run = -1
+    for t_entry in os.listdir(f"/proc/{pid}/task"):
+        if not t_entry.isdigit():
+            continue
+        tid = int(t_entry)
+        try:
+            tc = (read_text_if(f"/proc/{pid}/task/{tid}/comm") or "").strip()
+            ss = (read_text_if(f"/proc/{pid}/task/{tid}/schedstat") or "").split()
+            if len(ss) < 2:
+                continue
+            run_ns, wait_ns = int(ss[0]), int(ss[1])
+            threads[tid] = (tc, run_ns, wait_ns)
+            if tid != pid and tc not in ("dxvk-cs", "dxvk-submit", "dxvk-queue", "vkd3d_queue"):
+                if (main_comm and tc == main_comm) or tc.startswith("RenderThread") or tc.startswith("UnityGfx"):
+                    if run_ns > best_worker_run:
+                        best_worker_run = run_ns
+                        best_worker_tid = tid
+        except Exception:
+            pass
+
+    def sum_role(pred):
+        r_sum, w_sum, found = 0, 0, False
+        for tid, (tc, r_ns, w_ns) in threads.items():
+            if pred(tid, tc):
+                r_sum += r_ns
+                w_sum += w_ns
+                found = True
+        return (r_sum, w_sum) if found else None
+
+    return {
+        "pid": pid,
+        "gpu_busy_ns": gpu_busy_ns,
+        "main": sum_role(lambda tid, tc: tid == pid),
+        "worker": sum_role(lambda tid, tc: best_worker_tid is not None and tid == best_worker_tid),
+        "dxvk_cs": sum_role(lambda tid, tc: tc == "dxvk-cs"),
+        "dxvk_submit": sum_role(lambda tid, tc: tc == "dxvk-submit"),
+    }
+
+def diff_kernel_stats(k_prev, k_cur, denom_s):
+    if not k_prev or not k_cur or k_prev.get("pid") != k_cur.get("pid") or denom_s <= 0:
+        return {}
+    out = {}
+    if k_prev.get("gpu_busy_ns") is not None and k_cur.get("gpu_busy_ns") is not None:
+        dg = k_cur["gpu_busy_ns"] - k_prev["gpu_busy_ns"]
+        if dg >= 0:
+            out["gpu_busy_ms"] = round((dg * 1e-6) / denom_s, 3)
+    for role in ("main", "worker", "dxvk_cs", "dxvk_submit"):
+        a, b = k_prev.get(role), k_cur.get(role)
+        if a is not None and b is not None:
+            dr, dw = b[0] - a[0], b[1] - a[1]
+            if dr >= 0 and dw >= 0:
+                out[f"{role}_cpu_ms"] = round((dr * 1e-6) / denom_s, 3)
+                out[f"{role}_rq_wait_ms"] = round((dw * 1e-6) / denom_s, 3)
+    return out
+
 cs_start = read_json_if(os.path.join(shared_dir, "compositor_status.json"))
 telem_start = read_json_if(os.path.join(shared_dir, f"telemetry_{appid}.json"))
 live_ini = read_text_if(os.path.join(shared_dir, f"live_{appid}.ini"))
@@ -118,23 +200,32 @@ try:
     n_win = max(1, int(round(duration / max(win_sec, 0.25))))
     b0 = ctypes.create_string_buffer(112)
     GetCumulativeStats(b0, 112)
+    va0 = struct.unpack("<16I5dI4x", b0.raw)
+    k0 = sample_proc_kernel_stats(int(va0[0]))
     t0 = time.monotonic()
-    prev_b, prev_t = b0, t0
+    prev_b, prev_t, prev_k = b0, t0, k0
 
     for idx in range(1, n_win + 1):
-        time.sleep(win_sec)
+        sub_steps = max(1, int(round(win_sec / 0.25)))
+        step_dt = win_sec / sub_steps
+        win_hw = []
+        for _ in range(sub_steps):
+            time.sleep(step_dt)
+            hw_s = sample_hw()
+            hw_samples.append(hw_s)
+            win_hw.append(hw_s)
         bn = ctypes.create_string_buffer(112)
         GetCumulativeStats(bn, 112)
         tn = time.monotonic()
-        hw = sample_hw()
-        hw_samples.append(hw)
         v1 = struct.unpack("<16I5dI4x", prev_b.raw)
         v2 = struct.unpack("<16I5dI4x", bn.raw)
+        kn = sample_proc_kernel_stats(int(v2[0]))
         dt = max(tn - prev_t, 1e-6)
         ds = v2[15] - v1[15]
         dp = max(v2[1] - v1[1], 1)
         denom_s = max(ds, 1)
-        windows.append({
+        hw = win_hw[-1]
+        w_rec = {
             "window": idx,
             "dt_s": round(dt, 3),
             "submits": int(ds),
@@ -147,12 +238,18 @@ try:
             "reprojected": int(v2[3] - v1[3]),
             "reproj_pct": round(100.0 * (v2[3] - v1[3]) / dp, 2),
             "drops": int(v2[2] - v1[2]),
+            "timed_out_events": int(v2[11] - v1[11]),
+            "timed_out_presents": int(v2[12] - v1[12]),
+            "timed_out_reprojected": int(v2[14] - v1[14]),
             "gpu_mhz": hw["gpu_mhz"],
-        })
-        prev_b, prev_t = bn, tn
+        }
+        w_rec.update(diff_kernel_stats(prev_k, kn, denom_s))
+        windows.append(w_rec)
+        prev_b, prev_t, prev_k = bn, tn, kn
 
     va = struct.unpack("<16I5dI4x", b0.raw)
     vb = struct.unpack("<16I5dI4x", prev_b.raw)
+    k_end = prev_k
     total_dt = max(prev_t - t0, 1e-6)
     total_sub = vb[15] - va[15]
     total_pres = max(vb[1] - va[1], 1)
@@ -197,6 +294,7 @@ logs_bundle = "\n".join([
 ]) if "shlex" in globals() else ""
 
 summary = {
+    "scene_pid": int(vb[0]),
     "duration_s": round(total_dt, 2),
     "frames_submitted": int(total_sub),
     "frames_presented": int(vb[1] - va[1]),
@@ -204,6 +302,9 @@ summary = {
     "reprojected_frames": int(vb[3] - va[3]),
     "reproj_pct": round(100.0 * (vb[3] - va[3]) / total_pres, 2),
     "dropped_frames": int(vb[2] - va[2]),
+    "timed_out_events": int(vb[11] - va[11]),
+    "timed_out_presents": int(vb[12] - va[12]),
+    "timed_out_reprojected": int(vb[14] - va[14]),
     "app_gpu_ms": round((vb[20] - va[20]) / denom_sub, 3),
     "app_cpu_ms": round((vb[19] - va[19]) / denom_sub, 3),
     "comp_gpu_ms": round((vb[17] - va[17]) / denom_sub, 3),
@@ -219,6 +320,7 @@ summary = {
     "delta_orig_binds": delta_orig_binds,
     "delta_fused_binds": delta_fused_binds,
 }
+summary.update(diff_kernel_stats(k0, k_end, denom_sub))
 
 j_hud = subprocess.run(["journalctl", "--user", "-u", "sf-vr-hud", "-n", "30", "--no-pager"], text=True, capture_output=True).stdout.strip()
 vrc_log = os.path.join(steam_root, "logs", "vrcompositor.txt")
@@ -313,6 +415,34 @@ def generate_comparison_markdown(captures: list[dict], *, baseline_label: str | 
             f"| {tf} |"
         )
 
+    if any(c["summary"].get("gpu_busy_ms") is not None or c["summary"].get("main_cpu_ms") is not None for c in captures):
+        lines += [
+            "",
+            "### Kernel GPU Busy (`drm-engine-gpu`) & CPU Thread Breakdown (`schedstat`)",
+            "",
+            "| Run / Preset | Span GPU | True GPU Busy | Main CPU (RQ Wait) | RenderWorker (RQ Wait) | `dxvk-cs` (RQ Wait) | CPU W | Timeouts |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for c in captures:
+            s = c["summary"]
+            lbl = f"**`{c['label']}`**" if c is not base else f"`{c['label']}` *(base)*"
+            def _cw(role):
+                cm = s.get(f"{role}_cpu_ms")
+                wm = s.get(f"{role}_rq_wait_ms")
+                if cm is None:
+                    return "—"
+                return f"{cm:.2f} ms ({wm:.2f} ms)" if wm is not None else f"{cm:.2f} ms"
+            lines.append(
+                f"| {lbl} "
+                f"| {_fmt_val(s.get('app_gpu_ms'), ' ms')} "
+                f"| {_fmt_val(s.get('gpu_busy_ms'), ' ms')} "
+                f"| {_cw('main')} "
+                f"| {_cw('worker')} "
+                f"| {_cw('dxvk_cs')} "
+                f"| {_fmt_val(s.get('cpu_w'), ' W')} "
+                f"| {_fmt_val(s.get('timed_out_presents'))} |"
+            )
+
     if len(captures) > 1 and base in captures:
         bs = base["summary"]
         lines += ["", f"### Deltas vs `{base['label']}`"]
@@ -327,6 +457,8 @@ def generate_comparison_markdown(captures: list[dict], *, baseline_label: str | 
                 parts.append(f"Reproj `{s['reproj_pct'] - bs['reproj_pct']:+.2f}%`")
             if s.get("app_gpu_ms") is not None and bs.get("app_gpu_ms") is not None:
                 parts.append(f"App GPU `{s['app_gpu_ms'] - bs['app_gpu_ms']:+.2f} ms`")
+            if s.get("gpu_busy_ms") is not None and bs.get("gpu_busy_ms") is not None:
+                parts.append(f"True GPU Busy `{s['gpu_busy_ms'] - bs['gpu_busy_ms']:+.2f} ms`")
             if s.get("gpu_w") is not None and bs.get("gpu_w") is not None:
                 parts.append(f"GPU Power `{s['gpu_w'] - bs['gpu_w']:+.2f} W`")
             if s.get("total_vph_w") is not None and bs.get("total_vph_w") is not None:

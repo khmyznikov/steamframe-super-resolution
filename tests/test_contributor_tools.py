@@ -85,6 +85,61 @@ class ContributorToolsTests(unittest.TestCase):
         self.assertIn("GPU Power `-1.23 W`", md)
         self.assertIn("1-Pass Fused Binds `1926`", md)
 
+    def test_capture_compare_includes_kernel_gpu_busy_and_schedstat_table(self):
+        a = {
+            "appid": 658920,
+            "label": "shoreline_base",
+            "vrsettings": {"resolutionOverride": 2880, "preferredRefreshRate": 80},
+            "layer_telemetry_end": {"mode": "sgsr2", "app_eye": [1600, 1600], "compositor_eye": [2880, 2880]},
+            "summary": {
+                "fps": 68.3,
+                "reproj_pct": 30.4,
+                "dropped_frames": 0,
+                "app_gpu_ms": 13.15,
+                "gpu_busy_ms": 8.40,
+                "main_cpu_ms": 11.45,
+                "main_rq_wait_ms": 0.12,
+                "worker_cpu_ms": 7.60,
+                "worker_rq_wait_ms": 1.85,
+                "dxvk_cs_cpu_ms": 7.90,
+                "dxvk_cs_rq_wait_ms": 1.92,
+                "comp_gpu_ms": 1.14,
+                "gpu_w": 3.71,
+                "cpu_w": 5.35,
+                "total_vph_w": 19.77,
+                "timed_out_presents": 0,
+            },
+        }
+        b = {
+            "appid": 658920,
+            "label": "shoreline_fastpool",
+            "vrsettings": {"resolutionOverride": 2880, "preferredRefreshRate": 80},
+            "layer_telemetry_end": {"mode": "sgsr2", "app_eye": [1600, 1600], "compositor_eye": [2880, 2880]},
+            "summary": {
+                "fps": 79.9,
+                "reproj_pct": 0.4,
+                "dropped_frames": 0,
+                "app_gpu_ms": 9.85,
+                "gpu_busy_ms": 8.35,
+                "main_cpu_ms": 10.60,
+                "main_rq_wait_ms": 0.05,
+                "worker_cpu_ms": 6.55,
+                "worker_rq_wait_ms": 0.11,
+                "dxvk_cs_cpu_ms": 6.80,
+                "dxvk_cs_rq_wait_ms": 0.09,
+                "comp_gpu_ms": 1.10,
+                "gpu_w": 4.10,
+                "cpu_w": 5.10,
+                "total_vph_w": 19.20,
+                "timed_out_presents": 0,
+            },
+        }
+        md = cap_mod.generate_comparison_markdown([a, b], baseline_label="shoreline_base")
+        self.assertIn("Kernel GPU Busy (`drm-engine-gpu`)", md)
+        self.assertIn("8.40 ms", md)
+        self.assertIn("7.60 ms (1.85 ms)", md)
+        self.assertIn("True GPU Busy `-0.05 ms`", md)
+
     def test_inspect_markdown_renders_pipeline_and_warnings(self):
         rep = {
             "game": {

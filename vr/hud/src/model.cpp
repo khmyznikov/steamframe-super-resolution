@@ -686,12 +686,18 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         break;
     }
 
+    std::vector<int> fastPool;
+    for (int c = 2; c <= 4; ++c) {
+        if (c != softapCore) fastPool.push_back(c);
+    }
     std::vector<int> renderPool;
     for (int c = 2; c <= 6; ++c) {
         if (c != softapCore) renderPool.push_back(c);
     }
+    if (fastPool.size() < 2) fastPool = renderPool;
 
-    // 2. Inspect target process threads and assign Prime (CPU 7), A720 render pool (2..6 minus softapCore), and helpers (5-6).
+    // 2. Inspect target process threads and assign Prime (CPU 7), 3.15 GHz A720 fast pool (2..4 minus softapCore)
+    //    for the hottest render worker + dxvk-cs, full A720 render pool (2..6) for submit/queue, and helpers (5-6).
     struct ThreadRec {
         uint32_t tid = 0;
         std::string comm;
@@ -727,13 +733,16 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
 
     for (const ThreadRec& tr : threads) {
-        bool isRenderCrit = (tr.tid == renderTid && renderTid != 0) ||
-                            tr.comm == "dxvk-cs" ||
+        bool isHeavyWorker = (tr.tid == renderTid && renderTid != 0) ||
+                             tr.comm == "dxvk-cs";
+        bool isRenderCrit = isHeavyWorker ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
                             tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
+        } else if (isHeavyWorker) {
+            plan[tr.tid] = fastPool;
         } else if (isRenderCrit) {
             plan[tr.tid] = renderPool;
         } else {
@@ -886,6 +895,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
             paths.telemetryContainer(appid).c_str(), cmdSuffix);
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
+    const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
         std::string vkOptPart = enableVkOpt ? " SF_VR_ENABLE_VK_OPT=1" : "";
@@ -894,9 +904,10 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                   : std::string();
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
+            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%%command%%%s",
             paths.openvrShimHost().c_str(), vkOptPart.c_str(), engPart.c_str(), paths.sockHost().c_str(),
-            paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix, boostSuffix);
+            paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), protonTopoPrefix, tasksetPrefix,
+            boostSuffix);
     }
     return strfmt(
         "SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "

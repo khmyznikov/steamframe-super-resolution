@@ -111,6 +111,7 @@ struct LayoutEntry {
 
 struct CbEntry {
     void*                 cb = nullptr; // nullptr = empty, (void*)1 = tombstone
+    bool                  inRendering = false;
     bool                  inMsrtss = false;
     bool                  inConserv = false;
     bool                  inVr3dPass = false;
@@ -120,6 +121,10 @@ struct CbEntry {
     uint32_t              renderW = 0, renderH = 0;
     bool                  hasVp = false;
     float                 vpX = 0.0f, vpY = 0.0f, vpW = 0.0f, vpH = 0.0f;
+    bool                  hasPassGazeSnap = false;
+    float                 passUvX[2] = {0.5f, 0.5f};
+    float                 passUvY[2] = {0.5f, 0.5f};
+    float                 passRadFrac = 0.28f;
     VkPipelineLayout      curLayout = VK_NULL_HANDLE;
     VkShaderStageFlags    curGazeStages = 0;
     VkPipelineLayout      lastPushedLayout = VK_NULL_HANDLE;
@@ -136,6 +141,12 @@ struct CbEntry {
         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
     };
 };
+
+static inline void resetCbRecordingState(CbEntry& cbe) {
+    void* savedCb = cbe.cb;
+    cbe = CbEntry{};
+    cbe.cb = savedCb;
+}
 
 struct DeviceSlot {
     void*                             key = nullptr;
@@ -193,6 +204,7 @@ static int32_t      gTargetMsrtss = 0;    // 0, 2, or 4 (Adreno 750 framebufferC
 static int32_t      gTargetConserv = 0;   // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)
 static int32_t      gTargetAlphaSs = 0;   // SPIR-V 8-Rook $alphatest supersampling (enabled ONLY for SF_ENGINE_SOURCE_DXVK9)
 static int32_t      gTargetAlphaGaze = 0; // 0 or 1: gate 8-Rook taps to live eye-tracked gaze cone (1-tap outside)
+static int32_t      gTargetWaterVrs = 1;  // 0 or 1: 2x2 VK_KHR_fragment_shading_rate on 1024^2 Source water RTs
 static int32_t      gEngineProfile = SF_ENGINE_GENERIC;
 static const SfVrSharedGazeState* gSharedGazePtr = nullptr;
 static double       gLastLivePollMs = 0.0;
@@ -242,6 +254,8 @@ static void refreshConfigLocked(double now) {
         }
         const char* envG = getenv("SF_VR_ALPHAGAZE");
         gTargetAlphaGaze = (envG && atoi(envG) != 0) ? 1 : 0;
+        const char* envW = getenv("SF_VR_WATERVRS");
+        if (envW && envW[0]) gTargetWaterVrs = (atoi(envW) != 0) ? 1 : 0;
         const char* lf = getenv("SF_VR_LIVE_FILE");
         if (lf && lf[0]) {
             strncpy(gLivePath, lf, sizeof(gLivePath) - 1);
@@ -294,6 +308,12 @@ static void refreshConfigLocked(double now) {
             if (nextC != gTargetConserv) {
                 gTargetConserv = nextC;
                 logMsg("Conservative raster live mode updated -> %d", gTargetConserv);
+            }
+        } else if (strncmp(p, "watervrs=", 9) == 0) {
+            int nextW = (atoi(p + 9) != 0) ? 1 : 0;
+            if (nextW != gTargetWaterVrs) {
+                gTargetWaterVrs = nextW;
+                logMsg("WaterRT 2x2 VRS live mode updated -> %d", gTargetWaterVrs);
             }
         }
         p = (*end) ? (end + 1) : end;
@@ -461,8 +481,54 @@ static void delLayoutLocked(DeviceSlot& d, uint64_t h) {
 
 static inline float absF(float v) { return (v < 0.0f) ? -v : v; }
 
+static void snapshotPassGazeLocked(CbEntry& cbe) {
+    cbe.passUvX[0] = 0.5f; cbe.passUvX[1] = 0.5f;
+    cbe.passUvY[0] = 0.5f; cbe.passUvY[1] = 0.5f;
+    cbe.passRadFrac = 0.28f;
+    cbe.hasPassGazeSnap = true;
+    resolveSharedGazeLocked();
+    if (gSharedGazePtr == nullptr) return;
+
+    uint64_t curMonoNs = nowMonoNs();
+    for (int spin = 0; spin < 4; spin++) {
+        uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        float rx0 = 0.5f, ry0 = 0.5f, rx1 = 0.5f, ry1 = 0.5f, rf = 0.28f;
+        uint8_t etActive = 0u, ver = 0u;
+        uint64_t sampleNs = 0u;
+        __atomic_load(&gSharedGazePtr->srcUvX[0], &rx0, __ATOMIC_RELAXED);
+        __atomic_load(&gSharedGazePtr->srcUvY[0], &ry0, __ATOMIC_RELAXED);
+        __atomic_load(&gSharedGazePtr->srcUvX[1], &rx1, __ATOMIC_RELAXED);
+        __atomic_load(&gSharedGazePtr->srcUvY[1], &ry1, __ATOMIC_RELAXED);
+        __atomic_load(&gSharedGazePtr->roiRadiusFrac, &rf, __ATOMIC_RELAXED);
+        etActive = __atomic_load_n(&gSharedGazePtr->eyeTrackActive, __ATOMIC_RELAXED);
+        ver      = __atomic_load_n(&gSharedGazePtr->version, __ATOMIC_RELAXED);
+        if (ver >= kSfVrSharedGazeVersion) {
+            __atomic_load(&gSharedGazePtr->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
+        }
+        uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
+        if (s0 == s1) {
+            bool fresh = (ver < kSfVrSharedGazeVersion) ||
+                         (sampleNs != 0u && curMonoNs + 50000000ULL >= sampleNs &&
+                          (curMonoNs <= sampleNs || (curMonoNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
+            if (rf >= 0.10f && rf <= 0.85f) cbe.passRadFrac = rf;
+            if (etActive != 0u && fresh) {
+                if (rx0 >= 0.0f && rx0 <= 1.0f && ry0 >= 0.0f && ry0 <= 1.0f) {
+                    cbe.passUvX[0] = rx0;
+                    cbe.passUvY[0] = ry0;
+                }
+                if (rx1 >= 0.0f && rx1 <= 1.0f && ry1 >= 0.0f && ry1 <= 1.0f) {
+                    cbe.passUvX[1] = rx1;
+                    cbe.passUvY[1] = ry1;
+                }
+            }
+            break;
+        }
+    }
+}
+
 static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayout& outLayout, VkShaderStageFlags& outStages, PFN_vkCmdPushConstants& outPfn, DeviceSlot& d) {
-    if (cbe.curLayout == VK_NULL_HANDLE || cbe.curGazeStages == 0 || !d.CmdPushConstants) {
+    if (!cbe.inRendering || cbe.curLayout == VK_NULL_HANDLE || cbe.curGazeStages == 0 || !d.CmdPushConstants) {
         return false;
     }
     float g[4] = {0.0f, 0.0f, 1e16f, 0.0f};
@@ -476,6 +542,9 @@ static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayo
         g[2] = 0.0f;
         g[3] = 1.0f;
     } else if (gTargetAlphaGaze != 0) {
+        if (!cbe.hasPassGazeSnap) {
+            snapshotPassGazeLocked(cbe);
+        }
         float vpMinX = static_cast<float>(cbe.renderX);
         float vpMinY = static_cast<float>(cbe.renderY);
         float vpW    = static_cast<float>(cbe.renderW);
@@ -490,42 +559,9 @@ static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayo
         if (cbe.renderW >= static_cast<uint32_t>(vpW * 1.75f)) {
             eye = (vpMinX >= static_cast<float>(cbe.renderW) * 0.40f) ? 1u : 0u;
         }
-        float uvX = 0.5f, uvY = 0.5f, radFrac = 0.28f;
-        resolveSharedGazeLocked();
-        if (gSharedGazePtr != nullptr) {
-            uint64_t curMonoNs = nowMonoNs();
-            for (int spin = 0; spin < 4; spin++) {
-                uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
-                if (s0 & 1u) continue;
-                float rx = 0.5f, ry = 0.5f, rf = 0.28f;
-                uint8_t etActive = 0u, ver = 0u;
-                uint64_t sampleNs = 0u;
-                __atomic_load(&gSharedGazePtr->srcUvX[eye], &rx, __ATOMIC_RELAXED);
-                __atomic_load(&gSharedGazePtr->srcUvY[eye], &ry, __ATOMIC_RELAXED);
-                __atomic_load(&gSharedGazePtr->roiRadiusFrac, &rf, __ATOMIC_RELAXED);
-                etActive = __atomic_load_n(&gSharedGazePtr->eyeTrackActive, __ATOMIC_RELAXED);
-                ver      = __atomic_load_n(&gSharedGazePtr->version, __ATOMIC_RELAXED);
-                if (ver >= kSfVrSharedGazeVersion) {
-                    __atomic_load(&gSharedGazePtr->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
-                }
-                uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
-                if (s0 == s1) {
-                    bool fresh = (ver < kSfVrSharedGazeVersion) ||
-                                 (sampleNs != 0u && curMonoNs + 50000000ULL >= sampleNs &&
-                                  (curMonoNs <= sampleNs || (curMonoNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
-                    if (rf >= 0.10f && rf <= 0.85f) radFrac = rf;
-                    if (etActive != 0u && fresh &&
-                        rx >= 0.0f && rx <= 1.0f && ry >= 0.0f && ry <= 1.0f) {
-                        uvX = rx;
-                        uvY = ry;
-                    }
-                    break;
-                }
-            }
-        }
-        float rPx = radFrac * vpW;
-        g[0] = vpMinX + uvX * vpW;
-        g[1] = vpMinY + uvY * vpH;
+        float rPx = cbe.passRadFrac * vpW;
+        g[0] = vpMinX + cbe.passUvX[eye] * vpW;
+        g[1] = vpMinY + cbe.passUvY[eye] * vpH;
         g[2] = rPx * rPx;
         g[3] = 1.0f;
     }
@@ -1562,15 +1598,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_ResetCommandBuffer(VkCommandBuffer c
             pfn = d->ResetCommandBuffer;
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, false);
             if (cbe) {
-                cbe->inMsrtss = false;
-                cbe->inConserv = false;
-                cbe->inVr3dPass = false;
-                cbe->hasVp = false;
-                cbe->curLayout = VK_NULL_HANDLE;
-                cbe->curGazeStages = 0;
-                cbe->lastPushedLayout = VK_NULL_HANDLE;
-                cbe->hasAppSamples = false;
-                cbe->hasAppMask = false;
+                resetCbRecordingState(*cbe);
             }
         }
     }
@@ -1679,6 +1707,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
 ) {
     PFN_vkCreateGraphicsPipelines pfn = nullptr;
     bool injectConserv = false;
+    bool injectFsrDyn = false;
     bool doAlphaSs = false;
     {
         LockGuard lk(gLock);
@@ -1687,11 +1716,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
         if (d) {
             pfn = d->CreateGraphicsPipelines;
             injectConserv = d->conservActive;
+            injectFsrDyn = d->vrsPipelineActive && (gEngineProfile == SF_ENGINE_SOURCE_DXVK9);
             doAlphaSs = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9 && gTargetAlphaSs != 0);
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if ((!injectConserv && !doAlphaSs) || !pCreateInfos || createInfoCount == 0) {
+    if ((!injectConserv && !injectFsrDyn && !doAlphaSs) || !pCreateInfos || createInfoCount == 0) {
         return pfn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     }
 
@@ -1741,7 +1771,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
                 }
             }
 
-            if (!injectConserv || src.pRasterizationState == nullptr) continue;
+            if ((!injectConserv && !injectFsrDyn) || src.pRasterizationState == nullptr) continue;
 
             bool hasPreRast = ((src.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0);
             bool isLinkOnly = false;
@@ -1761,25 +1791,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             uint32_t origCnt = (src.pDynamicState != nullptr) ? src.pDynamicState->dynamicStateCount : 0u;
             if (origCnt > 90) continue;
 
-            bool hasMode = false, hasExtra = false;
+            bool hasMode = false, hasExtra = false, hasFsrDyn = false;
             for (uint32_t k = 0; k < origCnt; k++) {
                 VkDynamicState ds = src.pDynamicState->pDynamicStates[k];
                 dynArrays[i][k] = ds;
                 if (ds == VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT) hasMode = true;
                 if (ds == VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT) hasExtra = true;
+                if (ds == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) hasFsrDyn = true;
             }
             uint32_t newCnt = origCnt;
-            if (!hasMode)  dynArrays[i][newCnt++] = VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT;
-            if (!hasExtra) dynArrays[i][newCnt++] = VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT;
+            if (injectConserv && !hasMode)   dynArrays[i][newCnt++] = VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT;
+            if (injectConserv && !hasExtra)  dynArrays[i][newCnt++] = VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT;
+            if (injectFsrDyn  && !hasFsrDyn) dynArrays[i][newCnt++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
 
-            modDyns[i] = {
-                VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                src.pDynamicState ? src.pDynamicState->pNext : nullptr,
-                src.pDynamicState ? src.pDynamicState->flags : 0,
-                newCnt,
-                dynArrays[i]
-            };
-            modCis[i].pDynamicState = &modDyns[i];
+            if (newCnt != origCnt) {
+                modDyns[i] = {
+                    VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                    src.pDynamicState ? src.pDynamicState->pNext : nullptr,
+                    src.pDynamicState ? src.pDynamicState->flags : 0,
+                    newCnt,
+                    dynArrays[i]
+                };
+                modCis[i].pDynamicState = &modDyns[i];
+            }
         }
 
         VkResult r = pfn(device, pipelineCache, batch, modCis, pAllocator, pPipelines ? (pPipelines + base) : nullptr);
@@ -1808,6 +1842,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(VkCommandBuffer c
     PFN_vkBeginCommandBuffer pfn = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT pfnConserv = nullptr;
     PFN_vkCmdSetExtraPrimitiveOverestimationSizeEXT pfnExtra = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR pfnFsr = nullptr;
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(commandBuffer);
@@ -1817,29 +1852,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(VkCommandBuffer c
                 pfnConserv = d->CmdSetConservMode;
                 pfnExtra = d->CmdSetConservExtra;
             }
+            if (d->vrsPipelineActive && gEngineProfile == SF_ENGINE_SOURCE_DXVK9) {
+                pfnFsr = d->CmdSetFragmentShadingRate;
+            }
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
             if (cbe) {
-                cbe->inMsrtss = false;
-                cbe->inConserv = false;
-                cbe->inVr3dPass = false;
-                cbe->hasVp = false;
-                cbe->curLayout = VK_NULL_HANDLE;
-                cbe->curGazeStages = 0;
-                cbe->lastPushedLayout = VK_NULL_HANDLE;
-                cbe->activeSamples = VK_SAMPLE_COUNT_1_BIT;
-                cbe->appSamples = VK_SAMPLE_COUNT_1_BIT;
-                cbe->appMask = 0x1u;
-                cbe->hasAppSamples = false;
-                cbe->hasAppMask = false;
+                resetCbRecordingState(*cbe);
             }
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult res = pfn(commandBuffer, pBeginInfo);
-    // Initialize dynamic conservative rasterization state to DISABLED on every primary command buffer
-    if (res == VK_SUCCESS && pfnConserv && pfnExtra) {
-        pfnConserv(commandBuffer, VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
-        pfnExtra(commandBuffer, 0.0f);
+    const bool isPrimary = (!pBeginInfo || (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) == 0);
+    if (res == VK_SUCCESS && isPrimary) {
+        if (pfnConserv && pfnExtra) {
+            pfnConserv(commandBuffer, VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
+            pfnExtra(commandBuffer, 0.0f);
+        }
+        if (pfnFsr) {
+            VkExtent2D init1x1 = {1u, 1u};
+            VkFragmentShadingRateCombinerOpKHR initOps[2] = {
+                VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+            };
+            pfnFsr(commandBuffer, &init1x1, initOps);
+        }
     }
     return res;
 }
@@ -1977,8 +2014,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdPushConstants(
             if (d->isGameDev && layout != VK_NULL_HANDLE) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
                 if (cbe) {
-                    cbe->curLayout = layout;
-                    cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    if (cbe->curLayout != layout) {
+                        cbe->curLayout = layout;
+                        cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    }
                     if (offset < (kGazePushOffset + 16u) && (offset + size) > kGazePushOffset) {
                         cbe->lastPushedLayout = VK_NULL_HANDLE;
                     }
@@ -2012,8 +2051,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(
             if (d->isGameDev && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && layout != VK_NULL_HANDLE) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
                 if (cbe) {
-                    cbe->curLayout = layout;
-                    cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    if (cbe->curLayout != layout) {
+                        cbe->curLayout = layout;
+                        cbe->curGazeStages = getLayoutStagesLocked(*d, reinterpret_cast<uint64_t>(layout));
+                    }
                     doPush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
                 }
             }
@@ -2134,6 +2175,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             bool isAuxWaterPass =
                 d->isGameDev &&
                 gEngineProfile == SF_ENGINE_SOURCE_DXVK9 &&
+                gTargetWaterVrs != 0 &&
                 d->vrsPipelineActive &&
                 pfnFsr != nullptr &&
                 pRenderingInfo->colorAttachmentCount == 1 &&
@@ -2154,8 +2196,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             if (d->isGameDev && gEngineProfile == SF_ENGINE_SOURCE_DXVK9) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
                 if (cbe) {
+                    cbe->inRendering = true;
                     cbe->inVr3dPass = isVr3dColorPass;
                     cbe->inAuxWaterVrs = isAuxWaterPass;
+                    cbe->hasPassGazeSnap = false;
                     cbe->lastPushedLayout = VK_NULL_HANDLE;
                     if (isVr3dColorPass) {
                         cbe->renderX = pRenderingInfo->renderArea.offset.x;
@@ -2165,6 +2209,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                         if (cbe->renderW < (cbe->renderH * 3u) / 2u) {
                             cbe->passEyeIdx = d->nextEyeToggle & 1u;
                             d->nextEyeToggle ^= 1u;
+                        }
+                        if (gTargetAlphaGaze != 0) {
+                            snapshotPassGazeLocked(*cbe);
                         }
                     }
                     if (isAuxWaterPass) {
@@ -2323,7 +2370,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
             pfnFsr = d->CmdSetFragmentShadingRate;
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, false);
             if (cbe) {
+                cbe->inRendering = false;
                 cbe->inVr3dPass = false;
+                cbe->hasPassGazeSnap = false;
                 if (cbe->inMsrtss) {
                     cbe->inMsrtss = false;
                     restoreMs = true;

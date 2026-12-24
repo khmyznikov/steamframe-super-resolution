@@ -2316,8 +2316,8 @@ static void syncThreadAffinitiesLocked(double now) {
     }
 
     bool needSubmitPin = (gSt.submitTid > 0 && !gSt.affinityPinnedSubmit);
-    if (gSt.affinityApplied && !needSubmitPin &&
-        (gSt.affinityScanCount >= 6u || (now - gSt.lastAffinityScanMs) < 3000.0)) {
+    double scanIntervalMs = (gSt.affinityScanCount >= 6u) ? 10000.0 : 3000.0;
+    if (gSt.affinityApplied && !needSubmitPin && (now - gSt.lastAffinityScanMs) < scanIntervalMs) {
         return;
     }
     gSt.lastAffinityScanMs = now;
@@ -2326,6 +2326,72 @@ static void syncThreadAffinitiesLocked(double now) {
     int softapCore = detectSoftapCore();
 
     int32_t mainT = (gSt.mainTid > 0) ? gSt.mainTid : static_cast<int32_t>(getpid());
+    char mainComm[32] = {};
+    {
+        char mpath[64] = {};
+        snprintf(mpath, sizeof(mpath), "/proc/self/task/%d/comm", mainT);
+        int mfd = open(mpath, O_RDONLY | O_CLOEXEC);
+        if (mfd >= 0) {
+            ssize_t mn = read(mfd, mainComm, sizeof(mainComm) - 1);
+            close(mfd);
+            while (mn > 0 && (mainComm[mn - 1] == '\n' || mainComm[mn - 1] == '\r')) mainComm[--mn] = '\0';
+        }
+    }
+
+    // First pass: find the hottest game render worker (matching mainComm / RenderThread / UnityGfx,
+    // excluding mainT and DXVK/VKD3D threads) so it matches sf_vr_hud::computeThreadAffinityPlan!
+    int32_t renderTid = 0;
+    unsigned long long bestWorkerTicks = 0;
+    if (DIR* td1 = opendir("/proc/self/task")) {
+        while (dirent* te = readdir(td1)) {
+            int32_t tid = atoi(te->d_name);
+            if (tid <= 0 || tid == mainT) continue;
+            char spath[64] = {};
+            snprintf(spath, sizeof(spath), "/proc/self/task/%d/stat", tid);
+            int sfd = open(spath, O_RDONLY | O_CLOEXEC);
+            if (sfd < 0) continue;
+            char sbuf[512] = {};
+            ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+            close(sfd);
+            if (sn <= 0) continue;
+            const char* lp = strchr(sbuf, '(');
+            const char* rp = strrchr(sbuf, ')');
+            if (!lp || !rp || rp <= lp) continue;
+            char tcomm[32] = {};
+            size_t clen = static_cast<size_t>(rp - (lp + 1));
+            if (clen >= sizeof(tcomm)) clen = sizeof(tcomm) - 1;
+            memcpy(tcomm, lp + 1, clen);
+            tcomm[clen] = '\0';
+            if (strcmp(tcomm, "dxvk-cs") == 0 || strcmp(tcomm, "dxvk-submit") == 0 ||
+                strcmp(tcomm, "dxvk-queue") == 0 || strcmp(tcomm, "vkd3d_queue") == 0) {
+                continue;
+            }
+            bool renderCand = (mainComm[0] && strcmp(tcomm, mainComm) == 0) ||
+                              strncmp(tcomm, "RenderThread", 12) == 0 ||
+                              strncmp(tcomm, "UnityGfx", 8) == 0;
+            if (!renderCand) continue;
+            const char* q = rp + 2;
+            unsigned long long ut = 0, st = 0;
+            for (int fi = 0; fi <= 12 && *q; fi++) {
+                while (*q == ' ') q++;
+                if (!*q) break;
+                if (fi == 11) ut = strtoull(q, nullptr, 10);
+                else if (fi == 12) st = strtoull(q, nullptr, 10);
+                while (*q && *q != ' ') q++;
+            }
+            if ((ut + st) >= bestWorkerTicks) {
+                bestWorkerTicks = ut + st;
+                renderTid = tid;
+            }
+        }
+        closedir(td1);
+    }
+
+    int fastCount = 0;
+    for (int c = 2; c <= 4; c++) {
+        if (c != softapCore) fastCount++;
+    }
+
     DIR* td = opendir("/proc/self/task");
     if (!td) return;
     while (dirent* te = readdir(td)) {
@@ -2342,16 +2408,22 @@ static void syncThreadAffinitiesLocked(double now) {
         }
         cpu_set_t set;
         CPU_ZERO(&set);
-        bool isRenderCrit = (gSt.submitTid > 0 && tid == gSt.submitTid) ||
-                            strcmp(comm, "dxvk-cs") == 0 ||
+        bool isHeavyWorker = (renderTid > 0 && tid == renderTid) ||
+                             strcmp(comm, "dxvk-cs") == 0;
+        bool isRenderCrit = isHeavyWorker ||
+                            (gSt.submitTid > 0 && tid == gSt.submitTid) ||
                             strcmp(comm, "dxvk-submit") == 0 ||
                             strcmp(comm, "dxvk-queue") == 0 ||
                             strcmp(comm, "vkd3d_queue") == 0;
         if (tid == mainT) {
             CPU_SET(7, &set);
+        } else if (isHeavyWorker && fastCount >= 2) {
+            // Keep Source queued render worker + dxvk-cs on the 3.15 GHz Cortex-A720 cluster (CPU 2..4
+            // minus softapCore) so they never drift onto the slower 2.76 GHz helper cores {5, 6}!
+            for (int c = 2; c <= 4; c++) {
+                if (c != softapCore) CPU_SET(c, &set);
+            }
         } else if (isRenderCrit) {
-            // Allow critical render/DXVK threads across all 5 Cortex-A720 big cores (CPU 2..6, minus softapCore)
-            // so XRServiceLoopTh / vrserver bursts on CPU 2 never cause 16ms single-core preemption stalls!
             for (int c = 2; c <= 6; c++) {
                 if (c != softapCore) CPU_SET(c, &set);
             }
@@ -2366,8 +2438,8 @@ static void syncThreadAffinitiesLocked(double now) {
     }
     closedir(td);
     if (!gSt.affinityApplied) {
-        logMsg("CPU affinity pinned: main=%d->CPU7 render/dxvk(submit=%d)->CPU2-6 helpers->5-6 (softap=%d)",
-               mainT, gSt.submitTid, softapCore);
+        logMsg("CPU affinity pinned: main=%d->CPU7 heavy(render=%d,dxvk-cs)->CPU2-4 submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
+               mainT, renderTid, gSt.submitTid, softapCore);
     }
     gSt.affinityApplied = true;
 }

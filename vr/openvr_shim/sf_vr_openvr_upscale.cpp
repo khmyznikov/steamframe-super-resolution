@@ -423,6 +423,7 @@ struct OpenVrState {
     bool        affinityOn = true;
     bool        affinityApplied = false;
     int32_t     pinnedSubmitTid = 0;
+    int32_t     uclampOverride = -1;  // -1 = auto (960 on source_dxvk9, 0 otherwise), 0..1024 = explicit
     uint32_t    affinityScanCount = 0;
     double      lastAffinityScanMs = 0.0;
     int32_t     mainTid = 0;
@@ -740,6 +741,9 @@ static void loadInitialPathsAndTarget() {
                         gSt.zeroCopyOn = (atoi(p + 9) != 0);
                     } else if (strncmp(p, "affinity=", 9) == 0) {
                         gSt.affinityOn = (atoi(p + 9) != 0);
+                    } else if (strncmp(p, "uclamp=", 7) == 0) {
+                        int uc = atoi(p + 7);
+                        gSt.uclampOverride = (uc < 0) ? -1 : ((uc > 1024) ? 1024 : uc);
                     } else if (strncmp(p, "eyetrack=", 9) == 0) {
                         int et = atoi(p + 9);
                         gSt.eyeTrackMode = (et < 0) ? 0 : ((et > 2) ? 2 : et);
@@ -768,6 +772,10 @@ static void loadInitialPathsAndTarget() {
     }
     if (const char* envZc = getenv("SF_VR_ZEROCOPY"); envZc && envZc[0]) {
         gSt.zeroCopyOn = (atoi(envZc) != 0);
+    }
+    if (const char* envUc = getenv("SF_VR_UCLAMP_MIN"); envUc && envUc[0]) {
+        int uc = atoi(envUc);
+        gSt.uclampOverride = (uc < 0) ? -1 : ((uc > 1024) ? 1024 : uc);
     }
     gSt.targetCached = true;
 }
@@ -830,6 +838,14 @@ static void applyLiveConfigBufferLocked(const char* buf) {
                     gSt.pinnedSubmitTid = 0;
                     gSt.affinityScanCount = 0;
                 }
+            }
+        } else if (strncmp(p, "uclamp=", 7) == 0) {
+            int uc = atoi(p + 7);
+            uc = (uc < 0) ? -1 : ((uc > 1024) ? 1024 : uc);
+            if (uc != gSt.uclampOverride) {
+                gSt.uclampOverride = uc;
+                gSt.affinityApplied = false;
+                gSt.affinityScanCount = 0;
             }
         } else if (strncmp(p, "eyetrack=", 9) == 0) {
             int et = atoi(p + 9);
@@ -2309,10 +2325,42 @@ static int detectSoftapCore() {
 }
 
 struct AffinitySyncPlan {
-    int     action = 0;  // 0 = none, 1 = restore all 0-7, 2 = apply game thread layout
-    int32_t submitTid = 0;
-    bool    firstApply = false;
+    int      action = 0;  // 0 = none, 1 = restore all 0-7 + uclamp 0, 2 = apply game thread layout
+    int32_t  submitTid = 0;
+    uint32_t uclampMin = 0;
+    bool     firstApply = false;
 };
+
+static bool applyThreadUclampMin(int32_t tid, uint32_t utilMin) {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    if (tid <= 0) return false;
+    struct SfSchedAttr {
+        uint32_t size;
+        uint32_t sched_policy;
+        uint64_t sched_flags;
+        int32_t  sched_nice;
+        uint32_t sched_priority;
+        uint64_t sched_runtime;
+        uint64_t sched_deadline;
+        uint64_t sched_period;
+        uint32_t sched_util_min;
+        uint32_t sched_util_max;
+    };
+    static_assert(sizeof(SfSchedAttr) == 56, "Linux sched_attr ABI");
+    constexpr uint64_t kKeepPolicy = 0x08ull;
+    constexpr uint64_t kKeepParams = 0x10ull;
+    constexpr uint64_t kUtilClampMin = 0x20ull;
+    SfSchedAttr attr = {};
+    attr.size = sizeof(attr);
+    attr.sched_flags = kKeepPolicy | kKeepParams | kUtilClampMin;
+    attr.sched_util_min = (utilMin > 1024u) ? 1024u : utilMin;
+    return syscall(SYS_sched_setattr, static_cast<pid_t>(tid), &attr, 0u) == 0;
+#else
+    (void)tid;
+    (void)utilMin;
+    return false;
+#endif
+}
 
 static AffinitySyncPlan planThreadAffinitySyncLocked(double now) {
     AffinitySyncPlan p = {};
@@ -2331,8 +2379,12 @@ static AffinitySyncPlan planThreadAffinitySyncLocked(double now) {
     if (gSt.affinityApplied && !needSubmitPin && (now - gSt.lastAffinityScanMs) < scanIntervalMs) {
         return p;
     }
+    int32_t effUclamp = (gSt.uclampOverride >= 0)
+                            ? gSt.uclampOverride
+                            : ((gSt.engineProfile == SF_ENGINE_SOURCE_DXVK9) ? 960 : 0);
     p.action = 2;
     p.submitTid = gSt.submitTid;
+    p.uclampMin = static_cast<uint32_t>(effUclamp);
     p.firstApply = !gSt.affinityApplied;
     gSt.affinityApplied = true;
     gSt.lastAffinityScanMs = now;
@@ -2343,7 +2395,9 @@ static AffinitySyncPlan planThreadAffinitySyncLocked(double now) {
 
 static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
     if (plan.action == 0) return;
+    int32_t mainT = static_cast<int32_t>(getpid());
     if (plan.action == 1) {
+        applyThreadUclampMin(mainT, 0u);
         DIR* td = opendir("/proc/self/task");
         if (td) {
             cpu_set_t all;
@@ -2355,14 +2409,12 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
             }
             closedir(td);
         }
-        logMsg("CPU affinity disabled -> restored cores 0-7");
+        logMsg("CPU affinity disabled -> restored cores 0-7 and uclamp_min=0");
         return;
     }
 
     int softapCore = detectSoftapCore();
-
-    // Always match sf_vr_hud::computeThreadAffinityPlan(pid): process leader (getpid()) is Main on CPU 7.
-    int32_t mainT = static_cast<int32_t>(getpid());
+    bool uclampOk = applyThreadUclampMin(mainT, plan.uclampMin);
     char mainComm[32] = {};
     {
         char mpath[64] = {};
@@ -2476,8 +2528,8 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
     }
     closedir(td);
     if (plan.firstApply) {
-        logMsg("CPU affinity pinned: main=%d->CPU7 heavy(render=%d,dxvk-cs)->CPU2-4 submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
-               mainT, renderTid, plan.submitTid, softapCore);
+        logMsg("CPU affinity pinned: main=%d->CPU7(uclamp=%u,ok=%d) heavy(render=%d,dxvk-cs)->CPU2-4 submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
+               mainT, plan.uclampMin, uclampOk ? 1 : 0, renderTid, plan.submitTid, softapCore);
     }
 }
 

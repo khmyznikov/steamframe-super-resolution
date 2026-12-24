@@ -159,17 +159,17 @@ static void testLiveConfig() {
     readLiveConfig(paths, 1234, &own);
     CHECK(!own);
 
-    // Verify known shim/layer keys (alphass, fxaa, eyetrack, zerocopy) survive HUD render_px edits
-    LiveConfig ext = parseLiveIni("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1536\nsharpness=0.45\nalphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\n");
-    CHECK_EQ(ext.extra.size(), 4u);
+    // Verify known shim/layer keys (alphass, fxaa, eyetrack, zerocopy, uclamp, watervrs) survive HUD render_px edits
+    LiveConfig ext = parseLiveIni("mode=sgsr1\ncompare=fgpu\nroi=684\nhud=0\nscale=0.5714\nrender_px=1536\nsharpness=0.45\nalphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n");
+    CHECK_EQ(ext.extra.size(), 6u);
     CHECK(writeLiveConfigs(paths, 658920, ext, &err));
     LiveConfig hudEdit = LiveConfig{};
     hudEdit.renderPx = 1728;
     CHECK(writeLiveConfigs(paths, 658920, hudEdit, &err));
     LiveConfig reloaded = readLiveConfig(paths, 658920, &own);
     CHECK_EQ(reloaded.renderPx, 1728);
-    CHECK_EQ(reloaded.extra.size(), 4u);
-    CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\n") != std::string::npos);
+    CHECK_EQ(reloaded.extra.size(), 6u);
+    CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n") != std::string::npos);
 
     CHECK_EQ(kCuratedPresetCount, 5);
     for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
@@ -240,8 +240,9 @@ static void testLaunchOptionsAndProfiles() {
                          "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
-    // Non-Source OpenVR title (450390 The Lab): MUST NOT enable SF_VR_ENABLE_VK_OPT or source_dxvk9 by default!
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json "
+                         "FEX_PROFILESTATS=0 FEX_MAXINST=2000 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
+    // Non-Source OpenVR title (450390 The Lab): MUST NOT enable SF_VR_ENABLE_VK_OPT, source_dxvk9, or FEX_* by default!
     CHECK_EQ(buildLaunchOptions(p, 450390, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -1008,7 +1009,7 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
     CHECK(lo.opts[450390].find("-nouserclip +exec sf_vr_boost.cfg") != std::string::npos);
-    CHECK(lo.opts[450390].find("PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
+    CHECK(lo.opts[450390].find("FEX_PROFILESTATS=0 FEX_MAXINST=2000 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
 
     // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));
@@ -1409,6 +1410,18 @@ static void testIsolationLeaseAndVerifyStock() {
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 2160);
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
     CHECK(verifyAppStockState(p, 885000, stockRep));
+
+    // Orphaned FEX_MAXINST / PROTON_NO_NTSYNC in LaunchOptions must fail verifyAppStockState
+    {
+        ProfilesDb tmpDb(p.profilesJson());
+        tmpDb.load();
+        tmpDb.recordEnabled(885000, "%command%", "FEX_MAXINST=2000 %command%");
+        tmpDb.save(nullptr);
+        CHECK(!verifyAppStockState(p, 885000, stockRep));
+        tmpDb.recordDisabled(885000);
+        tmpDb.save(nullptr);
+        CHECK(verifyAppStockState(p, 885000, stockRep));
+    }
 
     // App 450390 has NO original steamvr.vrsettings keys -> disabling erases injected overrides via removeAppKey!
     app.selectApp(450390);

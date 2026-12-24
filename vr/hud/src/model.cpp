@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sched.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,7 +52,8 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
 static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
            k == "zerocopy" || k == "compfuse" || k == "compalgo" || k == "fxaa" || k == "affinity" || k == "fdm" ||
-           k == "engine" || k == "msrtss" || k == "conserv" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+           k == "engine" || k == "msrtss" || k == "conserv" || k == "uclamp" || k == "watervrs" ||
+           k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
 std::string formatLiveIni(const LiveConfig& c) {
@@ -764,10 +766,11 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             sched_setaffinity(static_cast<pid_t>(kv.first), sizeof(set), &set);
         }
 
-        // Extract SteamAppId=<id> from target scene process environ so all sibling Proton/Wine
-        // helper processes (wineserver, xalia.exe, explorer.exe, services.exe, winedevice.exe,
-        // steam.exe, hl2vr.exe, etc.) are also moved off Prime CPU 7 and the 3.15 GHz A720 render cores.
+        // Extract SteamAppId=<id> and engine profile from target scene process environ so sibling
+        // Proton/Wine helpers move off Prime CPU 7 + 3.15 GHz A720 render cores, and Source DXVK9
+        // Main gets uclamp_min=960 (restored to 0 when disabled).
         std::string targetAppEnv;
+        bool isSourceDxvk9 = false;
         std::string sceneEnv;
         if (readFile(joinPath(procRoot, strfmt("%u/environ", pid)), sceneEnv, 128u << 10)) {
             size_t pos = 0;
@@ -776,11 +779,34 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
                 if (nul == std::string::npos) nul = sceneEnv.size();
                 if (nul > pos + 11 && sceneEnv.compare(pos, 11, "SteamAppId=") == 0) {
                     targetAppEnv = sceneEnv.substr(pos, nul - pos);
-                    break;
+                } else if (nul - pos == 34 &&
+                           sceneEnv.compare(pos, 34, "SF_VR_ENGINE_PROFILE=source_dxvk9") == 0) {
+                    isSourceDxvk9 = true;
                 }
                 pos = nul + 1;
             }
         }
+#if defined(__linux__) && defined(SYS_sched_setattr)
+        if (!enable || isSourceDxvk9) {
+            struct SfSchedAttr {
+                uint32_t size;
+                uint32_t sched_policy;
+                uint64_t sched_flags;
+                int32_t  sched_nice;
+                uint32_t sched_priority;
+                uint64_t sched_runtime;
+                uint64_t sched_deadline;
+                uint64_t sched_period;
+                uint32_t sched_util_min;
+                uint32_t sched_util_max;
+            } attr = {};
+            static_assert(sizeof(SfSchedAttr) == 56, "Linux sched_attr ABI");
+            attr.size = sizeof(attr);
+            attr.sched_flags = 0x08ull | 0x10ull | 0x20ull;  // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
+            attr.sched_util_min = enable ? 960u : 0u;
+            (void)syscall(SYS_sched_setattr, static_cast<pid_t>(pid), &attr, 0u);
+        }
+#endif
 
         cpu_set_t helperSet;
         CPU_ZERO(&helperSet);
@@ -903,12 +929,15 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
         std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
                                   ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
                                   : std::string();
+        const char* fexPrefix = (engineProfile == SF_ENGINE_SOURCE_DXVK9)
+                                    ? "FEX_PROFILESTATS=0 FEX_MAXINST=2000 "
+                                    : "";
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%%command%%%s",
+            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
             paths.openvrShimHost().c_str(), vkOptPart.c_str(), engPart.c_str(), paths.sockHost().c_str(),
-            paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), protonTopoPrefix, tasksetPrefix,
-            boostSuffix);
+            paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
+            tasksetPrefix, boostSuffix);
     }
     return strfmt(
         "SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
@@ -939,9 +968,16 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
     ProfilesDb db(paths.profilesJson());
     db.load();
 
+    auto hasOrphanedTuningVars = [](const std::string& s) {
+        return s.find("FEX_MAXINST=") != std::string::npos ||
+               s.find("FEX_PROFILESTATS=") != std::string::npos ||
+               s.find("PROTON_NO_NTSYNC=") != std::string::npos ||
+               s.find("PROTON_CPU_TOPOLOGY=") != std::string::npos;
+    };
+
     std::string lo = db.lastKnownLaunchOptions(appid);
-    if (launchOptionsEnabled(lo)) {
-        issues.push_back("LaunchOptions still contain SF_VR_ENABLE_* markers");
+    if (launchOptionsEnabled(lo) || hasOrphanedTuningVars(lo)) {
+        issues.push_back("LaunchOptions still contain SRL/FEX/Proton markers");
     }
 
     // Check localconfig.vdf files under userdata/*/config/localconfig.vdf if present
@@ -960,6 +996,7 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
                             else if (toks[j] == "}") --depth;
                             else if (depth == 1 && toLower(toks[j]) == "launchoptions" && j + 1 < toks.size()) {
                                 if (launchOptionsEnabled(toks[j + 1]) ||
+                                    hasOrphanedTuningVars(toks[j + 1]) ||
                                     toks[j + 1].find("sf_vr_boost.cfg") != std::string::npos ||
                                     toks[j + 1].find("libsf_vr_openvr_upscale.so") != std::string::npos) {
                                     issues.push_back("localconfig.vdf LaunchOptions modified: " + toks[j + 1]);

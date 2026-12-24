@@ -34,6 +34,8 @@ KNOWN_EXTRA_KEYS = (
     "engine",
     "msrtss",
     "conserv",
+    "uclamp",
+    "watervrs",
     "jitter_sx",
     "jitter_sy",
     "jitter_ring_off",

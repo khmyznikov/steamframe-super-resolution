@@ -241,7 +241,7 @@ static void testLaunchOptionsAndProfiles() {
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json "
-                         "FEX_PROFILESTATS=0 FEX_MAXINST=2000 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
+                         "FEX_PROFILESTATS=0 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
     // Non-Source OpenVR title (450390 The Lab): MUST NOT enable SF_VR_ENABLE_VK_OPT, source_dxvk9, or FEX_* by default!
     CHECK_EQ(buildLaunchOptions(p, 450390, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
@@ -883,6 +883,8 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=perf") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 1") == std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_queued_post_processing 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("dsp_slow_cpu 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
@@ -971,6 +973,7 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 1") == std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("dsp_slow_cpu 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_threaded_renderables 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
@@ -1009,7 +1012,8 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
     CHECK(lo.opts[450390].find("-nouserclip +exec sf_vr_boost.cfg") != std::string::npos);
-    CHECK(lo.opts[450390].find("FEX_PROFILESTATS=0 FEX_MAXINST=2000 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
+    CHECK(lo.opts[450390].find("FEX_PROFILESTATS=0 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
+    CHECK(lo.opts[450390].find("FEX_MAXINST=") == std::string::npos);
 
     // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));

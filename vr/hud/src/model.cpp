@@ -930,7 +930,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                   ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
                                   : std::string();
         const char* fexPrefix = (engineProfile == SF_ENGINE_SOURCE_DXVK9)
-                                    ? "FEX_PROFILESTATS=0 FEX_MAXINST=2000 "
+                                    ? "FEX_PROFILESTATS=0 "
                                     : "";
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "

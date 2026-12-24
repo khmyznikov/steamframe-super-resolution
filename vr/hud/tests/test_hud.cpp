@@ -784,8 +784,10 @@ static void testHudApp() {
     d.frame();
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 1536);
 
-    // Next-launch controls
+    // Next-launch controls (kRenderPxOptions = {1440, 1536, 1600, 1728, 1920, 2016, 2160})
     CHECK(d.click("next.render.2"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1600);
+    CHECK(d.click("next.render.3"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1728);
     CHECK(d.click("next.target.1"));
     CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 2496);
@@ -954,6 +956,7 @@ static void testHudApp() {
     CHECK(slurp(customVmt).find("\"$forceexpensive\" \"0\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$cheapwaterstartdistance\" \"250.0\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$cheapwaterenddistance\" \"600.0\"") != std::string::npos);
+    CHECK(slurp(customVmt).find("\"$blurrefract\" \"0\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"2000\"") == std::string::npos);
     CHECK(slurp(customVmt).find("\"3000\"") == std::string::npos);
     CHECK(slurp(customVmt).find("\"WaterLOD\"") == std::string::npos);
@@ -966,6 +969,8 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_skip_mirror_view 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_scope_render_half_fps 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_scope_texture_size 256") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_foveation_radius1 0.42") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterstart 250") != std::string::npos);

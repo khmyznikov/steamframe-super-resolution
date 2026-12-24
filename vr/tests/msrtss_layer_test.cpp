@@ -51,6 +51,10 @@ static VkImageCreateFlags gLastImageFlags = 0;
 static VkResolveModeFlagBits gLastColResolve = VK_RESOLVE_MODE_NONE;
 static VkSampleCountFlagBits gLastMsrtssSamples = VK_SAMPLE_COUNT_1_BIT;
 static float gLastPushedGazeX = -999.0f;
+static float gLastPushedGazeR2 = -1.0f;
+static float gLastPushedGazeActive = -1.0f;
+static VkExtent2D gCurFragRate = {1u, 1u};
+static VkExtent2D gFragRateDuringPass = {1u, 1u};
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_CreateInstance(
     const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance* pInstance) {
@@ -155,10 +159,18 @@ static VKAPI_ATTR void VKAPI_CALL mock_CmdPushConstants(
         float xy[4] = {};
         std::memcpy(xy, pValues, 16u);
         gLastPushedGazeX = xy[0];
+        gLastPushedGazeR2 = xy[2];
+        gLastPushedGazeActive = xy[3];
     }
 }
+static VKAPI_ATTR void VKAPI_CALL mock_CmdSetFragmentShadingRateKHR(
+    VkCommandBuffer, const VkExtent2D* pFragmentSize, const VkFragmentShadingRateCombinerOpKHR[2]) {
+    if (pFragmentSize) gCurFragRate = *pFragmentSize;
+}
 static VKAPI_ATTR void VKAPI_CALL mock_CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
-static VKAPI_ATTR void VKAPI_CALL mock_CmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {}
+static VKAPI_ATTR void VKAPI_CALL mock_CmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+    gFragRateDuringPass = gCurFragRate;
+}
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_GetDeviceProcAddr(VkDevice, const char* name) {
     if (!name) return nullptr;
@@ -178,6 +190,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_GetDeviceProcAddr(VkDevice,
     if (std::strcmp(name, "vkCmdSetViewport") == 0)             return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdSetViewport);
     if (std::strcmp(name, "vkCmdBindDescriptorSets") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdBindDescriptorSets);
     if (std::strcmp(name, "vkCmdPushConstants") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdPushConstants);
+    if (std::strcmp(name, "vkCmdSetFragmentShadingRateKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdSetFragmentShadingRateKHR);
     if (std::strcmp(name, "vkCmdDraw") == 0)                    return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdDraw);
     if (std::strcmp(name, "vkCmdDrawIndexed") == 0)             return reinterpret_cast<PFN_vkVoidFunction>(&mock_CmdDrawIndexed);
     return nullptr;
@@ -282,14 +295,19 @@ int main(int argc, char** argv) {
     VkInstance inst = VK_NULL_HANDLE;
     CHECK(pfnCreateInst(&ici, nullptr, &inst) == VK_SUCCESS);
 
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsrFeat = {};
+    fsrFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+    fsrFeat.pipelineFragmentShadingRate = VK_TRUE;
+
     VkLayerDeviceLink devLink = {nullptr, &mock_GetInstanceProcAddr, &mock_GetDeviceProcAddr};
     VkLayerDeviceCreateInfo ldci = {};
     ldci.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+    ldci.pNext = &fsrFeat;
     ldci.function = VK_LAYER_LINK_INFO;
     ldci.u.pLayerInfo = &devLink;
 
-    const char* devExts[] = {"VK_EXT_extended_dynamic_state3"};
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &ldci, 0, 0, nullptr, 0, nullptr, 1, devExts, nullptr};
+    const char* devExts[] = {"VK_EXT_extended_dynamic_state3", "VK_KHR_fragment_shading_rate"};
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &ldci, 0, 0, nullptr, 0, nullptr, 2, devExts, nullptr};
     auto pfnCreateDev = reinterpret_cast<PFN_vkCreateDevice>(nli.pfnGetInstanceProcAddr(inst, "vkCreateDevice"));
     CHECK(pfnCreateDev != nullptr);
     VkDevice dev = VK_NULL_HANDLE;
@@ -407,19 +425,28 @@ int main(int argc, char** argv) {
     CHECK(gLastPushedGazeX < -100.0f);
     CHECK(gLastMsrtssSamples == VK_SAMPLE_COUNT_1_BIT);
 
-    // Right Eye _rt_WaterRefraction (1024^2) must NOT be upgraded to MSRTSS or flip nextEyeToggle!
+    // Right Eye _rt_WaterRefraction (1024^2) must NOT be upgraded to MSRTSS or flip nextEyeToggle,
+    // MUST shade at 2x2 VRS during draws, and MUST restore 1x1 on EndRendering!
     runPass(waterView, 1024, 1024, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 14);
     CHECK(gLastMsrtssSamples == VK_SAMPLE_COUNT_1_BIT);
+    CHECK(gFragRateDuringPass.width == 2u && gFragRateDuringPass.height == 2u);
+    CHECK(gCurFragRate.width == 1u && gCurFragRate.height == 1u);
+    CHECK(gLastPushedGazeX < -1.0e5f && gLastPushedGazeR2 == 0.0f && gLastPushedGazeActive > 0.5f);
 
     // Right Eye MainView (first real eye pass -> eye 0: gazeX = 0.25 * 1728 = 432, upgraded to 2x MSRTSS via 2D_ARRAY views!)
     runPass(eyeView, 1728, 1728, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 50);
     CHECK(std::fabs(gLastPushedGazeX - (0.25f * 1728.0f)) < 0.5f);
     CHECK(gLastMsrtssSamples == VK_SAMPLE_COUNT_2_BIT);
     CHECK(gLastColResolve == VK_RESOLVE_MODE_AVERAGE_BIT);
+    CHECK(gFragRateDuringPass.width == 1u && gFragRateDuringPass.height == 1u);
 
-    // Left Eye _rt_WaterRefraction (1024^2) -> stays 1x
+    // Left Eye _rt_WaterRefraction (1024^2) -> stays 1x MSRTSS, applies 2x2 VRS, AND overwrites Right Eye's
+    // 432.0f gaze push with the auxiliary 1-tap fast-path push (-1e6, -1e6, 0.0, 1.0)!
     runPass(waterView, 1024, 1024, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 16);
     CHECK(gLastMsrtssSamples == VK_SAMPLE_COUNT_1_BIT);
+    CHECK(gFragRateDuringPass.width == 2u && gFragRateDuringPass.height == 2u);
+    CHECK(gCurFragRate.width == 1u && gCurFragRate.height == 1u);
+    CHECK(gLastPushedGazeX < -1.0e5f && gLastPushedGazeR2 == 0.0f && gLastPushedGazeActive > 0.5f);
 
     // Left Eye MainView (second real eye pass -> eye 1: gazeX = 0.75 * 1728 = 1296, upgraded to 2x MSRTSS)
     runPass(eyeView, 1728, 1728, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, 50);

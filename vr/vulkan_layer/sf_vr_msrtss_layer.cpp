@@ -114,6 +114,7 @@ struct CbEntry {
     bool                  inMsrtss = false;
     bool                  inConserv = false;
     bool                  inVr3dPass = false;
+    bool                  inAuxWaterVrs = false;
     uint32_t              passEyeIdx = 0;
     int32_t               renderX = 0, renderY = 0;
     uint32_t              renderW = 0, renderH = 0;
@@ -128,6 +129,12 @@ struct CbEntry {
     VkSampleMask          appMask = 0x1u;
     bool                  hasAppSamples = false;
     bool                  hasAppMask = false;
+    bool                  hasAppFragRate = false;
+    VkExtent2D            appFragSize = {1u, 1u};
+    VkFragmentShadingRateCombinerOpKHR appCombinerOps[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+    };
 };
 
 struct DeviceSlot {
@@ -138,13 +145,14 @@ struct DeviceSlot {
     bool                              isGameDev = false;
     bool                              active = false;
     bool                              conservActive = false;
+    bool                              vrsPipelineActive = false;
     uint32_t                          nextEyeToggle = 0;
 
     PFN_vkGetDeviceProcAddr           gdpa = nullptr;
     PFN_vkDestroyDevice               DestroyDevice = nullptr;
     PFN_vkCreateShaderModule          CreateShaderModule = nullptr;
     PFN_vkCreatePipelineLayout        CreatePipelineLayout = nullptr;
-    PFN_vkDestroyPipelineLayout       DestroyPipelineLayout = nullptr;
+    PFN_vkDestroyPipelineLayout      DestroyPipelineLayout = nullptr;
     PFN_vkCreateGraphicsPipelines     CreateGraphicsPipelines = nullptr;
     PFN_vkCreateImage                 CreateImage = nullptr;
     PFN_vkDestroyImage                DestroyImage = nullptr;
@@ -163,6 +171,7 @@ struct DeviceSlot {
     PFN_vkCmdSetSampleMaskEXT         CmdSetSampleMask = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT       CmdSetConservMode = nullptr;
     PFN_vkCmdSetExtraPrimitiveOverestimationSizeEXT    CmdSetConservExtra = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR                 CmdSetFragmentShadingRate = nullptr;
 
     ImgEntry                          imgs[kImgTableCap] = {};
     ViewEntry                         views[kViewTableCap] = {};
@@ -171,6 +180,7 @@ struct DeviceSlot {
 
     uint64_t                          upgradedPasses = 0;
     uint64_t                          conservPasses = 0;
+    uint64_t                          waterVrsPasses = 0;
     uint64_t                          taggedImages = 0;
     uint64_t                          patchedShaders = 0;
 };
@@ -452,11 +462,20 @@ static void delLayoutLocked(DeviceSlot& d, uint64_t h) {
 static inline float absF(float v) { return (v < 0.0f) ? -v : v; }
 
 static bool prepareGazePushLocked(CbEntry& cbe, float outGaze[4], VkPipelineLayout& outLayout, VkShaderStageFlags& outStages, PFN_vkCmdPushConstants& outPfn, DeviceSlot& d) {
-    if (!cbe.inVr3dPass || cbe.curLayout == VK_NULL_HANDLE || cbe.curGazeStages == 0 || !d.CmdPushConstants) {
+    if (cbe.curLayout == VK_NULL_HANDLE || cbe.curGazeStages == 0 || !d.CmdPushConstants) {
         return false;
     }
     float g[4] = {0.0f, 0.0f, 1e16f, 0.0f};
-    if (gTargetAlphaGaze != 0) {
+    if (!cbe.inVr3dPass) {
+        // Auxiliary render passes (2592^2 SharedSky, 1024^2 WaterRefraction, 256^2/512^2 Scope, VGUI):
+        // explicitly push active=1.0, radSq=0.0 at (-1e6,-1e6) so patched $alphatest shaders always take
+        // the 1-tap peripheral fast path instead of inheriting stale eye-pass 8-Rook state.
+        if (gTargetAlphaGaze == 0) return false;
+        g[0] = -1.0e6f;
+        g[1] = -1.0e6f;
+        g[2] = 0.0f;
+        g[3] = 1.0f;
+    } else if (gTargetAlphaGaze != 0) {
         float vpMinX = static_cast<float>(cbe.renderX);
         float vpMinY = static_cast<float>(cbe.renderY);
         float vpW    = static_cast<float>(cbe.renderW);
@@ -2007,6 +2026,46 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(
     if (doPush && pfnPush) pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
 }
 
+static constexpr VkExtent2D kWaterVrs2x2 = {2u, 2u};
+static constexpr VkExtent2D kDefaultVrs1x1 = {1u, 1u};
+static constexpr VkFragmentShadingRateCombinerOpKHR kKeepCombinerOps[2] = {
+    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+};
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdSetFragmentShadingRateKHR(
+    VkCommandBuffer commandBuffer, const VkExtent2D* pFragmentSize,
+    const VkFragmentShadingRateCombinerOpKHR combinerOps[2]
+) {
+    PFN_vkCmdSetFragmentShadingRateKHR pfn = nullptr;
+    bool overrideWater2x2 = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdSetFragmentShadingRate;
+            if (d->isGameDev && pFragmentSize && combinerOps) {
+                CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
+                if (cbe) {
+                    cbe->hasAppFragRate = true;
+                    cbe->appFragSize = *pFragmentSize;
+                    cbe->appCombinerOps[0] = combinerOps[0];
+                    cbe->appCombinerOps[1] = combinerOps[1];
+                    if (cbe->inAuxWaterVrs) {
+                        overrideWater2x2 = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!pfn) return;
+    if (overrideWater2x2) {
+        pfn(commandBuffer, &kWaterVrs2x2, kKeepCombinerOps);
+    } else {
+        pfn(commandBuffer, pFragmentSize, combinerOps);
+    }
+}
+
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo
 ) {
@@ -2020,10 +2079,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     PFN_vkCmdSetSampleMaskEXT pfnMask = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT pfnConserv = nullptr;
     PFN_vkCmdSetExtraPrimitiveOverestimationSizeEXT pfnExtra = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR pfnFsr = nullptr;
     VkSampleCountFlagBits chosenSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleMask chosenMask = 0xFFu;
     bool upgrade = false;
     bool enableConservThisPass = false;
+    bool enableWaterVrs2x2 = false;
 
     if (pRenderingInfo) {
         LockGuard lk(gLock);
@@ -2036,6 +2097,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             if (d->conservActive) {
                 pfnConserv = d->CmdSetConservMode;
                 pfnExtra = d->CmdSetConservExtra;
+            }
+            if (d->vrsPipelineActive) {
+                pfnFsr = d->CmdSetFragmentShadingRate;
             }
 
             // Match ONLY real 3D VR eye color-writing passes (skips 1280x720 desktop mirror, skips
@@ -2065,10 +2129,33 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 ? getViewLocked(*d, reinterpret_cast<uint64_t>(pRenderingInfo->pDepthAttachment->imageView))
                 : nullptr;
 
+            // Offscreen 1024x1024 Source water refraction/reflection RT passes (un-foveated by HL2VR):
+            // apply 2x2 pipeline fragment shading rate (-75% fragment invocations) while keeping 1024^2 coverage/depth.
+            bool isAuxWaterPass =
+                d->isGameDev &&
+                gEngineProfile == SF_ENGINE_SOURCE_DXVK9 &&
+                d->vrsPipelineActive &&
+                pfnFsr != nullptr &&
+                pRenderingInfo->colorAttachmentCount == 1 &&
+                pRenderingInfo->pColorAttachments != nullptr &&
+                pRenderingInfo->pColorAttachments[0].imageView != VK_NULL_HANDLE &&
+                pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE &&
+                pRenderingInfo->pColorAttachments[0].storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
+                pRenderingInfo->pDepthAttachment != nullptr &&
+                pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+                pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE &&
+                pRenderingInfo->renderArea.extent.width == 1024 &&
+                pRenderingInfo->renderArea.extent.height == 1024 &&
+                !hasVrsAttachmentInChain(pRenderingInfo->pNext) &&
+                cv != nullptr &&
+                (cv->format == VK_FORMAT_R8G8B8A8_UNORM || cv->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                 cv->format == VK_FORMAT_R8G8B8A8_SRGB || cv->format == VK_FORMAT_B8G8R8A8_SRGB);
+
             if (d->isGameDev && gEngineProfile == SF_ENGINE_SOURCE_DXVK9) {
                 CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, true);
                 if (cbe) {
                     cbe->inVr3dPass = isVr3dColorPass;
+                    cbe->inAuxWaterVrs = isAuxWaterPass;
                     cbe->lastPushedLayout = VK_NULL_HANDLE;
                     if (isVr3dColorPass) {
                         cbe->renderX = pRenderingInfo->renderArea.offset.x;
@@ -2079,8 +2166,16 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                             cbe->passEyeIdx = d->nextEyeToggle & 1u;
                             d->nextEyeToggle ^= 1u;
                         }
-                        doGazePush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
                     }
+                    if (isAuxWaterPass) {
+                        enableWaterVrs2x2 = true;
+                        d->waterVrsPasses++;
+                        if (d->waterVrsPasses <= 6) {
+                            logMsg("WaterRT 2x2 VRS active on 1024x1024 pass #%llu",
+                                   static_cast<unsigned long long>(d->waterVrsPasses));
+                        }
+                    }
+                    doGazePush = prepareGazePushLocked(*cbe, gazePush, pushLayout, pushStages, pfnPush, *d);
                 }
             }
 
@@ -2145,6 +2240,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         if (doGazePush && pfnPush) {
             pfnPush(commandBuffer, pushLayout, pushStages, kGazePushOffset, 16u, gazePush);
         }
+        if (enableWaterVrs2x2 && pfnFsr) {
+            pfnFsr(commandBuffer, &kWaterVrs2x2, kKeepCombinerOps);
+        }
         if (pfnConserv && pfnExtra) {
             pfnConserv(commandBuffer, enableConservThisPass
                                           ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
@@ -2203,10 +2301,17 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
     PFN_vkCmdSetRasterizationSamplesEXT pfnSamples = nullptr;
     PFN_vkCmdSetSampleMaskEXT pfnMask = nullptr;
     PFN_vkCmdSetConservativeRasterizationModeEXT pfnConserv = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR pfnFsr = nullptr;
     bool restoreMs = false;
     bool restoreConserv = false;
+    bool restoreWaterVrs = false;
     VkSampleCountFlagBits appSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleMask appMask = 0x1u;
+    VkExtent2D restoreFragSize = kDefaultVrs1x1;
+    VkFragmentShadingRateCombinerOpKHR restoreCombinerOps[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+    };
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(commandBuffer);
@@ -2215,6 +2320,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
             pfnSamples = d->CmdSetRasterizationSamples;
             pfnMask = d->CmdSetSampleMask;
             pfnConserv = d->CmdSetConservMode;
+            pfnFsr = d->CmdSetFragmentShadingRate;
             CbEntry* cbe = getOrCreateCbLocked(*d, commandBuffer, false);
             if (cbe) {
                 cbe->inVr3dPass = false;
@@ -2228,6 +2334,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
                     cbe->inConserv = false;
                     restoreConserv = true;
                 }
+                if (cbe->inAuxWaterVrs) {
+                    cbe->inAuxWaterVrs = false;
+                    restoreWaterVrs = true;
+                    if (cbe->hasAppFragRate) {
+                        restoreFragSize = cbe->appFragSize;
+                        restoreCombinerOps[0] = cbe->appCombinerOps[0];
+                        restoreCombinerOps[1] = cbe->appCombinerOps[1];
+                    }
+                }
             }
         }
     }
@@ -2238,6 +2353,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
     }
     if (restoreConserv && pfnConserv) {
         pfnConserv(commandBuffer, VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
+    }
+    if (restoreWaterVrs && pfnFsr) {
+        pfnFsr(commandBuffer, &restoreFragSize, restoreCombinerOps);
     }
 }
 
@@ -2325,6 +2443,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     bool appHasDsResolve = false;
     bool appHasCrp2 = false;
     bool appHasConservExt = false;
+    bool appHasFsrExt = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
         const char* ext = pCreateInfo->ppEnabledExtensionNames[i];
         if (!ext) continue;
@@ -2333,6 +2452,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
         else if (strcmp(ext, "VK_KHR_depth_stencil_resolve") == 0)                 appHasDsResolve = true;
         else if (strcmp(ext, "VK_KHR_create_renderpass2") == 0)                    appHasCrp2 = true;
         else if (strcmp(ext, "VK_EXT_conservative_rasterization") == 0)            appHasConservExt = true;
+        else if (strcmp(ext, "VK_KHR_fragment_shading_rate") == 0)                 appHasFsrExt = true;
+    }
+    bool appHasFsrPipeline = false;
+    if (appHasFsrExt) {
+        const auto* cur = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR) {
+                const auto* fsrFeat = reinterpret_cast<const VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(cur);
+                if (fsrFeat->pipelineFragmentShadingRate == VK_TRUE) {
+                    appHasFsrPipeline = true;
+                }
+                break;
+            }
+            cur = cur->pNext;
+        }
     }
 
     bool driverHasMsrtss = false;
@@ -2429,6 +2563,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             d.isGameDev = appHasEds3;
             d.active = wantMsrtss;
             d.conservActive = wantConserv;
+            d.vrsPipelineActive = appHasEds3 && appHasFsrPipeline;
             d.gdpa = nextGdpa;
             d.DestroyDevice              = reinterpret_cast<PFN_vkDestroyDevice>(nextGdpa(*pDevice, "vkDestroyDevice"));
             d.CreateShaderModule         = reinterpret_cast<PFN_vkCreateShaderModule>(nextGdpa(*pDevice, "vkCreateShaderModule"));
@@ -2461,6 +2596,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             d.CmdSetSampleMask           = reinterpret_cast<PFN_vkCmdSetSampleMaskEXT>(nextGdpa(*pDevice, "vkCmdSetSampleMaskEXT"));
             d.CmdSetConservMode          = reinterpret_cast<PFN_vkCmdSetConservativeRasterizationModeEXT>(nextGdpa(*pDevice, "vkCmdSetConservativeRasterizationModeEXT"));
             d.CmdSetConservExtra         = reinterpret_cast<PFN_vkCmdSetExtraPrimitiveOverestimationSizeEXT>(nextGdpa(*pDevice, "vkCmdSetExtraPrimitiveOverestimationSizeEXT"));
+            if (appHasFsrExt) {
+                d.CmdSetFragmentShadingRate = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(nextGdpa(*pDevice, "vkCmdSetFragmentShadingRateKHR"));
+            }
+            if (!d.CmdBeginRendering || !d.CmdEndRendering || !d.CmdSetFragmentShadingRate) {
+                d.vrsPipelineActive = false;
+            }
             if (!d.CmdBeginRendering || !d.CmdEndRendering || !d.CmdSetRasterizationSamples) {
                 d.active = false;
             }
@@ -2583,6 +2724,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetDeviceProcAddr(VkDevice de
     if (strcmp(pName, "vkCmdBindDescriptorSets") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBindDescriptorSets);
     if (strcmp(pName, "vkCmdSetRasterizationSamplesEXT") == 0)return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetRasterizationSamplesEXT);
     if (strcmp(pName, "vkCmdSetSampleMaskEXT") == 0)          return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetSampleMaskEXT);
+    if (strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetFragmentShadingRateKHR);
 
     PFN_vkGetDeviceProcAddr nextGdpa = nullptr;
     {
@@ -2629,7 +2771,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_msrtss_GetInstanceProcAddr(VkInstanc
         strcmp(pName, "vkCmdPushConstants") == 0 ||
         strcmp(pName, "vkCmdBindDescriptorSets") == 0 ||
         strcmp(pName, "vkCmdSetRasterizationSamplesEXT") == 0 ||
-        strcmp(pName, "vkCmdSetSampleMaskEXT") == 0) {
+        strcmp(pName, "vkCmdSetSampleMaskEXT") == 0 ||
+        strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0) {
         return sf_msrtss_GetDeviceProcAddr(VK_NULL_HANDLE, pName);
     }
 

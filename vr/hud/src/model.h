@@ -23,7 +23,7 @@ inline constexpr const char* kModes[] = {"sgsr1", "crisp", "sgsr2", "fgpu", "pas
                                          "sgsr1_split", "crisp_split", "sgsr2_split", "fgpu_split",
                                          "gpu", "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
-inline constexpr int kRenderPxOptions[] = {1440, 1536, 1728, 1920, 2016, 2160};
+inline constexpr int kRenderPxOptions[] = {1440, 1536, 1600, 1728, 1920, 2016, 2160};
 inline constexpr int kTargetPxOptions[] = {2160, 2496, 2880, 3024, 3408};
 inline constexpr int kHzOptions[] = {72, 80, 90, 120};
 inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 4185400, 4628740};
@@ -120,7 +120,7 @@ inline constexpr Preset kCuratedPresets[] = {
      "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
      1, 1, 0, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Perf},
     {658920u, "hl2vr_bal", "HL2VR 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
-     "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Bal", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 80,
+     "1600 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Bal", "sgsr2", "fgpu", 400, 1.50, 0, 1600, 2880, 80,
      1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Balanced},
     {658920u, "hl2vr_qual", "HL2VR 72 Hz Quality", "72 Hz \xC2\xB7 QUAL", "Quality",
      "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Full Grass", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,

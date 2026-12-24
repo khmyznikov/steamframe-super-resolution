@@ -1901,7 +1901,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
                  "native geometry & MSAA coverage into the upscaler.");
     std::vector<std::string> rp;
     for (int px : kRenderPxOptions) rp.push_back(std::to_string(px));
-    float segW = cw - 142;
+    float segW = cw - 112;
     int ri = segmented(ui, "next.render", Rect{r.x + x0 + lw, y + 2, segW, rowH - 4}, rp, indexOf(kRenderPxOptions, live_.renderPx),
                        enabled);
     if (ri >= 0) {
@@ -1912,7 +1912,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     std::string scaleText = live_.renderPx > 0 && targetPx_ > 0
                                 ? strfmt("\xC3\x97%.2f", static_cast<double>(live_.renderPx) / targetPx_)
                                 : strfmt("\xC3\x97%.2f", live_.scale);
-    ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + segW, y, 142, rowH}, 22, t.text, scaleText, Align::Right, 0.35f);
+    ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + segW, y, 112, rowH}, 22, t.text, scaleText, Align::Right, 0.35f);
 
     if (selected_ != 0) {
         bool vrOk = enabled;

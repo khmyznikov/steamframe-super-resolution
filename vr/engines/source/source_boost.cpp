@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <unistd.h>
 #include <vector>
 
@@ -190,15 +191,19 @@ bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
             if (!hasEnvmap) {
                 out += "\t\"$envmap\" \"env_cubemap\"\n";
             }
-            // Pin shoreline refraction to ~5.8 m..14.0 m (250..600 units @ 43 u/m), smoothly fading
-            // into 3D world env_cubemap + canal fog instead of rendering across 3000-unit lakes.
+            // Pin shoreline refraction to ~5.8 m..14.0 m (250..600 units @ 43 u/m), disable 25-tap
+            // BLURRY_REFRACT, and fade smoothly into 3D world env_cubemap + canal fog.
             out += "\t\"$cheapwaterstartdistance\" \"250.0\"\n"
-                   "\t\"$cheapwaterenddistance\" \"600.0\"\n";
+                   "\t\"$cheapwaterenddistance\" \"600.0\"\n"
+                   "\t\"$blurrefract\" \"0\"\n";
             insertedTopOverrides = true;
             continue;
         }
         if (lc.find("$cheapwaterstartdistance") != std::string::npos ||
-            lc.find("$cheapwaterenddistance") != std::string::npos) {
+            lc.find("$cheapwaterenddistance") != std::string::npos ||
+            lc.find("$blurrefract") != std::string::npos ||
+            lc.find("$scroll1") != std::string::npos ||
+            lc.find("$scroll2") != std::string::npos) {
             continue;
         }
         if (lc.find("$reflecttexture") != std::string::npos) {
@@ -233,7 +238,8 @@ bool readCString(const std::string& buf, size_t& pos, std::string& out) {
     return true;
 }
 
-void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::string& customRoot) {
+void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::string& customRoot,
+                                     std::set<std::string>& seenVmts) {
     std::string dirBytes;
     if (!readFile(vpkDirPath, dirBytes, 32u << 20) || dirBytes.size() < 12) return;
     const auto* hdr = reinterpret_cast<const uint8_t*>(dirBytes.data());
@@ -243,9 +249,10 @@ void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::s
     size_t hdrSz = (ver == 1u) ? 12u : (ver == 2u ? 28u : 0u);
     if (hdrSz == 0u || hdrSz + treeSz > dirBytes.size()) return;
 
-    std::string prefix = vpkDirPath;
-    if (endsWith(prefix, "_dir.vpk")) prefix.resize(prefix.size() - 8);
-    else return;
+    std::string prefix;
+    bool hasArchivePrefix = endsWith(vpkDirPath, "_dir.vpk");
+    if (hasArchivePrefix) prefix = vpkDirPath.substr(0, vpkDirPath.size() - 8);
+    else if (!endsWith(vpkDirPath, ".vpk")) return;
 
     size_t pos = hdrSz;
     size_t treeEnd = hdrSz + treeSz;
@@ -271,6 +278,9 @@ void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::s
 
                 if (!wantDir || entryLen > (256u << 10)) continue;
 
+                std::string relKey = pathLo + "/" + toLower(fn) + ".vmt";
+                if (!seenVmts.insert(relKey).second) continue;
+
                 std::string raw = preload;
                 if (entryLen > 0) {
                     if (archIdx == 0x7fffu) {
@@ -278,6 +288,7 @@ void extractBalancedWaterVmtsFromVpk(const std::string& vpkDirPath, const std::s
                         if (dataOff + entryLen > dirBytes.size()) continue;
                         raw += dirBytes.substr(dataOff, entryLen);
                     } else {
+                        if (!hasArchivePrefix) continue;
                         std::string archPath = strfmt("%s_%03u.vpk", prefix.c_str(), unsigned(archIdx));
                         FILE* af = std::fopen(archPath.c_str(), "rb");
                         if (!af) continue;
@@ -309,9 +320,11 @@ void syncBalancedWaterCustomMod(const std::string& installDir, const std::string
     if (preset != GameBoostPreset::Balanced) return;
 
     mkdirs(customBoostDir, 0755);
-    for (const char* sub : {"hlvr/hlvr_pak_dir.vpk", "hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
+    std::set<std::string> seenVmts;
+    for (const char* sub : {"hlvr/hl2vr.vpk", "hlvr/hl2vr_dir.vpk", "hlvr/hlvr_pak_dir.vpk",
+                            "hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
         std::string vpk = joinPath(installDir, sub);
-        if (isFile(vpk)) extractBalancedWaterVmtsFromVpk(vpk, customBoostDir);
+        if (isFile(vpk)) extractBalancedWaterVmtsFromVpk(vpk, customBoostDir, seenVmts);
     }
 }
 
@@ -380,13 +393,13 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
            "hlvr_skip_mirror_view 1\n"
            "hlvr_scope_render_half_fps 1\n"
            "hlvr_enable_foveated_rendering 1\n"
-           "hlvr_enable_eye_tracking 1\n"
-           "hlvr_foveation_radius1 0.50\n"
-           "hlvr_foveation_radius2 0.75\n"
-           "hlvr_foveation_radius3 0.88\n\n";
+           "hlvr_enable_eye_tracking 1\n";
 
     if (preset == GameBoostPreset::Perf) {
-        out += "r_WaterDrawRefraction 0\n"
+        out += "hlvr_foveation_radius1 0.40\n"
+               "hlvr_foveation_radius2 0.60\n"
+               "hlvr_foveation_radius3 0.78\n\n"
+               "r_WaterDrawRefraction 0\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
@@ -416,13 +429,17 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_detaildist 400\n"
                "cl_detailfade 200\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        out += "r_WaterDrawRefraction 1\n"
+        out += "hlvr_foveation_radius1 0.42\n"
+               "hlvr_foveation_radius2 0.64\n"
+               "hlvr_foveation_radius3 0.80\n\n"
+               "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
                "r_ForceWaterLeaf 1\n"
                "r_cheapwaterstart 250\n"
                "r_cheapwaterend 600\n\n"
+               "hlvr_scope_texture_size 256\n"
                "lod_TransitionDist 500\n"
                "r_PhysPropStaticLighting 1\n"
                "rope_smooth 0\n"
@@ -444,7 +461,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_detaildist 800\n"
                "cl_detailfade 300\n";
     } else {
-        out += "r_WaterDrawRefraction 1\n"
+        out += "hlvr_foveation_radius1 0.50\n"
+               "hlvr_foveation_radius2 0.75\n"
+               "hlvr_foveation_radius3 0.88\n\n"
+               "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 1\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"

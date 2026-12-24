@@ -9,7 +9,7 @@ All measurements below were captured directly on physical **Valve Steam Frame** 
 | AppID | Title | Runtime / Engine | Graphics & XR Path | Verified Result |
 | ---: | :--- | :--- | :--- | :--- |
 | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | `XR_KHR_vulkan_enable2` (`RGBA8_SRGB` multiview) | **`120.0 FPS / 0.1% reproj`** (`1728²` `1-Pass Fuse Crisp` + Hardware FDM, `5.80 ms` GPU, `3.27 W` GPU) & **`90.0 FPS / 0.0% reproj`** (`1728² → 3024²` In-Layer `Crisp`, `8.62 ms` GPU) |
-| `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1728² → 2880²` `SGSR 2` + `800u` grass), & **`72 Hz` Quality** (full `1200u` grass + planar water) |
+| `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `800u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
 | `885000` | ***Synth Riders*** | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `SRGB8_ALPHA8`) | **`120.1 FPS / 0 drops`** (`1920² → 3024²` Direct GLES `SGSR 1`) & **`90.1 FPS`** (`-2.54 W` / `-14%` headset power vs stock) |
 | `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`) |
 | `846470` | ***Moss*** | Lepton Android (`arm64`) / Unreal Engine 4 | `VulkanRHI` + `XR_KHR_vulkan_enable` | **`90 FPS / 0 drops`** (`1920²/2160² → 3024² @ 90 Hz` vs `2160²` stock) |
@@ -47,7 +47,7 @@ Stock *Pistol Whip* on Steam Frame caps at `90 Hz`. Clearing `preferredRefreshRa
 | Stock HL2VR (`17xx²`, no middleware) | `~1728²` stock | `80–90 Hz` | Unstable (`72 Hz` ceiling) | Frequent | `>10 ms` | `~16–18 W` | Shimmering `$alphatest` fences/trees, right-eye shoreline water clip |
 | **Performance (`hl2vr_perf`)** | **`1536² → 2880²/3024²`** | **`90 Hz`** | **`90.0 FPS`** | **`0.0%`** | **`5.94 ms`** | **`13.26 W`** | Zero-Copy `SGSR 1` + `Gaze AlphaSS` + Boost `Perf` |
 | Max Spatial Clarity (`3408²`) | `1536² → 3408²` | `90 Hz` | **`90.0 FPS`** | **`0.0%`** | `6.80 ms` | `13.74 W` | Zero-Copy `GetSubmitTexture` (`vs 45 FPS / 12.81 ms` with copy) |
-| **Balanced (`hl2vr_bal`)** | **`1728² → 2880²`** | **`80 Hz`** | **`80.0 FPS`** | **`0.0%`** | **`~7.8 ms`** | **`~14.5 W`** | Temporal `SGSR 2` + `1-Pass Fuse Calm` + `800u` grass + close shoreline refraction (`~6–14 m`) fading to 3D cubemap water + mirror skip |
+| **Balanced (`hl2vr_bal`)** | **`1600² → 2880²`** | **`80 Hz`** | **`80.0 FPS`** | **`0.0%`** | **`~7.8 ms`** | **`~14.5 W`** | Temporal `SGSR 2` (`roi=400`) + `1-Pass Fuse Calm` + `2×2` VRS shoreline refraction (`~6–14 m`) + `800u` grass + mirror skip |
 | **Quality (`hl2vr_qual`)** | **`1728² → 2880²`** | **`72 Hz`** | **`72.0 FPS`** | **`0.0%`** | **`~9.5 ms`** | **`~14.2 W`** | Temporal `SGSR 2` + full `1200u` grass + full stereo planar & refractive water |
 
 ---

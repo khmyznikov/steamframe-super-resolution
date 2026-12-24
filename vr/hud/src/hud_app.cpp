@@ -1990,8 +1990,8 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     float bx = divX + 12;
     float rightW = (r.x + x0 + innerW) - bx;
     rowLabelInfo(ui, "game.boost.info", Rect{bx, y, 100.0f, optH}, "Boost", "Engine Boost Preset (sf_vr_boost.cfg)",
-                 "Off: untouched stock cfgs.  Perf: fast opaque cubemap water + grass off + 1.5x crisp skybox (max FPS).  "
-                 "Bal: Fresnel-transparent 3D world-cubemap water (0 extra passes) + CPU-safe 800u grass + 6x aniso + 1.5x skybox.  "
+                 "Off: untouched stock cfgs.  Perf: fast opaque cubemap water + grass off + mirror/scope savers (max FPS).  "
+                 "Bal: close shoreline water refraction (~6-14 m) fading to 3D world-cubemap water + 800u grass + 6x aniso + mirror skip.  "
                  "Qual: full stereo planar + refractive water + full 1200u grass + 8x aniso + LUT (restart game when switching Bal <-> Qual).");
     float bstTw = ui.font.measure("Boost", kBody);
     int bstSel = static_cast<int>(g->boostPreset);

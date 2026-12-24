@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 #include <vector>
 
@@ -81,11 +82,45 @@ void removeTree(const std::string& path) {
     }
 }
 
+int countChar(const std::string& s, char ch) {
+    int n = 0;
+    for (char c : s) {
+        if (c == ch) ++n;
+    }
+    return n;
+}
+
+bool isNonZeroVmtBool(const std::string& lc, const char* key) {
+    size_t pos = lc.find(key);
+    if (pos == std::string::npos) return false;
+    std::string rest = trim(lc.substr(pos + std::strlen(key)));
+    if (!rest.empty() && rest.front() == '"') {
+        size_t endq = rest.find('"', 1);
+        rest = (endq != std::string::npos) ? trim(rest.substr(1, endq - 1)) : trim(rest.substr(1));
+    }
+    return !rest.empty() && rest != "0" && rest != "0.0";
+}
+
+bool isWaterLodHeader(const std::string& lc) {
+    if (startsWith(lc, "\"waterlod\"")) {
+        if (lc.size() == 10) return true;
+        char next = lc[10];
+        return next == ' ' || next == '\t' || next == '{';
+    }
+    if (startsWith(lc, "waterlod")) {
+        if (lc.size() == 8) return true;
+        char next = lc[8];
+        return next == ' ' || next == '\t' || next == '{';
+    }
+    return false;
+}
+
 bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
     std::vector<std::string> lines = split(raw, '\n');
     bool seenHeader = false;
     bool isWaterShader = false;
     bool isBeneath = false;
+    bool isForceCheap = false;
     bool hasEnvmap = false;
     for (const std::string& rawLine : lines) {
         std::string line = rawLine;
@@ -99,19 +134,24 @@ bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
                 isWaterShader = true;
             }
         }
-        if (t.find("$abovewater") != std::string::npos &&
-            (endsWith(t, "0") || endsWith(t, "\"0\""))) {
+        if (isNonZeroVmtBool(t, "$abovewater") == false && t.find("$abovewater") != std::string::npos) {
             isBeneath = true;
+        }
+        if (isNonZeroVmtBool(t, "$forcecheap")) {
+            isForceCheap = true;
         }
         if (t.find("$envmap") != std::string::npos && t.find("$envmaptint") == std::string::npos &&
             t.find("$envmapframe") == std::string::npos && t.find("$envmapcontrast") == std::string::npos) {
             hasEnvmap = true;
         }
     }
-    if (!isWaterShader || isBeneath) return false;
+    // Keep underwater VMTs and intentionally cheap distant water VMTs ($forcecheap 1) untouched.
+    if (!isWaterShader || isBeneath || isForceCheap) return false;
 
     out.clear();
-    bool insertedEnvmap = hasEnvmap;
+    bool insertedTopOverrides = false;
+    bool awaitingWaterLodBrace = false;
+    int skipWaterLodDepth = 0;
     for (std::string line : lines) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string code = line;
@@ -119,9 +159,46 @@ bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
         if (sl != std::string::npos) code = code.substr(0, sl);
         std::string lc = toLower(trim(code));
 
-        if (!insertedEnvmap && lc == "{") {
-            out += line + "\n\t\"$envmap\" \"env_cubemap\"\n";
-            insertedEnvmap = true;
+        if (awaitingWaterLodBrace) {
+            int opens = countChar(lc, '{');
+            int closes = countChar(lc, '}');
+            if (opens > 0) {
+                awaitingWaterLodBrace = false;
+                skipWaterLodDepth = opens - closes;
+            }
+            continue;
+        }
+        if (skipWaterLodDepth > 0) {
+            skipWaterLodDepth += countChar(lc, '{') - countChar(lc, '}');
+            if (skipWaterLodDepth < 0) skipWaterLodDepth = 0;
+            continue;
+        }
+        if (isWaterLodHeader(lc)) {
+            int opens = countChar(lc, '{');
+            int closes = countChar(lc, '}');
+            if (opens > 0) {
+                skipWaterLodDepth = opens - closes;
+            } else {
+                awaitingWaterLodBrace = true;
+            }
+            out += "\t\t// sf_vr_boost balanced: stripped WaterLOD proxy so map water_lod_control cannot override shoreline fade\n";
+            continue;
+        }
+
+        if (!insertedTopOverrides && lc == "{") {
+            out += line + "\n";
+            if (!hasEnvmap) {
+                out += "\t\"$envmap\" \"env_cubemap\"\n";
+            }
+            // Pin shoreline refraction to ~5.8 m..14.0 m (250..600 units @ 43 u/m), smoothly fading
+            // into 3D world env_cubemap + canal fog instead of rendering across 3000-unit lakes.
+            out += "\t\"$cheapwaterstartdistance\" \"250.0\"\n"
+                   "\t\"$cheapwaterenddistance\" \"600.0\"\n";
+            insertedTopOverrides = true;
+            continue;
+        }
+        if (lc.find("$cheapwaterstartdistance") != std::string::npos ||
+            lc.find("$cheapwaterenddistance") != std::string::npos) {
             continue;
         }
         if (lc.find("$reflecttexture") != std::string::npos) {
@@ -130,10 +207,6 @@ bool rewriteWaterVmtForBalanced(const std::string& raw, std::string& out) {
         }
         if (lc.find("$forceexpensive") != std::string::npos) {
             out += "\t\"$forceexpensive\" \"0\"\n";
-            continue;
-        }
-        if (lc.find("$forcecheap") != std::string::npos) {
-            out += "\t\"$forcecheap\" \"0\"\n";
             continue;
         }
         if (lc.find("$envmaptint") != std::string::npos && lc.find(".2") != std::string::npos) {
@@ -236,7 +309,7 @@ void syncBalancedWaterCustomMod(const std::string& installDir, const std::string
     if (preset != GameBoostPreset::Balanced) return;
 
     mkdirs(customBoostDir, 0755);
-    for (const char* sub : {"hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
+    for (const char* sub : {"hlvr/hlvr_pak_dir.vpk", "hl2/hl2_misc_dir.vpk", "episodic/ep1_pak_dir.vpk", "ep2/ep2_pak_dir.vpk"}) {
         std::string vpk = joinPath(installDir, sub);
         if (isFile(vpk)) extractBalancedWaterVmtsFromVpk(vpk, customBoostDir);
     }
@@ -304,6 +377,8 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
            "hlvr_cheaper_sky 0\n"
            "hlvr_shared_sky 1\n"
            "hlvr_shared_sky_res_scale 1.5\n"
+           "hlvr_skip_mirror_view 1\n"
+           "hlvr_scope_render_half_fps 1\n"
            "hlvr_enable_foveated_rendering 1\n"
            "hlvr_enable_eye_tracking 1\n"
            "hlvr_foveation_radius1 0.50\n"
@@ -317,6 +392,18 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_waterforcereflectentities 0\n"
                "r_cheapwaterstart 500\n"
                "r_cheapwaterend 1200\n\n"
+               "hlvr_scope_texture_size 256\n"
+               "lod_TransitionDist 400\n"
+               "r_staticprop_lod 1\n"
+               "r_PhysPropStaticLighting 1\n"
+               "rope_smooth 0\n"
+               "rope_subdiv 1\n"
+               "rope_collide 0\n"
+               "rope_wind_dist 0\n"
+               "r_ropetranslucent 0\n"
+               "r_drawmodeldecals 0\n"
+               "r_maxmodeldecal 0\n"
+               "r_decal_cullsize 5\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"
@@ -329,12 +416,22 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_detaildist 400\n"
                "cl_detailfade 200\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        out += "r_WaterDrawRefraction 0\n"
+        out += "r_WaterDrawRefraction 1\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_cheapwaterstart 450\n"
-               "r_cheapwaterend 950\n\n"
+               "r_ForceWaterLeaf 1\n"
+               "r_cheapwaterstart 250\n"
+               "r_cheapwaterend 600\n\n"
+               "lod_TransitionDist 500\n"
+               "r_PhysPropStaticLighting 1\n"
+               "rope_smooth 0\n"
+               "rope_subdiv 1\n"
+               "rope_collide 0\n"
+               "rope_wind_dist 0\n"
+               "r_ropetranslucent 0\n"
+               "r_maxmodeldecal 8\n"
+               "r_decal_cullsize 5\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
                "r_dynamic 0\n"

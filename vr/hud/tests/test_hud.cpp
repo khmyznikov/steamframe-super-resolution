@@ -879,15 +879,28 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
 
-    // Build a synthetic mini VPK v1 (hl2/hl2_misc_dir.vpk) with a $forceexpensive+$reflecttexture Water VMT
-    // to verify Balanced generates hlvr/custom/sf_vr_boost Fresnel world-cubemap overrides and Qual/Off removes them.
+    // Build a synthetic mini VPK v1 (hl2/hl2_misc_dir.vpk) with:
+    //  1) water_canals_test.vmt ($forceexpensive 1, $reflecttexture, hardcoded 2000..3000 + WaterLOD proxy)
+    //  2) water_canals_cheap_test.vmt ($forcecheap 1 distant cheap water — must NOT be rewritten!)
     {
         std::string vmtBody =
-            "\"Water\"\n{\n\t\"$abovewater\" 1\n\t\"$forceexpensive\" 1\n"
-            "\t\"$reflecttexture\" \"_rt_WaterReflection\"\n"
+            "\"Water\"\n{\n\t\"$abovewater\" 1\n"
+            "\t\"$cheapwaterstartdistance\" \"2000\"\n"
+            "\t\"$cheapwaterenddistance\" \"3000\"\n"
+            "\t\">=dx90\"\n\t{\n"
+            "\t\t\"$forceexpensive\" 1\n"
+            "\t\t\"$reflecttexture\" \"_rt_WaterReflection\"\n"
+            "\t}\n"
             "\t\"$refracttexture\" \"_rt_WaterRefraction\"\n"
             "\t\"$envmap\" \"env_cubemap\"\n"
-            "\t\"$envmaptint\" \"[ .2 .2 .2]\"\n}\n";
+            "\t\"$envmaptint\" \"[ .2 .2 .2]\"\n"
+            "\t\"Proxies\"\n\t{\n"
+            "\t\t\"TextureScroll\"\n\t\t{\n\t\t\t\"texturescrollvar\" \"$bumptransform\"\n\t\t}\n"
+            "\t\t\"WaterLOD\"\n\t\t{\n\t\t\t\"dummy\" 0\n\t\t}\n"
+            "\t}\n}\n";
+        std::string cheapBody =
+            "\"Water\"\n{\n\t\"$abovewater\" 1\n\t\"$forcecheap\" 1\n"
+            "\t\"$refracttexture\" \"_rt_WaterRefraction\"\n}\n";
         std::string tree;
         auto pushStr = [&](const char* s) { tree.append(s, std::strlen(s) + 1); };
         auto pushU16 = [&](uint16_t v) { tree.push_back(char(v & 0xff)); tree.push_back(char((v >> 8) & 0xff)); };
@@ -904,6 +917,16 @@ static void testHudApp() {
         pushU32(0u);
         pushU16(0xffffu);
         tree += vmtBody;
+
+        pushStr("water_canals_cheap_test");
+        pushU32(0u);
+        pushU16(static_cast<uint16_t>(cheapBody.size()));
+        pushU16(0x7fffu);
+        pushU32(0u);
+        pushU32(0u);
+        pushU16(0xffffu);
+        tree += cheapBody;
+
         pushStr("");
         pushStr("");
         pushStr("");
@@ -923,19 +946,30 @@ static void testHudApp() {
     app.waitJobs();
     d.frame();
     std::string customVmt = labCfg + "/../custom/sf_vr_boost/materials/nature/water_canals_test.vmt";
+    std::string cheapCustomVmt = labCfg + "/../custom/sf_vr_boost/materials/nature/water_canals_cheap_test.vmt";
     CHECK(fileExists(customVmt));
+    CHECK(!fileExists(cheapCustomVmt));
     CHECK(slurp(customVmt).find("_rt_WaterReflection") == std::string::npos);
     CHECK(slurp(customVmt).find("\"$refracttexture\" \"_rt_WaterRefraction\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$forceexpensive\" \"0\"") != std::string::npos);
+    CHECK(slurp(customVmt).find("\"$cheapwaterstartdistance\" \"250.0\"") != std::string::npos);
+    CHECK(slurp(customVmt).find("\"$cheapwaterenddistance\" \"600.0\"") != std::string::npos);
+    CHECK(slurp(customVmt).find("\"2000\"") == std::string::npos);
+    CHECK(slurp(customVmt).find("\"3000\"") == std::string::npos);
+    CHECK(slurp(customVmt).find("\"WaterLOD\"") == std::string::npos);
+    CHECK(slurp(customVmt).find("\"TextureScroll\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$envmaptint\" \"[ .65 .65 .65]\"") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_threaded_renderables 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 0") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterstart 450") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 950") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_skip_mirror_view 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_scope_render_half_fps 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_WaterDrawRefraction 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterstart 250") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 600") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);

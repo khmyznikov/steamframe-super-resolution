@@ -462,8 +462,8 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 1\n"
-               "cl_detaildist 800\n"
-               "cl_detailfade 300\n";
+               "cl_detaildist 350\n"
+               "cl_detailfade 150\n";
     } else {
         out += "hlvr_foveation_radius1 0.50\n"
                "hlvr_foveation_radius2 0.75\n"

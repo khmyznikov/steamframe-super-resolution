@@ -737,14 +737,17 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
 
     for (const ThreadRec& tr : threads) {
-        bool isHeavyWorker = (renderTid != 0 && tr.tid == renderTid) || (tr.comm == "dxvk-cs");
-        bool isRenderCrit = isHeavyWorker ||
+        // Keep the game's queued RenderWorker on 3.15 GHz fastPool ({2,3,4} minus active softapCore)
+        // while letting dxvk-cs span renderPool ({2..6} minus softapCore) so dxvk-cs escapes SLAM + worker contention.
+        bool isPrimaryFastWorker = (renderTid != 0) ? (tr.tid == renderTid) : (tr.comm == "dxvk-cs");
+        bool isRenderCrit = isPrimaryFastWorker ||
+                            tr.comm == "dxvk-cs" ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
                             tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
-        } else if (isHeavyWorker) {
+        } else if (isPrimaryFastWorker) {
             plan[tr.tid] = fastPool;
         } else if (isRenderCrit) {
             plan[tr.tid] = renderPool;
@@ -766,11 +769,9 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             sched_setaffinity(static_cast<pid_t>(kv.first), sizeof(set), &set);
         }
 
-        // Extract SteamAppId=<id> and engine profile from target scene process environ so sibling
-        // Proton/Wine helpers move off Prime CPU 7 + 3.15 GHz A720 render cores, and Source DXVK9
-        // Main gets uclamp_min=960 (restored to 0 when disabled).
+        // Extract SteamAppId=<id> from target scene process environ so sibling Proton/Wine helpers
+        // move off Prime CPU 7 + 3.15 GHz A720 render cores, and clear any active uclamp_min on disable.
         std::string targetAppEnv;
-        bool isSourceDxvk9 = false;
         std::string sceneEnv;
         if (readFile(joinPath(procRoot, strfmt("%u/environ", pid)), sceneEnv, 128u << 10)) {
             size_t pos = 0;
@@ -779,15 +780,13 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
                 if (nul == std::string::npos) nul = sceneEnv.size();
                 if (nul > pos + 11 && sceneEnv.compare(pos, 11, "SteamAppId=") == 0) {
                     targetAppEnv = sceneEnv.substr(pos, nul - pos);
-                } else if (nul - pos == 34 &&
-                           sceneEnv.compare(pos, 34, "SF_VR_ENGINE_PROFILE=source_dxvk9") == 0) {
-                    isSourceDxvk9 = true;
+                    break;
                 }
                 pos = nul + 1;
             }
         }
 #if defined(__linux__) && defined(SYS_sched_setattr)
-        if (!enable || isSourceDxvk9) {
+        if (!enable) {
             struct SfSchedAttr {
                 uint32_t size;
                 uint32_t sched_policy;
@@ -803,7 +802,7 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             static_assert(sizeof(SfSchedAttr) == 56, "Linux sched_attr ABI");
             attr.size = sizeof(attr);
             attr.sched_flags = 0x08ull | 0x10ull | 0x20ull;  // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
-            attr.sched_util_min = enable ? 960u : 0u;
+            attr.sched_util_min = 0u;
             (void)syscall(SYS_sched_setattr, static_cast<pid_t>(pid), &attr, 0u);
         }
 #endif

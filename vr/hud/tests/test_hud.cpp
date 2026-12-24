@@ -989,8 +989,8 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 800") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 300") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 350") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 150") != std::string::npos);
 
     CHECK(d.click("game.boost.3"));
     app.waitJobs();
@@ -1063,8 +1063,8 @@ static void testHudApp() {
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
-        CHECK(planOn[5002] == std::vector<int>({2, 3}));        // 3.15 GHz fastPool minus active softapCore(4)
-        CHECK(planOn[5003] == std::vector<int>({2, 3}));        // dxvk-cs on shared 3.15 GHz fastPool minus softapCore(4)
+        CHECK(planOn[5002] == std::vector<int>({2, 3}));        // RenderWorker on 3.15 GHz fastPool minus active softapCore(4)
+        CHECK(planOn[5003] == std::vector<int>({2, 3, 5, 6}));  // dxvk-cs spans renderPool so it escapes SLAM + RenderWorker contention
         CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across A720 renderPool minus softapCore(4)
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
@@ -1074,7 +1074,7 @@ static void testHudApp() {
         put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 10, 5, 2));
         auto planIdleSoftap = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planIdleSoftap[5002] == std::vector<int>({2, 3, 4}));
-        CHECK(planIdleSoftap[5003] == std::vector<int>({2, 3, 4}));
+        CHECK(planIdleSoftap[5003] == std::vector<int>({2, 3, 4, 5, 6}));
     }
 
     CHECK(d.click("game.0"));

@@ -423,7 +423,7 @@ struct OpenVrState {
     bool        affinityOn = true;
     bool        affinityApplied = false;
     int32_t     pinnedSubmitTid = 0;
-    int32_t     uclampOverride = -1;  // -1 = auto (960 on source_dxvk9, 0 otherwise), 0..1024 = explicit
+    int32_t     uclampOverride = -1;  // -1 = default 0 (avoids 95 C Qualcomm LMH thermal throttle), 0..1024 = explicit override
     uint32_t    affinityScanCount = 0;
     double      lastAffinityScanMs = 0.0;
     int32_t     mainTid = 0;
@@ -2379,9 +2379,7 @@ static AffinitySyncPlan planThreadAffinitySyncLocked(double now) {
     if (gSt.affinityApplied && !needSubmitPin && (now - gSt.lastAffinityScanMs) < scanIntervalMs) {
         return p;
     }
-    int32_t effUclamp = (gSt.uclampOverride >= 0)
-                            ? gSt.uclampOverride
-                            : ((gSt.engineProfile == SF_ENGINE_SOURCE_DXVK9) ? 960 : 0);
+    int32_t effUclamp = (gSt.uclampOverride >= 0) ? gSt.uclampOverride : 0;
     p.action = 2;
     p.submitTid = gSt.submitTid;
     p.uclampMin = static_cast<uint32_t>(effUclamp);
@@ -2502,17 +2500,18 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
         }
         cpu_set_t set;
         CPU_ZERO(&set);
-        bool isHeavyWorker = (renderTid > 0 && tid == renderTid) || (strcmp(comm, "dxvk-cs") == 0);
-        bool isRenderCrit = isHeavyWorker ||
+        // When a separate game render worker exists, keep it on 3.15 GHz {2,3,4} while letting dxvk-cs
+        // span {2..6} so dxvk-cs escapes SLAM + RenderWorker contention (~0.17 ms vs 0.96 ms wait).
+        bool isPrimaryFastWorker = (renderTid > 0) ? (tid == renderTid) : (strcmp(comm, "dxvk-cs") == 0);
+        bool isRenderCrit = isPrimaryFastWorker ||
+                            strcmp(comm, "dxvk-cs") == 0 ||
                             (plan.submitTid > 0 && tid == plan.submitTid) ||
                             strcmp(comm, "dxvk-submit") == 0 ||
                             strcmp(comm, "dxvk-queue") == 0 ||
                             strcmp(comm, "vkd3d_queue") == 0;
         if (tid == mainT) {
             CPU_SET(7, &set);
-        } else if (isHeavyWorker && fastCount >= 2) {
-            // Keep heavy workers across the full 3.15 GHz Cortex-A720 pool ({2, 3, 4} minus active softapCore)
-            // so Linux CFS immediately migrates onto idle CPU 4 when Valve's SCHED_RR XRServiceLoopTh wakes on CPU 2-3.
+        } else if (isPrimaryFastWorker && fastCount >= 2) {
             for (int c = 2; c <= 4; c++) {
                 if (c != softapCore) CPU_SET(c, &set);
             }

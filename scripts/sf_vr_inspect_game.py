@@ -256,8 +256,20 @@ if os.path.isfile(hud_bin):
 
 warnings = []
 app_vrs = game["vrsettings"]
-if "sharpeningOverride" in app_vrs:
-    warnings.append(f"steam.app.{target_appid} has stale sharpeningOverride={app_vrs['sharpeningOverride']} in steamvr.vrsettings (clear it so Comp Fuse sharpness tiers are not diluted).")
+if game.get("layer_enabled_in_db"):
+    live_txt = read_text_if(os.path.join(shared_dir, f"live_{target_appid}.ini")) or ""
+    uses_fuse = ("compfuse=1" in live_txt) or ("mode=passthru" in live_txt)
+    sh_ov = app_vrs.get("sharpeningOverride")
+    if not uses_fuse and sh_ov != 2:
+        warnings.append(
+            f"steam.app.{target_appid} has sharpeningOverride={sh_ov!r} while 2-pass In-Layer SRL is active; "
+            f"set sharpeningOverride=2 (Force OFF) so Valve's built-in SGSR does not double-sharpen."
+        )
+    elif uses_fuse and sh_ov == 2:
+        warnings.append(
+            f"steam.app.{target_appid} has sharpeningOverride=2 (Force OFF) while 1-Pass Fuse is active; "
+            f"set sharpeningOverride=1 so vrcompositor dispatches DrawSceneFoveated into SRL's fused shader."
+        )
 for proc in running:
     env = proc["relevant_env"]
     if env.get("ENABLE_VULKAN_FDM_INJECTION_LAYER") == "1" and "enable" not in env.get("FDM_DEBUG", ""):

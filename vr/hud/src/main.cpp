@@ -78,7 +78,7 @@ void usage() {
         "      --use-cdp          query Steam CEF for Launch Options in headless mode\n"
         "  --dump-layout          print interactive widget rects (id x y w h) for the current state\n"
         "  --write-icon OUT [--icon-size N]   render the bottom-bar icon PNG\n"
-        "  --perf-png OUT         render a 680x128 preview PNG of the in-game bottom-center Perf HUD\n"
+        "  --perf-png OUT         render an 816x154 preview PNG of the in-game bottom-center Perf HUD\n"
         "  --write-manifest OUT --binary PATH --icon PATH\n"
         "  --print-launch-options APPID lepton|host|openvr\n"
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
@@ -148,7 +148,7 @@ bool renderPerfPng(GpuContext& gpu, const FontAtlas& font, const Options& o, con
         float displayHz() override { return 120.0f; }
     } previewVr;
 
-    constexpr uint32_t kW = 680, kH = 128;
+    constexpr uint32_t kW = 816, kH = 154;
     UiRenderer r;
     if (!r.init(gpu, kW, kH, font, err)) {
         r.destroy();
@@ -411,7 +411,7 @@ int runVr(const Options& o, char** argv) {
             bool dirty = true;
             double start = monoMs();
 
-            constexpr uint32_t kPerfW = 680, kPerfH = 128;
+            constexpr uint32_t kPerfW = 816, kPerfH = 154;
             UiRenderer perfRenderer;
             bool perfRendererReady = false;
             ovr::VROverlayHandle_t perfOv = 0;
@@ -439,7 +439,7 @@ int runVr(const Options& o, char** argv) {
                         perfOv = 0;
                         return false;
                     }
-                    if (vr.fn.SetOverlayWidthInMeters) vr.fn.SetOverlayWidthInMeters(perfOv, 0.36f);
+                    if (vr.fn.SetOverlayWidthInMeters) vr.fn.SetOverlayWidthInMeters(perfOv, 0.432f);
                     if (vr.fn.SetOverlayAlpha) vr.fn.SetOverlayAlpha(perfOv, 0.92f);
                     if (vr.fn.SetOverlayInputMethod) vr.fn.SetOverlayInputMethod(perfOv, ovr::VROverlayInputMethod_None);
                     // Bottom-center HMD-relative placement: 1.05m forward, 0.34m below eye level (~18 deg down), tilted 18 deg up.

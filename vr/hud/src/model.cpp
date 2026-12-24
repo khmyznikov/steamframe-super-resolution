@@ -433,11 +433,13 @@ GameRuntime detectRuntime(const std::string& installPath) {
 }
 
 void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz,
-                          bool* outHadRes, bool* outHadHz) {
+                          bool* outHadRes, bool* outHadHz, int* outSharpOverride, bool* outHadSharp) {
     targetPx = 3024;
     hz = 90;
     if (outHadRes) *outHadRes = false;
     if (outHadHz)  *outHadHz  = false;
+    if (outSharpOverride) *outSharpOverride = 0;
+    if (outHadSharp) *outHadSharp = false;
     for (const std::string& cand : paths.steamvrSettingsCandidates()) {
         std::string text;
         Json root;
@@ -450,6 +452,11 @@ void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, 
         if (sec.has("preferredRefreshRate")) {
             hz = static_cast<int>(std::lround(sec.get("preferredRefreshRate").asNumber(90)));
             if (outHadHz) *outHadHz = true;
+        }
+        if (sec.has("sharpeningOverride")) {
+            int sv = static_cast<int>(std::lround(sec.get("sharpeningOverride").asNumber(0)));
+            if (outSharpOverride) *outSharpOverride = sv;
+            if (outHadSharp) *outHadSharp = true;
         }
         return;
     }
@@ -520,7 +527,8 @@ bool ProfilesDb::hasStockVideo(uint32_t appid) const {
     return db_.get(strfmt("%u", appid)).has("stock_video_recorded");
 }
 
-void ProfilesDb::recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz) {
+void ProfilesDb::recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz,
+                                  bool hadSharp, int origSharp) {
     Json& r = rec(appid);
     if (r.get("stock_video_recorded").asBool(false)) return;
     r.set("stock_video_recorded", Json::boolean(true));
@@ -528,15 +536,20 @@ void ProfilesDb::recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool
     r.set("orig_res", Json::number(origRes));
     r.set("orig_had_hz", Json::boolean(hadHz));
     r.set("orig_hz", Json::number(origHz));
+    r.set("orig_had_sharp", Json::boolean(hadSharp));
+    r.set("orig_sharp", Json::number(origSharp));
 }
 
-bool ProfilesDb::getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz) const {
+bool ProfilesDb::getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz,
+                               bool* outHadSharp, int* outOrigSharp) const {
     const Json& r = db_.get(strfmt("%u", appid));
     if (!r.get("stock_video_recorded").asBool(false)) return false;
     hadRes  = r.get("orig_had_res").asBool(false);
     origRes = static_cast<int>(r.get("orig_res").asNumber(0));
     hadHz   = r.get("orig_had_hz").asBool(false);
     origHz  = static_cast<int>(r.get("orig_hz").asNumber(0));
+    if (outHadSharp)  *outHadSharp  = r.get("orig_had_sharp").asBool(false);
+    if (outOrigSharp) *outOrigSharp = static_cast<int>(r.get("orig_sharp").asNumber(0));
     return true;
 }
 

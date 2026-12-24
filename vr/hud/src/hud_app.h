@@ -135,6 +135,7 @@ private:
     const LiveConfig& activeSceneLiveCached(uint32_t activeAppId, double nowMs);
     void captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid);
     void restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid);
+    void syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const LiveConfig& live);
 
     // Panel sections
     void drawBackground(Ui& ui);

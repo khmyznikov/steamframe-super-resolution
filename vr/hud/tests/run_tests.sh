@@ -98,7 +98,7 @@ need '"runtime": "OpenVR · Proton"' "$WORK/status.json"
 pass "--status discovery + telemetry"
 
 "$HUD" --perf-png "$WORK/perf.png" "${COMMON[@]}" --select 1079800 > /dev/null
-[ "$(stat -c %s "$WORK/perf.png")" -gt $((680 * 128 * 4)) ] || fail "perf.png too small"
+[ "$(stat -c %s "$WORK/perf.png")" -gt $((816 * 154 * 4)) ] || fail "perf.png too small"
 
 echo "== mock OpenVR runtime session (scripted laser click on curated preset 1)"
 "$HUD" --dump-layout "${COMMON[@]}" --select 1079800 > "$WORK/layout.txt"

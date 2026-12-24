@@ -219,6 +219,14 @@ void HudApp::writeLiveNow() {
         return;
     }
     liveFromAppFile_ = selected_ != 0;
+    if (selected_ != 0) {
+        const GameInfo* g = selectedGame();
+        bool isEnabled = g ? g->enabled : launchOptionsEnabled(db_.lastKnownLaunchOptions(selected_));
+        if (isEnabled) {
+            syncValveSharpeningForApp(db_, selected_, live_);
+            db_.save(nullptr);
+        }
+    }
     refreshCompositorLease(nowMs_, true);
     setStatus(StatusLine::Ok, selected_ ? strfmt("Live \xE2\x86\x92 live_%u.ini (hot-reload \xE2\x89\xA4 250 ms)", selected_)
                                         : std::string("Live \xE2\x86\x92 live.ini (global default)"));
@@ -226,9 +234,9 @@ void HudApp::writeLiveNow() {
 
 void HudApp::captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid) {
     if (!appid || db.hasStockVideo(appid)) return;
-    int diskRes = 3024, diskHz = 90;
-    bool hadRes = false, hadHz = false;
-    readDiskSteamVrVideo(paths_, appid, diskRes, diskHz, &hadRes, &hadHz);
+    int diskRes = 3024, diskHz = 90, diskSharp = 0;
+    bool hadRes = false, hadHz = false, hadSharp = false;
+    readDiskSteamVrVideo(paths_, appid, diskRes, diskHz, &hadRes, &hadHz, &diskSharp, &hadSharp);
     if (vr_ && vr_->connected()) {
         int v = 0;
         if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
@@ -239,22 +247,39 @@ void HudApp::captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid) {
             hadHz = true;
             diskHz = v;
         }
+        if (vr_->getAppInt(appid, "sharpeningOverride", v) && v > 0) {
+            hadSharp = true;
+            diskSharp = v;
+        }
     }
-    db.recordStockVideo(appid, hadRes, diskRes, hadHz, diskHz);
+    db.recordStockVideo(appid, hadRes, diskRes, hadHz, diskHz, hadSharp, diskSharp);
 }
 
 void HudApp::restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid) {
-    bool hadRes = false, hadHz = false;
-    int origRes = 0, origHz = 0;
-    if (!appid || !db.getStockVideo(appid, hadRes, origRes, hadHz, origHz)) return;
+    bool hadRes = false, hadHz = false, hadSharp = false;
+    int origRes = 0, origHz = 0, origSharp = 0;
+    if (!appid || !db.getStockVideo(appid, hadRes, origRes, hadHz, origHz, &hadSharp, &origSharp)) return;
     if (vr_ && vr_->connected()) {
         std::string ignored;
         if (hadRes && origRes > 0) vr_->setAppInt(appid, "resolutionOverride", origRes, ignored);
         else vr_->removeAppKey(appid, "resolutionOverride", ignored);
         if (hadHz && origHz > 0) vr_->setAppInt(appid, "preferredRefreshRate", origHz, ignored);
         else vr_->removeAppKey(appid, "preferredRefreshRate", ignored);
+        if (hadSharp && origSharp > 0) vr_->setAppInt(appid, "sharpeningOverride", origSharp, ignored);
+        else vr_->removeAppKey(appid, "sharpeningOverride", ignored);
     }
     db.clearStockVideo(appid);
+}
+
+void HudApp::syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const LiveConfig& live) {
+    if (!appid || !vr_ || !vr_->connected()) return;
+    captureStockVideoIfNeeded(db, appid);
+    bool usesCompFuse = (live.getExtraInt("compfuse", 0) != 0) || (baseMode(live.mode) == "passthru");
+    // 2 = Force OFF so Valve's built-in SGSR never double-sharpens on top of 2-pass In-Layer SRL;
+    // 1 = Force ON when 1-Pass Fuse is active so vrcompositor dispatches DrawSceneFoveated into our fused shader.
+    int desired = usesCompFuse ? kValveSharpeningForceOn : kValveSharpeningForceOff;
+    std::string ignored;
+    vr_->setAppInt(appid, "sharpeningOverride", desired, ignored);
 }
 
 void HudApp::setLive(const LiveConfig& c, bool final) {
@@ -334,11 +359,11 @@ void HudApp::applyPreset(int index) {
     if (selected_) {
         if (vr_ && vr_->connected()) {
             captureStockVideoIfNeeded(db_, selected_);
-            db_.save(nullptr);
-            std::string e1, e2, ignoreErr;
+            std::string e1, e2;
             bool ok1 = vr_->setAppInt(selected_, "resolutionOverride", p.targetPx, e1);
             bool ok2 = vr_->setAppInt(selected_, "preferredRefreshRate", p.hz, e2);
-            vr_->removeAppKey(selected_, "sharpeningOverride", ignoreErr);
+            if (!g || g->enabled) syncValveSharpeningForApp(db_, selected_, live_);
+            db_.save(nullptr);
             if (ok1) targetPx_ = p.targetPx;
             if (ok2) hz_ = p.hz;
             if (g) {
@@ -429,6 +454,7 @@ void HudApp::setEnabled(bool enable) {
                 ok = true;
                 err.clear();
                 db.recordEnabled(appid, cur, newOpts);
+                syncValveSharpeningForApp(db, appid, live);
                 db.save(nullptr);
             }
             if (!ok) writeFileAtomic(joinPath(paths.sharedHost(), strfmt("launch_options_%u.txt", appid)), newOpts + "\n", 0644);
@@ -748,6 +774,7 @@ void HudApp::launchSelected() {
         db.setCpuAffinity(appid, cpuAffinity);
         if (supportsBoost) db.setGameBoostPreset(appid, boostPreset);
         if (layerEnabled) {
+            syncValveSharpeningForApp(db, appid, mergedLive);
             StageResult st = ensureLayersStaged(paths);
             if (!st.error.empty()) {
                 postResult([this, st] {
@@ -1236,7 +1263,8 @@ void HudApp::drawBackground(Ui& ui) {
 
 void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, float height) const {
     const Theme t;
-    Rect pill{4.0f, 4.0f, width - 8.0f, height - 8.0f};
+    const float s = height / 128.0f;  // Scales cleanly from 680x128 base -> 816x154 (+20%)
+    Rect pill{4.0f * s, 4.0f * s, width - 8.0f * s, height - 8.0f * s};
 
     double hzRef = displayHz_ > 1.0f ? static_cast<double>(displayHz_) : 90.0;
     double budgetMs = 1000.0 / hzRef;
@@ -1253,27 +1281,27 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
 
     Color statusCol = hasDrops ? t.bad : (hasReproj ? t.warn : (std::isfinite(appFps) ? t.good : t.accentHi));
 
-    dl.rrect(pill, 22.0f, rgb(0x0B1118, 0.90f), rgb(0x060A0F, 0.92f));
-    dl.stroke(pill, 22.0f, 1.5f, withAlpha(statusCol, 0.65f));
+    dl.rrect(pill, 22.0f * s, rgb(0x0B1118, 0.90f), rgb(0x060A0F, 0.92f));
+    dl.stroke(pill, 22.0f * s, 1.5f * s, withAlpha(statusCol, 0.65f));
 
     // Left panel: Fovea mini-mark + Big FPS + Reproj % + GPU ms + Power/Temp summary
-    Rect markBox{pill.x + 16.0f, pill.y + 16.0f, 22.0f, 22.0f};
+    Rect markBox{pill.x + 16.0f * s, pill.y + 16.0f * s, 22.0f * s, 22.0f * s};
     drawSrlFoveaMark(dl, markBox);
 
     std::string fpsVal = std::isfinite(appFps) ? strfmt("%.0f", appFps) : std::string("\xE2\x80\x94");
     Color fpsCol = hasDrops ? t.bad : (hasReproj ? t.warn : (std::isfinite(appFps) ? t.good : t.text));
-    dl.textIn(font, Rect{pill.x + 46.0f, pill.y + 8.0f, 88.0f, 40.0f}, 34.0f, fpsCol, fpsVal, Align::Left, 0.6f);
-    float fpsW = std::min(84.0f, font.measure(fpsVal, 34.0f));
-    dl.textIn(font, Rect{pill.x + 48.0f + fpsW, pill.y + 20.0f, 44.0f, 24.0f}, 15.0f, t.dim, "FPS", Align::Left, 0.3f);
+    dl.textIn(font, Rect{pill.x + 46.0f * s, pill.y + 8.0f * s, 88.0f * s, 40.0f * s}, 34.0f * s, fpsCol, fpsVal, Align::Left, 0.6f);
+    float fpsW = std::min(84.0f * s, font.measure(fpsVal, 34.0f * s));
+    dl.textIn(font, Rect{pill.x + 48.0f * s + fpsW, pill.y + 20.0f * s, 44.0f * s, 24.0f * s}, 15.0f * s, t.dim, "FPS", Align::Left, 0.3f);
 
     std::string repStr = std::isfinite(reprojPct) ? strfmt("%.1f%% rep", reprojPct) : std::string("\xE2\x80\x94 rep");
     Color repCol = hasDrops ? t.bad : (hasReproj ? t.warn : t.good);
-    dl.textIn(font, Rect{pill.x + 154.0f, pill.y + 14.0f, 104.0f, 30.0f}, 19.0f,
+    dl.textIn(font, Rect{pill.x + 154.0f * s, pill.y + 14.0f * s, 104.0f * s, 30.0f * s}, 19.0f * s,
               std::isfinite(reprojPct) ? repCol : t.dim, repStr, Align::Left, 0.35f);
 
     std::string gpuStr = std::isfinite(gpuMs) ? strfmt("%.1f ms", gpuMs) : std::string("\xE2\x80\x94 ms");
     Color gpuCol = (std::isfinite(gpuMs) && gpuMs > budgetMs * 0.92) ? t.warn : t.accentHi;
-    dl.textIn(font, Rect{pill.x + 260.0f, pill.y + 14.0f, 92.0f, 30.0f}, 19.0f,
+    dl.textIn(font, Rect{pill.x + 260.0f * s, pill.y + 14.0f * s, 92.0f * s, 30.0f * s}, 19.0f * s,
               std::isfinite(gpuMs) ? gpuCol : t.dim, gpuStr, Align::Left, 0.35f);
 
     // Bottom-left detail line: SRL eye res + wattage + GPU temp + drops
@@ -1290,25 +1318,24 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
     if (std::isfinite(hw_.totalW)) subLine += strfmt("  \xC2\xB7  %.1f W", hw_.totalW);
     if (std::isfinite(hw_.gpuTempC)) subLine += strfmt("  \xC2\xB7  %.0f\xC2\xB0" "C", hw_.gpuTempC);
     if (hasDrops) subLine += strfmt("  \xC2\xB7  %.1f drop/s", rt.droppedPerSec);
-    dl.textIn(font, Rect{pill.x + 16.0f, pill.bottom() - 36.0f, 332.0f, 24.0f}, 16.0f, t.dim, subLine, Align::Left, 0.15f);
+    dl.textIn(font, Rect{pill.x + 16.0f * s, pill.bottom() - 36.0f * s, 332.0f * s, 24.0f * s}, 16.0f * s, t.dim, subLine, Align::Left, 0.15f);
 
     // Right panel: rolling 96-sample (~24s @ 4 Hz) GPU frame-time + reprojection sparkline bar graph
-    Rect gbox{pill.x + 354.0f, pill.y + 12.0f, pill.right() - (pill.x + 354.0f) - 14.0f, pill.h - 24.0f};
-    dl.rrect(gbox, 12.0f, rgb(0x04070B, 0.88f));
-    dl.stroke(gbox, 12.0f, 1.0f, withAlpha(t.strokeHi, 0.65f));
+    Rect gbox{pill.x + 354.0f * s, pill.y + 12.0f * s, pill.right() - (pill.x + 354.0f * s) - 14.0f * s, pill.h - 24.0f * s};
+    dl.rrect(gbox, 12.0f * s, rgb(0x04070B, 0.88f));
+    dl.stroke(gbox, 12.0f * s, 1.0f * s, withAlpha(t.strokeHi, 0.65f));
 
-    const float padX = 8.0f, padY = 8.0f;
+    const float padX = 8.0f * s, padY = 8.0f * s;
     float plotX = gbox.x + padX, plotY = gbox.y + padY;
     float plotW = gbox.w - 2.0f * padX, plotH = gbox.h - 2.0f * padY;
-    float maxScaleMs = static_cast<float>(budgetMs * 1.5);  // VSync budget sits at 66.7% height
+    float maxScaleMs = static_cast<float>(budgetMs * 1.5);
 
-    // VSync budget reference line (at 2/3 height from bottom -> y = plotY + plotH * (1 - 1/1.5) = plotY + plotH/3)
     float budgetY = plotY + plotH * (1.0f - static_cast<float>(budgetMs) / maxScaleMs);
-    dl.rrect(Rect{plotX, budgetY, plotW, 1.2f}, 0.5f, withAlpha(t.accentHi, 0.40f));
+    dl.rrect(Rect{plotX, budgetY, plotW, 1.2f * s}, 0.5f * s, withAlpha(t.accentHi, 0.40f));
 
     constexpr int kMaxBars = 96;
     float step = plotW / static_cast<float>(kMaxBars);
-    float barW = std::max(1.6f, step - 1.0f);
+    float barW = std::max(1.6f * s, step - 1.0f * s);
     int count = static_cast<int>(perfHistory_.size());
     int startSlot = kMaxBars - count;
     for (int i = 0; i < count; ++i) {
@@ -1320,10 +1347,10 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
         Color bc = ps.dropped ? t.bad
                  : (ps.reprojPct >= 1.0f || ps.gpuMs > static_cast<float>(budgetMs * 0.92)) ? t.warn
                                                                                              : t.good;
-        dl.rrect(Rect{bx, by, barW, bh}, 1.0f, withAlpha(bc, 0.92f));
+        dl.rrect(Rect{bx, by, barW, bh}, 1.0f * s, withAlpha(bc, 0.92f));
     }
 
-    dl.textIn(font, Rect{gbox.x + 8.0f, gbox.y + 3.0f, gbox.w - 16.0f, 16.0f}, 12.0f, withAlpha(t.dim, 0.85f),
+    dl.textIn(font, Rect{gbox.x + 8.0f * s, gbox.y + 3.0f * s, gbox.w - 16.0f * s, 16.0f * s}, 12.0f * s, withAlpha(t.dim, 0.85f),
               strfmt("GPU ms (%.1f ms @ %.0f Hz)", budgetMs, hzRef), Align::Right, 0.2f);
 }
 

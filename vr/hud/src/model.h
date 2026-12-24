@@ -213,9 +213,17 @@ std::vector<std::string> parseLibraryFolders(const std::string& vdfText);
 std::vector<std::string> steamLibraryRoots(const std::string& steamRoot);
 GameRuntime detectRuntime(const std::string& installPath);
 
-// Reads per-app resolutionOverride / preferredRefreshRate from steamvr.vrsettings on disk.
+// Disassembled from Steam Frame vrcompositor (GetAppSharpeningEnabled @ 0x2a89d0..0x2a8b44):
+//   global steamvr.sharpening defaults to true; per-app steam.app.<appid> sharpeningOverride:
+//     1 = Force ON  (ensures DrawSceneFoveated runs so 1-Pass Fuse replaces it)
+//     2 = Force OFF (disables Valve's built-in SGSR so 2-pass In-Layer SRL never double-sharpens)
+inline constexpr int kValveSharpeningForceOn  = 1;
+inline constexpr int kValveSharpeningForceOff = 2;
+
+// Reads per-app resolutionOverride / preferredRefreshRate / sharpeningOverride from steamvr.vrsettings on disk.
 void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz,
-                          bool* outHadRes = nullptr, bool* outHadHz = nullptr);
+                          bool* outHadRes = nullptr, bool* outHadHz = nullptr,
+                          int* outSharpOverride = nullptr, bool* outHadSharp = nullptr);
 
 class ProfilesDb {
 public:
@@ -228,8 +236,10 @@ public:
     void recordEnabled(uint32_t appid, const std::string& currentOptions, const std::string& newOptions);
     std::string recordDisabled(uint32_t appid);  // returns the restored launch options
     bool hasStockVideo(uint32_t appid) const;
-    void recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz);
-    bool getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz) const;
+    void recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz,
+                          bool hadSharp = false, int origSharp = 0);
+    bool getStockVideo(uint32_t appid, bool& hadRes, int& origRes, bool& hadHz, int& origHz,
+                       bool* outHadSharp = nullptr, int* outOrigSharp = nullptr) const;
     void clearStockVideo(uint32_t appid);
     bool hasCpuAffinity(uint32_t appid) const;
     bool cpuAffinity(uint32_t appid, bool defaultVal = true) const;

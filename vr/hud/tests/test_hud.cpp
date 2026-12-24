@@ -1045,10 +1045,11 @@ static void testHudApp() {
     CHECK_EQ(pwPerf.getExtraInt("fdm", 0), 1);
     CHECK_EQ(vr.settings["steam.app.1079800/resolutionOverride"], 2880);
     CHECK_EQ(vr.settings["steam.app.1079800/preferredRefreshRate"], 120);
+    CHECK_EQ(vr.settings["steam.app.1079800/sharpeningOverride"], kValveSharpeningForceOn);
     CHECK(lo.opts[1079800].find("LEPTON_ENV_FDM_DEBUG=enable LEPTON_ENV_FOVE_LEVEL=med") != std::string::npos);
     CHECK_EQ(app.matchingPreset(), 0);
 
-    CHECK(d.click("preset.1"));  // 90 Hz Balanced: In-Layer Crisp, fdm=0
+    CHECK(d.click("preset.1"));  // 90 Hz Balanced: In-Layer Crisp, fdm=0 -> Valve built-in SGSR forced OFF (2)!
     app.waitJobs();
     LiveConfig pwBal = parseLiveIni(slurp(p.liveHost(1079800)));
     CHECK_EQ(pwBal.mode, std::string("crisp"));
@@ -1057,8 +1058,17 @@ static void testHudApp() {
     CHECK_EQ(pwBal.getExtraInt("fdm", 1), 0);
     CHECK_EQ(vr.settings["steam.app.1079800/resolutionOverride"], 3024);
     CHECK_EQ(vr.settings["steam.app.1079800/preferredRefreshRate"], 90);
+    CHECK_EQ(vr.settings["steam.app.1079800/sharpeningOverride"], kValveSharpeningForceOff);
     CHECK(lo.opts[1079800].find("LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos);
     CHECK_EQ(app.matchingPreset(), 1);
+
+    // Toggling SRL OFF restores original stock sharpeningOverride (unset) alongside res/Hz
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    CHECK(vr.settings.find("steam.app.1079800/sharpeningOverride") == vr.settings.end());
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    CHECK_EQ(vr.settings["steam.app.1079800/sharpeningOverride"], kValveSharpeningForceOff);
 
     // In-game Perf HUD toggle + 4 Hz rolling graph rendering + persistence in ProfilesDb
     CHECK(!app.perfOverlayEnabled());

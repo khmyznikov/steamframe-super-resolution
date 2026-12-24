@@ -23,7 +23,7 @@ python scripts/sf_vr_inspect_game.py --ssh steamos@10.86.200.233 inspect \
 ```
 
 This writes `artifacts/<APPID>/pipeline_<APPID>.json` and `artifacts/<APPID>/pipeline_<APPID>.md`. Check **Section 4 (`Diagnostics & Warnings`)** carefully:
-- **Stale `sharpeningOverride` in `steamvr.vrsettings`:** Remove it (`sf_vr_hud` clears it automatically when applying presets) so `1-Pass Fuse` sharpness tiers are not affected.
+- **Valve built-in SGSR (`sharpeningOverride` in `steamvr.vrsettings`):** Steam Frame enables `steamvr.sharpening = true` globally by default. In `vrcompositor`, `sharpeningOverride = 2` forces Valve's built-in SGSR **OFF** (required for all 2-pass In-Layer SRL modes so it never double-sharpens), whereas `sharpeningOverride = 1` forces `DrawSceneFoveated` **ON** (required when `1-Pass Fuse` is active so SRL's fused shader runs in place of Valve's). `sf_vr_hud` manages and restores this automatically.
 - **Hidden refresh-rate caps:** Check `preferredRefreshRate` in `steamvr.vrsettings` (`72` / `80` / `90` / `120`) and `android_playerprefs` / engine `.cfg` files if FPS caps below the display rate.
 - **Lepton Hardware FDM verification:** On Lepton Android titles with `fdm=1`, confirm `/proc/<pid>/environ` shows `ENABLE_VULKAN_FDM_INJECTION_LAYER=1`, `FDM_DEBUG=enable`, and `FOVE_LEVEL=med` (if `sf_vr_hud` or Steam launched with stale options, `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` / `FOVE_LEVEL=0` leaves the layer inert!).
 - **Deleted `.so` check:** If any mapped layer shows `(deleted)`, restart the game (or `steamvr.service` for `vrcompositor`) before benchmarking.

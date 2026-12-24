@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <sched.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -671,7 +672,7 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         readFile(joinPath(procRoot, pEntry + "/cmdline"), cmdline);
         if (pComm != "softapmanager" && cmdline.find("softapmanager") == std::string::npos) continue;
 
-        uint64_t bestTicks = 0;
+        uint64_t bestTicks = 50;  // Ignore idle softapmanager threads (<0.5s CPU ticks)
         for (const std::string& tEntry : listDir(joinPath(procRoot, pEntry + "/task"))) {
             std::string st;
             std::string tc;
@@ -696,8 +697,9 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
     if (fastPool.size() < 2) fastPool = renderPool;
 
-    // 2. Inspect target process threads and assign Prime (CPU 7), 3.15 GHz A720 fast pool (2..4 minus softapCore)
-    //    for the hottest render worker + dxvk-cs, full A720 render pool (2..6) for submit/queue, and helpers (5-6).
+    // 2. Inspect target process threads and assign Prime (CPU 7), 3.15 GHz A720 fast cores (preferring {2} & {3}
+    //    so RenderWorker and dxvk-cs stay off vrcompositor's SCHED_FIFO CPU 4 and off each other),
+    //    full A720 render pool (2..6) for submit/queue, and helpers (5-6).
     struct ThreadRec {
         uint32_t tid = 0;
         std::string comm;
@@ -705,6 +707,7 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     };
     std::vector<ThreadRec> threads;
     std::string mainComm;
+    bool hasDxvkCs = false;
     for (const std::string& entry : listDir(taskDir)) {
         long tid = 0;
         if (!parseInt(entry, tid) || tid <= 0) continue;
@@ -715,6 +718,7 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         if (!readFile(joinPath(taskDir, entry + "/stat"), st) || !parseProcStatLine(st, tc, psr, ticks)) {
             if (readFile(joinPath(taskDir, entry + "/comm"), tc)) tc = trim(tc);
         }
+        if (tc == "dxvk-cs") hasDxvkCs = true;
         ThreadRec rec{static_cast<uint32_t>(tid), tc, ticks};
         if (rec.tid == pid) mainComm = rec.comm;
         threads.push_back(std::move(rec));
@@ -732,17 +736,26 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         }
     }
 
+    bool splitDualWorkers = (renderTid != 0 && hasDxvkCs && fastPool.size() >= 2);
+    std::vector<int> singleWorkerCores =
+        (fastPool.size() >= 2) ? std::vector<int>{fastPool[0], fastPool[1]} : fastPool;
+
     for (const ThreadRec& tr : threads) {
-        bool isHeavyWorker = (tr.tid == renderTid && renderTid != 0) ||
-                             tr.comm == "dxvk-cs";
+        bool isRenderWorker = (renderTid != 0 && tr.tid == renderTid);
+        bool isDxvkCs = (tr.comm == "dxvk-cs");
+        bool isHeavyWorker = isRenderWorker || isDxvkCs;
         bool isRenderCrit = isHeavyWorker ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
                             tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
+        } else if (splitDualWorkers && isRenderWorker) {
+            plan[tr.tid] = {fastPool[0]};
+        } else if (splitDualWorkers && isDxvkCs) {
+            plan[tr.tid] = {fastPool[1]};
         } else if (isHeavyWorker) {
-            plan[tr.tid] = fastPool;
+            plan[tr.tid] = singleWorkerCores;
         } else if (isRenderCrit) {
             plan[tr.tid] = renderPool;
         } else {
@@ -1238,24 +1251,41 @@ double sumRails(const std::string& root, std::initializer_list<const char*> rail
 
 HwTelemetry readHwTelemetry(const std::string& root) {
     HwTelemetry h;
-    // Dynamically resolve hwmon directories by sensor `name` when available (survives kernel renumbering),
-    // falling back to Steam Frame's canonical hwmon51/52/53/29/50 paths for synthetic unit-test trees.
-    std::string hwmonBase = root + "/sys/class/hwmon";
+    // Dynamically resolve hwmon directories once per sysfsRoot by sensor `name` (survives kernel renumbering
+    // without rescanning 50+ /sys/class/hwmon/* entries on every HUD tick), falling back to Steam Frame's
+    // canonical hwmon51/52/53/29/50 paths for synthetic unit-test trees.
+    static std::mutex cacheMu;
+    static std::string cachedRoot = "\x01";
+    static std::string cachedFanPath, cachedGpuTempPath;
     std::string fanPath, gpuTempPath;
-    if (isDir(hwmonBase)) {
-        for (const std::string& entry : listDir(hwmonBase)) {
-            if (!startsWith(entry, "hwmon")) continue;
-            std::string nm;
-            if (!readFile(hwmonBase + "/" + entry + "/name", nm, 128)) continue;
-            nm = toLower(trim(nm));
-            if (fanPath.empty() && (nm.find("fan") != std::string::npos || nm.find("pwm") != std::string::npos) &&
-                isFile(hwmonBase + "/" + entry + "/fan1_input")) {
-                fanPath = "/sys/class/hwmon/" + entry + "/fan1_input";
+    {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        if (cachedRoot == root) {
+            fanPath = cachedFanPath;
+            gpuTempPath = cachedGpuTempPath;
+        } else {
+            std::string hwmonBase = root + "/sys/class/hwmon";
+            if (isDir(hwmonBase)) {
+                for (const std::string& entry : listDir(hwmonBase)) {
+                    if (!startsWith(entry, "hwmon")) continue;
+                    std::string nm;
+                    if (!readFile(hwmonBase + "/" + entry + "/name", nm, 128)) continue;
+                    nm = toLower(trim(nm));
+                    if (fanPath.empty() &&
+                        (nm.find("fan") != std::string::npos || nm.find("pwm") != std::string::npos) &&
+                        isFile(hwmonBase + "/" + entry + "/fan1_input")) {
+                        fanPath = "/sys/class/hwmon/" + entry + "/fan1_input";
+                    }
+                    if (gpuTempPath.empty() &&
+                        (nm.find("gpu") != std::string::npos || nm.find("gpuss") != std::string::npos) &&
+                        isFile(hwmonBase + "/" + entry + "/temp1_input")) {
+                        gpuTempPath = "/sys/class/hwmon/" + entry + "/temp1_input";
+                    }
+                }
             }
-            if (gpuTempPath.empty() && (nm.find("gpu") != std::string::npos || nm.find("gpuss") != std::string::npos) &&
-                isFile(hwmonBase + "/" + entry + "/temp1_input")) {
-                gpuTempPath = "/sys/class/hwmon/" + entry + "/temp1_input";
-            }
+            cachedRoot = root;
+            cachedFanPath = fanPath;
+            cachedGpuTempPath = gpuTempPath;
         }
     }
 
@@ -1291,6 +1321,7 @@ CompositorRates computeRates(const CompositorSample& prev, const CompositorSampl
         return r;
     r.valid = true;
     r.appFps = static_cast<double>(cur.submits - prev.submits) / dt;
+    r.presentFps = (cur.presents >= prev.presents) ? static_cast<double>(cur.presents - prev.presents) / dt : 0.0;
     r.reprojFps = static_cast<double>(cur.reprojected - prev.reprojected) / dt;
     r.droppedPerSec = static_cast<double>(cur.dropped - prev.dropped) / dt;
     return r;

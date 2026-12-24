@@ -628,7 +628,7 @@ void HudApp::setPerfOverlay(bool enable) {
 
 bool HudApp::tickPerfOverlay(double nowMs, bool force) {
     nowMs_ = nowMs;
-    if (!force && (nowMs - lastPerfTickMs_) < 250.0) return false;
+    if (!force && (nowMs - lastPerfTickMs_) < 500.0) return false;
     lastPerfTickMs_ = nowMs;
 
     hw_ = readHwTelemetry(paths_.sysfsRoot);
@@ -644,7 +644,7 @@ bool HudApp::tickPerfOverlay(double nowMs, bool force) {
             CompositorRates r = computeRates(perfPrev_, s);
             if (r.valid) {
                 perfRates_ = r;
-                double denom = std::max(r.appFps + r.reprojFps, 1.0);
+                double denom = (r.presentFps > 0.5) ? r.presentFps : std::max(r.appFps + r.reprojFps, 1.0);
                 float reprojPct = static_cast<float>(std::min(100.0, std::max(0.0, 100.0 * r.reprojFps / denom)));
                 PerfSample ps;
                 ps.fps = static_cast<float>(r.appFps);
@@ -1272,7 +1272,7 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
     double appFps = rt.valid ? rt.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN);
     double reprojPct = NAN;
     if (rt.valid) {
-        double denom = std::max(rt.appFps + rt.reprojFps, 1.0);
+        double denom = (rt.presentFps > 0.5) ? rt.presentFps : std::max(rt.appFps + rt.reprojFps, 1.0);
         reprojPct = std::min(100.0, std::max(0.0, 100.0 * rt.reprojFps / denom));
     }
     double gpuMs = rt.valid && rt.gpuMs > 0.0 ? rt.gpuMs : NAN;

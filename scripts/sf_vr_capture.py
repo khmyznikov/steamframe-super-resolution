@@ -30,12 +30,20 @@ import sys
 REMOTE_CAPTURE_PY = r'''
 import ctypes, glob, json, math, os, subprocess, sys, time, struct
 
+# Keep the telemetry observer off game/compositor cores (CPU 2-7) on 8-core Steam Frame
+try:
+    if (os.cpu_count() or 0) >= 8 and hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, {0, 1})
+except Exception:
+    pass
+
 req = json.loads(sys.stdin.read())
 appid = int(req["appid"])
 label = req["label"]
 duration = float(req["duration"])
 win_sec = float(req["window"])
 notes = req.get("notes") or ""
+no_hwmon = bool(req.get("no_hwmon"))
 steam_root = os.path.expanduser(req.get("steam_root") or "~/.local/share/Steam")
 shared_dir = os.path.join(steam_root, "logs", "sf-vr-openxr")
 
@@ -50,7 +58,22 @@ def read_json_if(p):
 def read_text_if(p):
     return open(p, encoding="utf-8", errors="ignore").read().strip() if os.path.isfile(p) else None
 
+_FAN_PATH, _TEMP_PATH = None, None
+if not no_hwmon:
+    for hm in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        nm = (read_text_if(os.path.join(hm, "name")) or "").lower()
+        if not _FAN_PATH and ("fan" in nm or "pwm" in nm) and os.path.isfile(os.path.join(hm, "fan1_input")):
+            _FAN_PATH = os.path.join(hm, "fan1_input")
+        if not _TEMP_PATH and ("gpu" in nm or "gpuss" in nm) and os.path.isfile(os.path.join(hm, "temp1_input")):
+            _TEMP_PATH = os.path.join(hm, "temp1_input")
+
 def sample_hw():
+    if no_hwmon:
+        return {
+            "total_vph_w": None, "gpu_w": None, "cpu_w": None, "npu_w": None,
+            "gpu_mhz": None, "gpu_temp_c": None, "fan_rpm": None,
+        }
+
     def rnum(p):
         try:
             return float(open(p).read().strip())
@@ -61,17 +84,9 @@ def sample_hw():
         vals = [rnum(p) for p in paths]
         return round(sum(vals) * 1e-6, 3) if all(v is not None for v in vals) else None
 
-    fan_path, temp_path = None, None
-    for hm in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        nm = (read_text_if(os.path.join(hm, "name")) or "").lower()
-        if not fan_path and ("fan" in nm or "pwm" in nm) and os.path.isfile(os.path.join(hm, "fan1_input")):
-            fan_path = os.path.join(hm, "fan1_input")
-        if not temp_path and ("gpu" in nm or "gpuss" in nm) and os.path.isfile(os.path.join(hm, "temp1_input")):
-            temp_path = os.path.join(hm, "temp1_input")
-
     gf = rnum("/sys/class/devfreq/3d00000.gpu/cur_freq")
-    gt = rnum(temp_path or "/sys/class/hwmon/hwmon29/temp1_input")
-    fn = rnum(fan_path or "/sys/class/hwmon/hwmon50/fan1_input")
+    gt = rnum(_TEMP_PATH or "/sys/class/hwmon/hwmon29/temp1_input")
+    fn = rnum(_FAN_PATH or "/sys/class/hwmon/hwmon50/fan1_input")
     return {
         "total_vph_w": sum_uw(["/sys/class/hwmon/hwmon53/power1_input"]),
         "gpu_w": sum_uw(["/sys/class/hwmon/hwmon52/power1_input"]),
@@ -192,10 +207,35 @@ if err.value != 0:
 
 windows = []
 hw_samples = []
+seen_frames = {}
 try:
     comp = VR_GetGenericInterface(b"FnTable:IVRCompositor_027", ctypes.byref(err))
     vt_c = ctypes.cast(comp, ctypes.POINTER(ctypes.c_void_p))
+    GetFrameTimings = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)(vt_c[9])
     GetCumulativeStats = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)(vt_c[11])
+
+    FT_STRIDE = 192
+    FT_COUNT = 64
+    ft_buf = ctypes.create_string_buffer(FT_STRIDE * FT_COUNT)
+    for fi in range(FT_COUNT):
+        struct.pack_into("<I", ft_buf, fi * FT_STRIDE, FT_STRIDE)
+
+    start_fidx = 0
+    got0 = GetFrameTimings(ft_buf, FT_COUNT)
+    if got0 > 0:
+        start_fidx = struct.unpack_from("<I", ft_buf.raw, (got0 - 1) * FT_STRIDE + 4)[0]
+
+    def harvest_frame_timings():
+        for fi in range(FT_COUNT):
+            struct.pack_into("<I", ft_buf, fi * FT_STRIDE, FT_STRIDE)
+        got = GetFrameTimings(ft_buf, FT_COUNT)
+        # Skip the newest slot (got - 1) when got >= 2 so m_nNumFramePresents has settled
+        limit = max(0, got - 1) if got >= 2 else got
+        for fi in range(limit):
+            hdr = struct.unpack_from("<6Id16f", ft_buf.raw, fi * FT_STRIDE)
+            fidx = hdr[1]
+            if fidx > start_fidx:
+                seen_frames[fidx] = (hdr[2], hdr[3], hdr[5], hdr[13])  # presents, mispresented, rflags, clientIntervalMs
 
     n_win = max(1, int(round(duration / max(win_sec, 0.25))))
     b0 = ctypes.create_string_buffer(112)
@@ -211,6 +251,7 @@ try:
         win_hw = []
         for _ in range(sub_steps):
             time.sleep(step_dt)
+            harvest_frame_timings()
             hw_s = sample_hw()
             hw_samples.append(hw_s)
             win_hw.append(hw_s)
@@ -321,6 +362,22 @@ summary = {
     "delta_fused_binds": delta_fused_binds,
 }
 summary.update(diff_kernel_stats(k0, k_end, denom_sub))
+if seen_frames:
+    fvals = list(seen_frames.values())
+    cli_iv = sorted(v[3] for v in fvals if v[3] > 0.1)
+    def _pct(arr, q):
+        if not arr:
+            return None
+        pos = min(len(arr) - 1, max(0, int(math.ceil((q / 100.0) * len(arr)) - 1)))
+        return round(arr[pos], 3)
+    summary["frame_samples"] = len(fvals)
+    summary["frame_p50_ms"] = _pct(cli_iv, 50)
+    summary["frame_p95_ms"] = _pct(cli_iv, 95)
+    summary["frame_p99_ms"] = _pct(cli_iv, 99)
+    summary["frame_max_ms"] = round(cli_iv[-1], 3) if cli_iv else None
+    summary["excess_presents"] = int(sum(max(int(v[0]) - 1, 0) for v in fvals))
+    summary["cpu_reproj_frames"] = int(sum(1 for v in fvals if (int(v[2]) & 0x1)))
+    summary["gpu_reproj_frames"] = int(sum(1 for v in fvals if (int(v[2]) & 0x2)))
 
 j_hud = subprocess.run(["journalctl", "--user", "-u", "sf-vr-hud", "-n", "30", "--no-pager"], text=True, capture_output=True).stdout.strip()
 vrc_log = os.path.join(steam_root, "logs", "vrcompositor.txt")
@@ -443,6 +500,28 @@ def generate_comparison_markdown(captures: list[dict], *, baseline_label: str | 
                 f"| {_fmt_val(s.get('timed_out_presents'))} |"
             )
 
+    if any(c["summary"].get("frame_p99_ms") is not None for c in captures):
+        lines += [
+            "",
+            "### Per-Frame Pacing (`Compositor_FrameTiming`)",
+            "",
+            "| Run / Preset | Frame P50 | Frame P95 | Frame P99 | Frame Max | Excess Presents | CPU Reproj | GPU Reproj |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for c in captures:
+            s = c["summary"]
+            lbl = f"**`{c['label']}`**" if c is not base else f"`{c['label']}` *(base)*"
+            lines.append(
+                f"| {lbl} "
+                f"| {_fmt_val(s.get('frame_p50_ms'), ' ms')} "
+                f"| {_fmt_val(s.get('frame_p95_ms'), ' ms')} "
+                f"| {_fmt_val(s.get('frame_p99_ms'), ' ms')} "
+                f"| {_fmt_val(s.get('frame_max_ms'), ' ms')} "
+                f"| {_fmt_val(s.get('excess_presents'))} "
+                f"| {_fmt_val(s.get('cpu_reproj_frames'))} "
+                f"| {_fmt_val(s.get('gpu_reproj_frames'))} |"
+            )
+
     if len(captures) > 1 and base in captures:
         bs = base["summary"]
         lines += ["", f"### Deltas vs `{base['label']}`"]
@@ -505,6 +584,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     cap.add_argument("--label", required=True, help="Artifact label, e.g. stock, perf_120hz, bal_90hz")
     cap.add_argument("--duration", type=float, default=8.0, help="Total capture duration in seconds (default 8.0)")
     cap.add_argument("--window", type=float, default=2.0, help="Per-window interval in seconds (default 2.0)")
+    cap.add_argument("--no-hwmon", action="store_true", help="Skip periodic sysfs hwmon rail reads for minimal observer overhead")
     cap.add_argument("--notes", default="", help="Scene/map/track description stored in artifact metadata")
     cap.add_argument("--steam-root", default="~/.local/share/Steam", help="Steam root on target")
     cap.add_argument("--output-dir", type=Path, required=True, help="Local folder to write <label>.json and <label>.logs.txt")
@@ -527,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
                 "label": lbl,
                 "duration": args.duration,
                 "window": args.window,
+                "no_hwmon": args.no_hwmon,
                 "notes": args.notes,
                 "steam_root": args.steam_root,
             },

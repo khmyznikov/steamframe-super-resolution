@@ -378,6 +378,8 @@ static void testTelemetry() {
     b.tMs = 2000;
     a.submits = 100;
     b.submits = 220;
+    a.presents = 100;
+    b.presents = 225;
     a.reprojected = 5;
     b.reprojected = 9;
     a.dropped = 1;
@@ -386,6 +388,7 @@ static void testTelemetry() {
     CompositorRates rr = computeRates(a, b);
     CHECK(rr.valid);
     CHECK(std::fabs(rr.appFps - 120.0) < 1e-9);
+    CHECK(std::fabs(rr.presentFps - 125.0) < 1e-9);
     CHECK(std::fabs(rr.reprojFps - 4.0) < 1e-9);
     CHECK(std::fabs(rr.droppedPerSec - 2.0) < 1e-9);
     CHECK(std::fabs(rr.gpuMs - 6.25) < 1e-6);
@@ -877,6 +880,8 @@ static void testHudApp() {
     CHECK(fileExists(labCfg + "/../dxsupport_override.cfg"));
     CHECK(slurp(labCfg + "/../dxsupport_override.cfg").find("\"NoUserClipPlanes\" \"1\"") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=perf") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 1") == std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
@@ -963,6 +968,8 @@ static void testHudApp() {
     CHECK(slurp(customVmt).find("\"TextureScroll\"") != std::string::npos);
     CHECK(slurp(customVmt).find("\"$envmaptint\" \"[ .65 .65 .65]\"") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=balanced") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 1") == std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_fastzreject 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_threaded_renderables 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_worldlistcache 1") != std::string::npos);
@@ -986,6 +993,8 @@ static void testHudApp() {
     d.frame();
     CHECK(!fileExists(customVmt));
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("preset=quality") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("sv_alternateticks 1") == std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_ForceWaterLeaf 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_cheapwaterend 1300") != std::string::npos);
@@ -1028,7 +1037,7 @@ static void testHudApp() {
     CHECK_EQ(slurp(labCfg + "/../dxsupport_override.cfg"), std::string("// custom user file\n\"dxsupport_override\" {}\n"));
     unlink((labCfg + "/../dxsupport_override.cfg").c_str());
 
-    // Verify Snapdragon 8 Gen 3 thread-affinity planner steers around softapmanager on CPU 4
+    // Verify Snapdragon 8 Gen 3 thread-affinity planner splits RenderWorker & dxvk-cs 1:1 avoiding CPU 4
     {
         auto mkStat = [](int tid, const char* comm, uint64_t ut, uint64_t st, int psr) {
             std::string s = strfmt("%d (%s) R 1 1 1 0 -1 0 0 0 0 0 %llu %llu", tid, comm,
@@ -1048,12 +1057,31 @@ static void testHudApp() {
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
-        CHECK(planOn[5002] == std::vector<int>({2, 3}));        // 3.15 GHz fastPool minus softapCore(4)
-        CHECK(planOn[5003] == std::vector<int>({2, 3}));        // dxvk-cs on 3.15 GHz fastPool minus softapCore(4)
-        CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across full A720 renderPool
+        CHECK(planOn[5002] == std::vector<int>({2}));           // RenderWorker dedicated CPU 2
+        CHECK(planOn[5003] == std::vector<int>({3}));           // dxvk-cs dedicated CPU 3
+        CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across A720 renderPool minus softapCore(4)
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));
+
+        // Idle softapmanager (<50 ticks) on CPU 2 must NOT evict CPU 2; CPU 4 still avoided for dual workers!
+        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 10, 5, 2));
+        auto planIdleSoftap = computeThreadAffinityPlan(5000, true, fproc);
+        CHECK(planIdleSoftap[5002] == std::vector<int>({2}));
+        CHECK(planIdleSoftap[5003] == std::vector<int>({3}));
+
+        // Busy softapmanager on CPU 2 -> RenderWorker takes {3}, lighter dxvk-cs takes {4}
+        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 9000, 500, 2));
+        auto planSoftap2 = computeThreadAffinityPlan(5000, true, fproc);
+        CHECK(planSoftap2[5002] == std::vector<int>({3}));
+        CHECK(planSoftap2[5003] == std::vector<int>({4}));
+
+        // Single heavy worker (no dxvk-cs) gets top 2 fast cores {2, 3} avoiding CPU 4 when softap is idle
+        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 0, 0, 4));
+        unlink((fproc + "/5000/task/5003/stat").c_str());
+        rmdir((fproc + "/5000/task/5003").c_str());
+        auto planSingle = computeThreadAffinityPlan(5000, true, fproc);
+        CHECK(planSingle[5002] == std::vector<int>({2, 3}));
     }
 
     CHECK(d.click("game.0"));
@@ -1120,8 +1148,8 @@ static void testHudApp() {
         CHECK(reloadedDb.perfOverlay(false));
     }
     CHECK(app.tickPerfOverlay(5000.0, true));
-    CHECK(!app.tickPerfOverlay(5100.0, false));  // rate-limited to 250 ms (4 Hz)
-    CHECK(app.tickPerfOverlay(5300.0, false));
+    CHECK(!app.tickPerfOverlay(5250.0, false));  // rate-limited to 500 ms (2 Hz)
+    CHECK(app.tickPerfOverlay(5550.0, false));
     {
         DrawList pdl;
         pdl.clear(680.0f, 128.0f);

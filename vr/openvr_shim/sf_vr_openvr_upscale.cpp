@@ -422,7 +422,7 @@ struct OpenVrState {
     uint64_t    zeroCopyEyes = 0;
     bool        affinityOn = true;
     bool        affinityApplied = false;
-    bool        affinityPinnedSubmit = false;
+    int32_t     pinnedSubmitTid = 0;
     uint32_t    affinityScanCount = 0;
     double      lastAffinityScanMs = 0.0;
     int32_t     mainTid = 0;
@@ -772,16 +772,26 @@ static void loadInitialPathsAndTarget() {
     gSt.targetCached = true;
 }
 
-static void pollLiveConfig(double now) {
-    if (!gSt.liveFilePath[0] || (now - gSt.lastLivePollMs) < 250.0) return;
+static bool claimLivePollPathLocked(double now, char outPath[256]) {
+    if (!gSt.liveFilePath[0] || (now - gSt.lastLivePollMs) < 250.0) return false;
     gSt.lastLivePollMs = now;
-    int fd = open(gSt.liveFilePath, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[512] = {};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    memcpy(outPath, gSt.liveFilePath, 256);
+    outPath[255] = '\0';
+    return true;
+}
+
+static ssize_t readLiveConfigFileUnlocked(const char* path, char buf[512]) {
+    if (!path || !path[0]) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, 511);
     close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
+    if (n > 0) buf[n] = '\0';
+    return n;
+}
+
+static void applyLiveConfigBufferLocked(const char* buf) {
+    if (!buf || !buf[0]) return;
     int prevDispMode = gSt.dispMode;
     bool prevHudOn = gSt.hudOn;
     float prevSx = gSt.jitterSignX, prevSy = gSt.jitterSignY;
@@ -817,7 +827,7 @@ static void pollLiveConfig(double now) {
                 gSt.affinityOn = want;
                 if (want) {
                     gSt.affinityApplied = false;
-                    gSt.affinityPinnedSubmit = false;
+                    gSt.pinnedSubmitTid = 0;
                     gSt.affinityScanCount = 0;
                 }
             }
@@ -865,18 +875,17 @@ static void pollLiveConfig(double now) {
     }
 }
 
-static void flushTelemetry(double now) {
-    if (!gSt.telemetryFilePath[0] || (now - gSt.lastTelemetryMs) < 1000.0) return;
+static int formatTelemetryLocked(double now, char dstPath[256], char out[1024]) {
+    if (!gSt.telemetryFilePath[0] || (now - gSt.lastTelemetryMs) < 1000.0) return 0;
     double dtSec = (gSt.lastTelemetryMs > 0.0) ? ((now - gSt.lastTelemetryMs) * 1e-3) : 1.0;
     double fps = static_cast<double>(gSt.frames - gSt.lastTelemFrames) / (dtSec > 1e-3 ? dtSec : 1.0);
     gSt.lastTelemetryMs = now;
     gSt.lastTelemFrames = gSt.frames;
+    memcpy(dstPath, gSt.telemetryFilePath, 256);
+    dstPath[255] = '\0';
 
-    char tmpPath[280] = {};
-    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", gSt.telemetryFilePath);
-    char out[1024] = {};
-    int len = snprintf(
-        out, sizeof(out),
+    return snprintf(
+        out, 1024,
         "{\n"
         "  \"mode\": \"%s\",\n"
         "  \"compare\": \"%s\",\n"
@@ -938,12 +947,17 @@ static void flushTelemetry(double now) {
         gSt.lastUnpackMs,
         gSt.lastEndframeMs
     );
-    if (len <= 0) return;
+}
+
+static void writeTelemetryUnlocked(const char* dstPath, const char* out, int len) {
+    if (!dstPath || !dstPath[0] || !out || len <= 0) return;
+    char tmpPath[280] = {};
+    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", dstPath);
     int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
         (void)write(fd, out, static_cast<size_t>(len));
         close(fd);
-        rename(tmpPath, gSt.telemetryFilePath);
+        rename(tmpPath, dstPath);
     }
 }
 
@@ -2258,7 +2272,7 @@ static int detectSoftapCore() {
         snprintf(tdir, sizeof(tdir), "/proc/%s/task", pe->d_name);
         DIR* td = opendir(tdir);
         if (!td) break;
-        unsigned long long bestTicks = 0;
+        unsigned long long bestTicks = 50ull;  // Ignore idle softapmanager threads (<0.5s CPU ticks)
         while (dirent* te = readdir(td)) {
             if (te->d_name[0] < '1' || te->d_name[0] > '9') continue;
             char spath[128] = {};
@@ -2294,10 +2308,42 @@ static int detectSoftapCore() {
     return softapCore;
 }
 
-static void syncThreadAffinitiesLocked(double now) {
-    if (sysconf(_SC_NPROCESSORS_CONF) < 8) return;
+struct AffinitySyncPlan {
+    int     action = 0;  // 0 = none, 1 = restore all 0-7, 2 = apply game thread layout
+    int32_t submitTid = 0;
+    bool    firstApply = false;
+};
+
+static AffinitySyncPlan planThreadAffinitySyncLocked(double now) {
+    AffinitySyncPlan p = {};
+    if (sysconf(_SC_NPROCESSORS_CONF) < 8) return p;
     if (!gSt.affinityOn) {
-        if (!gSt.affinityApplied) return;
+        if (!gSt.affinityApplied) return p;
+        gSt.affinityApplied = false;
+        gSt.pinnedSubmitTid = 0;
+        p.action = 1;
+        return p;
+    }
+
+    bool needSubmitPin = (gSt.submitTid > 0 && gSt.pinnedSubmitTid != gSt.submitTid &&
+                          (now - gSt.lastAffinityScanMs) >= 500.0);
+    double scanIntervalMs = (gSt.affinityScanCount >= 6u) ? 10000.0 : 3000.0;
+    if (gSt.affinityApplied && !needSubmitPin && (now - gSt.lastAffinityScanMs) < scanIntervalMs) {
+        return p;
+    }
+    p.action = 2;
+    p.submitTid = gSt.submitTid;
+    p.firstApply = !gSt.affinityApplied;
+    gSt.affinityApplied = true;
+    gSt.lastAffinityScanMs = now;
+    gSt.affinityScanCount++;
+    if (gSt.submitTid > 0) gSt.pinnedSubmitTid = gSt.submitTid;
+    return p;
+}
+
+static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
+    if (plan.action == 0) return;
+    if (plan.action == 1) {
         DIR* td = opendir("/proc/self/task");
         if (td) {
             cpu_set_t all;
@@ -2309,23 +2355,14 @@ static void syncThreadAffinitiesLocked(double now) {
             }
             closedir(td);
         }
-        gSt.affinityApplied = false;
-        gSt.affinityPinnedSubmit = false;
         logMsg("CPU affinity disabled -> restored cores 0-7");
         return;
     }
 
-    bool needSubmitPin = (gSt.submitTid > 0 && !gSt.affinityPinnedSubmit);
-    double scanIntervalMs = (gSt.affinityScanCount >= 6u) ? 10000.0 : 3000.0;
-    if (gSt.affinityApplied && !needSubmitPin && (now - gSt.lastAffinityScanMs) < scanIntervalMs) {
-        return;
-    }
-    gSt.lastAffinityScanMs = now;
-    gSt.affinityScanCount++;
-
     int softapCore = detectSoftapCore();
 
-    int32_t mainT = (gSt.mainTid > 0) ? gSt.mainTid : static_cast<int32_t>(getpid());
+    // Always match sf_vr_hud::computeThreadAffinityPlan(pid): process leader (getpid()) is Main on CPU 7.
+    int32_t mainT = static_cast<int32_t>(getpid());
     char mainComm[32] = {};
     {
         char mpath[64] = {};
@@ -2339,9 +2376,10 @@ static void syncThreadAffinitiesLocked(double now) {
     }
 
     // First pass: find the hottest game render worker (matching mainComm / RenderThread / UnityGfx,
-    // excluding mainT and DXVK/VKD3D threads) so it matches sf_vr_hud::computeThreadAffinityPlan!
+    // excluding mainT and DXVK/VKD3D threads) and detect dxvk-cs so dual-worker titles split 1:1.
     int32_t renderTid = 0;
     unsigned long long bestWorkerTicks = 0;
+    bool hasDxvkCs = false;
     if (DIR* td1 = opendir("/proc/self/task")) {
         while (dirent* te = readdir(td1)) {
             int32_t tid = atoi(te->d_name);
@@ -2362,7 +2400,11 @@ static void syncThreadAffinitiesLocked(double now) {
             if (clen >= sizeof(tcomm)) clen = sizeof(tcomm) - 1;
             memcpy(tcomm, lp + 1, clen);
             tcomm[clen] = '\0';
-            if (strcmp(tcomm, "dxvk-cs") == 0 || strcmp(tcomm, "dxvk-submit") == 0 ||
+            if (strcmp(tcomm, "dxvk-cs") == 0) {
+                hasDxvkCs = true;
+                continue;
+            }
+            if (strcmp(tcomm, "dxvk-submit") == 0 ||
                 strcmp(tcomm, "dxvk-queue") == 0 || strcmp(tcomm, "vkd3d_queue") == 0) {
                 continue;
             }
@@ -2387,10 +2429,12 @@ static void syncThreadAffinitiesLocked(double now) {
         closedir(td1);
     }
 
+    int fastCores[3] = {};
     int fastCount = 0;
     for (int c = 2; c <= 4; c++) {
-        if (c != softapCore) fastCount++;
+        if (c != softapCore) fastCores[fastCount++] = c;
     }
+    bool splitDualWorkers = (renderTid > 0 && hasDxvkCs && fastCount >= 2);
 
     DIR* td = opendir("/proc/self/task");
     if (!td) return;
@@ -2408,27 +2452,26 @@ static void syncThreadAffinitiesLocked(double now) {
         }
         cpu_set_t set;
         CPU_ZERO(&set);
-        bool isHeavyWorker = (renderTid > 0 && tid == renderTid) ||
-                             strcmp(comm, "dxvk-cs") == 0;
+        bool isRenderWorker = (renderTid > 0 && tid == renderTid);
+        bool isDxvkCs = (strcmp(comm, "dxvk-cs") == 0);
+        bool isHeavyWorker = isRenderWorker || isDxvkCs;
         bool isRenderCrit = isHeavyWorker ||
-                            (gSt.submitTid > 0 && tid == gSt.submitTid) ||
+                            (plan.submitTid > 0 && tid == plan.submitTid) ||
                             strcmp(comm, "dxvk-submit") == 0 ||
                             strcmp(comm, "dxvk-queue") == 0 ||
                             strcmp(comm, "vkd3d_queue") == 0;
         if (tid == mainT) {
             CPU_SET(7, &set);
+        } else if (splitDualWorkers && isRenderWorker) {
+            CPU_SET(fastCores[0], &set);
+        } else if (splitDualWorkers && isDxvkCs) {
+            CPU_SET(fastCores[1], &set);
         } else if (isHeavyWorker && fastCount >= 2) {
-            // Keep Source queued render worker + dxvk-cs on the 3.15 GHz Cortex-A720 cluster (CPU 2..4
-            // minus softapCore) so they never drift onto the slower 2.76 GHz helper cores {5, 6}!
-            for (int c = 2; c <= 4; c++) {
-                if (c != softapCore) CPU_SET(c, &set);
-            }
+            CPU_SET(fastCores[0], &set);
+            CPU_SET(fastCores[1], &set);
         } else if (isRenderCrit) {
             for (int c = 2; c <= 6; c++) {
                 if (c != softapCore) CPU_SET(c, &set);
-            }
-            if (gSt.submitTid > 0 && tid == gSt.submitTid) {
-                gSt.affinityPinnedSubmit = true;
             }
         } else {
             CPU_SET(5, &set);
@@ -2437,11 +2480,13 @@ static void syncThreadAffinitiesLocked(double now) {
         sched_setaffinity(tid, sizeof(set), &set);
     }
     closedir(td);
-    if (!gSt.affinityApplied) {
-        logMsg("CPU affinity pinned: main=%d->CPU7 heavy(render=%d,dxvk-cs)->CPU2-4 submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
-               mainT, renderTid, gSt.submitTid, softapCore);
+    if (plan.firstApply) {
+        logMsg("CPU affinity pinned: main=%d->CPU7 render=%d->CPU%d dxvk-cs->CPU%d submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
+               mainT, renderTid,
+               fastCount >= 1 ? fastCores[0] : -1,
+               fastCount >= 2 ? fastCores[1] : -1,
+               plan.submitTid, softapCore);
     }
-    gSt.affinityApplied = true;
 }
 
 static int hook_CompositorWaitGetPoses(
@@ -2454,21 +2499,33 @@ static int hook_CompositorWaitGetPoses(
     bool hasRenderPtr = (pRenderPoseArray && unRenderPoseArrayCount > 0);
     bool hasGamePtr   = (pGamePoseArray && unGamePoseArrayCount > 0);
     if (rc == 0 && gSt.sceneActive && (hasRenderPtr || hasGamePtr)) {
-        SpinGuard lk;
-        if (gSt.mainTid == 0) gSt.mainTid = static_cast<int32_t>(syscall(SYS_gettid));
-        loadInitialPathsAndTarget();
-        pollLiveConfig(nowMs());
-        gSt.waitPoseCalls++;
-        if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
-            isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
-            gSt.lastWaitHmdPose = pRenderPoseArray[0].mDeviceToAbsoluteTracking;
-            gSt.hasWaitHmdPose = true;
-        } else if (hasGamePtr && pGamePoseArray[0].bPoseIsValid &&
-                   isRigidPose34(pGamePoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
-            gSt.lastWaitHmdPose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
-            gSt.hasWaitHmdPose = true;
-        } else {
-            gSt.hasWaitHmdPose = false;
+        double tWaitNow = nowMs();
+        char livePath[256] = {};
+        bool doPollLive = false;
+        {
+            SpinGuard lk;
+            if (gSt.mainTid == 0) gSt.mainTid = static_cast<int32_t>(getpid());
+            loadInitialPathsAndTarget();
+            doPollLive = claimLivePollPathLocked(tWaitNow, livePath);
+            gSt.waitPoseCalls++;
+            if (hasRenderPtr && pRenderPoseArray[0].bPoseIsValid &&
+                isRigidPose34(pRenderPoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
+                gSt.lastWaitHmdPose = pRenderPoseArray[0].mDeviceToAbsoluteTracking;
+                gSt.hasWaitHmdPose = true;
+            } else if (hasGamePtr && pGamePoseArray[0].bPoseIsValid &&
+                       isRigidPose34(pGamePoseArray[0].mDeviceToAbsoluteTracking, 10000.0f)) {
+                gSt.lastWaitHmdPose = pGamePoseArray[0].mDeviceToAbsoluteTracking;
+                gSt.hasWaitHmdPose = true;
+            } else {
+                gSt.hasWaitHmdPose = false;
+            }
+        }
+        if (doPollLive) {
+            char liveBuf[512] = {};
+            if (readLiveConfigFileUnlocked(livePath, liveBuf) > 0) {
+                SpinGuard lk;
+                applyLiveConfigBufferLocked(liveBuf);
+            }
         }
     }
     return rc;
@@ -2651,16 +2708,32 @@ static int hook_CompositorSubmit(
     float snapJitSx = 1.0f, snapJitSy = 1.0f;
     EyeGeometry eg = {};
     OpenVrState::ProjJitterSlot js = {};
+    AffinitySyncPlan affPlan = {};
+    if (eEye == 0) {
+        char livePath[256] = {};
+        bool doPollLive = false;
+        {
+            SpinGuard lk;
+            loadInitialPathsAndTarget();
+            doPollLive = claimLivePollPathLocked(tCall0, livePath);
+        }
+        if (doPollLive) {
+            char liveBuf[512] = {};
+            if (readLiveConfigFileUnlocked(livePath, liveBuf) > 0) {
+                SpinGuard lk;
+                applyLiveConfigBufferLocked(liveBuf);
+            }
+        }
+    }
     {
         SpinGuard lk;
         int32_t curTid = static_cast<int32_t>(syscall(SYS_gettid));
-        if (gSt.mainTid != 0 && curTid != gSt.mainTid) gSt.submitTid = curTid;
+        int32_t procMainTid = static_cast<int32_t>(getpid());
+        if (gSt.mainTid == 0) gSt.mainTid = procMainTid;
+        if (curTid != procMainTid) gSt.submitTid = curTid;
         loadInitialPathsAndTarget();
-        if (eEye == 0) {
-            pollLiveConfig(tCall0);
-        }
         popStereoJitterSlotLocked(eEye);
-        syncThreadAffinitiesLocked(tCall0);
+        affPlan = planThreadAffinitySyncLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
         bool flipChanged = (gSt.lastEyeUFlip[eEye] != uFlipped) || (gSt.lastEyeVFlip[eEye] != vFlipped);
         gSt.lastEyeUFlip[eEye] = uFlipped;
@@ -2718,8 +2791,12 @@ static int hook_CompositorSubmit(
         eg = gSt.eyeGeom[eEye];
         js = gSt.latchedSubmitJit;
     }
+    executeThreadAffinitySyncUnlocked(affPlan);
     if (outW == 0) {
         int rcPassthru = origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
+        char telemDst[256] = {};
+        char telemBuf[1024] = {};
+        int telemLen = 0;
         {
             SpinGuard lk;
             gSt.zcWarmupFrames = 4;
@@ -2735,9 +2812,10 @@ static int hook_CompositorSubmit(
                 gSt.lastUnpackMs = 0.0;
                 gSt.eyeDrawMsAcc = 0.0;
                 gSt.lastEndframeMs = tNow - tCall0;
-                flushTelemetry(tNow);
+                telemLen = formatTelemetryLocked(tNow, telemDst, telemBuf);
             }
         }
+        if (telemLen > 0) writeTelemetryUnlocked(telemDst, telemBuf, telemLen);
         return rcPassthru;
     }
 
@@ -3308,6 +3386,9 @@ static int hook_CompositorSubmit(
 
     int rc = origSubmit(self, eEye, modTex, passBounds, cleanFlags);
 
+    char telemDst[256] = {};
+    char telemBuf[1024] = {};
+    int telemLen = 0;
     {
         double tNow = nowMs();
         SpinGuard lk;
@@ -3318,9 +3399,10 @@ static int hook_CompositorSubmit(
             gSt.lastUnpackMs = gSt.eyeDrawMsAcc;
             gSt.eyeDrawMsAcc = 0.0;
             gSt.lastEndframeMs = tNow - tCall0;
-            flushTelemetry(tNow);
+            telemLen = formatTelemetryLocked(tNow, telemDst, telemBuf);
         }
     }
+    if (telemLen > 0) writeTelemetryUnlocked(telemDst, telemBuf, telemLen);
     return rc;
 }
 

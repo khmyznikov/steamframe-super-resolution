@@ -378,7 +378,7 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "mat_reducefillrate 1\n\n";
     }
 
-    out += "sv_alternateticks 1\n"
+    out += "sv_alternateticks 0\n"
            "cl_threaded_bone_setup 1\n"
            "r_threaded_particles 1\n"
            "r_threaded_renderables 1\n"

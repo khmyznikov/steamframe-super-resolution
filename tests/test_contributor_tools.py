@@ -132,10 +132,19 @@ class ContributorToolsTests(unittest.TestCase):
                 "cpu_w": 5.10,
                 "total_vph_w": 19.20,
                 "timed_out_presents": 0,
+                "frame_p50_ms": 12.48,
+                "frame_p95_ms": 12.61,
+                "frame_p99_ms": 12.79,
+                "frame_max_ms": 13.10,
+                "excess_presents": 1,
+                "cpu_reproj_frames": 1,
+                "gpu_reproj_frames": 0,
             },
         }
         md = cap_mod.generate_comparison_markdown([a, b], baseline_label="shoreline_base")
         self.assertIn("Kernel GPU Busy (`drm-engine-gpu`)", md)
+        self.assertIn("Per-Frame Pacing (`Compositor_FrameTiming`)", md)
+        self.assertIn("12.79 ms", md)
         self.assertIn("8.40 ms", md)
         self.assertIn("7.60 ms (1.85 ms)", md)
         self.assertIn("True GPU Busy `-0.05 ms`", md)

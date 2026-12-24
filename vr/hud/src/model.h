@@ -324,7 +324,7 @@ struct CompositorSample {
 };
 struct CompositorRates {
     bool valid = false;
-    double appFps = 0.0, reprojFps = 0.0, droppedPerSec = 0.0;
+    double appFps = 0.0, presentFps = 0.0, reprojFps = 0.0, droppedPerSec = 0.0;
     uint32_t droppedTotal = 0;
     double gpuMs = 0.0;
 };

@@ -214,7 +214,8 @@ try:
     GetFrameTimings = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)(vt_c[9])
     GetCumulativeStats = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)(vt_c[11])
 
-    FT_STRIDE = 192
+    # Compositor_FrameTiming is #pragma pack(4) on Linux: exact sizeof == 184 (see vr/include/openvr_min.h:224)
+    FT_STRIDE = 184
     FT_COUNT = 64
     ft_buf = ctypes.create_string_buffer(FT_STRIDE * FT_COUNT)
     for fi in range(FT_COUNT):

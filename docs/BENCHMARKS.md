@@ -1,6 +1,6 @@
-# Benchmarks & Tested Game Matrix
+# SteamFrame Super Resolution Layer (SRL) — Benchmarks & Tested Games
 
-All measurements below were captured directly on physical **Valve Steam Frame** hardware (`Snapdragon 8 Gen 3` / `Adreno 750` / `SteamOS arm64`) during live VR gameplay using `IVRCompositor::GetCumulativeStats` frame counters and onboard `MAX34417` hardware power-rail telemetry (`VPH` total headset draw, `gfx` Adreno GPU rail, CPU rails, temperature, and fan RPM).
+All measurements below were captured directly on physical **Valve Steam Frame** hardware (`Snapdragon 8 Gen 3` / `Adreno 750` / `SteamOS arm64`) during live **standalone / on-headset** VR gameplay using `IVRCompositor::GetCumulativeStats` frame counters and onboard `MAX34417` hardware power-rail telemetry (`VPH` total headset draw, `gfx` Adreno GPU rail, CPU rails, temperature, and fan RPM).
 
 ---
 

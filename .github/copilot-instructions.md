@@ -1,6 +1,6 @@
-# Copilot Instructions for `steamframe-generator`
+# Copilot Instructions — SteamFrame Super Resolution Layer (`SRL`)
 
-Follow [`AGENTS.md`](../AGENTS.md) and load the repository skills under [`.github/skills/`](./skills/) whenever building, profiling, or optimizing VR titles on Valve Steam Frame:
+Follow [`AGENTS.md`](../AGENTS.md) and load the repository skills under [`.github/skills/`](./skills/) whenever building, profiling, or optimizing local/standalone VR titles on Valve Steam Frame for **SteamFrame Super Resolution Layer (`SRL`, `steamframe-super-resolution`)**:
 
 - **Building, testing, or deploying to a Steam Frame headset:** use skill `build-and-deploy-headset` and `scripts/sf_vr_deploy.py`.
 - **Inspecting a game's rendering pipeline or capturing FPS / GPU-ms / wattage / log artifacts:** use skill `capture-vr-telemetry-and-pipeline` with `scripts/sf_vr_inspect_game.py` and `scripts/sf_vr_capture.py`.

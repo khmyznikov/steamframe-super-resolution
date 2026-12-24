@@ -1,6 +1,8 @@
-# AI Agent Guide (`steamframe-generator`)
+# AI Agent Guide — SteamFrame Super Resolution Layer (`SRL`)
 
-This repository builds eye-tracked VR super-resolution layers (`OpenXR` Host `glibc` + Lepton Android `Bionic`, `OpenVR` Proton/Host, and `vrcompositor` `1-Pass Fuse`) and the native SteamVR dashboard overlay (`sf_vr_hud`) for **Valve Steam Frame** (`Snapdragon 8 Gen 3` / `Adreno 750` / `SteamOS arm64`).
+**Repository:** `khmyznikov/steamframe-super-resolution`
+
+**SteamFrame Super Resolution Layer (SRL)** provides eye-tracked VR super-resolution layers (`OpenXR` Host `glibc` + Lepton Android `Bionic`, `OpenVR` Proton/Host, and `vrcompositor` `1-Pass Fuse`) and a native SteamVR dashboard overlay for **local / standalone VR games** running on **Valve Steam Frame** (`Snapdragon 8 Gen 3` / `Adreno 750` / `SteamOS arm64`). SRL does **not** target PCVR streaming.
 
 ## Available Agent Skills (`.github/skills/`)
 

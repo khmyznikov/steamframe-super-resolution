@@ -1,6 +1,6 @@
-# Archived Prototypes & Experiments (`drafts/prototypes/`)
+# SRL Archived Prototypes & Experiments (`drafts/prototypes/`)
 
-This directory archives early **Hexagon v75 CDSP / NPU** super-resolution experiments, external NPU runtime evaluations, and retired shader prototypes developed prior to the main GPU + Compositor-Fused VR stack in [`vr/`](../../vr).
+This directory archives early **Hexagon v75 CDSP / NPU** super-resolution experiments, external NPU runtime evaluations, and retired shader prototypes developed prior to **SteamFrame Super Resolution Layer (SRL)**'s main GPU + Compositor-Fused VR stack in [`vr/`](../../vr).
 
 ---
 

@@ -1,9 +1,9 @@
 ---
 name: capture-vr-telemetry-and-pipeline
-description: Inspect a VR game's runtime, engine, graphics API, and loaded layers, capture standardized live gameplay FPS/reprojection/GPU-ms/wattage telemetry and logs on Valve Steam Frame, and generate PR-ready Markdown comparison tables. Use when profiling a VR game, diagnosing low FPS or reprojection, verifying layer attachment, or collecting PR evidence artifacts.
+description: Inspect a standalone VR game's runtime, engine, graphics API, and loaded SRL layers, capture standardized live gameplay FPS/reprojection/GPU-ms/wattage telemetry and logs on Valve Steam Frame, and generate PR-ready Markdown comparison tables. Use when profiling a local VR game, diagnosing low FPS or reprojection, verifying SRL layer attachment, or collecting PR evidence artifacts.
 ---
 
-# Capture VR Game Pipeline, Telemetry, & Log Artifacts
+# Capture SRL Pipeline, Telemetry, & Log Artifacts
 
 Use `scripts/sf_vr_inspect_game.py` and `scripts/sf_vr_capture.py` to inspect how a VR game renders on Steam Frame and collect reproducible, apples-to-apples performance & power evidence.
 

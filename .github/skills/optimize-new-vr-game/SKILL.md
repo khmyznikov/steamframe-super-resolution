@@ -1,9 +1,11 @@
 ---
 name: optimize-new-vr-game
-description: End-to-end workflow for optimizing an unexplored VR game on Valve Steam Frame, selecting upscalers and hardware levers, adding hardware-verified Curated Presets without coupling game hacks into shared code, and packaging a complete Pull Request with telemetry artifacts. Use when asked to support, profile, or optimize a new VR title for this repository.
+description: End-to-end workflow for optimizing an unexplored standalone/local VR game on Valve Steam Frame with SteamFrame Super Resolution Layer (SRL), selecting upscalers and hardware levers, adding hardware-verified Curated Presets without coupling game hacks into shared code, and packaging a complete Pull Request with telemetry artifacts. Use when asked to support, profile, or optimize a new standalone VR title for SRL.
 ---
 
-# Optimize a New VR Game & Package a Pull Request
+# Optimize a Standalone VR Game with SRL & Package a Pull Request
+
+> **Scope:** SteamFrame Super Resolution Layer (**SRL**) optimizes **local / standalone VR games** running natively on the Steam Frame headset—never PCVR / Steam Link video streaming.
 
 Follow this workflow whenever optimizing an unexplored VR game on Valve Steam Frame so your resulting presets and code changes are clean, decoupled, reversible, and backed by hardware evidence.
 

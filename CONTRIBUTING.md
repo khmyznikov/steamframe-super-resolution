@@ -1,6 +1,8 @@
-# Contributing & Optimizing New VR Games
+# Contributing & Optimizing Standalone VR Games for SRL
 
-Contributions—especially **hardware-verified Curated Presets** for VR titles we haven't profiled yet—are super welcome!
+Contributions to **SteamFrame Super Resolution Layer (SRL)**—especially **hardware-verified Curated Presets** for standalone/local VR titles we haven't profiled yet—are super welcome!
+
+> **Scope Reminder:** SRL targets **local / standalone VR games** running natively on the Steam Frame headset (Lepton Android OpenXR, Proton/Linux OpenXR, and Proton OpenVR)—not PCVR streaming.
 
 This repository is designed from the ground up so you can either tune a game manually **or point your own AI coding agent** (GitHub Copilot, Claude Code, Codex, Cursor, etc.) at your connected Steam Frame and let it inspect the rendering pipeline, benchmark configurations, run conformance tests, and package a complete Pull Request for review.
 
@@ -86,7 +88,7 @@ python scripts/sf_vr_capture.py compare \
 
 ## 3. Quality Bar & Architectural Rules for PRs
 
-To keep `steamframe-generator` rock-solid as more titles are added:
+To keep **SRL** (`steamframe-super-resolution`) rock-solid as more titles are added:
 
 1. **Real Gameplay Captures Only:** Benchmark inside an actual representative level or track (`8–10 s`, `720+` frames) with the headset worn/active—not on a static title screen.
 2. **Curated Preset Standards:**

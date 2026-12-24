@@ -1,14 +1,16 @@
-# Steam Frame VR Upscaler & Dashboard (`sf_vr_hud`)
+# SteamFrame Super Resolution Layer (SRL)
 
-Make VR games on your **Valve Steam Frame** look noticeably sharper while running at higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
+Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
 
-Works across **Android / Lepton OpenXR**, **Proton / Linux OpenXR**, and **Proton OpenVR** games, with **100% safe, one-click restoration** back to stock settings whenever you turn it off.
+> **Standalone / On-Headset Games Only (Not PCVR Streaming):** SRL accelerates games executing **locally on the Steam Frame's onboard Snapdragon 8 Gen 3 / Adreno 750 hardware** (**Android / Lepton OpenXR**, **Proton / Linux OpenXR**, and **Proton OpenVR**). It does **not** hook into or modify PCVR / Steam Link video streaming from a desktop PC.
+
+Every setting is isolated per game, with **100% safe, one-click restoration** back to stock settings whenever you toggle SRL off.
 
 ---
 
-## Why Try It? (Real-World Tested Gains)
+## Why Try SRL? (Real-World Tested Gains)
 
-Steam Frame's pancake lenses magnify the center of your view, stretching standard game resolutions across the `2160×2160` per-eye panels. Instead of wasting GPU power rendering millions of peripheral pixels you aren't looking at, this toolkit pairs **real-time `100 Hz` eye-tracked foveation** with **purpose-built VR upscalers** so your headset spends its budget right where your eyes focus.
+Steam Frame's pancake lenses magnify the center of your view, stretching standard standalone game resolutions across the `2160×2160` per-eye panels. Instead of wasting onboard GPU power rendering millions of peripheral pixels you aren't looking at, **SRL** pairs **real-time `100 Hz` eye-tracked foveation** with **purpose-built VR upscalers** so your headset spends its budget right where your eyes focus.
 
 ### Highlights from Tested Games
 
@@ -27,7 +29,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 
 ## What You Get in the Headset
 
-Installing the toolkit adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
+Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
 
 * **Curated 1-Click Presets:** Real hardware-tested presets for validated titles (*Pistol Whip* and *Half-Life 2: VR Mod*)—no fake global placeholder presets.
 * **Live Tuning (Applies Instantly in VR):**
@@ -48,25 +50,25 @@ Installing the toolkit adds a lightweight **Upscaler** icon to the bottom bar of
 Open a terminal (or SSH session) on your Steam Frame as the regular `steamos` user—no root/`sudo` or OS modifications required:
 
 ```sh
-git clone https://github.com/khmyznikov/steamframe-generator.git ~/sf-vr-upscale
-cd ~/sf-vr-upscale
+git clone https://github.com/khmyznikov/steamframe-super-resolution.git ~/steamframe-super-resolution
+cd ~/steamframe-super-resolution
 
-# Build the VR layers + dashboard overlay and install the user service
-./vr/build_vr.sh ~/sf-vr-upscale/build
-SF_VR_HUD_ARGS="--layer-build-dir $HOME/sf-vr-upscale/build" \
-  ./vr/hud/install_hud.sh ~/sf-vr-upscale/build/hud
+# Build the SRL layers + dashboard overlay and install the user service
+./vr/build_vr.sh ~/steamframe-super-resolution/build
+SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
+  ./vr/hud/install_hud.sh ~/steamframe-super-resolution/build/hud
 ```
 
-### Using It in VR
+### Using SRL in VR
 1. Put on your headset and open the **SteamVR Dashboard**.
 2. Select the **Upscaler** icon in the bottom bar.
-3. Pick a game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
+3. Pick an installed standalone game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
 
 ### Clean Uninstall
 1. Toggle **Upscaler OFF** on any enabled games in the dashboard (restores their stock Steam & SteamVR settings).
 2. Remove the dashboard service and files:
    ```sh
-   ~/sf-vr-upscale/vr/hud/install_hud.sh --uninstall
+   ~/steamframe-super-resolution/vr/hud/install_hud.sh --uninstall
    ```
 
 ---

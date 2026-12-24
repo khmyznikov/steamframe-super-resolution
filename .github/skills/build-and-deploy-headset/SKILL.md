@@ -1,9 +1,9 @@
 ---
 name: build-and-deploy-headset
-description: Build, hardware-test, and atomically deploy the Steam Frame VR layers and sf_vr_hud dashboard overlay to a Valve Steam Frame headset (over SSH or locally). Use when compiling C++/GLSL changes, running Vulkan/OpenXR/OpenVR/HUD conformance tests, or installing updated binaries onto the headset.
+description: Build, hardware-test, and atomically deploy SteamFrame Super Resolution Layer (SRL) and its dashboard overlay to a Valve Steam Frame headset (over SSH or locally). Use when compiling C++/GLSL changes, running Vulkan/OpenXR/OpenVR/HUD conformance tests, or installing updated SRL binaries onto the headset.
 ---
 
-# Build & Deploy to Valve Steam Frame
+# Build & Deploy SRL to Valve Steam Frame
 
 Use `scripts/sf_vr_deploy.py` to sync sources, compile the Host `glibc`, Lepton Android `Bionic`, OpenVR, and Vulkan layers plus `sf_vr_hud`, execute all conformance tests on Adreno 750 hardware, and atomically stage binaries without `ETXTBSY` crashes.
 

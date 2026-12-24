@@ -1,6 +1,6 @@
-# Architecture & Developer Guide
+# SteamFrame Super Resolution Layer (SRL) — Architecture & Developer Guide
 
-This document covers the internal design of the Steam Frame VR super-resolution layers, shaders, eye-tracking pipeline, and native SteamVR dashboard overlay (`sf_vr_hud`).
+This document covers the internal design of **SteamFrame Super Resolution Layer (SRL)**—our local/standalone Steam Frame VR super-resolution layers, shaders, eye-tracking pipeline, and native SteamVR dashboard overlay.
 
 ---
 

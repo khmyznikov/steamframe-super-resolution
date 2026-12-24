@@ -329,11 +329,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "cl_detaildist 400\n"
                "cl_detailfade 200\n";
     } else if (preset == GameBoostPreset::Balanced) {
-        out += "r_WaterDrawRefraction 1\n"
+        out += "r_WaterDrawRefraction 0\n"
                "r_waterdrawreflection 0\n"
                "r_waterforceexpensive 0\n"
                "r_waterforcereflectentities 0\n"
-               "r_ForceWaterLeaf 1\n"
                "r_cheapwaterstart 450\n"
                "r_cheapwaterend 950\n\n"
                "mat_disable_bloom 1\n"

@@ -753,21 +753,69 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             for (int c : kv.second) CPU_SET(c, &set);
             sched_setaffinity(static_cast<pid_t>(kv.first), sizeof(set), &set);
         }
-        // Keep wineserver off CPU 7 and the two dedicated 3.15 GHz A720 render/DXVK cores when enabled.
+
+        // Extract SteamAppId=<id> from target scene process environ so all sibling Proton/Wine
+        // helper processes (wineserver, xalia.exe, explorer.exe, services.exe, winedevice.exe,
+        // steam.exe, hl2vr.exe, etc.) are also moved off Prime CPU 7 and the 3.15 GHz A720 render cores.
+        std::string targetAppEnv;
+        std::string sceneEnv;
+        if (readFile(joinPath(procRoot, strfmt("%u/environ", pid)), sceneEnv, 128u << 10)) {
+            size_t pos = 0;
+            while (pos < sceneEnv.size()) {
+                size_t nul = sceneEnv.find('\0', pos);
+                if (nul == std::string::npos) nul = sceneEnv.size();
+                if (nul > pos + 11 && sceneEnv.compare(pos, 11, "SteamAppId=") == 0) {
+                    targetAppEnv = sceneEnv.substr(pos, nul - pos);
+                    break;
+                }
+                pos = nul + 1;
+            }
+        }
+
+        cpu_set_t helperSet;
+        CPU_ZERO(&helperSet);
+        if (enable) {
+            CPU_SET(5, &helperSet);
+            CPU_SET(6, &helperSet);
+        } else {
+            for (int c = 0; c < 8; ++c) CPU_SET(c, &helperSet);
+        }
+
         for (const std::string& pEntry : listDir(procRoot)) {
             long p = 0;
-            if (!parseInt(pEntry, p) || p <= 0) continue;
+            if (!parseInt(pEntry, p) || p <= 0 || static_cast<uint32_t>(p) == pid) continue;
             std::string pComm;
-            if (!readFile(joinPath(procRoot, pEntry + "/comm"), pComm) || trim(pComm) != "wineserver") continue;
-            cpu_set_t wsSet;
-            CPU_ZERO(&wsSet);
-            if (enable) {
-                CPU_SET(5, &wsSet);
-                CPU_SET(6, &wsSet);
-            } else {
-                for (int c = 0; c < 8; ++c) CPU_SET(c, &wsSet);
+            readFile(joinPath(procRoot, pEntry + "/comm"), pComm);
+            pComm = trim(pComm);
+            bool isSiblingHelper = (pComm == "wineserver");
+            if (!isSiblingHelper && !targetAppEnv.empty()) {
+                std::string pEnv;
+                if (readFile(joinPath(procRoot, pEntry + "/environ"), pEnv, 128u << 10)) {
+                    size_t pos = 0;
+                    while (pos < pEnv.size()) {
+                        size_t nul = pEnv.find('\0', pos);
+                        if (nul == std::string::npos) nul = pEnv.size();
+                        if (nul - pos == targetAppEnv.size() &&
+                            pEnv.compare(pos, targetAppEnv.size(), targetAppEnv) == 0) {
+                            isSiblingHelper = true;
+                            break;
+                        }
+                        pos = nul + 1;
+                    }
+                }
             }
-            sched_setaffinity(static_cast<pid_t>(p), sizeof(wsSet), &wsSet);
+            if (!isSiblingHelper) continue;
+            std::string pTaskDir = joinPath(procRoot, pEntry + "/task");
+            if (isDir(pTaskDir)) {
+                for (const std::string& tEntry : listDir(pTaskDir)) {
+                    long ht = 0;
+                    if (parseInt(tEntry, ht) && ht > 0) {
+                        sched_setaffinity(static_cast<pid_t>(ht), sizeof(helperSet), &helperSet);
+                    }
+                }
+            } else {
+                sched_setaffinity(static_cast<pid_t>(p), sizeof(helperSet), &helperSet);
+            }
         }
     }
     if (summary) {

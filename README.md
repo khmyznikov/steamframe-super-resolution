@@ -2,7 +2,7 @@
   <img src="./docs/assets/logo.svg" width="84" height="84" alt="SRL Logo" />
 </p>
 
-# SteamFrame Super Resolution Layer (SRL)
+# Steam Frame Super Resolution Layer (SRL)
 
 Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
 
@@ -23,7 +23,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
   * **Balanced Preset (`90 Hz`):** Upscales `1728² → 3024²` with our dedicated **Crisp** vector upscaler at a locked **`90.0 FPS` (`0.0%` reprojection)**.
 * ***Half-Life 2: VR Mod* — Flicker-Free Clarity at `80–90 Hz`**
   * Stock *HL2VR* struggles above `72 Hz` and suffers from shimmering chain-link fences, flickering distant foliage, and right-eye shoreline water clipping.
-  * **Curated Presets:** Choose **Performance (`90 Hz`)**, **Balanced (`80 Hz` temporal `SGSR 2` + refractive shoreline water + CPU-safe grass)**, or **Quality (`72 Hz` temporal `SGSR 2` + full grass & planar water reflections)**—eliminating fence/tree shimmer while holding locked frame rates at `~13.3–14.5 W` total headset draw.
+  * **Curated Presets:** Choose **Performance (`90 Hz`)**, **Balanced (`80 Hz` temporal `SGSR 2` + Fresnel 3D cubemap water + CPU-safe grass)**, or **Quality (`72 Hz` temporal `SGSR 2` + full grass & planar/refractive water)**—eliminating fence/tree shimmer while holding locked frame rates at `~13.3–14.5 W` total headset draw.
 * ***Synth Riders*, *Beat Saber*, & *Moss***
   * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
 

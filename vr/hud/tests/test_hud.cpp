@@ -1037,7 +1037,8 @@ static void testHudApp() {
     CHECK_EQ(slurp(labCfg + "/../dxsupport_override.cfg"), std::string("// custom user file\n\"dxsupport_override\" {}\n"));
     unlink((labCfg + "/../dxsupport_override.cfg").c_str());
 
-    // Verify Snapdragon 8 Gen 3 thread-affinity planner splits RenderWorker & dxvk-cs 1:1 avoiding CPU 4
+    // Verify Snapdragon 8 Gen 3 thread-affinity planner keeps heavy workers across shared 3.15 GHz fastPool
+    // (minus active softapCore) so CFS dodges SCHED_RR XRServiceLoopTh on CPU 2-3 while ignoring idle softapmanager
     {
         auto mkStat = [](int tid, const char* comm, uint64_t ut, uint64_t st, int psr) {
             std::string s = strfmt("%d (%s) R 1 1 1 0 -1 0 0 0 0 0 %llu %llu", tid, comm,
@@ -1057,31 +1058,18 @@ static void testHudApp() {
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
-        CHECK(planOn[5002] == std::vector<int>({2}));           // RenderWorker dedicated CPU 2
-        CHECK(planOn[5003] == std::vector<int>({3}));           // dxvk-cs dedicated CPU 3
+        CHECK(planOn[5002] == std::vector<int>({2, 3}));        // 3.15 GHz fastPool minus active softapCore(4)
+        CHECK(planOn[5003] == std::vector<int>({2, 3}));        // dxvk-cs on shared 3.15 GHz fastPool minus softapCore(4)
         CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across A720 renderPool minus softapCore(4)
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));
 
-        // Idle softapmanager (<50 ticks) on CPU 2 must NOT evict CPU 2; CPU 4 still avoided for dual workers!
+        // Idle softapmanager (<50 ticks) must NOT evict any core from the full {2, 3, 4} 3.15 GHz pool!
         put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 10, 5, 2));
         auto planIdleSoftap = computeThreadAffinityPlan(5000, true, fproc);
-        CHECK(planIdleSoftap[5002] == std::vector<int>({2}));
-        CHECK(planIdleSoftap[5003] == std::vector<int>({3}));
-
-        // Busy softapmanager on CPU 2 -> RenderWorker takes {3}, lighter dxvk-cs takes {4}
-        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 9000, 500, 2));
-        auto planSoftap2 = computeThreadAffinityPlan(5000, true, fproc);
-        CHECK(planSoftap2[5002] == std::vector<int>({3}));
-        CHECK(planSoftap2[5003] == std::vector<int>({4}));
-
-        // Single heavy worker (no dxvk-cs) gets top 2 fast cores {2, 3} avoiding CPU 4 when softap is idle
-        put(fproc + "/1631/task/1678/stat", mkStat(1678, "Main", 0, 0, 4));
-        unlink((fproc + "/5000/task/5003/stat").c_str());
-        rmdir((fproc + "/5000/task/5003").c_str());
-        auto planSingle = computeThreadAffinityPlan(5000, true, fproc);
-        CHECK(planSingle[5002] == std::vector<int>({2, 3}));
+        CHECK(planIdleSoftap[5002] == std::vector<int>({2, 3, 4}));
+        CHECK(planIdleSoftap[5003] == std::vector<int>({2, 3, 4}));
     }
 
     CHECK(d.click("game.0"));

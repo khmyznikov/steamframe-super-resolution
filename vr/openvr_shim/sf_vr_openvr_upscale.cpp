@@ -2429,12 +2429,10 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
         closedir(td1);
     }
 
-    int fastCores[3] = {};
     int fastCount = 0;
     for (int c = 2; c <= 4; c++) {
-        if (c != softapCore) fastCores[fastCount++] = c;
+        if (c != softapCore) fastCount++;
     }
-    bool splitDualWorkers = (renderTid > 0 && hasDxvkCs && fastCount >= 2);
 
     DIR* td = opendir("/proc/self/task");
     if (!td) return;
@@ -2452,9 +2450,7 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
         }
         cpu_set_t set;
         CPU_ZERO(&set);
-        bool isRenderWorker = (renderTid > 0 && tid == renderTid);
-        bool isDxvkCs = (strcmp(comm, "dxvk-cs") == 0);
-        bool isHeavyWorker = isRenderWorker || isDxvkCs;
+        bool isHeavyWorker = (renderTid > 0 && tid == renderTid) || (strcmp(comm, "dxvk-cs") == 0);
         bool isRenderCrit = isHeavyWorker ||
                             (plan.submitTid > 0 && tid == plan.submitTid) ||
                             strcmp(comm, "dxvk-submit") == 0 ||
@@ -2462,13 +2458,12 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
                             strcmp(comm, "vkd3d_queue") == 0;
         if (tid == mainT) {
             CPU_SET(7, &set);
-        } else if (splitDualWorkers && isRenderWorker) {
-            CPU_SET(fastCores[0], &set);
-        } else if (splitDualWorkers && isDxvkCs) {
-            CPU_SET(fastCores[1], &set);
         } else if (isHeavyWorker && fastCount >= 2) {
-            CPU_SET(fastCores[0], &set);
-            CPU_SET(fastCores[1], &set);
+            // Keep heavy workers across the full 3.15 GHz Cortex-A720 pool ({2, 3, 4} minus active softapCore)
+            // so Linux CFS immediately migrates onto idle CPU 4 when Valve's SCHED_RR XRServiceLoopTh wakes on CPU 2-3.
+            for (int c = 2; c <= 4; c++) {
+                if (c != softapCore) CPU_SET(c, &set);
+            }
         } else if (isRenderCrit) {
             for (int c = 2; c <= 6; c++) {
                 if (c != softapCore) CPU_SET(c, &set);
@@ -2481,11 +2476,8 @@ static void executeThreadAffinitySyncUnlocked(const AffinitySyncPlan& plan) {
     }
     closedir(td);
     if (plan.firstApply) {
-        logMsg("CPU affinity pinned: main=%d->CPU7 render=%d->CPU%d dxvk-cs->CPU%d submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
-               mainT, renderTid,
-               fastCount >= 1 ? fastCores[0] : -1,
-               fastCount >= 2 ? fastCores[1] : -1,
-               plan.submitTid, softapCore);
+        logMsg("CPU affinity pinned: main=%d->CPU7 heavy(render=%d,dxvk-cs)->CPU2-4 submit=%d->CPU2-6 helpers->5-6 (softap=%d)",
+               mainT, renderTid, plan.submitTid, softapCore);
     }
 }
 

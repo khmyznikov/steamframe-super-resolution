@@ -697,8 +697,8 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
     if (fastPool.size() < 2) fastPool = renderPool;
 
-    // 2. Inspect target process threads and assign Prime (CPU 7), 3.15 GHz A720 fast cores (preferring {2} & {3}
-    //    so RenderWorker and dxvk-cs stay off vrcompositor's SCHED_FIFO CPU 4 and off each other),
+    // 2. Inspect target process threads and assign Prime (CPU 7), shared 3.15 GHz A720 fastPool ({2, 3, 4} minus
+    //    active softapCore so CFS migrates freely around Valve's SCHED_RR XRServiceLoopTh SLAM threads on CPU 2-3),
     //    full A720 render pool (2..6) for submit/queue, and helpers (5-6).
     struct ThreadRec {
         uint32_t tid = 0;
@@ -707,7 +707,6 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     };
     std::vector<ThreadRec> threads;
     std::string mainComm;
-    bool hasDxvkCs = false;
     for (const std::string& entry : listDir(taskDir)) {
         long tid = 0;
         if (!parseInt(entry, tid) || tid <= 0) continue;
@@ -718,7 +717,6 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         if (!readFile(joinPath(taskDir, entry + "/stat"), st) || !parseProcStatLine(st, tc, psr, ticks)) {
             if (readFile(joinPath(taskDir, entry + "/comm"), tc)) tc = trim(tc);
         }
-        if (tc == "dxvk-cs") hasDxvkCs = true;
         ThreadRec rec{static_cast<uint32_t>(tid), tc, ticks};
         if (rec.tid == pid) mainComm = rec.comm;
         threads.push_back(std::move(rec));
@@ -736,26 +734,16 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
         }
     }
 
-    bool splitDualWorkers = (renderTid != 0 && hasDxvkCs && fastPool.size() >= 2);
-    std::vector<int> singleWorkerCores =
-        (fastPool.size() >= 2) ? std::vector<int>{fastPool[0], fastPool[1]} : fastPool;
-
     for (const ThreadRec& tr : threads) {
-        bool isRenderWorker = (renderTid != 0 && tr.tid == renderTid);
-        bool isDxvkCs = (tr.comm == "dxvk-cs");
-        bool isHeavyWorker = isRenderWorker || isDxvkCs;
+        bool isHeavyWorker = (renderTid != 0 && tr.tid == renderTid) || (tr.comm == "dxvk-cs");
         bool isRenderCrit = isHeavyWorker ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
                             tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
-        } else if (splitDualWorkers && isRenderWorker) {
-            plan[tr.tid] = {fastPool[0]};
-        } else if (splitDualWorkers && isDxvkCs) {
-            plan[tr.tid] = {fastPool[1]};
         } else if (isHeavyWorker) {
-            plan[tr.tid] = singleWorkerCores;
+            plan[tr.tid] = fastPool;
         } else if (isRenderCrit) {
             plan[tr.tid] = renderPool;
         } else {

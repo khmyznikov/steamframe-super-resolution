@@ -2571,15 +2571,17 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
         uint32_t origW0 = views[0].recommendedImageRectWidth;
         uint32_t origH0 = views[0].recommendedImageRectHeight;
         float effScale = scale;
-        if (renderPx > 0u && origW0 > 0u && renderPx < origW0) {
-            effScale = static_cast<float>(renderPx) / static_cast<float>(origW0);
+        if (renderPx > 0u && origW0 > 0u) {
+            uint32_t clampedW0 = (renderPx < origW0) ? renderPx : origW0;
+            effScale = static_cast<float>(clampedW0) / static_cast<float>(origW0);
         }
         for (uint32_t i = 0; i < n; i++) {
             uint32_t ow = views[i].recommendedImageRectWidth;
             uint32_t oh = views[i].recommendedImageRectHeight;
-            if (renderPx > 0u && ow > 0u && renderPx < ow) {
-                views[i].recommendedImageRectWidth  = renderPx;
-                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * (static_cast<float>(renderPx) / static_cast<float>(ow)) + 0.5f) / 4u) * 4u;
+            if (renderPx > 0u && ow > 0u) {
+                uint32_t cw = (renderPx < ow) ? renderPx : ow;
+                views[i].recommendedImageRectWidth  = cw;
+                views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * (static_cast<float>(cw) / static_cast<float>(ow)) + 0.5f) / 4u) * 4u;
             } else {
                 views[i].recommendedImageRectWidth  = (static_cast<uint32_t>(static_cast<float>(ow) * effScale + 0.5f) / 4u) * 4u;
                 views[i].recommendedImageRectHeight = (static_cast<uint32_t>(static_cast<float>(oh) * effScale + 0.5f) / 4u) * 4u;

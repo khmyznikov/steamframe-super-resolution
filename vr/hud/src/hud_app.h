@@ -182,6 +182,7 @@ private:
     bool liveFromAppFile_ = false;
     int targetPx_ = 3024;
     int hz_ = 90;
+    bool hasResOverride_ = false;
     bool enableBusy_ = false;
     bool launchBusy_ = false;
     bool liveDirty_ = false;

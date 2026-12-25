@@ -199,13 +199,18 @@ void HudApp::selectApp(uint32_t appid) {
     live_ = readLiveConfig(paths_, appid, &liveFromAppFile_);
     targetPx_ = 3024;
     hz_ = 90;
+    hasResOverride_ = false;
     if (const GameInfo* g = selectedGame()) {
         targetPx_ = g->targetPx;
         hz_ = g->hz;
+        hasResOverride_ = g->hasResOverride;
     }
     if (appid && vr_ && vr_->connected()) {
         int v = 0;
-        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) targetPx_ = v;
+        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
+            targetPx_ = v;
+            hasResOverride_ = true;
+        }
         if (vr_->getAppInt(appid, "preferredRefreshRate", v) && v > 0) hz_ = v;
     }
 }
@@ -307,7 +312,17 @@ void HudApp::setTargetPx(int px) {
         return;
     }
     targetPx_ = px;
-    if (GameInfo* g = findGame(selected_)) g->targetPx = px;
+    hasResOverride_ = true;
+    if (GameInfo* g = findGame(selected_)) {
+        g->targetPx = px;
+        g->hasResOverride = true;
+    }
+    if (live_.renderPx > 0 && px > 0) {
+        LiveConfig c = live_;
+        c.scale = std::round((static_cast<double>(c.renderPx) / static_cast<double>(px)) * 10000.0) / 10000.0;
+        writeLiveConfigs(paths_, selected_, c, nullptr);
+        live_ = c;
+    }
     setStatus(StatusLine::Ok, strfmt("SteamVR steam.app.%u resolutionOverride=%d (next launch)", selected_, px));
 }
 
@@ -364,11 +379,15 @@ void HudApp::applyPreset(int index) {
             bool ok2 = vr_->setAppInt(selected_, "preferredRefreshRate", p.hz, e2);
             if (!g || g->enabled) syncValveSharpeningForApp(db_, selected_, live_);
             db_.save(nullptr);
-            if (ok1) targetPx_ = p.targetPx;
+            if (ok1) {
+                targetPx_ = p.targetPx;
+                hasResOverride_ = true;
+            }
             if (ok2) hz_ = p.hz;
             if (g) {
                 g->targetPx = targetPx_;
                 g->hz = hz_;
+                if (ok1) g->hasResOverride = true;
             }
             vrNote = (ok1 && ok2) ? strfmt(" \xC2\xB7 SteamVR %d px @ %d Hz on next launch", p.targetPx, p.hz)
                                   : " \xC2\xB7 SteamVR settings failed: " + (ok1 ? e2 : e1);
@@ -430,15 +449,23 @@ void HudApp::setEnabled(bool enable) {
     bool cpuAffinity = g->cpuAffinity;
     bool fdm = g->fdm;
     bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    int targetPx = targetPx_ > 0 ? targetPx_ : 3024;
+    int hz = hz_;
     LaunchOptionsClient* lo = lo_;
-    post([this, paths, live, appid, runtime, engProf, cpuAffinity, fdm, gameBoost, lo, enable] {
+    SteamVrBridge* vr = vr_;
+    post([this, paths, live, appid, runtime, engProf, cpuAffinity, fdm, gameBoost, targetPx, hz, lo, vr, enable] () mutable {
         std::string err, verified;
         bool ok = false;
+        bool setResOk = false;
         ProfilesDb db(paths.profilesJson());
         db.load();
         bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
         if (enable) {
             captureStockVideoIfNeeded(db, appid);
+            if (live.renderPx <= 0) live.renderPx = 1728;
+            if (targetPx > 0) {
+                live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+            }
             StageResult st = ensureLayersStaged(paths);
             std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, effFdm, live);
             std::string cur;
@@ -454,6 +481,19 @@ void HudApp::setEnabled(bool enable) {
                 ok = true;
                 err.clear();
                 db.recordEnabled(appid, cur, newOpts);
+                if (vr && vr->connected()) {
+                    std::string ignored;
+                    int curRes = 0;
+                    if (vr->getAppInt(appid, "resolutionOverride", curRes) && curRes > 0) {
+                        setResOk = true;
+                    } else if (targetPx > 0 && vr->setAppInt(appid, "resolutionOverride", targetPx, ignored)) {
+                        setResOk = true;
+                    }
+                    int curHz = 0;
+                    if (!(vr->getAppInt(appid, "preferredRefreshRate", curHz) && curHz > 0) && hz > 0) {
+                        vr->setAppInt(appid, "preferredRefreshRate", hz, ignored);
+                    }
+                }
                 syncValveSharpeningForApp(db, appid, live);
                 db.save(nullptr);
             }
@@ -469,7 +509,7 @@ void HudApp::setEnabled(bool enable) {
                 db.save(nullptr);
             }
         }
-        postResult([this, ok, err, verified, appid, enable] {
+        postResult([this, ok, setResOk, live, targetPx, err, verified, appid, enable] {
             enableBusy_ = false;
             db_.load();
             if (!ok) {
@@ -480,16 +520,36 @@ void HudApp::setEnabled(bool enable) {
                 game->launchOptions = verified;
                 game->launchOptionsKnown = true;
                 game->enabled = launchOptionsEnabled(verified);
-                if (!enable) {
-                    readDiskSteamVrVideo(paths_, appid, game->targetPx, game->hz);
+                if (enable) {
+                    if (setResOk) {
+                        game->hasResOverride = true;
+                        int v = 0;
+                        if (vr_ && vr_->connected() && vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
+                            game->targetPx = v;
+                        } else {
+                            game->targetPx = targetPx;
+                        }
+                    }
+                    if (selected_ == appid) {
+                        live_ = live;
+                        liveFromAppFile_ = true;
+                        targetPx_ = game->targetPx;
+                        if (setResOk) hasResOverride_ = true;
+                    }
+                } else {
+                    readDiskSteamVrVideo(paths_, appid, game->targetPx, game->hz, &game->hasResOverride);
                     if (vr_ && vr_->connected()) {
                         int v = 0;
-                        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) game->targetPx = v;
+                        if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
+                            game->targetPx = v;
+                            game->hasResOverride = true;
+                        }
                         if (vr_->getAppInt(appid, "preferredRefreshRate", v) && v > 0) game->hz = v;
                     }
                     if (selected_ == appid) {
                         targetPx_ = game->targetPx;
                         hz_ = game->hz;
+                        hasResOverride_ = game->hasResOverride;
                     }
                 }
             }
@@ -1578,6 +1638,12 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
     std::vector<const Preset*> presets = curatedPresetsForApp(selected_);
     card(ui, r, "CURATED PRESETS", "User save slots (1\xE2\x80\x93" "3) on roadmap");
     if (presets.empty()) {
+        if (r.h <= 72.0f) {
+            ui.dl.textIn(ui.font, Rect{r.x + 22, r.y + 33, r.w - 44, 20}, kSmall, t.dim,
+                         "No curated presets verified for this title yet \xE2\x80\x94 choose Mode & Display res below",
+                         Align::Left);
+            return;
+        }
         Rect well{r.x + 18, r.y + 40, r.w - 36, r.h - 52};
         ui.dl.rrect(well, 14, withAlpha(t.well, 0.7f));
         ui.dl.stroke(well, 14, 1.0f, withAlpha(t.stroke, 0.8f));
@@ -1624,12 +1690,14 @@ float HudApp::liveCardHeight() const {
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
     std::string algo = effectiveAlgoForLive(live_, isOpenVr);
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
+    bool inlineMode = (selected_ != 0 && curatedPresetsForApp(selected_).empty());
     float h = 42.0f;
+    if (inlineMode) h += 56.0f;          // Mode row surfaced directly on uncurated titles
     if (!isOnePassPassthru) h += 56.0f;  // Foveal ROI row (hidden when 1-Pass Fuse uses SteamVR's compositor mesh)
     h += 48.0f;                          // Sharpness row
     if (!advanced_) return h + 14.0f;
     h += 20.0f;                          // Divider
-    h += 48.0f;                          // Mode row
+    if (!inlineMode) h += 58.0f;         // Mode row (inside Advanced when Curated Presets are present)
     h += 58.0f;                          // A/B compare + Split HUD row
     h += 56.0f;                          // Eye Track (+ Source Gaze AlphaSS) row
     bool hasFuseOrZcRow = isOpenVr || (algo != "fgpu");
@@ -1669,6 +1737,51 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     bool rel = false;
     float sw = cw - 110;
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
+    bool inlineMode = (selected_ != 0 && curatedPresetsForApp(selected_).empty());
+    std::string algo = effectiveAlgoForLive(live_, isOpenVr);
+    bool split = modeIsSplit(live_.mode);
+    bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
+
+    auto drawModeRow = [&](float rowY) {
+        rowLabelInfo(ui, "live.mode.info", Rect{r.x + x0, rowY, lw, rowH}, "Mode", "Upscaling Algorithm",
+                     "SGSR 1: Qualcomm edge-directed spatial upscaler for natural 3D scenes & gradients.  "
+                     "Crisp: Anisotropic RGB vector reconstruction for clean geometry, cel-shading & sharp fonts (Pistol Whip, Synth Riders).  "
+                     "bRCAS: 5-tap Catmull-Rom bicubic + AMD RCAS local contrast sharpening." +
+                         std::string(isOpenVr ? "  SGSR 2: 3-pass temporal super-resolution using depth & motion." : ""));
+        const std::vector<std::string>& modeOpts = isOpenVr ? kModeOptsOpenVr : kModeOptsOpenXr;
+        int modeIdx = algo == "sgsr1" ? 0
+                    : algo == "crisp" ? 1
+                    : algo == "fgpu"  ? 2
+                    : (algo == "sgsr2" && isOpenVr) ? 3 : -1;
+        float modeBarW = std::min(isOpenVr ? 540.0f : 420.0f, cw);
+        int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, rowY + 2, modeBarW, rowH - 4}, modeOpts, modeIdx, enabled);
+        if (nm >= 0) {
+            LiveConfig c = live_;
+            std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "crisp" : nm == 2 ? "fgpu" : "sgsr2";
+            if (nb == "crisp") {
+                c.setExtra("compalgo", "crisp");
+            } else {
+                c.setExtra("compalgo", "calm");
+            }
+            if (nb == "fgpu") {
+                c.mode = split ? "fgpu_split" : "fgpu";
+                c.setExtra("compfuse", "0");
+            } else if (nb == "sgsr2") {
+                c.mode = split ? "sgsr2_split" : "sgsr2";
+            } else if (compFuseOn && !split) {
+                c.mode = "passthru";
+                c.setExtra("compfuse", "1");
+            } else {
+                c.mode = split ? nb + "_split" : nb;
+            }
+            setLive(c, true);
+        }
+    };
+
+    if (inlineMode) {
+        drawModeRow(y);
+        y += rowH + 8;
+    }
 
     // Foveal ROI (shown when running 2-pass In-Layer upscale; hidden when 1-Pass Fuse uses SteamVR's compositor mesh)
     if (!isOnePassPassthru) {
@@ -1706,45 +1819,10 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.8f));
     y += 10;
 
-    std::string algo = effectiveAlgoForLive(live_, isOpenVr);
-    bool split = modeIsSplit(live_.mode);
-    bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
-
-    rowLabelInfo(ui, "live.mode.info", Rect{r.x + x0, y, lw, rowH}, "Mode", "Upscaling Algorithm",
-                 "SGSR 1: Qualcomm edge-directed spatial upscaler for natural 3D scenes & gradients.  "
-                 "Crisp: Anisotropic RGB vector reconstruction for clean geometry, cel-shading & sharp fonts (Pistol Whip, SUPERHOT).  "
-                 "bRCAS: 5-tap Catmull-Rom bicubic + AMD RCAS local contrast sharpening." +
-                     std::string(isOpenVr ? "  SGSR 2: 3-pass temporal super-resolution using depth & motion." : ""));
-    const std::vector<std::string>& modeOpts = isOpenVr ? kModeOptsOpenVr : kModeOptsOpenXr;
-    int modeIdx = algo == "sgsr1" ? 0
-                : algo == "crisp" ? 1
-                : algo == "fgpu"  ? 2
-                : (algo == "sgsr2" && isOpenVr) ? 3 : -1;
-    float modeBarW = std::min(isOpenVr ? 540.0f : 420.0f, cw);
-    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, modeBarW, rowH - 4}, modeOpts, modeIdx, enabled);
-    if (nm >= 0) {
-        LiveConfig c = live_;
-        std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "crisp" : nm == 2 ? "fgpu" : "sgsr2";
-        if (nb == "crisp") {
-            c.setExtra("compalgo", "crisp");
-        } else {
-            c.setExtra("compalgo", "calm");
-        }
-        if (nb == "fgpu") {
-            c.mode = split ? "fgpu_split" : "fgpu";
-            c.setExtra("compfuse", "0");
-        } else if (nb == "sgsr2") {
-            c.mode = split ? "sgsr2_split" : "sgsr2";
-        } else if (compFuseOn && !split) {
-            c.mode = "passthru";
-            c.setExtra("compfuse", "1");
-        } else {
-            c.mode = split ? nb + "_split" : nb;
-        }
-        setLive(c, true);
+    if (!inlineMode) {
+        drawModeRow(y);
+        y += rowH + 10;
     }
-
-    y += rowH + 10;
     if (!isOnePassPassthru) {
         rowLabelInfo(ui, "live.ab.info", Rect{r.x + x0, y, lw, rowH}, "A/B compare", "A/B Split Screen",
                      "Splits each eye vertically so you can compare bRCAS on the left half against your active "
@@ -1907,6 +1985,9 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     if (ri >= 0) {
         LiveConfig c = live_;
         c.renderPx = kRenderPxOptions[ri];
+        if (targetPx_ > 0) {
+            c.scale = std::round((static_cast<double>(c.renderPx) / static_cast<double>(targetPx_)) * 10000.0) / 10000.0;
+        }
         setLive(c, true);
     }
     std::string scaleText = live_.renderPx > 0 && targetPx_ > 0
@@ -1924,7 +2005,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         for (int px : kTargetPxOptions) tp.push_back(std::to_string(px));
         float tW = 360;
         int ti = segmented(ui, "next.target", Rect{r.x + x0 + lw, y + 2, tW, rowH - 4}, tp,
-                           vrOk ? indexOf(kTargetPxOptions, targetPx_) : -1, vrOk);
+                           (vrOk && hasResOverride_) ? indexOf(kTargetPxOptions, targetPx_) : -1, vrOk);
         if (ti >= 0) setTargetPx(kTargetPxOptions[ti]);
         float hx = r.x + x0 + lw + tW + 12;
         float hW = r.right() - 22 - hx;
@@ -2055,7 +2136,7 @@ void HudApp::build(Ui& ui) {
 
     // Right column scrolls when Advanced settings are expanded.
     Rect col{rx, gh.bottom() + gap, rw, bodyBottom - (gh.bottom() + gap)};
-    const float presetsH = 122;
+    const float presetsH = (selected_ != 0 && curatedPresetsForApp(selected_).empty()) ? 58.0f : 122.0f;
     float nextH = nextLaunchCardHeight();
     float liveH = liveCardHeight();
     float contentH = presetsH + gap + liveH + gap + nextH;

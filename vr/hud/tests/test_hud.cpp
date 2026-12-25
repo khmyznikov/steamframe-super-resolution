@@ -171,12 +171,17 @@ static void testLiveConfig() {
     CHECK_EQ(reloaded.extra.size(), 6u);
     CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n") != std::string::npos);
 
-    CHECK_EQ(kCuratedPresetCount, 5);
+    CHECK_EQ(kCuratedPresetCount, 6);
     for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
     CHECK(curatedPresetsForApp(0).empty());
-    CHECK(curatedPresetsForApp(885000).empty());
+    CHECK(curatedPresetsForApp(438100).empty());
     CHECK_EQ(curatedPresetsForApp(658920).size(), size_t(3));
     CHECK_EQ(curatedPresetsForApp(1079800).size(), size_t(2));
+    CHECK_EQ(curatedPresetsForApp(885000).size(), size_t(1));
+    CHECK_EQ(curatedPresetsForApp(885000)[0]->hz, 120);
+    CHECK_EQ(curatedPresetsForApp(885000)[0]->renderPx, 1920);
+    CHECK_EQ(curatedPresetsForApp(885000)[0]->targetPx, 3024);
+    CHECK_EQ(std::string(curatedPresetsForApp(885000)[0]->mode), std::string("crisp"));
     CHECK_EQ(curatedPresetsForApp(1079800)[0]->hz, 120);
     CHECK_EQ(curatedPresetsForApp(1079800)[0]->fdm, 1);
     CHECK_EQ(curatedPresetsForApp(1079800)[1]->hz, 90);
@@ -684,13 +689,27 @@ static void testHudApp() {
         if (g.appid == 438100) vrchatEnabled = g.enabled && g.launchOptionsKnown;
     CHECK(vrchatEnabled);
 
-    // Uncurated title (885000): zero dummy preset tiles rendered.
+    // Curated title (885000 Synth Riders): 1 Balanced preset rendered; Mode lives under Advanced.
     d.frame();
-    CHECK(findWidget(ui, "preset.0").w <= 0);
+    CHECK(findWidget(ui, "preset.0").w > 0);
+    CHECK(findWidget(ui, "preset.1").w <= 0);
     CHECK_EQ(app.matchingPreset(), -1);
-    LiveConfig live;
+    CHECK(d.click("preset.0"));  // Synth Riders 120 Hz Balanced (1920 -> 3024, Crisp, ROI 384, sharp 0.45)
+    app.waitJobs();
+    LiveConfig live = parseLiveIni(slurp(p.liveHost(885000)));
+    CHECK_EQ(live.mode, std::string("crisp"));
+    CHECK_EQ(live.renderPx, 1920);
+    CHECK_EQ(live.roi, 384);
+    CHECK_NEAR(live.sharpness, 0.45, 1e-4);
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+    CHECK_EQ(app.matchingPreset(), 0);
+    // Reset 885000 live/target fixture before continuing subsequent 885000 Advanced checks
+    app.setTargetPx(3408);
+    LiveConfig resetLive = LiveConfig{};
+    app.setLive(resetLive, true);
 
-    // Mode / A/B / Split HUD live under the Advanced settings toggle.
+    // Mode / A/B / Split HUD live under the Advanced settings toggle on curated titles.
     d.frame();
     CHECK(findWidget(ui, "live.mode.1").w <= 0);
     CHECK(d.click("live.advanced"));
@@ -821,9 +840,23 @@ static void testHudApp() {
     d.frame();
     CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
 
-    // Select an OpenVR-only title: controls are enabled; enabling requires staged libsf_vr_openvr_upscale.so.
+    // Select an uncurated OpenVR-only title (450390):
+    // - Mode row is visible directly on the main card without opening Advanced;
+    // - Display res 3024 (index 3) is NOT falsely marked active before resolutionOverride exists, so clicking it works;
+    // - Render size 1920 (index 4) keeps scale synced with targetPx.
     CHECK(d.click("game.450390"));
     CHECK_EQ(app.selectedAppId(), 450390u);
+    CHECK(!app.advancedOpen());
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w <= 0);
+    CHECK(findWidget(ui, "live.mode.1").w > 0);  // Mode surfaced without Advanced on uncurated titles!
+    CHECK(d.click("live.mode.1"));               // Crisp
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("crisp"));
+    CHECK(d.click("next.target.3"));             // 3024 works even before resolutionOverride existed!
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 3024);
+    CHECK(d.click("next.render.4"));             // 1920 -> scale synced to 1920/3024 = 0.6349
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).renderPx, 1920);
+    CHECK_NEAR(parseLiveIni(slurp(p.liveHost(450390))).scale, 1920.0 / 3024.0, 1e-3);
     CHECK(d.click("next.target.0"));
     CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
     CHECK(d.click("game.enable"));
@@ -1427,8 +1460,22 @@ static void testIsolationLeaseAndVerifyStock() {
         CHECK(verifyAppStockState(p, 885000, stockRep));
     }
 
-    // App 450390 has NO original steamvr.vrsettings keys -> disabling erases injected overrides via removeAppKey!
+    // App 450390 has NO original steamvr.vrsettings keys:
+    // Enabling without manually calling setTargetPx first automatically writes default resolutionOverride=3024
+    // + preferredRefreshRate=90 + render_px=1728, and disabling erases injected overrides via removeAppKey!
     app.selectApp(450390);
+    app.setEnabled(true);
+    app.waitJobs();
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.450390/preferredRefreshRate"], 90);
+    LiveConfig autoLive450 = parseLiveIni(slurp(p.liveHost(450390)));
+    CHECK_EQ(autoLive450.renderPx, 1728);
+    CHECK_NEAR(autoLive450.scale, 1728.0 / 3024.0, 1e-3);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
+    CHECK(vr.settings.find("steam.app.450390/preferredRefreshRate") == vr.settings.end());
+
     app.setTargetPx(2880);
     app.setHz(80);
     app.setEnabled(true);

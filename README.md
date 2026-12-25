@@ -27,7 +27,8 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
   * Stock *HL2VR* struggles above `72 Hz` and suffers from shimmering chain-link fences, flickering distant foliage, and right-eye shoreline water clipping.
   * **Curated Presets:** Choose **Performance (`90 Hz`)**, **Balanced (`80 Hz` temporal `SGSR 2` + shoreline refraction & 3D cubemap water + CPU-safe grass)**, or **Quality (`72 Hz` temporal `SGSR 2` + full grass & planar/refractive water)**—eliminating fence/tree shimmer while holding locked frame rates at `~13.3–14.5 W` total headset draw.
 * ***Synth Riders*, *Beat Saber*, & *Moss***
-  * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
+  * **Curated Preset (*Synth Riders* `120 Hz` Balanced):** Upscales `1920² → 3024²` with eye-tracked **Crisp** vector reconstruction (`ROI 384 px`) at a locked **`120 FPS`**.
+  * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity across *Beat Saber* & *Moss* at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
 
 [**Video Demos**](https://www.youtube.com/playlist?list=PLaakXdEoGB7k) (capture eats a bit of performance)
 
@@ -40,7 +41,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 
 Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
 
-* **Curated 1-Click Presets:** Real hardware-tested presets for validated titles (*Pistol Whip* and *Half-Life 2: VR Mod*).
+* **Curated 1-Click Presets:** Real hardware-tested presets for validated titles (*Pistol Whip*, *Synth Riders*, and *Half-Life 2: VR Mod*).
 * **Live Tuning (Applies Instantly in VR):**
   * **Sharpness & Foveal ROI** sliders with live A/B split-screen comparison.
   * **4 Upscaling Modes:**
@@ -97,7 +98,7 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 ## Roadmap
 
 * **User-Savable Presets (3 Slots per Game):** Save, load, and clear up to 3 custom presets (`Slot 1`–`Slot 3`) on any VR game directly from the dashboard.
-* **Expanded Curated Game Library:** Hardware-tested curated presets for *Synth Riders*, *Beat Saber*, *SUPERHOT VR*, *Moss*, and more.
+* **Expanded Curated Game Library:** Hardware-tested curated presets for *Beat Saber*, *SUPERHOT VR*, *Moss*, and more.
 
 ---
 

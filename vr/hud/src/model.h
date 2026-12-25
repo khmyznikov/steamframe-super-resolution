@@ -133,6 +133,11 @@ inline constexpr Preset kCuratedPresets[] = {
     {1079800u, "pw_bal", "Pistol Whip 90 Hz Balanced", "90 Hz \xC2\xB7 BAL", "Balanced",
      "1728 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "catmull", 512, 1.00, 0, 1728, 3024, 90,
      1, 0, 0, "crisp", 0, -1, -1, -1, -1, false, GameBoostPreset::Off},
+
+    // Synth Riders (885000)
+    {885000u, "sr_bal", "Synth Riders 120 Hz Balanced", "120 Hz \xC2\xB7 BAL", "Balanced",
+     "1920 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "bilinear", 384, 0.45, 0, 1920, 3024, 120,
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, false, GameBoostPreset::Off},
 };
 inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
 std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);
@@ -195,6 +200,7 @@ struct GameInfo {
     std::string launchOptions;
     int targetPx = 3024;
     int hz = 90;
+    bool hasResOverride = false;   // true when steam.app.<appid> explicitly sets resolutionOverride
     bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
     bool fdm = false;              // Lepton OpenXR: keep Valve eye-tracked FDM injection layer active
     bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)

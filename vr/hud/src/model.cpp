@@ -896,7 +896,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
                 }
             }
             g.gameBoost = g.supportsBoostCfg && (g.boostPreset != GameBoostPreset::Off);
-            readDiskSteamVrVideo(paths, acf.appid, g.targetPx, g.hz);
+            readDiskSteamVrVideo(paths, acf.appid, g.targetPx, g.hz, &g.hasResOverride);
             games.push_back(std::move(g));
         }
     }

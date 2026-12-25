@@ -1527,6 +1527,7 @@ int main(int argc, char** argv) {
 
         int tex_w = 0, tex_h = 0, out_w = 0, out_h = 0;
         uint64_t wait_start = mono_ns();
+        uint64_t awake_start = 0;
         uint64_t wait_limit_ns = (uint64_t)(wait_timeout_s * 1e9);
         bool printed_wait = false;
         while (!g_stop) {
@@ -1535,6 +1536,7 @@ int main(int argc, char** argv) {
             memset(&view, 0, sizeof(view));
             int aerr = AcquireOverlayView(ov_handle, NULL, &view, sizeof(view));
             if (aerr == 0 && view.texture.handle) {
+                if (awake_start == 0) awake_start = mono_ns();
                 unsigned int tid = (unsigned int)(uintptr_t)view.texture.handle;
                 gl.glBindTexture(0x0DE1u /* GL_TEXTURE_2D */, tid);
                 gl.glGetTexLevelParameteriv(0x0DE1u, 0, 0x1000u /* GL_TEXTURE_WIDTH */, &tex_w);
@@ -1549,7 +1551,7 @@ int main(int argc, char** argv) {
                 if (out_w <= 0) out_w = tex_w & ~1;
                 if (out_h <= 0) out_h = tex_h & ~1;
                 ReleaseOverlayView(&view);
-                if ((out_w == req_w && out_h == req_h) || (mono_ns() - wait_start) > 1200000000ULL) {
+                if ((out_w == req_w && out_h == req_h) || (mono_ns() - awake_start) > 1500000000ULL) {
                     break;
                 }
             } else {
@@ -1572,6 +1574,15 @@ int main(int argc, char** argv) {
             egl_pbo_destroy(&gl);
             exit_code = 1;
             goto restore_hv;
+        }
+
+        int sq_dx = 0, sq_dy = 0;
+        if (req_w == req_h && out_w != out_h) {
+            int sq = (out_w < out_h ? out_w : out_h) & ~1;
+            sq_dx = (out_w - sq) / 2;
+            sq_dy = (out_h - sq) / 2;
+            out_w = sq;
+            out_h = sq;
         }
 
         egl_pbo_alloc(&gl, tex_w, tex_h);
@@ -1620,8 +1631,8 @@ int main(int argc, char** argv) {
                     gl.glGetTexImage(0x0DE1u, 0, 0x1908u /* GL_RGBA */, 0x1401u /* GL_UNSIGNED_BYTE */, (void*)0);
                     gl.glBindBuffer(0x88EBu, 0);
                     gl.glFlush();
-                    gl.slot_x0[slot] = (int)(tex_w * view.textureBounds.uMin + 0.5f);
-                    gl.slot_y0[slot] = (int)(tex_h * view.textureBounds.vMin + 0.5f);
+                    gl.slot_x0[slot] = (int)(tex_w * view.textureBounds.uMin + 0.5f) + sq_dx;
+                    gl.slot_y0[slot] = (int)(tex_h * view.textureBounds.vMin + 0.5f) + sq_dy;
                     gl.slot_pts_ns[slot] = mono_ns();
                     gl.slot_valid[slot] = true;
                     submitted++;

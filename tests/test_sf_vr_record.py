@@ -23,7 +23,7 @@ class TestSfVrRecord(unittest.TestCase):
         sq = sf_vr_record.resolve_record_params(
             parser.parse_args(["record", "--ssh", "steamos@10.86.200.233", "--preset", "square"])
         )
-        self.assertEqual((sq["width"], sq["height"], sq["crop"]), (1280, 1280, 0))
+        self.assertEqual((sq["width"], sq["height"], sq["crop"]), (1920, 1920, 0))
 
         mx = sf_vr_record.resolve_record_params(
             parser.parse_args([

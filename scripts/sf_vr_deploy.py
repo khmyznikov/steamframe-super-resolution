@@ -185,14 +185,20 @@ atomic_install ./build/libsf_vr_openvr_upscale.so "$SHARED/libsf_vr_openvr_upsca
 atomic_install ./build/libVkLayer_SF_vr_msrtss.so "$SHARED/libVkLayer_SF_vr_msrtss.so" 755
 atomic_install ./build/libVkLayer_SF_vr_compositor.so "$SHARED/libVkLayer_SF_vr_compositor.so" 755
 
-if [ -x "$HOME/.local/share/sf-vr-hud/bin/sf_vr_hud" ]; then
-  atomic_install ./build/hud/sf_vr_hud "$HOME/.local/share/sf-vr-hud/bin/sf_vr_hud" 755
-  if [ -x ./build/sf_vr_record ]; then
-    atomic_install ./build/sf_vr_record "$HOME/.local/share/sf-vr-hud/bin/sf_vr_record" 755
+if [ -d "$HOME/.local/share/sf-vr-hud/layers" ]; then
+  atomic_install ./build/libXrApiLayer_SF_vr_upscale.so "$HOME/.local/share/sf-vr-hud/layers/libXrApiLayer_SF_vr_upscale.so" 755
+  atomic_install ./build/XrApiLayer_SF_vr_upscale.json "$HOME/.local/share/sf-vr-hud/layers/XrApiLayer_SF_vr_upscale.json" 644
+  if [ -f ./build/android/libXrApiLayer_SF_vr_upscale.so ]; then
+    atomic_install ./build/android/libXrApiLayer_SF_vr_upscale.so "$HOME/.local/share/sf-vr-hud/layers/android/libXrApiLayer_SF_vr_upscale.so" 755
   fi
-else
-  SF_VR_HUD_ARGS="--layer-build-dir {qdir}/build" bash ./vr/hud/install_hud.sh ./build/hud
+  atomic_install ./build/libsf_vr_openvr_upscale.so "$HOME/.local/share/sf-vr-hud/layers/libsf_vr_openvr_upscale.so" 755
+  atomic_install ./build/libVkLayer_SF_vr_msrtss.so "$HOME/.local/share/sf-vr-hud/layers/libVkLayer_SF_vr_msrtss.so" 755
+  atomic_install ./build/VkLayer_SF_vr_msrtss.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_msrtss.json" 644
+  atomic_install ./build/libVkLayer_SF_vr_compositor.so "$HOME/.local/share/sf-vr-hud/layers/libVkLayer_SF_vr_compositor.so" 755
+  atomic_install ./build/VkLayer_SF_vr_compositor.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_compositor.json" 644
 fi
+
+SF_VR_HUD_ARGS="--layer-build-dir {qdir}/build" bash ./vr/hud/install_hud.sh ./build/hud
 
 {restart_block}
 VRC_PID="$(pidof vrcompositor || true)"

@@ -52,7 +52,7 @@ class RecordPreset:
 PRESETS: dict[str, RecordPreset] = {
     "1080p60": RecordPreset(width=1920, height=1080, fps=60, bitrate_mbps=30, eye="right", crop=1),
     "max16x9": RecordPreset(width=2048, height=1152, fps=60, bitrate_mbps=40, eye="right", crop=1),
-    "square": RecordPreset(width=1280, height=1280, fps=60, bitrate_mbps=35, eye="right", crop=0),
+    "square": RecordPreset(width=1920, height=1920, fps=60, bitrate_mbps=45, eye="right", crop=0),
     "sbs": RecordPreset(width=2048, height=1024, fps=60, bitrate_mbps=40, eye="both", crop=0),
 }
 
@@ -355,7 +355,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rec = sub.add_parser("record", help="Record hardware-encoded MP4 clip and pull to output directory")
     add_target_args(rec)
     rec.add_argument("--preset", choices=sorted(PRESETS.keys()), default="1080p60",
-                     help="Capture preset: 1080p60 (default), max16x9 (2048x1152), square (1280x1280 1:1), or sbs")
+                     help="Capture preset: 1080p60 (default), max16x9 (2048x1152), square (1920x1920 full-FOV 1:1), or sbs")
     rec.add_argument("--label", default=None, help="Output filename stem (default: srl_<preset>_<timestamp>)")
     rec.add_argument("--output-dir", default="artifacts/recordings", help="Destination directory for MP4 + JSON")
     rec.add_argument("--duration", type=float, default=12.0, help="Clip duration in seconds (default: 12)")

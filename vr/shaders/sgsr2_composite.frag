@@ -86,16 +86,7 @@ void main() {
             outDisplayColor = vec4(fromPercep(vec3(0.15, 0.85, 1.00)), 1.0);
             return;
         }
-        if ((pc.modeFlags & 16384) != 0) {
-            bool gazeRing = abs(r - 0.035) <= 0.0022;
-            bool gazeTick = (abs(gazeDelta.x) <= 0.0018 && abs(gazeDelta.y) >= 0.035 && abs(gazeDelta.y) <= 0.052) ||
-                            (abs(gazeDelta.y) <= 0.0018 && abs(gazeDelta.x) >= 0.035 && abs(gazeDelta.x) <= 0.052);
-            if (gazeRing || gazeTick) {
-                outDisplayColor = vec4(fromPercep(vec3(0.20, 1.00, 0.45)), 1.0);
-                return;
-            }
         }
-    }
 
     vec3 percep = texelFetch(uCurHistory, ivec2(gl_FragCoord.xy), 0).rgb;
     outDisplayColor = vec4(fromPercep(percep), 1.0);

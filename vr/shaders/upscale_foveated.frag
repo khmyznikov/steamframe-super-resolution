@@ -471,7 +471,6 @@ void main() {
     bool isSplit  = (dispMode == 6 || dispMode == 8 || dispMode == 14);
     bool useCrisp = (dispMode == 13 || dispMode == 14);
     bool useSgsr  = (dispMode == 7 || dispMode == 8);
-    bool eyeTracked = (pc.modeFlags & 16384) != 0;
 
     if (isSplit && hudOn && abs(headTan.x) <= 0.0025) {
         writeOut(hudColor(vec3(0.15, 0.95, 0.55)));
@@ -480,15 +479,6 @@ void main() {
     if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0055) {
         writeOut(hudColor(vec3(0.15, 0.85, 1.00)));
         return;
-    }
-    if (hudOn && eyeTracked) {
-        bool gazeRing = abs(r - 0.035) <= 0.0022;
-        bool gazeTick = (abs(gazeDelta.x) <= 0.0018 && abs(gazeDelta.y) >= 0.035 && abs(gazeDelta.y) <= 0.052) ||
-                        (abs(gazeDelta.y) <= 0.0018 && abs(gazeDelta.x) >= 0.035 && abs(gazeDelta.x) <= 0.052);
-        if (gazeRing || gazeTick) {
-            writeOut(hudColor(vec3(0.20, 1.00, 0.45)));
-            return;
-        }
     }
     if (isSplit && headTan.x < 0.0) {
         writeOut(sampleCompareBaseline(compareMode, ox, oy, srcUv, uvLo, uvHi, subOrigin, subSize, r, rOuter));

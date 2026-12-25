@@ -908,7 +908,7 @@ void HudApp::refreshCompositorLease(double nowMs, bool force) {
     lastLeaseAlgo_ = compAlgo;
     leasePublishedActive_ = writeCompositorLease(
         paths_, active, pid, true, lc.mode == "passthru",
-        lc.getExtraInt("fxaa", 1) != 0, lc.hud != 0, lc.sharpness,
+        lc.getExtraInt("fxaa", 1) != 0, (lc.hud != 0) && (lc.mode == "passthru"), lc.sharpness,
         kSfCompositorLeaseDefaultTtlNs, compAlgo);
 }
 

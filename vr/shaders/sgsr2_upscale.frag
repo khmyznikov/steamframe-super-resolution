@@ -257,7 +257,6 @@ void main() {
 
     bool hudOn      = ((pc.modeFlags & 16) != 0) && ((pc.modeFlags & 4096) == 0);
     bool isSplit    = (pc.modeFlags & 512) != 0;
-    bool eyeTracked = (pc.modeFlags & 16384) != 0;
 
     if (isSplit && hudOn && abs(headTan.x) <= 0.0025) {
         outSceneColor = vec4(fromHistPercep(vec3(0.15, 0.95, 0.55)), 1.0);
@@ -266,15 +265,6 @@ void main() {
     if (hudOn && rOuter > 0.0 && abs(r - rOuter) <= 0.0055) {
         outSceneColor = vec4(fromHistPercep(vec3(0.15, 0.85, 1.00)), 1.0);
         return;
-    }
-    if (hudOn && eyeTracked) {
-        bool gazeRing = abs(r - 0.035) <= 0.0022;
-        bool gazeTick = (abs(gazeDelta.x) <= 0.0018 && abs(gazeDelta.y) >= 0.035 && abs(gazeDelta.y) <= 0.052) ||
-                        (abs(gazeDelta.y) <= 0.0018 && abs(gazeDelta.x) >= 0.035 && abs(gazeDelta.x) <= 0.052);
-        if (gazeRing || gazeTick) {
-            outSceneColor = vec4(fromHistPercep(vec3(0.20, 1.00, 0.45)), 1.0);
-            return;
-        }
     }
 
     // Periphery outside eye-tracked ROI: 1 bilinear tap and ZERO uMotionDepthClip / uPrevHistory reads

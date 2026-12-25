@@ -45,7 +45,7 @@ Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of you
     * **`SGSR 2`** — Temporal super-resolution using depth & motion (*OpenVR titles such as Half-Life 2: VR Mod*).
   * **`1-Pass Fuse`:** Runs upscaling directly inside SteamVR's final lens pass—skipping the extra render target completely to save `~2–3 ms` of GPU time and `~30%` GPU power for `120 Hz` play.
 * **Smart Per-Game Settings & `(i)` Tooltips:** Only shows options your selected game actually supports (**Hardware FDM** on Lepton Android games, **CPU Affinity** on Proton/Linux games, and **Engine Boost** on Source VR mods), with hover `(i)` explanations on every control.
-* **In-Game `Perf HUD` Bar + Frame-Time Graph:** Flip **Perf HUD** on in the top bar to float a compact translucent strip low in your view during gameplay—showing live **FPS**, **Reprojection %**, **GPU ms**, **Wattage**, and a color-coded **24-second GPU frame-time graph** without opening the dashboard.
+* **In-Game `Perf HUD` Bar + Frame-Time Graph:** Flip **Perf HUD** on in the top bar to float a compact translucent strip low in your view during gameplay—showing live **FPS**, **Reprojection %**, **GPU ms**, **Wattage**, and a color-coded **48-second GPU frame-time graph** without opening the dashboard.
 * **100% Reversible:** Flipping **Upscaler OFF** for any game automatically restores its original Steam Launch Options, SteamVR resolution/refresh rate, and stock game configs.
 
 ---

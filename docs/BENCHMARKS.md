@@ -9,7 +9,7 @@ All measurements below were captured directly on physical **Valve Steam Frame** 
 | AppID | Title | Runtime / Engine | Graphics & XR Path | Verified Result |
 | ---: | :--- | :--- | :--- | :--- |
 | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | `XR_KHR_vulkan_enable2` (`RGBA8_SRGB` multiview) | **`120.0 FPS / 0.1% reproj`** (`1728²` `1-Pass Fuse Crisp` + Hardware FDM, `5.80 ms` GPU, `3.27 W` GPU) & **`90.0 FPS / 0.0% reproj`** (`1728² → 3024²` In-Layer `Crisp`, `8.62 ms` GPU) |
-| `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `800u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
+| `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `350u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
 | `885000` | ***Synth Riders*** | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `SRGB8_ALPHA8`) | **`120.1 FPS / 0 drops`** (`1920² → 3024²` Direct GLES `SGSR 1`) & **`90.1 FPS`** (`-2.54 W` / `-14%` headset power vs stock) |
 | `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`) |
 | `846470` | ***Moss*** | Lepton Android (`arm64`) / Unreal Engine 4 | `VulkanRHI` + `XR_KHR_vulkan_enable` | **`90 FPS / 0 drops`** (`1920²/2160² → 3024² @ 90 Hz` vs `2160²` stock) |
@@ -40,15 +40,20 @@ Stock *Pistol Whip* on Steam Frame caps at `90 Hz`. Clearing `preferredRefreshRa
 
 ---
 
-### B. *Half-Life 2: VR Mod* (`658920`) — `d1_canals_13` & Highway 17 Coast
+### B. *Half-Life 2: VR Mod* (`658920`) — Canals, City 17, & `d1_canals_13` Dam Vista
 
-| Profile | Render $\to$ Target | Refresh | Real App FPS | Reprojection | `app_gpu` | Total `VPH` | Notes |
+| Profile | Render $\to$ Target | Refresh | Real App FPS | Reprojection | `app_gpu` / True GPU Busy | Total `VPH` | Notes |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | Stock HL2VR (`17xx²`, no middleware) | `~1728²` stock | `80–90 Hz` | Unstable (`72 Hz` ceiling) | Frequent | `>10 ms` | `~16–18 W` | Shimmering `$alphatest` fences/trees, right-eye shoreline water clip |
-| **Performance (`hl2vr_perf`)** | **`1536² → 2880²/3024²`** | **`90 Hz`** | **`90.0 FPS`** | **`0.0%`** | **`5.94 ms`** | **`13.26 W`** | Zero-Copy `SGSR 1` + `Gaze AlphaSS` + Boost `Perf` |
+| **Performance (`hl2vr_perf`)** | **`1536² → 2880²/3024²`** | **`90 Hz`** | **`90.0 FPS`** *(typical)* / **`86.0–88.2 FPS`** *(dam vista)* | **`0.0%`** *(typical)* | **`5.94 ms`** *(city)* / **`6.55 ms` busy** *(dam)* | **`13.3–18.3 W`** | Zero-Copy `SGSR 1` + `Gaze AlphaSS` + `sv_alternateticks 0` + `FEX_PROFILESTATS=0` |
 | Max Spatial Clarity (`3408²`) | `1536² → 3408²` | `90 Hz` | **`90.0 FPS`** | **`0.0%`** | `6.80 ms` | `13.74 W` | Zero-Copy `GetSubmitTexture` (`vs 45 FPS / 12.81 ms` with copy) |
-| **Balanced (`hl2vr_bal`)** | **`1600² → 2880²`** | **`80 Hz`** | **`80.0 FPS`** *(city/canals)* | **`0.0%`** *(shoreline lake A/B in progress)* | **`~7.8 ms`** *(city)* | **`~14.5 W`** | Temporal `SGSR 2` (`roi=400`) + `1-Pass Fuse Calm` + `2×2` VRS shoreline refraction (`~6–14 m`) + `800u` grass + mirror skip |
+| **Balanced (`hl2vr_bal`)** | **`1600² → 2880²`** | **`80 Hz`** | **`80.0 FPS`** *(typical)* / **`74.5–78.3 FPS`** *(dam vista)* | **`0.0%`** *(typical)* | **`~7.8 ms`** *(city)* / **`7.46 ms` busy** *(dam)* | **`14.5–20.1 W`** | Temporal `SGSR 2` (`roi=400`) + `1-Pass Fuse Calm` + `2×2` VRS shoreline refraction (`250..600u`) + `350u` grass + `dxvk-cs` `{2–6}` pool |
 | **Quality (`hl2vr_qual`)** | **`1728² → 2880²`** | **`72 Hz`** | **`72.0 FPS`** | **`0.0%`** | **`~9.5 ms`** | **`~14.2 W`** | Temporal `SGSR 2` + full `1200u` grass + full stereo planar & refractive water |
+
+> **Heavy Outdoor CPU Torture Scene (`d1_canals_13` Wide-Open Dam & Lake Vista):**
+> Kernel `drm-engine-gpu` (`fdinfo`) and Source `VPROF` telemetry show Adreno 750 GPU busy stays at just **`6.55–6.73 ms` (`2.7–3.1 W`)** on `Perf` and **`7.46–7.84 ms` (`3.8–4.0 W`)** on `Balanced` (even with `5` rendered views/frame including stereo `1024²` `2×2`-VRS `_rt_WaterRefraction`), while single-threaded `i386` x86 `Main CPU` (`CPU 7` @ `3.05 GHz` under FEX) becomes the sole ceiling (`~10.2–11.4 ms` across `6.5–8.4 ms` stereo scene traversal + `2.67 ms` `66.7 Hz` server ticks).
+> - Dropping refresh rate to **`72 Hz`** on that vista locks **`72.14 FPS` / `0.00%` reprojection / `0` excess presents (`17.01 W`)**.
+> - **Optional Player Tip:** Enabling HL2VR's aim-assist laser (`hlvr_lasersights 1`) adds two per-frame `MASK_SHOT` raycasts + a full-span `C_Beam` leaf update (`~0.42 ms` `Main CPU` / `~2.2 FPS` when aiming across large outdoor arenas); turning the laser sight off in HL2VR's Gameplay menu recovers `+2.2 FPS` on CPU-bound vistas (`78.3 FPS` with weapon lowered on `Balanced @ 80 Hz`).
 
 ---
 

@@ -17,6 +17,7 @@ Load the matching skill before starting work:
 - `scripts/sf_vr_deploy.py`: Cross-platform (`--ssh` or `--local`) `check`, `build --test`, and atomic `deploy` (`--restart-steamvr` when compositor shaders change).
 - `scripts/sf_vr_inspect_game.py`: `list` installed VR titles or `inspect --appid <ID> --output-dir artifacts/<ID>` (static binaries + live `/proc/<pid>/maps`, `environ`, CPU threads, and `steamvr.vrsettings` audit).
 - `scripts/sf_vr_capture.py`: `capture` standardized multi-window gameplay FPS/reprojection/GPU-ms/wattage/log artifacts and `compare` multiple JSON runs into a PR-ready Markdown table.
+- `scripts/sf_vr_record.py`: `record` near-zero-overhead `60 FPS` hardware-encoded (`Qualcomm Iris` `/dev/video-enc0` + `CPU 0-1` `NEON` + PipeWire audio) `.mp4` showcase clips (including `Perf HUD` & Split-Screen A/B).
 - `scripts/sf_vr_lepton.py`: Lepton Android staging, live INI updates, and Steam CEF `SetAppLaunchOptions` CLI helper.
 
 ## Critical Architectural & Safety Rules

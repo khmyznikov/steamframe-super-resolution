@@ -39,6 +39,13 @@ fi
 mkdir -p "$PREFIX/bin" "$UNIT_DIR"
 install -m 0755 "$BUILD_DIR/sf_vr_hud" "$BIN.new"
 mv -f "$BIN.new" "$BIN"
+if [ -x "$(dirname "$BUILD_DIR")/sf_vr_record" ]; then
+  install -m 0755 "$(dirname "$BUILD_DIR")/sf_vr_record" "$PREFIX/bin/sf_vr_record.new"
+  mv -f "$PREFIX/bin/sf_vr_record.new" "$PREFIX/bin/sf_vr_record"
+elif [ -x "$BUILD_DIR/sf_vr_record" ]; then
+  install -m 0755 "$BUILD_DIR/sf_vr_record" "$PREFIX/bin/sf_vr_record.new"
+  mv -f "$PREFIX/bin/sf_vr_record.new" "$PREFIX/bin/sf_vr_record"
+fi
 
 # Bottom-bar thumbnail + SteamVR application manifest (registered by the binary via
 # IVRApplications::AddApplicationManifest + SetApplicationAutoLaunch on its first SteamVR session).

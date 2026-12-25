@@ -135,4 +135,9 @@ if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
   bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"
 fi
 
+# 7. Zero-overhead VR mirror hardware recorder (CPU 0-1 NEON + Vulkan + Qualcomm Iris V4L2 M2M)
+gcc -std=c11 -O3 -Wall -Wextra \
+  "$REPO_ROOT/vr/tools/sf_vr_record.c" \
+  -ldl -lpthread -o "$OUT_DIR/sf_vr_record"
+
 echo "Built VR bundle in $OUT_DIR"

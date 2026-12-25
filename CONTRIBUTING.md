@@ -84,6 +84,18 @@ python scripts/sf_vr_capture.py compare \
   --markdown artifacts/<APPID>/SUMMARY.md
 ```
 
+### D. Record Hardware-Encoded 60 FPS Showcase Footage (`scripts/sf_vr_record.py`)
+Captures SteamVR's `system.HeadsetView` (including SRL's `Perf HUD`, Dashboard, Foveal Rings, and Split-Screen A/B modes) via a 3-slot async `PBO` ring + `ARMv8 NEON` on Little Cores (`CPU 0–1`) + Snapdragon 8 Gen 3's fixed-function **Qualcomm `Iris` hardware encoder (`/dev/video-enc0`)** + PipeWire stereo audio, with near-zero impact on game cores (`CPU 2–7`) or Adreno 3D shaders:
+```sh
+# Record 15s of 1080p60 widescreen H.264 High (30 Mbps) + stereo audio and pull to artifacts/recordings/:
+python scripts/sf_vr_record.py record --ssh steamos@10.86.200.233 \
+  --label <APPID>_showcase --duration 15
+
+# Or max-density 2048x1152 16:9 (--preset max16x9) / uncropped 1280x1280 1:1 (--preset square):
+python scripts/sf_vr_record.py record --ssh steamos@10.86.200.233 \
+  --preset max16x9 --label <APPID>_split_ab --duration 12
+```
+
 ---
 
 ## 3. Quality Bar & Architectural Rules for PRs

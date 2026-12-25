@@ -598,6 +598,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = build_arg_parser().parse_args(argv)
     if args.cmd == "capture":
         lbl = sanitize_label(args.label)

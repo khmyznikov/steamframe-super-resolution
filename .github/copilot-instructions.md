@@ -3,7 +3,7 @@
 Follow [`AGENTS.md`](../AGENTS.md) and load the repository skills under [`.github/skills/`](./skills/) whenever building, profiling, or optimizing local/standalone VR titles on Valve Steam Frame for **SteamFrame Super Resolution Layer (`SRL`, `steamframe-super-resolution`)**:
 
 - **Building, testing, or deploying to a Steam Frame headset:** use skill `build-and-deploy-headset` and `scripts/sf_vr_deploy.py`.
-- **Inspecting a game's rendering pipeline or capturing FPS / GPU-ms / wattage / log artifacts:** use skill `capture-vr-telemetry-and-pipeline` with `scripts/sf_vr_inspect_game.py` and `scripts/sf_vr_capture.py`.
+- **Inspecting a game's rendering pipeline, capturing FPS / GPU-ms / wattage / log artifacts, or recording 60 FPS showcase MP4 footage:** use skill `capture-vr-telemetry-and-pipeline` with `scripts/sf_vr_inspect_game.py`, `scripts/sf_vr_capture.py`, and `scripts/sf_vr_record.py`.
 - **Optimizing a new VR game or adding Curated Presets for a PR:** use skill `optimize-new-vr-game` and fill out `.github/pull_request_template.md` with Stock vs. Preset hardware captures.
 
 ## Key Invariants

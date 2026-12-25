@@ -147,6 +147,10 @@ LD_PRELOAD=./build/libsf_vr_openvr_upscale.so SF_VR_ENABLE_OPENVR=1 SF_VR_LIVE_F
 rm -f /tmp/sf_deploy_ovr.ini /tmp/sf_deploy_ovr.json /tmp/sf_deploy_xr.ini
 SF_VR_ENABLE_OPENXR=1 SF_VR_LIVE_FILE=/tmp/sf_deploy_xr.ini ./build/vr_end_to_end_bench --layer ./build/libXrApiLayer_SF_vr_upscale.so --conformance | tail -n 5
 rm -f /tmp/sf_deploy_xr.ini
+if [ -e /dev/video-enc0 ]; then
+  ./build/sf_vr_record --self-test --duration 0.5 --output /tmp/sf_deploy_enc.ivf
+  rm -f /tmp/sf_deploy_enc.ivf
+fi
 python3 -B -m unittest discover -s tests -v
 """
     return body
@@ -181,6 +185,9 @@ atomic_install ./build/libVkLayer_SF_vr_compositor.so "$SHARED/libVkLayer_SF_vr_
 
 if [ -x "$HOME/.local/share/sf-vr-hud/bin/sf_vr_hud" ]; then
   atomic_install ./build/hud/sf_vr_hud "$HOME/.local/share/sf-vr-hud/bin/sf_vr_hud" 755
+  if [ -x ./build/sf_vr_record ]; then
+    atomic_install ./build/sf_vr_record "$HOME/.local/share/sf-vr-hud/bin/sf_vr_record" 755
+  fi
 else
   SF_VR_HUD_ARGS="--layer-build-dir {qdir}/build" bash ./vr/hud/install_hud.sh ./build/hud
 fi

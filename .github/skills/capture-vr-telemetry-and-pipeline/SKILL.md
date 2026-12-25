@@ -67,3 +67,15 @@ SteamVR requires the game to finish rendering ~`0.8–1.0 ms` before VSync so `v
 - **`90 Hz` (`11.11 ms` period):** Keep `app_gpu_ms <= ~9.9 ms` for `0%` reprojection.
 - **`80 Hz` (`12.50 ms` period):** Keep `app_gpu_ms <= ~11.2 ms` for `0%` reprojection.
 - **`72 Hz` (`13.89 ms` period):** Keep `app_gpu_ms <= ~12.5 ms` for `0%` reprojection.
+
+## 5. Recording 60 FPS Hardware-Encoded Showcase Clips (`scripts/sf_vr_record.py`)
+
+When recording visual A/B or `Perf HUD` showcase `.mp4` footage on Steam Frame, **never** use software `ffmpeg -c:v libx264` on `/dev/video99` (which saturates CPU cores and triggers `v4l2cam`'s per-frame `/proc` scan) or stage recordings in RAM-backed `/tmp`. Use `scripts/sf_vr_record.py`, which runs `sf_vr_record` pinned strictly to Little Cores `CPU 0–1` (`EGL` 3-slot async `PBO` + `ARMv8 NEON` `RGBA→NV12` + Qualcomm `Iris` `/dev/video-enc0` hardware H.264/HEVC ASIC + PipeWire stereo audio, staged in `~/.cache/sf-vr-record/`):
+
+```sh
+python scripts/sf_vr_record.py record --ssh steamos@10.86.200.233 \
+  --preset 1080p60 --label showcase_clip --duration 12
+```
+- **In-Layer 2-Pass & Split-Screen modes (`sgsr1`, `crisp`, `fgpu`, `sgsr2`, `*_split`):** `system.HeadsetView` captures 100% of the upscaled output, Split-Screen divider, Foveal Rings, and `Perf HUD`.
+- **`1-Pass Fuse` (`passthru` + `compfuse=1`):** `fsharp_vr_*.frag` runs during HMD lens scanout after `HeadsetView`; use `HeadsetView` to demonstrate locked `120 FPS` + `Perf HUD` frame-time graphs, and toggle `crisp_split` / `sgsr1_split` briefly to demonstrate shader pixel sharpness side-by-side.
+

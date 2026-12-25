@@ -113,3 +113,9 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 * [frame-perf-overlay](https://github.com/sasaken1102r/frame-perf-overlay)
 * [vela](https://github.com/zrprod9-cmyk/vela)
 * [framenpu](https://github.com/NatTheDyke/framenpu) & [framenpu-cdsp](https://github.com/NatTheDyke/framenpu-cdsp)
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

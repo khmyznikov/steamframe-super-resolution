@@ -143,17 +143,20 @@ LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton
 LEPTON_BIONIC_LIB="$LEPTON_ROOTFS/system/apex/com.android.runtime/lib64/bionic"
 LEPTON_SYS_LIB="$LEPTON_ROOTFS/system/lib64"
 if command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
-  mkdir -p "$OUT_DIR/android"
+  mkdir -p "$OUT_DIR/android/.vk_inc"
   CLANG_RES_INC="$(clang++ -print-resource-dir)/include"
-  BIONIC_VK_INC="/usr/include"
-  if [ -d "$OUT_DIR/.vk_inc" ]; then
-    BIONIC_VK_INC="$OUT_DIR/.vk_inc"
+  if [ -d /usr/include/vulkan ]; then
+    ln -sfn /usr/include/vulkan "$OUT_DIR/android/.vk_inc/vulkan"
+  fi
+  if [ -d /usr/include/vk_video ]; then
+    ln -sfn /usr/include/vk_video "$OUT_DIR/android/.vk_inc/vk_video"
   fi
   clang++ --target=aarch64-linux-android29 -march=armv8.2-a -mno-outline-atomics -std=c++17 -O3 -fPIC -fvisibility=hidden \
-    -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 $NPU_CFLAGS \
-    -nostdinc -isystem "$CLANG_RES_INC" -I"$BIONIC_VK_INC" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+    -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 $NPU_CFLAGS \
+    -nostdinc -isystem "$CLANG_RES_INC" -I"$OUT_DIR/android/.vk_inc" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
     -c "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
     -o "$OUT_DIR/android/sf_vr_openxr_layer.o"
+  rm -rf "$OUT_DIR/android/.vk_inc"
 
   if [ -f "$LEPTON_BIONIC_LIB/libc.so" ]; then
     ld.lld -shared --no-undefined -soname libXrApiLayer_SF_vr_upscale.so \

@@ -8,14 +8,25 @@ on:
         required: true
         default: "v0.1.0"
         type: string
+      runner:
+        description: "GitHub runner (ubuntu-24.04-arm native ARM64 for public repo; ubuntu-24.04 cross-build fallback)"
+        required: true
+        default: "ubuntu-24.04-arm"
+        type: choice
+        options:
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
 
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-arm64-bundle:
     name: Build & Verify Steam Frame (linux-arm64) Bundle
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
 
     steps:
@@ -37,29 +48,45 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install arm64 + Bionic cross-compilation & test toolchain
+      - name: Install native ARM64 or cross-ARM64 + Bionic build & test toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu \
-            g++-aarch64-linux-gnu \
-            binutils-aarch64-linux-gnu \
-            clang \
-            lld \
-            glslc \
-            libvulkan-dev \
-            qemu-user-static \
-            python3
+          if [ "$(uname -m)" = "aarch64" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              gcc \
+              g++ \
+              binutils \
+              clang \
+              lld \
+              glslc \
+              libvulkan-dev \
+              python3
+          else
+            sudo apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu \
+              g++-aarch64-linux-gnu \
+              binutils-aarch64-linux-gnu \
+              clang \
+              lld \
+              glslc \
+              libvulkan-dev \
+              qemu-user-static \
+              python3
+          fi
 
       - name: Build Host glibc + Lepton Android Bionic + OpenVR + Vulkan layers & HUD
         run: |
           HUD_LDFLAGS="-static-libstdc++ -static-libgcc" bash vr/build_vr.sh ./build
 
-      - name: Run C++ HUD & Stock-Restoration Suite (qemu-aarch64) + Python Unit Tests
+      - name: Run C++ HUD & Stock-Restoration Suite + Python Unit Tests
         run: |
-          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
-            -E LD_LIBRARY_PATH="$(pwd)/build/hud" \
-            ./build/hud/sf_vr_hud_tests
+          if [ "$(uname -m)" = "aarch64" ]; then
+            LD_LIBRARY_PATH="$(pwd)/build/hud" ./build/hud/sf_vr_hud_tests
+          else
+            qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+              -E LD_LIBRARY_PATH="$(pwd)/build/hud" \
+              ./build/hud/sf_vr_hud_tests
+          fi
           python3 -B -m unittest discover -s tests -v
 
       - name: Package prebuilt release archive, installers, & SHA256SUMS

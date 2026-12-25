@@ -91,6 +91,9 @@ COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo 
 FULL_COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 printf '%s (%s)\n' "$TAG_VER" "$COMMIT_SHA" > "$PKG_DIR/VERSION"
 cp "$REPO_ROOT/README.md" "$PKG_DIR/README.md"
+if [ -f "$REPO_ROOT/LICENSE" ]; then
+  cp "$REPO_ROOT/LICENSE" "$PKG_DIR/LICENSE"
+fi
 
 install -m 0755 "$BUILD_DIR/hud/sf_vr_hud" "$PKG_DIR/bin/sf_vr_hud"
 install -m 0755 "$BUILD_DIR/sf_vr_record" "$PKG_DIR/bin/sf_vr_record"

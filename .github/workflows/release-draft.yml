@@ -23,6 +23,9 @@ permissions:
   contents: write
   actions: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   draft-github-release:
     name: Create / Update Draft GitHub Release

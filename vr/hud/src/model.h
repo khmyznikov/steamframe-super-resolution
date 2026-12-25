@@ -14,10 +14,14 @@
 #include "core/compositor_lease.h"
 #include "core/config_schema.h"
 #include "core/gaze_filter.h"
+#include "core/version.h"
 #include "json.h"
 #include "source_boost.h"
 
 namespace sfhud {
+
+const char* buildVersion();
+bool isReleaseBuild();
 
 inline constexpr const char* kModes[] = {"sgsr1", "crisp", "sgsr2", "fgpu", "passthru", "off",
                                          "sgsr1_split", "crisp_split", "sgsr2_split", "fgpu_split",

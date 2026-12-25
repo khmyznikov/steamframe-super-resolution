@@ -119,6 +119,7 @@ public:
     const StatusLine& status() const { return status_; }
     int matchingPreset() const;
     bool advancedOpen() const { return advanced_; }
+    std::string appVersion = buildVersion();  // e.g. "v0.1.0" (GH release tag) or "local · Dec 25, 2026 02:05"
     std::string footerInfo;  // e.g. "Vulkan · Turnip Adreno 750 · Noto Sans" (shown under Advanced)
 
 private:

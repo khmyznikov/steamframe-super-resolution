@@ -686,11 +686,24 @@ static void testHudApp() {
     font.loadBuiltin();
     Ui ui(font);
     HudApp app(p, &vr, &lo, false);
+    CHECK(!std::string(buildVersion()).empty());
+    CHECK_EQ(app.appVersion, std::string(buildVersion()));
     UiDriver d{ui, app};
     app.onShown(d.now);
     d.frame();
     app.waitJobs();
     d.frame();
+    // Header renders appVersion glyphs beneath "SRL · Upscaler" for both release tags and local timestamps
+    app.appVersion.clear();
+    d.frame();
+    size_t instNoVer = ui.dl.instances().size();
+    app.appVersion = "v0.1.0";
+    d.frame();
+    CHECK(ui.dl.instances().size() >= instNoVer + 6);
+    app.appVersion = "local \xC2\xB7 Dec 25, 2026 02:05";
+    d.frame();
+    CHECK(ui.dl.instances().size() > instNoVer + 15);
+    app.appVersion = buildVersion();
     CHECK_EQ(app.games().size(), size_t(3));
     CHECK_EQ(app.activeAppId(), 885000u);
     CHECK_EQ(app.selectedAppId(), 885000u);

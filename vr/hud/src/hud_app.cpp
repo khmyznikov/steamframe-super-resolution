@@ -1422,7 +1422,14 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     ui.dl.rrect(badge, 12, rgb(0x05070A), rgb(0x000000));
     ui.dl.stroke(badge, 12, 1.2f, withAlpha(t.strokeHi, 0.8f));
     drawSrlFoveaMark(ui.dl, badge.inset(10.0f));
-    ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 280, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+    if (appVersion.empty()) {
+        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 280, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+    } else {
+        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 10, 280, 32}, kName, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+        bool isTag = (appVersion[0] == 'v' || (appVersion[0] >= '0' && appVersion[0] <= '9'));
+        ui.dl.textIn(ui.font, Rect{r.x + 81, r.y + 41, 280, 20}, 15.0f, isTag ? t.accentHi : t.dim, appVersion,
+                     Align::Left, isTag ? 0.30f : 0.15f);
+    }
 
     // In-game Perf HUD toggle + (i) tooltip right in the header bar
     float pfX = r.x + 368.0f;

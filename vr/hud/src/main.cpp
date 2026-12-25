@@ -52,7 +52,7 @@ std::string defaultDataDir() { return joinPath(homeDir(), ".local/share/sf-vr-hu
 
 void usage() {
     std::printf(
-        "sf_vr_hud — Steam Frame OpenXR upscaler dashboard flyout (native OpenVR overlay + Vulkan)\n\n"
+        "sf_vr_hud (%s) — Steam Frame OpenXR upscaler dashboard flyout (native OpenVR overlay + Vulkan)\n\n"
         "VR mode (default):\n"
         "  --service              systemd mode: wait for the single-instance lock and vrcompositor, run one session\n"
         "  --no-wait              do not wait for vrcompositor (tests / mock runtime)\n"
@@ -84,9 +84,10 @@ void usage() {
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
         "  --list-presets         print curated per-game presets (appid id mode compare roi sharpness hud render_px target_px hz)\n"
         "  --status               print discovered games + telemetry as JSON\n"
+        "  -V, --version          print build version string and exit\n"
         "  --verify-abi [JSON]    check pinned FnTables against a runtime openvr_api.json\n"
         "  --unregister           (SteamVR running) disable auto-launch + RemoveApplicationManifest\n",
-        kDefaultOpenVrLib);
+        buildVersion(), kDefaultOpenVrLib);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -215,7 +216,8 @@ int runHeadless(const Options& o) {
         std::fprintf(stderr, "sf_vr_hud: Vulkan init failed: %s\n", err.c_str());
         return 3;
     }
-    app.footerInfo = strfmt("Vulkan \xC2\xB7 %s \xC2\xB7 %s \xC2\xB7 headless", gpu.deviceName.c_str(), fontLabel(font).c_str());
+    app.footerInfo = strfmt("%s \xC2\xB7 Vulkan \xC2\xB7 %s \xC2\xB7 %s \xC2\xB7 headless", buildVersion(),
+                            gpu.deviceName.c_str(), fontLabel(font).c_str());
     UiRenderer renderer;
     if (!renderer.init(gpu, o.width, o.height, font, err)) {
         std::fprintf(stderr, "sf_vr_hud: renderer init failed: %s\n", err.c_str());
@@ -364,7 +366,8 @@ int runVr(const Options& o, char** argv) {
     int rc = 0;
     {
         HudApp app(o.paths, &vr, o.noCdp ? nullptr : &cdp, true);
-        app.footerInfo = strfmt("Vulkan \xC2\xB7 %s \xC2\xB7 %s", gpu.deviceName.c_str(), fontLabel(font).c_str());
+        app.footerInfo = strfmt("%s \xC2\xB7 Vulkan \xC2\xB7 %s \xC2\xB7 %s", buildVersion(),
+                                gpu.deviceName.c_str(), fontLabel(font).c_str());
         if (!renderIconPng(gpu, font, app, 256, iconPath, err))
             std::fprintf(stderr, "sf_vr_hud: icon render failed: %s\n", err.c_str());
 
@@ -666,6 +669,9 @@ int main(int argc, char** argv) {
         if (a == "-h" || a == "--help") {
             usage();
             return 0;
+        } else if (a == "-V" || a == "--version") {
+            std::printf("%s\n", buildVersion());
+            return 0;
         } else if (a == "--service") o.service = true;
         else if (a == "--no-wait") o.noWait = true;
         else if (a == "--no-cdp") o.noCdp = true;
@@ -812,6 +818,8 @@ int main(int argc, char** argv) {
         ProfilesDb db(o.paths.profilesJson());
         db.load();
         Json out = Json::object();
+        out.set("version", Json::string(buildVersion()));
+        out.set("release_build", Json::boolean(isReleaseBuild()));
         Json games = Json::array();
         for (const GameInfo& g : discoverGames(o.paths, db)) {
             Json j = Json::object();

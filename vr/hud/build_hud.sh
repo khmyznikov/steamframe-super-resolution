@@ -29,6 +29,28 @@ GEN="$OUT_DIR/gen"
 OBJ="$OUT_DIR/obj"
 mkdir -p "$GEN" "$OBJ"
 
+# 0. Resolve app version: explicit SF_VR_VERSION (from GitHub Actions release tag)
+#    -> git tag push -> human-readable local build timestamp.
+if [ -n "${SF_VR_VERSION:-}" ]; then
+  SF_VR_RELEASE_BUILD="${SF_VR_RELEASE_BUILD:-1}"
+  ESC_VER="$(printf '%s' "$SF_VR_VERSION" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+elif [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+  SF_VR_VERSION="$GITHUB_REF_NAME"
+  SF_VR_RELEASE_BUILD=1
+  ESC_VER="$(printf '%s' "$SF_VR_VERSION" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+else
+  SF_VR_LOCAL_TIMESTAMP="${SF_VR_LOCAL_TIMESTAMP:-$(LC_ALL=C date '+%b %d, %Y %H:%M')}"
+  SF_VR_RELEASE_BUILD=0
+  ESC_TS="$(printf '%s' "$SF_VR_LOCAL_TIMESTAMP" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  ESC_VER="local \\xC2\\xB7 ${ESC_TS}"
+fi
+cat > "$GEN/sf_vr_version_gen.h.tmp" <<EOF
+#pragma once
+#define SF_VR_BUILD_VERSION "${ESC_VER}"
+#define SF_VR_IS_RELEASE_BUILD ${SF_VR_RELEASE_BUILD}
+EOF
+mv "$GEN/sf_vr_version_gen.h.tmp" "$GEN/sf_vr_version_gen.h"
+
 # 1. GLSL -> SPIR-V -> C uint32 headers (coreutils od; no Python needed)
 spv_header() {
   local spv="$1" sym="$2" out="$3"

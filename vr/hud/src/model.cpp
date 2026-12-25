@@ -17,6 +17,9 @@
 
 namespace sfhud {
 
+const char* buildVersion() { return SF_VR_BUILD_VERSION; }
+bool isReleaseBuild() { return SF_VR_IS_RELEASE_BUILD != 0; }
+
 bool isValidMode(const std::string& m) {
     for (const char* k : kModes)
         if (m == k) return true;

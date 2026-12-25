@@ -17,6 +17,7 @@
 #include "../core/eye_geometry.h"
 #include "../core/gaze_filter.h"
 #include "../core/upscale_params.h"
+#include "../core/version.h"
 #include "../include/openxr_min.h"
 #include "../include/sf_vr_proto.h"
 #include "../shaders/sgsr1_calm_gles.h"
@@ -3970,8 +3971,8 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
             break;
         }
     }
-    SF_LOGI("OpenXR API layer attached to instance %p (active=%d, eyeTrackExt=%d, app=%s)",
-            *instance, active ? 1 : 0, id.nextGetFoveationEyeTrackedState ? 1 : 0,
+    SF_LOGI("OpenXR API layer (%s) attached to instance %p (active=%d, eyeTrackExt=%d, app=%s)",
+            SF_VR_BUILD_VERSION, *instance, active ? 1 : 0, id.nextGetFoveationEyeTrackedState ? 1 : 0,
             info->applicationInfo.applicationName);
     return XR_SUCCESS;
 }

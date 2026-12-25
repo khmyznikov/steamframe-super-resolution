@@ -13,6 +13,7 @@ Note on hostname resolution:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import io
 import json
 import os
@@ -23,6 +24,12 @@ import sys
 import tarfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_MONTHS_ASCII = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def format_local_build_timestamp(dt: datetime | None = None) -> str:
+    now = dt or datetime.now()
+    return f"{_MONTHS_ASCII[now.month - 1]} {now.day:02d}, {now.year:04d} {now.hour:02d}:{now.minute:02d}"
 DEFAULT_REMOTE_DIR = "/home/steamos/sf-vr-upscale"
 SYNC_SUBPATHS = ("vr", "scripts", "tests", "README.md")
 EXCLUDE_NAMES = {"__pycache__", ".git", "build", "artifacts", "captures"}
@@ -132,12 +139,19 @@ PY
 """
 
 
-def make_build_and_test_script(remote_dir: str, *, run_tests: bool) -> str:
+def make_build_and_test_script(remote_dir: str, *, run_tests: bool, build_version: str | None = None) -> str:
     qdir = shlex.quote(remote_dir)
+    env_ver = build_version if build_version is not None else os.environ.get("SF_VR_VERSION", "").strip()
+    if env_ver:
+        rel_flag = shlex.quote(os.environ.get("SF_VR_RELEASE_BUILD", "1"))
+        ver_env_prefix = f"SF_VR_VERSION={shlex.quote(env_ver)} SF_VR_RELEASE_BUILD={rel_flag} "
+    else:
+        local_ts = os.environ.get("SF_VR_LOCAL_TIMESTAMP", "").strip() or format_local_build_timestamp()
+        ver_env_prefix = f"SF_VR_LOCAL_TIMESTAMP={shlex.quote(local_ts)} SF_VR_RELEASE_BUILD=0 "
     body = f"""set -euo pipefail
 cd {qdir}
 rm -rf ./build/spv
-bash vr/build_vr.sh ./build
+{ver_env_prefix}bash vr/build_vr.sh ./build
 """
     if run_tests:
         body += """

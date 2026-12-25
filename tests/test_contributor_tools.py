@@ -35,6 +35,25 @@ class ContributorToolsTests(unittest.TestCase):
             self.assertFalse(any(n.startswith("drafts/") for n in names))
             self.assertFalse(any("artifact.so" in n for n in names))
 
+    def test_deploy_build_script_propagates_release_tag_or_human_local_timestamp(self):
+        from datetime import datetime
+        from unittest import mock
+
+        ts = dep_mod.format_local_build_timestamp(datetime(2026, 12, 25, 2, 5))
+        self.assertEqual(ts, "Dec 25, 2026 02:05")
+
+        with mock.patch.dict("os.environ", {}, clear=True):
+            local_script = dep_mod.make_build_and_test_script("/home/steamos/sf-vr-upscale", run_tests=False)
+            self.assertIn("SF_VR_LOCAL_TIMESTAMP=", local_script)
+            self.assertIn("SF_VR_RELEASE_BUILD=0", local_script)
+            self.assertNotIn("SF_VR_VERSION=", local_script)
+
+            tag_script = dep_mod.make_build_and_test_script(
+                "/home/steamos/sf-vr-upscale", run_tests=False, build_version="v0.1.0"
+            )
+            self.assertIn("SF_VR_VERSION=v0.1.0", tag_script)
+            self.assertIn("SF_VR_RELEASE_BUILD=1", tag_script)
+
     def test_capture_compare_generates_pr_markdown_with_stock_deltas(self):
         stock = {
             "appid": 1079800,

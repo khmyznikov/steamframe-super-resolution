@@ -6,6 +6,28 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-/tmp/sf-vr-build}"
 mkdir -p "$OUT_DIR/spv"
 
+# Resolve app version: explicit SF_VR_VERSION (from GitHub Actions release tag)
+# -> git tag push -> human-readable local build timestamp.
+if [ -n "${SF_VR_VERSION:-}" ]; then
+  SF_VR_RELEASE_BUILD="${SF_VR_RELEASE_BUILD:-1}"
+  ESC_VER="$(printf '%s' "$SF_VR_VERSION" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+elif [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+  SF_VR_VERSION="$GITHUB_REF_NAME"
+  SF_VR_RELEASE_BUILD=1
+  ESC_VER="$(printf '%s' "$SF_VR_VERSION" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+else
+  SF_VR_LOCAL_TIMESTAMP="${SF_VR_LOCAL_TIMESTAMP:-$(LC_ALL=C date '+%b %d, %Y %H:%M')}"
+  SF_VR_RELEASE_BUILD=0
+  ESC_TS="$(printf '%s' "$SF_VR_LOCAL_TIMESTAMP" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  ESC_VER="local \\xC2\\xB7 ${ESC_TS}"
+fi
+cat > "$OUT_DIR/spv/sf_vr_version_gen.h.tmp" <<EOF
+#pragma once
+#define SF_VR_BUILD_VERSION "${ESC_VER}"
+#define SF_VR_IS_RELEASE_BUILD ${SF_VR_RELEASE_BUILD}
+EOF
+mv "$OUT_DIR/spv/sf_vr_version_gen.h.tmp" "$OUT_DIR/spv/sf_vr_version_gen.h"
+
 HOST_ARCH="$(uname -m)"
 if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
   CC="${CC:-gcc}"
@@ -256,6 +278,9 @@ if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
   HUD_VK_INC=""
   if [ -d "$OUT_DIR/.vk_inc" ]; then HUD_VK_INC="$OUT_DIR/.vk_inc"; fi
   CXX="$CXX" LDFLAGS="${HUD_LDFLAGS:-${LDFLAGS:-}}" VULKAN_INCLUDE="$HUD_VK_INC" \
+    SF_VR_VERSION="${SF_VR_VERSION:-}" \
+    SF_VR_LOCAL_TIMESTAMP="${SF_VR_LOCAL_TIMESTAMP:-}" \
+    SF_VR_RELEASE_BUILD="${SF_VR_RELEASE_BUILD:-0}" \
     bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"
 fi
 

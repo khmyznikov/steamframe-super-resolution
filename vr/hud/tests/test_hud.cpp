@@ -47,6 +47,17 @@ static int gChecks = 0;
             std::fprintf(stderr, "  FAIL %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b);                       \
         }                                                                                                       \
     } while (0)
+#define CHECK_NEAR(a, b, eps)                                                                                   \
+    do {                                                                                                        \
+        ++gChecks;                                                                                              \
+        double _da = static_cast<double>(a);                                                                    \
+        double _db = static_cast<double>(b);                                                                    \
+        if (!(std::fabs(_da - _db) <= static_cast<double>(eps))) {                                              \
+            ++gFailures;                                                                                        \
+            std::fprintf(stderr, "  FAIL %s:%d: |%s - %s| <= %s (got %.6f vs %.6f)\n",                          \
+                         __FILE__, __LINE__, #a, #b, #eps, _da, _db);                                           \
+        }                                                                                                       \
+    } while (0)
 
 static std::string makeTempDir() {
     char tmpl[] = "/tmp/sf_vr_hud_test.XXXXXX";

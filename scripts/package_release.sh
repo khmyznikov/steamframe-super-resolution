@@ -134,10 +134,13 @@ cat > "$PKG_DIR/uninstall.sh" <<'UNINSTALL_EOF'
 set -euo pipefail
 
 REAL_XDG="/run/user/$(id -u)"
-if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && [ -S "$REAL_XDG/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$REAL_XDG" ]; then
-  export XDG_RUNTIME_DIR="$REAL_XDG"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$REAL_XDG/bus"
-fi
+host_systemctl() {
+  if [ -S "$REAL_XDG/bus" ]; then
+    XDG_RUNTIME_DIR="$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=$REAL_XDG/bus" systemctl --user "$@"
+  else
+    systemctl --user "$@"
+  fi
+}
 
 PREFIX="${SF_VR_HUD_PREFIX:-$HOME/.local/share/sf-vr-hud}"
 STEAM_ROOT="${SF_VR_STEAM_ROOT:-$HOME/.local/share/Steam}"
@@ -147,7 +150,7 @@ UNIT="$UNIT_DIR/sf-vr-hud.service"
 BIN="$PREFIX/bin/sf_vr_hud"
 
 if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user disable --now sf-vr-hud.service 2>/dev/null || true
+  host_systemctl disable --now sf-vr-hud.service 2>/dev/null || true
 fi
 rm -f "$UNIT"
 
@@ -165,12 +168,12 @@ rm -f \
 
 rm -rf "$PREFIX"
 if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user daemon-reload 2>/dev/null || true
+  host_systemctl daemon-reload 2>/dev/null || true
 fi
 
 msg="SteamFrame Super Resolution Layer (SRL) has been uninstalled."
 echo "$msg"
-if [ "${SRL_GUI:-0}" = "1" ] && command -v kdialog >/dev/null 2>&1; then
+if [ "${SRL_GUI:-0}" = "1" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
   kdialog --title "SRL Uninstalled" --msgbox "$msg" 2>/dev/null || true
 fi
 UNINSTALL_EOF
@@ -192,7 +195,7 @@ SRL_VERSION="\${SRL_VERSION:-${TAG_VER}}"
 
 notify_err() {
   echo "SRL install error: \$1" >&2
-  if [ "\${SRL_GUI:-0}" = "1" ] && command -v kdialog >/dev/null 2>&1; then
+  if [ "\${SRL_GUI:-0}" = "1" ] && [ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
     kdialog --title "SRL Installation Failed" --error "\$1" 2>/dev/null || true
   fi
 }
@@ -202,12 +205,15 @@ if [ "\$(uname -m)" != "aarch64" ] && [ "\${SRL_ALLOW_NON_ARM64:-0}" != "1" ]; t
   exit 1
 fi
 
-# Rebind real host systemd user bus when run inside Steam Frame's VR Nested Desktop (steamos-nested-desktop)
+# Route systemctl --user to the real host bus while preserving nested_plasma's Wayland display for kdialog
 REAL_XDG="/run/user/\$(id -u)"
-if [ "\${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && [ -S "\$REAL_XDG/bus" ] && [ "\${XDG_RUNTIME_DIR:-}" != "\$REAL_XDG" ]; then
-  export XDG_RUNTIME_DIR="\$REAL_XDG"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=\$REAL_XDG/bus"
-fi
+host_systemctl() {
+  if [ -S "\$REAL_XDG/bus" ]; then
+    XDG_RUNTIME_DIR="\$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=\$REAL_XDG/bus" systemctl --user "\$@"
+  else
+    systemctl --user "\$@"
+  fi
+}
 
 PREFIX="\${SF_VR_HUD_PREFIX:-\$HOME/.local/share/sf-vr-hud}"
 STEAM_ROOT="\${SF_VR_STEAM_ROOT:-\$HOME/.local/share/Steam}"
@@ -355,9 +361,9 @@ UNIT_EOF
 mv -f "\$UNIT.tmp" "\$UNIT"
 
 if [ "\${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user daemon-reload
-  systemctl --user enable sf-vr-hud.service
-  systemctl --user restart sf-vr-hud.service
+  host_systemctl daemon-reload
+  host_systemctl enable sf-vr-hud.service
+  host_systemctl restart sf-vr-hud.service
 fi
 
 VER_TXT="\$(cat "\$PREFIX/VERSION" 2>/dev/null || echo "${TAG_VER}")"
@@ -366,7 +372,7 @@ MSG="SteamFrame Super Resolution Layer (\${VER_TXT}) is installed and active!
 Open the SteamVR Dashboard inside your headset and select the 'Upscaler' icon on the bottom bar."
 echo ""
 echo "\$MSG"
-if [ "\${SRL_GUI:-0}" = "1" ] && command -v kdialog >/dev/null 2>&1; then
+if [ "\${SRL_GUI:-0}" = "1" ] && [ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
   kdialog --title "SRL Installed" --msgbox "\$MSG" 2>/dev/null || true
 fi
 INSTALL_EOF

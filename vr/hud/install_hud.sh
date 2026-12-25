@@ -10,13 +10,14 @@
 set -euo pipefail
 
 HUD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# When run inside Steam Frame's VR Nested Desktop (steamos-nested-desktop), XDG_RUNTIME_DIR is
-# /run/user/<uid>/nested_plasma with an isolated dbus-run-session; rebind the real user systemd bus.
 REAL_XDG="/run/user/$(id -u)"
-if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && [ -S "$REAL_XDG/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$REAL_XDG" ]; then
-  export XDG_RUNTIME_DIR="$REAL_XDG"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$REAL_XDG/bus"
-fi
+host_systemctl() {
+  if [ -S "$REAL_XDG/bus" ]; then
+    XDG_RUNTIME_DIR="$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=$REAL_XDG/bus" systemctl --user "$@"
+  else
+    systemctl --user "$@"
+  fi
+}
 PREFIX="${SF_VR_HUD_PREFIX:-$HOME/.local/share/sf-vr-hud}"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/sf-vr-hud.service"
@@ -25,7 +26,7 @@ have_systemd() { [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl
 
 if [ "${1:-}" = "--uninstall" ]; then
   if have_systemd; then
-    systemctl --user disable --now sf-vr-hud.service 2> /dev/null || true
+    host_systemctl disable --now sf-vr-hud.service 2> /dev/null || true
   fi
   rm -f "$UNIT"
   if [ -x "$BIN" ] && [ "${SF_VR_HUD_NO_STEAMVR:-0}" != "1" ]; then
@@ -33,7 +34,7 @@ if [ "${1:-}" = "--uninstall" ]; then
       echo "note: SteamVR not running; the stale auto-launch entry is ignored once the binary is gone" >&2
   fi
   rm -rf "$PREFIX"
-  if have_systemd; then systemctl --user daemon-reload || true; fi
+  if have_systemd; then host_systemctl daemon-reload || true; fi
   echo "Uninstalled sf_vr_hud"
   exit 0
 fi
@@ -78,9 +79,9 @@ UNIT
 mv -f "$UNIT.tmp" "$UNIT"
 
 if have_systemd; then
-  systemctl --user daemon-reload
-  systemctl --user enable sf-vr-hud.service
-  systemctl --user restart sf-vr-hud.service
+  host_systemctl daemon-reload
+  host_systemctl enable sf-vr-hud.service
+  host_systemctl restart sf-vr-hud.service
   echo "sf-vr-hud.service enabled (journalctl --user -u sf-vr-hud -f)"
 fi
 echo "Installed $BIN"

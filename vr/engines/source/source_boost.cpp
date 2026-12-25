@@ -423,10 +423,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_decal_cullsize 5\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
-               "r_dynamic 1\n"
-               "muzzleflash_light 1\n"
+               "r_dynamic 0\n"
+               "muzzleflash_light 0\n"
                "r_shadows 1\n"
-               "r_shadowrendertotexture 1\n"
+               "r_shadowrendertotexture 0\n"
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 0\n"
@@ -459,7 +459,7 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_dynamic 1\n"
                "muzzleflash_light 1\n"
                "r_shadows 1\n"
-               "r_shadowrendertotexture 1\n"
+               "r_shadowrendertotexture 0\n"
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 1\n"
@@ -481,7 +481,7 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_dynamic 1\n"
                "muzzleflash_light 1\n"
                "r_shadows 1\n"
-               "r_shadowrendertotexture 1\n"
+               "r_shadowrendertotexture 0\n"
                "cl_ejectbrass 1\n"
                "r_drawflecks 1\n"
                "r_drawdetailprops 1\n"
@@ -633,7 +633,6 @@ void restoreSourceConfigCvars(const std::string& configPath, const std::string& 
     if (hadBoostOnDisk || hadLegacyMuzzle) {
         healZeroCvar("muzzleflash_light");
         healZeroCvar("r_shadows");
-        healZeroCvar("r_shadowrendertotexture");
         healZeroCvar("r_dynamic");
     }
     if (dirty) writeFileAtomic(configPath, cfgText, 0644, nullptr);

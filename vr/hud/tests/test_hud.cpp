@@ -972,10 +972,12 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
-    // Flashlight CVARs must stay active (1) across Perf, Balanced, and Quality!
+    // Flashlight CVAR (r_shadows 1) + stock blob shadows (r_shadowrendertotexture 0) across all presets;
+    // Perf disables r_dynamic 0 & muzzleflash_light 0, while Balanced & Quality keep them at 1!
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("muzzleflash_light 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 0") == std::string::npos);
 
     // Build a synthetic mini VPK v1 (hl2/hl2_misc_dir.vpk) with:
@@ -1080,6 +1082,10 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 350") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 150") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 0") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("muzzleflash_light 1") != std::string::npos);
 
     CHECK(d.click("game.boost.3"));
     app.waitJobs();
@@ -1097,8 +1103,9 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 1200") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 400") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 1") != std::string::npos);
-    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 0") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("muzzleflash_light 1") != std::string::npos);
     CHECK_EQ(detectGameBoostPresetOnDisk(labCfg + "/../.."), GameBoostPreset::Quality);
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
     CHECK(fileExists(labCfg + "/.sf_vr_config_vars.orig"));

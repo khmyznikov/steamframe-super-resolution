@@ -94,6 +94,9 @@ cp "$REPO_ROOT/README.md" "$PKG_DIR/README.md"
 if [ -f "$REPO_ROOT/LICENSE" ]; then
   cp "$REPO_ROOT/LICENSE" "$PKG_DIR/LICENSE"
 fi
+if [ -f "$REPO_ROOT/NOTICE" ]; then
+  cp "$REPO_ROOT/NOTICE" "$PKG_DIR/NOTICE"
+fi
 
 install -m 0755 "$BUILD_DIR/hud/sf_vr_hud" "$PKG_DIR/bin/sf_vr_hud"
 install -m 0755 "$BUILD_DIR/sf_vr_record" "$PKG_DIR/bin/sf_vr_record"
@@ -302,6 +305,12 @@ if [ -x "\$SRC_ROOT/bin/sf_vr_record" ]; then
 fi
 if [ -f "\$SRC_ROOT/VERSION" ]; then
   atomic_install "\$SRC_ROOT/VERSION" "\$PREFIX/VERSION" 0644
+fi
+if [ -f "\$SRC_ROOT/LICENSE" ]; then
+  atomic_install "\$SRC_ROOT/LICENSE" "\$PREFIX/LICENSE" 0644
+fi
+if [ -f "\$SRC_ROOT/NOTICE" ]; then
+  atomic_install "\$SRC_ROOT/NOTICE" "\$PREFIX/NOTICE" 0644
 fi
 if [ -f "\$SRC_ROOT/uninstall.sh" ]; then
   atomic_install "\$SRC_ROOT/uninstall.sh" "\$PREFIX/uninstall.sh" 0755

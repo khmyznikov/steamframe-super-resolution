@@ -10,3 +10,5 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.desktop text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf

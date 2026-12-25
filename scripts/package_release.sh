@@ -163,7 +163,9 @@ fi
 
 rm -f \
   "$HOME/.local/share/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
+  "$HOME/.local/share/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale_host.json" \
   "$HOME/.config/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
+  "$HOME/.config/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale_host.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_msrtss.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_compositor.json" \
   "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \

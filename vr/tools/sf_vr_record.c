@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -1500,11 +1501,18 @@ int main(int argc, char** argv) {
     if (strcmp(backend, "egl") == 0) {
         void** ov = (void**)VR_GetGenericInterface("FnTable:IVROverlay_027", &ovr_err);
         void** ovv = (void**)VR_GetGenericInterface("FnTable:IVROverlayView_003", &ovr_err);
+        void** comp_vt = (void**)VR_GetGenericInterface("FnTable:IVRCompositor_027", &ovr_err);
         if (!ov || !ovv) {
             fprintf(stderr, "sf_vr_record: missing OpenVR OverlayView interfaces\n");
             exit_code = 1;
             goto restore_hv;
         }
+        void (*GetCumulativeStats)(uint32_t*, uint32_t) =
+            comp_vt ? (void (*)(uint32_t*, uint32_t))comp_vt[11] : NULL;
+        uint32_t init_stats[28] = {0};
+        if (GetCumulativeStats) GetCumulativeStats(init_stats, sizeof(init_stats));
+        uint32_t base_presents = init_stats[1];  // Compositor_CumulativeStats::m_nNumFramePresents
+
         EglPboReadback gl;
         if (!egl_pbo_init(&gl)) {
             fprintf(stderr, "sf_vr_record: surfaceless EGL/PBO initialization failed\n");
@@ -1532,10 +1540,14 @@ int main(int argc, char** argv) {
         bool printed_wait = false;
         while (!g_stop) {
             if (poll_stdin_quit()) { g_stop = 1; break; }
+            uint32_t cur_stats[28] = {0};
+            if (GetCumulativeStats) GetCumulativeStats(cur_stats, sizeof(cur_stats));
+            bool hmd_presenting = !GetCumulativeStats || (cur_stats[1] > base_presents + 2u);
+
             VROverlayView_t view;
             memset(&view, 0, sizeof(view));
             int aerr = AcquireOverlayView(ov_handle, NULL, &view, sizeof(view));
-            if (aerr == 0 && view.texture.handle) {
+            if (hmd_presenting && aerr == 0 && view.texture.handle) {
                 if (awake_start == 0) awake_start = mono_ns();
                 unsigned int tid = (unsigned int)(uintptr_t)view.texture.handle;
                 gl.glBindTexture(0x0DE1u /* GL_TEXTURE_2D */, tid);
@@ -1555,6 +1567,7 @@ int main(int argc, char** argv) {
                     break;
                 }
             } else {
+                if (aerr == 0 && view.texture.handle) ReleaseOverlayView(&view);
                 if (!printed_wait && (mono_ns() - wait_start) > 250000000ULL) {
                     fprintf(stderr, "sf_vr_record: waiting for active HMD view (wake/wear headset)...\n");
                     fflush(stderr);

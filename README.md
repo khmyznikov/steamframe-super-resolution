@@ -6,6 +6,8 @@
 
 Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
 
+[**Video Demos**](https://www.youtube.com/playlist?list=PLaakXdEoGB7k) (*capture eats a bit of performance*)
+
 > **🚧 Work in Progress — First POC Milestone:** This project is under active early development and has just reached its **very first proof-of-concept (POC) milestone**. Expect rapid iteration and breaking changes as we expand game support and polish the stack. **Contributions, game presets, bug reports, and ideas are very welcome!** Check out [**CONTRIBUTING.md**](./CONTRIBUTING.md) to get started (manual or AI-agent assisted).
 
 > **Standalone / On-Headset Games Only (Not PCVR Streaming):** SRL accelerates games executing **locally on the Steam Frame's onboard Snapdragon 8 Gen 3 / Adreno 750 hardware** (**Android / Lepton OpenXR**, **Proton / Linux OpenXR**, and **Proton OpenVR**). It does **not** hook into or modify PCVR / Steam Link video streaming from a desktop PC.
@@ -29,8 +31,6 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 * ***Synth Riders*, *Beat Saber*, & *Moss***
   * **Curated Preset (*Synth Riders* `120 Hz` Balanced):** Upscales `1920² → 3024²` with eye-tracked **Crisp** vector reconstruction (`ROI 384 px`) at a locked **`120 FPS`**.
   * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity across *Beat Saber* & *Moss* at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
-
-[**Video Demos**](https://www.youtube.com/playlist?list=PLaakXdEoGB7k) (capture eats a bit of performance)
 
 *Want full frame-time, reprojection, and wattage tables? See [**Benchmarks & Tested Games**](./docs/BENCHMARKS.md).*
 

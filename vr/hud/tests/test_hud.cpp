@@ -1473,15 +1473,15 @@ static void testIsolationLeaseAndVerifyStock() {
 
     // App 450390 has NO original steamvr.vrsettings keys:
     // Enabling without manually calling setTargetPx first automatically writes default resolutionOverride=3024
-    // + preferredRefreshRate=90 + render_px=1728, and disabling erases injected overrides via removeAppKey!
+    // + preferredRefreshRate=90 + render_px=1920 (scale=0.6349), and disabling erases injected overrides via removeAppKey!
     app.selectApp(450390);
     app.setEnabled(true);
     app.waitJobs();
     CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 3024);
     CHECK_EQ(vr.settings["steam.app.450390/preferredRefreshRate"], 90);
     LiveConfig autoLive450 = parseLiveIni(slurp(p.liveHost(450390)));
-    CHECK_EQ(autoLive450.renderPx, 1728);
-    CHECK_NEAR(autoLive450.scale, 1728.0 / 3024.0, 1e-3);
+    CHECK_EQ(autoLive450.renderPx, 1920);
+    CHECK_NEAR(autoLive450.scale, 1920.0 / 3024.0, 1e-3);
     app.setEnabled(false);
     app.waitJobs();
     CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());

@@ -527,7 +527,7 @@ std::string ProfilesDb::recordDisabled(uint32_t appid) {
 }
 
 bool ProfilesDb::hasStockVideo(uint32_t appid) const {
-    return db_.get(strfmt("%u", appid)).has("stock_video_recorded");
+    return db_.get(strfmt("%u", appid)).get("stock_video_recorded").asBool(false);
 }
 
 void ProfilesDb::recordStockVideo(uint32_t appid, bool hadRes, int origRes, bool hadHz, int origHz,

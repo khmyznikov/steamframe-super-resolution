@@ -6,6 +6,8 @@
 
 Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
 
+> **🚧 Work in Progress — First POC Milestone:** This project is under active early development and has just reached its **very first proof-of-concept (POC) milestone**. Expect rapid iteration and breaking changes as we expand game support and polish the stack. **Contributions, game presets, bug reports, and ideas are very welcome!** Check out [**CONTRIBUTING.md**](./CONTRIBUTING.md) to get started (manual or AI-agent assisted).
+
 > **Standalone / On-Headset Games Only (Not PCVR Streaming):** SRL accelerates games executing **locally on the Steam Frame's onboard Snapdragon 8 Gen 3 / Adreno 750 hardware** (**Android / Lepton OpenXR**, **Proton / Linux OpenXR**, and **Proton OpenVR**). It does **not** hook into or modify PCVR / Steam Link video streaming from a desktop PC.
 
 Every setting is isolated per game, with **100% safe, one-click restoration** back to stock settings whenever you toggle SRL off.

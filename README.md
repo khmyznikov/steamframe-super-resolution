@@ -29,7 +29,10 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 * ***Synth Riders*, *Beat Saber*, & *Moss***
   * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
 
-👉 *Want full frame-time, reprojection, and wattage tables? See [**Benchmarks & Tested Games**](./docs/BENCHMARKS.md).*
+[**Video Demos**](https://www.youtube.com/playlist?list=PLaakXdEoGB7k) (capture eats a bit of performance)
+
+*Want full frame-time, reprojection, and wattage tables? See [**Benchmarks & Tested Games**](./docs/BENCHMARKS.md).*
+
 
 ---
 
@@ -37,7 +40,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 
 Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
 
-* **Curated 1-Click Presets:** Real hardware-tested presets for validated titles (*Pistol Whip* and *Half-Life 2: VR Mod*)—no fake global placeholder presets.
+* **Curated 1-Click Presets:** Real hardware-tested presets for validated titles (*Pistol Whip* and *Half-Life 2: VR Mod*).
 * **Live Tuning (Applies Instantly in VR):**
   * **Sharpness & Foveal ROI** sliders with live A/B split-screen comparison.
   * **4 Upscaling Modes:**

@@ -713,11 +713,32 @@ static void testHudApp() {
         if (g.appid == 438100) vrchatEnabled = g.enabled && g.launchOptionsKnown;
     CHECK(vrchatEnabled);
 
-    // Curated title (885000 Synth Riders): 1 Balanced preset rendered; Mode lives under Advanced.
+    // Curated title (885000 Synth Riders) starts with Upscaler OFF:
+    // Clicking any preset, mode, resolution, refresh rate, or optimization while Upscaler is OFF
+    // must mutate NOTHING and show the "Turn Upscaler ON first" toast!
     d.frame();
     CHECK(findWidget(ui, "preset.0").w > 0);
     CHECK(findWidget(ui, "preset.1").w <= 0);
     CHECK_EQ(app.matchingPreset(), -1);
+    CHECK(d.click("preset.0"));
+    CHECK(!fileExists(p.liveHost(885000)));
+    CHECK(vr.settings.empty());
+    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
+    CHECK(d.click("next.target.1"));
+    CHECK(vr.settings.empty());
+    CHECK(d.click("next.hz.0"));
+    CHECK(vr.settings.empty());
+    CHECK(d.click("game.fdm"));
+    CHECK(!fileExists(p.liveHost(885000)));
+
+    // Turn Upscaler ON for 885000 so settings can be configured!
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(launchOptionsEnabled(lo.opts[885000]));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3408);
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+
     CHECK(d.click("preset.0"));  // Synth Riders 120 Hz Balanced (1920 -> 3024, Crisp, ROI 384, sharp 0.45)
     app.waitJobs();
     LiveConfig live = parseLiveIni(slurp(p.liveHost(885000)));
@@ -731,6 +752,7 @@ static void testHudApp() {
     // Reset 885000 live/target fixture before continuing subsequent 885000 Advanced checks
     app.setTargetPx(3408);
     LiveConfig resetLive = LiveConfig{};
+    resetLive.setExtra("eyetrack", "0");
     app.setLive(resetLive, true);
 
     // Mode / A/B / Split HUD live under the Advanced settings toggle on curated titles.
@@ -847,42 +869,37 @@ static void testHudApp() {
     CHECK(d.click("next.hz.3"));
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
 
-    // Enable the layer through the toggle: Launch Options + profiles DB + live config
-    CHECK(d.click("game.enable"));
-    app.waitJobs();
-    d.frame();
+    // Verify Launch Options + profiles DB recorded original stock options when enabled,
+    // and toggling Upscaler OFF restores stock Launch Options AND stock SteamVR settings!
     CHECK(launchOptionsEnabled(lo.opts[885000]));
     CHECK(lo.opts[885000].find("LEPTON_ENV_SF_VR_LIVE_FILE=" + p.liveContainer(885000)) != std::string::npos);
     CHECK(lo.opts[885000].find("env -u VK_INSTANCE_LAYERS %command%") != std::string::npos);
     ProfilesDb db(p.profilesJson());
     db.load();
     CHECK_EQ(db.origLaunchOptions(885000), std::string("PROTON_LOG=1 %command%"));
-    CHECK(app.status().kind == StatusLine::Ok);
-    // ...and disable restores the original options.
     CHECK(d.click("game.enable"));
     app.waitJobs();
     d.frame();
     CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], 3408);
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
 
     // Select an uncurated OpenVR-only title (450390):
-    // - Mode row is visible directly on the main card without opening Advanced;
-    // - Display res 3024 (index 3) is NOT falsely marked active before resolutionOverride exists, so clicking it works;
-    // - Render size 1920 (index 4) keeps scale synced with targetPx.
+    // - While Upscaler is OFF, clicking Mode or Display res mutates nothing and shows the toast;
+    // - Enabling requires staged libsf_vr_openvr_upscale.so;
+    // - Once enabled, Mode is visible directly without Advanced, Display res 3024 works, and Render size 1920 syncs scale!
     CHECK(d.click("game.450390"));
     CHECK_EQ(app.selectedAppId(), 450390u);
     CHECK(!app.advancedOpen());
     d.frame();
     CHECK(findWidget(ui, "preset.0").w <= 0);
     CHECK(findWidget(ui, "live.mode.1").w > 0);  // Mode surfaced without Advanced on uncurated titles!
-    CHECK(d.click("live.mode.1"));               // Crisp
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("crisp"));
-    CHECK(d.click("next.target.3"));             // 3024 works even before resolutionOverride existed!
-    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 3024);
-    CHECK(d.click("next.render.4"));             // 1920 -> scale synced to 1920/3024 = 0.6349
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).renderPx, 1920);
-    CHECK_NEAR(parseLiveIni(slurp(p.liveHost(450390))).scale, 1920.0 / 3024.0, 1e-3);
-    CHECK(d.click("next.target.0"));
-    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
+    CHECK(d.click("live.mode.1"));               // Blocked while Upscaler OFF!
+    CHECK(!fileExists(p.liveHost(450390)));
+    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
+    CHECK(d.click("next.target.3"));             // Blocked while Upscaler OFF!
+    CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
+
     CHECK(d.click("game.enable"));
     app.waitJobs();
     d.frame();
@@ -896,6 +913,16 @@ static void testHudApp() {
     CHECK(lo.opts[450390].find("LD_PRELOAD=") != std::string::npos);
     CHECK(lo.opts[450390].find("libsf_vr_openvr_upscale.so") != std::string::npos);
     CHECK(lo.opts[450390].find("taskset -c 2-7 %command%") != std::string::npos);
+
+    CHECK(d.click("live.mode.1"));               // Crisp now applies with Upscaler ON!
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("crisp"));
+    CHECK(d.click("next.target.0"));
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
+    CHECK(d.click("next.target.3"));             // 3024
+    CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 3024);
+    CHECK(d.click("next.render.4"));             // 1920 -> scale synced to 1920/3024 = 0.6349
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).renderPx, 1920);
+    CHECK_NEAR(parseLiveIni(slurp(p.liveHost(450390))).scale, 1920.0 / 3024.0, 1e-3);
 
     // Toggle CPU Affinity OFF -> removes taskset -c 2-7 and sets affinity=0 in live_450390.ini; ON restores both.
     CHECK(d.click("game.affinity"));
@@ -913,7 +940,7 @@ static void testHudApp() {
     std::string labCfg = p.steamRoot + "/steamapps/common/The Lab/hlvr/cfg";
     mkdirs(labCfg);
     put(labCfg + "/mobile.cfg", "mat_forceaniso 8\nr_waterdrawreflection 0\n");
-    put(labCfg + "/config.cfg", "muzzleflash_light \"1\"\n");
+    put(labCfg + "/config.cfg", "bind \"ESCAPE\" \"cancelselect\"\nmat_forceaniso \"2\"\nmuzzleflash_light \"1\"\n");
     CHECK(d.click("library.refresh"));
     app.waitJobs();
     d.frame();
@@ -945,6 +972,11 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("mat_reducefillrate 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("hlvr_shared_sky_res_scale 1.5") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_waterdrawreflection 0") != std::string::npos);
+    // Flashlight CVARs must stay active (1) across Perf, Balanced, and Quality!
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 0") == std::string::npos);
 
     // Build a synthetic mini VPK v1 (hl2/hl2_misc_dir.vpk) with:
     //  1) water_canals_test.vmt ($forceexpensive 1, $reflecttexture, hardcoded 2000..3000 + WaterLOD proxy)
@@ -1064,13 +1096,24 @@ static void testHudApp() {
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_drawdetailprops 1") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detaildist 1200") != std::string::npos);
     CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("cl_detailfade 400") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadows 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_shadowrendertotexture 1") != std::string::npos);
+    CHECK(slurp(labCfg + "/sf_vr_boost.cfg").find("r_dynamic 1") != std::string::npos);
     CHECK_EQ(detectGameBoostPresetOnDisk(labCfg + "/../.."), GameBoostPreset::Quality);
     CHECK(fileExists(labCfg + "/mobile.cfg.orig"));
+    CHECK(fileExists(labCfg + "/.sf_vr_config_vars.orig"));
     CHECK(slurp(labCfg + "/mobile.cfg").find("exec sf_vr_boost.cfg") != std::string::npos);
-    CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"0\"") != std::string::npos);
     CHECK(lo.opts[450390].find("-nouserclip +exec sf_vr_boost.cfg") != std::string::npos);
     CHECK(lo.opts[450390].find("FEX_PROFILESTATS=0 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 ") != std::string::npos);
     CHECK(lo.opts[450390].find("FEX_MAXINST=") == std::string::npos);
+
+    // Simulate Source Engine Host_WriteConfiguration() persisting FCVAR_ARCHIVE boost cvars + a new user bind on exit!
+    put(labCfg + "/config.cfg",
+        "bind \"ESCAPE\" \"cancelselect\"\n"
+        "bind \"JOY1\" \"+use\"\n"
+        "mat_forceaniso \"8\"\n"
+        "hlvr_foveation_radius1 \"0.50\"\n"
+        "muzzleflash_light \"1\"\n");
 
     // Launch directly from HUD with Affinity ON + Boost Quality ON
     CHECK(d.click("game.launch"));
@@ -1079,17 +1122,34 @@ static void testHudApp() {
     CHECK_EQ(vr.launchedAppId, 450390u);
     CHECK(vr.overlayHidden);
 
-    // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg and removes dxsupport_override.cfg + launch suffix
+    // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg cvars (keeping user's new JOY1 bind!)
+    // and removes dxsupport_override.cfg + .sf_vr_config_vars.orig + launch suffix
     CHECK(d.click("game.boost.0"));
     app.waitJobs();
     d.frame();
     CHECK(!fileExists(labCfg + "/sf_vr_boost.cfg"));
     CHECK(!fileExists(labCfg + "/../dxsupport_override.cfg"));
     CHECK(!fileExists(labCfg + "/mobile.cfg.orig"));
+    CHECK(!fileExists(labCfg + "/.sf_vr_config_vars.orig"));
     CHECK_EQ(slurp(labCfg + "/mobile.cfg"), std::string("mat_forceaniso 8\nr_waterdrawreflection 0\n"));
+    CHECK(slurp(labCfg + "/config.cfg").find("bind \"JOY1\" \"+use\"") != std::string::npos);
+    CHECK(slurp(labCfg + "/config.cfg").find("mat_forceaniso \"2\"") != std::string::npos);
+    CHECK(slurp(labCfg + "/config.cfg").find("hlvr_foveation_radius1") == std::string::npos);
     CHECK(slurp(labCfg + "/config.cfg").find("muzzleflash_light \"1\"") != std::string::npos);
     CHECK(lo.opts[450390].find("+exec sf_vr_boost.cfg") == std::string::npos);
     CHECK(lo.opts[450390].find("-nouserclip") == std::string::npos);
+
+    // Turning Boost Balanced ON and then toggling Upscaler OFF must ALSO completely remove sf_vr_boost.cfg & hooks!
+    CHECK(d.click("game.boost.2"));
+    app.waitJobs();
+    d.frame();
+    CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(d.click("game.enable"));  // Upscaler OFF!
+    app.waitJobs();
+    d.frame();
+    CHECK(!fileExists(labCfg + "/sf_vr_boost.cfg"));
+    CHECK(!fileExists(labCfg + "/../dxsupport_override.cfg"));
+    CHECK(verifySourceInstallDirStock(labCfg + "/../..").empty());
 
     // User-authored dxsupport_override.cfg (without sf_vr_hud marker) must never be overwritten or deleted
     put(labCfg + "/../dxsupport_override.cfg", "// custom user file\n\"dxsupport_override\" {}\n");
@@ -1241,6 +1301,10 @@ static void testReviewRegressions() {
         CHECK(app.status().text.find("layer staging") != std::string::npos);
         CHECK_EQ(lo.opts[885000], std::string("PROTON_LOG=1 %command%"));
     }
+
+    // Enable 885000 now that androidarm64 is writable so live-config throttle can be tested
+    app.setEnabled(true);
+    app.waitJobs();
 
     // A throttled (mid-drag) live change is persisted by flushLive() on hide / shutdown.
     app.tick(10000.0, false);
@@ -1422,15 +1486,16 @@ static void testIsolationLeaseAndVerifyStock() {
     app.waitJobs();
     app.selectApp(885000);
 
-    // Change target resolution to 3024 & Hz to 120, enable compfuse=1, and enable 885000
+    // Enable 885000 first, then change target resolution to 3024 & Hz to 120 and enable compfuse=1
+    app.setEnabled(true);
+    app.waitJobs();
     app.setTargetPx(3024);
     app.setHz(120);
     LiveConfig mossCfg = app.live();
     mossCfg.roi = 768;
     mossCfg.setExtra("compfuse", "1");
     app.setLive(mossCfg, true);
-    app.setEnabled(true);
-    app.waitJobs();
+    app.onSceneChanged(1500.0);
 
     // Global live.ini and HL2VR live_658920.ini remain 100% untouched!
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(0))).roi, 512);
@@ -1500,16 +1565,81 @@ static void testIsolationLeaseAndVerifyStock() {
     CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
     CHECK(vr.settings.find("steam.app.450390/preferredRefreshRate") == vr.settings.end());
 
-    app.setTargetPx(2880);
-    app.setHz(80);
     app.setEnabled(true);
     app.waitJobs();
+    app.setTargetPx(2880);
+    app.setHz(80);
     CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2880);
     CHECK_EQ(vr.settings["steam.app.450390/preferredRefreshRate"], 80);
     app.setEnabled(false);
     app.waitJobs();
     CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
     CHECK(vr.settings.find("steam.app.450390/preferredRefreshRate") == vr.settings.end());
+
+    // Offline uninstall simulation (restoreAllAppsToStock with SteamVR closed & Steam CEF closed!):
+    // Enable both 885000 and 450390 (with Source Boost .cfg files + disk steamvr.vrsettings + disk localconfig.vdf),
+    // then run restoreAllAppsToStock(p, nullptr, nullptr, rep) and verify 100% stock restoration on disk!
+    {
+        std::string labCfg = p.steamRoot + "/steamapps/common/The Lab/hlvr/cfg";
+        mkdirs(labCfg);
+        put(labCfg + "/mobile.cfg", "mat_forceaniso 2\n");
+        put(labCfg + "/config.cfg", "bind \"SPACE\" \"+jump\"\nmat_forceaniso \"2\"\n");
+        app.refreshGames();
+        app.waitJobs();
+
+        app.selectApp(885000);
+        app.setEnabled(true);
+        app.waitJobs();
+        app.setTargetPx(3024);
+        app.setHz(120);
+
+        app.selectApp(450390);
+        app.setEnabled(true);
+        app.waitJobs();
+        app.setTargetPx(2880);
+        app.setHz(80);
+        app.setGameBoostPreset(GameBoostPreset::Balanced);
+        app.waitJobs();
+        CHECK(fileExists(labCfg + "/sf_vr_boost.cfg"));
+
+        // Write simulated on-disk steamvr.vrsettings and userdata/777/config/localconfig.vdf reflecting active SRL state
+        put(p.steamRoot + "/config/steamvr.vrsettings",
+            "{\n"
+            "   \"steam.app.885000\" : {\n"
+            "      \"resolutionOverride\" : 3024,\n"
+            "      \"preferredRefreshRate\" : 120,\n"
+            "      \"sharpeningOverride\" : 2\n"
+            "   },\n"
+            "   \"steam.app.450390\" : {\n"
+            "      \"resolutionOverride\" : 2880,\n"
+            "      \"preferredRefreshRate\" : 80,\n"
+            "      \"sharpeningOverride\" : 2\n"
+            "   }\n"
+            "}\n");
+        std::string lcfgPath = p.steamRoot + "/userdata/777/config/localconfig.vdf";
+        put(lcfgPath,
+            "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
+            "\t\t\t\t\"apps\"\n\t\t\t\t{\n"
+            "\t\t\t\t\t\"885000\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"" + lo.opts[885000] + "\"\n\t\t\t\t\t}\n"
+            "\t\t\t\t\t\"450390\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"LD_PRELOAD=libsf_vr_openvr_upscale.so SF_VR_ENABLE_OPENVR=1 %command% -nouserclip +exec sf_vr_boost.cfg\"\n\t\t\t\t\t}\n"
+            "\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n");
+
+        std::string restoreRep;
+        CHECK(restoreAllAppsToStock(p, /*vr=*/nullptr, /*lo=*/nullptr, restoreRep));
+        CHECK(restoreRep.find("Restored 2 game(s)") != std::string::npos);
+
+        // Verify both apps pass 100% stock audit on disk!
+        CHECK(verifyAppStockState(p, 885000, stockRep));
+        CHECK(verifyAppStockState(p, 450390, stockRep));
+
+        // Verify steamvr.vrsettings restored 885000's stock 2160/120 (removing sharpeningOverride) and erased 450390 completely!
+        Json diskVr;
+        CHECK(Json::parse(slurp(p.steamRoot + "/config/steamvr.vrsettings"), diskVr));
+        CHECK_EQ(static_cast<int>(diskVr.get("steam.app.885000").get("resolutionOverride").asNumber(0)), 2160);
+        CHECK_EQ(static_cast<int>(diskVr.get("steam.app.885000").get("preferredRefreshRate").asNumber(0)), 120);
+        CHECK(!diskVr.get("steam.app.885000").has("sharpeningOverride"));
+        CHECK(!diskVr.has("steam.app.450390"));
+    }
 }
 
 int main() {

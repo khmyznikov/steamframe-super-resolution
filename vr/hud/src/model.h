@@ -121,13 +121,13 @@ struct Preset {
 inline constexpr Preset kCuratedPresets[] = {
     // Half-Life 2: VR Mod (658920)
     {658920u, "hl2vr_perf", "HL2VR 90 Hz Performance", "90 Hz \xC2\xB7 PERF", "Performance",
-     "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
+     "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Cfg Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
      1, 1, 0, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Perf},
     {658920u, "hl2vr_bal", "HL2VR 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
-     "1600 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Bal", "sgsr2", "fgpu", 400, 1.50, 0, 1600, 2880, 80,
+     "1600 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Bal", "sgsr2", "fgpu", 400, 1.50, 0, 1600, 2880, 80,
      1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Balanced},
     {658920u, "hl2vr_qual", "HL2VR 72 Hz Quality", "72 Hz \xC2\xB7 QUAL", "Quality",
-     "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Full Grass", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,
+     "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Qual", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,
      1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Quality},
 
     // Pistol Whip (1079800)
@@ -234,12 +234,16 @@ inline constexpr int kValveSharpeningForceOff = 2;
 void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, int& hz,
                           bool* outHadRes = nullptr, bool* outHadHz = nullptr,
                           int* outSharpOverride = nullptr, bool* outHadSharp = nullptr);
+// Directly restores/removes per-app SteamVR video keys in steamvr.vrsettings on disk (used when SteamVR IPC is offline).
+bool restoreDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, bool hadRes, int origRes,
+                             bool hadHz, int origHz, bool hadSharp, int origSharp);
 
 class ProfilesDb {
 public:
     explicit ProfilesDb(std::string path) : path_(std::move(path)) {}
     void load();
     bool save(std::string* err = nullptr) const;
+    std::vector<uint32_t> recordedAppIds() const;
     std::string lastKnownLaunchOptions(uint32_t appid) const;
     bool hasOrig(uint32_t appid) const;
     std::string origLaunchOptions(uint32_t appid) const;
@@ -278,6 +282,9 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
                                bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false);
 bool launchOptionsEnabled(const std::string& opts);
+bool hasAnySrlLaunchMarker(const std::string& opts);
+std::string stripSrlLaunchOptions(const std::string& opts);
+bool restoreDiskLocalConfigLaunchOptions(const HudPaths& paths, uint32_t appid, const std::string& origOpts);
 bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report);
 
 // Per-thread Snapdragon 8 Gen 3 CPU affinity planner & applier (Main -> CPU 7 Prime, Render & dxvk-cs -> free

@@ -29,11 +29,17 @@ if [ "${1:-}" = "--uninstall" ]; then
     host_systemctl disable --now sf-vr-hud.service 2> /dev/null || true
   fi
   rm -f "$UNIT"
-  if [ -x "$BIN" ] && [ "${SF_VR_HUD_NO_STEAMVR:-0}" != "1" ]; then
-    "$BIN" --unregister --manifest "$PREFIX/sf_vr_hud.vrmanifest" ||
-      echo "note: SteamVR not running; the stale auto-launch entry is ignored once the binary is gone" >&2
+  STEAM_ROOT="${SF_VR_STEAM_ROOT:-$HOME/.local/share/Steam}"
+  if [ -x "$BIN" ]; then
+    if [ "${SF_VR_HUD_NO_STEAMVR:-0}" = "1" ]; then
+      "$BIN" --restore-all-stock --no-wait --no-cdp --steam-root "$STEAM_ROOT" 2> /dev/null || true
+    else
+      "$BIN" --restore-all-stock --steam-root "$STEAM_ROOT" || true
+      "$BIN" --unregister --manifest "$PREFIX/sf_vr_hud.vrmanifest" ||
+        echo "note: SteamVR not running; the stale auto-launch entry is ignored once the binary is gone" >&2
+    fi
   fi
-  rm -rf "$PREFIX"
+  rm -rf "$STEAM_ROOT/logs/sf-vr-openxr" "$PREFIX"
   if have_systemd; then host_systemctl daemon-reload || true; fi
   echo "Uninstalled sf_vr_hud"
   exit 0

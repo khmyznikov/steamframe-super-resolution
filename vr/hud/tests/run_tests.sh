@@ -101,6 +101,15 @@ pass "--status discovery + telemetry"
 [ "$(stat -c %s "$WORK/perf.png")" -gt $((816 * 154 * 4)) ] || fail "perf.png too small"
 
 echo "== mock OpenVR runtime session (scripted laser click on curated preset 1)"
+cat > "$SHARED/toolkit_profiles.json" <<'JSON'
+{
+  "1079800": {
+    "orig_launch_options": "%command%",
+    "last_known_launch_options": "LEPTON_ENV_SF_VR_ENABLE_OPENXR=1 %command%",
+    "enabled": true
+  }
+}
+JSON
 "$HUD" --dump-layout "${COMMON[@]}" --select 1079800 > "$WORK/layout.txt"
 read -r PX PY < <(awk '$1 == "preset.1" { printf "%d %d\n", $2 + $4 / 2, $3 + $5 / 2 }' "$WORK/layout.txt")
 read -r SX SY < <(awk '$1 == "live.sharpness" { printf "%d %d\n", $2 + $4 * 0.9, $3 + $5 / 2 }' "$WORK/layout.txt")

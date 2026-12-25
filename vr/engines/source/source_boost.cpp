@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <unistd.h>
 #include <vector>
@@ -422,10 +423,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_decal_cullsize 5\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
+               "r_dynamic 1\n"
+               "muzzleflash_light 1\n"
+               "r_shadows 1\n"
+               "r_shadowrendertotexture 1\n"
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 0\n"
@@ -455,10 +456,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_decal_cullsize 5\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 0\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
+               "r_dynamic 1\n"
+               "muzzleflash_light 1\n"
+               "r_shadows 1\n"
+               "r_shadowrendertotexture 1\n"
                "cl_ejectbrass 0\n"
                "r_drawflecks 0\n"
                "r_drawdetailprops 1\n"
@@ -477,10 +478,10 @@ std::string buildSfVrBoostCfg(GameBoostPreset preset) {
                "r_cheapwaterend 1300\n\n"
                "mat_disable_bloom 1\n"
                "mat_colorcorrection 1\n"
-               "r_dynamic 0\n"
-               "muzzleflash_light 0\n"
-               "r_shadows 0\n"
-               "r_shadowrendertotexture 0\n"
+               "r_dynamic 1\n"
+               "muzzleflash_light 1\n"
+               "r_shadows 1\n"
+               "r_shadowrendertotexture 1\n"
                "cl_ejectbrass 1\n"
                "r_drawflecks 1\n"
                "r_drawdetailprops 1\n"
@@ -522,6 +523,122 @@ bool updateHookCfgFile(const std::string& path, bool enable, std::string* err) {
     return writeFileAtomic(path, cleaned, 0644, err);
 }
 
+std::string parseCfgCvarNameLower(const std::string& rawLine) {
+    std::string line = rawLine;
+    size_t sl = line.find("//");
+    if (sl != std::string::npos) line = line.substr(0, sl);
+    std::string t = trim(line);
+    if (t.empty()) return "";
+    size_t i = 0;
+    while (i < t.size() && t[i] != ' ' && t[i] != '\t' && t[i] != '"') ++i;
+    if (i == 0) return "";
+    std::string name = toLower(t.substr(0, i));
+    if (name == "bind" || name == "unbind" || name == "unbindall" || name == "alias" || name == "exec") return "";
+    return name;
+}
+
+std::set<std::string> allBoostManagedCvarsLower() {
+    std::set<std::string> names;
+    for (GameBoostPreset p : {GameBoostPreset::Perf, GameBoostPreset::Balanced, GameBoostPreset::Quality}) {
+        for (const std::string& ln : split(buildSfVrBoostCfg(p), '\n')) {
+            std::string k = parseCfgCvarNameLower(ln);
+            if (!k.empty()) names.insert(k);
+        }
+    }
+    return names;
+}
+
+// Snapshots stock config.cfg lines for any CVARs that sf_vr_boost.cfg touches so FCVAR_ARCHIVE
+// values written back by Source Engine on game exit are 100% restored without losing user keybinds/volume.
+void backupSourceConfigCvarsIfNeeded(const std::string& configPath, const std::string& backupPath, bool hadBoostAlready) {
+    if (isFile(backupPath) || hadBoostAlready || !isFile(configPath)) return;
+    std::string cfgText;
+    if (!readFile(configPath, cfgText)) return;
+    std::set<std::string> managed = allBoostManagedCvarsLower();
+    std::string out = "# sf_vr_boost stock config.cfg cvar snapshot\n";
+    for (std::string ln : split(cfgText, '\n')) {
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        std::string k = parseCfgCvarNameLower(ln);
+        if (!k.empty() && managed.find(k) != managed.end()) {
+            out += k + "\t" + ln + "\n";
+        }
+    }
+    writeFileAtomic(backupPath, out, 0644, nullptr);
+}
+
+void restoreSourceConfigCvars(const std::string& configPath, const std::string& backupPath,
+                              const std::string& legacyMuzzleOrigPath, bool hadBoostOnDisk) {
+    std::string origMuzzle;
+    bool hadLegacyMuzzle = readFile(legacyMuzzleOrigPath, origMuzzle);
+    unlink(legacyMuzzleOrigPath.c_str());
+
+    std::string snapText;
+    bool hasSnapshot = readFile(backupPath, snapText);
+    unlink(backupPath.c_str());
+
+    std::string cfgText;
+    if (!readFile(configPath, cfgText)) return;
+
+    if (hasSnapshot) {
+        std::set<std::string> managed = allBoostManagedCvarsLower();
+        std::map<std::string, std::string> origLines;
+        for (std::string ln : split(snapText, '\n')) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            if (ln.empty() || ln[0] == '#') continue;
+            size_t tab = ln.find('\t');
+            if (tab != std::string::npos) {
+                origLines[ln.substr(0, tab)] = ln.substr(tab + 1);
+            }
+        }
+        std::set<std::string> emitted;
+        std::string rebuilt;
+        bool useCrLf = (cfgText.find("\r\n") != std::string::npos);
+        const char* nl = useCrLf ? "\r\n" : "\n";
+        std::vector<std::string> rawLines = split(cfgText, '\n');
+        if (!rawLines.empty() && rawLines.back().empty()) rawLines.pop_back();
+        for (std::string ln : rawLines) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            std::string k = parseCfgCvarNameLower(ln);
+            if (!k.empty() && managed.find(k) != managed.end()) {
+                auto it = origLines.find(k);
+                if (it != origLines.end() && emitted.insert(k).second) {
+                    rebuilt += it->second + nl;
+                }
+                // Drop boost-managed CVARs that did not exist in the user's original config.cfg
+                continue;
+            }
+            rebuilt += ln + nl;
+        }
+        for (const auto& kv : origLines) {
+            if (emitted.find(kv.first) == emitted.end()) {
+                rebuilt += kv.second + nl;
+            }
+        }
+        writeFileAtomic(configPath, rebuilt, 0644, nullptr);
+        return;
+    }
+
+    // Legacy v0.0.1 fallback (no .sf_vr_config_vars.orig): heal flashlight/muzzle CVARs if boost was active
+    bool dirty = false;
+    auto healZeroCvar = [&](const char* cvar) {
+        std::string pat = std::string(cvar) + " \"0\"";
+        std::string rep = std::string(cvar) + " \"1\"";
+        size_t pos = cfgText.find(pat);
+        if (pos != std::string::npos) {
+            cfgText.replace(pos, pat.size(), rep);
+            dirty = true;
+        }
+    };
+    if (hadLegacyMuzzle && trim(origMuzzle) == "1") healZeroCvar("muzzleflash_light");
+    if (hadBoostOnDisk || hadLegacyMuzzle) {
+        healZeroCvar("muzzleflash_light");
+        healZeroCvar("r_shadows");
+        healZeroCvar("r_shadowrendertotexture");
+        healZeroCvar("r_dynamic");
+    }
+    if (dirty) writeFileAtomic(configPath, cfgText, 0644, nullptr);
+}
+
 }  // namespace
 
 bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset, std::string* err) {
@@ -530,15 +647,18 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
         if (err) *err = "no Source VR mod cfg directory found in " + installDir;
         return false;
     }
-    std::string boostPath      = joinPath(cfgDir, "sf_vr_boost.cfg");
-    std::string autoexecPath   = joinPath(cfgDir, "autoexec.cfg");
-    std::string gameCfgPath    = joinPath(cfgDir, "game.cfg");
-    std::string mobilePath     = joinPath(cfgDir, "mobile.cfg");
-    std::string mobileOrigPath = joinPath(cfgDir, "mobile.cfg.orig");
-    std::string configPath     = joinPath(cfgDir, "config.cfg");
-    std::string muzzleOrigPath = joinPath(cfgDir, ".sf_vr_muzzle.orig");
+    std::string boostPath        = joinPath(cfgDir, "sf_vr_boost.cfg");
+    std::string autoexecPath     = joinPath(cfgDir, "autoexec.cfg");
+    std::string gameCfgPath      = joinPath(cfgDir, "game.cfg");
+    std::string mobilePath       = joinPath(cfgDir, "mobile.cfg");
+    std::string mobileOrigPath   = joinPath(cfgDir, "mobile.cfg.orig");
+    std::string configPath       = joinPath(cfgDir, "config.cfg");
+    std::string configBackupPath = joinPath(cfgDir, ".sf_vr_config_vars.orig");
+    std::string muzzleOrigPath   = joinPath(cfgDir, ".sf_vr_muzzle.orig");
+    bool hadBoostOnDisk          = isFile(boostPath);
 
     if (preset != GameBoostPreset::Off) {
+        backupSourceConfigCvarsIfNeeded(configPath, configBackupPath, hadBoostOnDisk);
         if (!writeFileAtomic(boostPath, buildSfVrBoostCfg(preset), 0644, err)) return false;
         if (!syncSourceDxSupportOverride(cfgDir, true, err)) return false;
         syncBalancedWaterCustomMod(installDir, cfgDir, preset);
@@ -557,19 +677,6 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
                                       "\n// Apply Steam Frame VR Boost overrides after server.dll exec mobile.cfg\n"
                                       "exec sf_vr_boost.cfg\n";
                 if (!writeFileAtomic(mobilePath, patched, 0755, err)) return false;
-            }
-        }
-        std::string cfgText;
-        if (readFile(configPath, cfgText)) {
-            size_t pos = cfgText.find("muzzleflash_light \"1\"");
-            if (pos != std::string::npos) {
-                if (!isFile(muzzleOrigPath)) {
-                    writeFileAtomic(muzzleOrigPath, "1\n", 0644);
-                }
-                cfgText.replace(pos, 21, "muzzleflash_light \"0\"");
-                writeFileAtomic(configPath, cfgText, 0644);
-            } else if (!isFile(muzzleOrigPath) && cfgText.find("muzzleflash_light \"0\"") != std::string::npos) {
-                writeFileAtomic(muzzleOrigPath, "0\n", 0644);
             }
         }
         return true;
@@ -592,19 +699,7 @@ bool applyGameBoostPreset(const std::string& installDir, GameBoostPreset preset,
             if (!writeFileAtomic(mobilePath, stripBoostExecLines(mobCur), 0755, err)) return false;
         }
     }
-    std::string origMuzzle;
-    bool hadOrigMuzzle = readFile(muzzleOrigPath, origMuzzle);
-    unlink(muzzleOrigPath.c_str());
-    if (!hadOrigMuzzle || trim(origMuzzle) == "1") {
-        std::string cfgText;
-        if (readFile(configPath, cfgText)) {
-            size_t pos = cfgText.find("muzzleflash_light \"0\"");
-            if (pos != std::string::npos) {
-                cfgText.replace(pos, 21, "muzzleflash_light \"1\"");
-                writeFileAtomic(configPath, cfgText, 0644);
-            }
-        }
-    }
+    restoreSourceConfigCvars(configPath, configBackupPath, muzzleOrigPath, hadBoostOnDisk);
     return true;
 }
 
@@ -619,6 +714,8 @@ std::string verifySourceInstallDirStock(const std::string& installDir) {
     std::vector<std::string> leftovers;
     if (isFile(joinPath(cfgDir, "sf_vr_boost.cfg"))) leftovers.push_back("sf_vr_boost.cfg present");
     if (isFile(joinPath(cfgDir, "mobile.cfg.orig"))) leftovers.push_back("mobile.cfg.orig present");
+    if (isFile(joinPath(cfgDir, ".sf_vr_config_vars.orig"))) leftovers.push_back(".sf_vr_config_vars.orig present");
+    if (isFile(joinPath(cfgDir, ".sf_vr_muzzle.orig"))) leftovers.push_back(".sf_vr_muzzle.orig present");
     if (isDir(joinPath(joinPath(modDir, "custom"), "sf_vr_boost"))) leftovers.push_back("custom/sf_vr_boost present");
     std::string dxOv;
     if (readFile(joinPath(modDir, "dxsupport_override.cfg"), dxOv) &&

@@ -152,6 +152,17 @@ const GameInfo* HudApp::selectedGame() const {
     return nullptr;
 }
 
+bool HudApp::isSelectedUpscalerOff() const {
+    const GameInfo* g = selectedGame();
+    return g != nullptr && !g->enabled;
+}
+
+bool HudApp::requireUpscalerEnabled() {
+    if (!isSelectedUpscalerOff()) return true;
+    setStatus(StatusLine::Info, "Turn Upscaler ON first to apply settings, then reload the game");
+    return false;
+}
+
 void HudApp::refreshGames() {
     if (discovering_) return;
     discovering_ = true;
@@ -264,6 +275,7 @@ void HudApp::restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid) {
     bool hadRes = false, hadHz = false, hadSharp = false;
     int origRes = 0, origHz = 0, origSharp = 0;
     if (!appid || !db.getStockVideo(appid, hadRes, origRes, hadHz, origHz, &hadSharp, &origSharp)) return;
+    bool restored = false;
     if (vr_ && vr_->connected()) {
         std::string ignored;
         if (hadRes && origRes > 0) vr_->setAppInt(appid, "resolutionOverride", origRes, ignored);
@@ -272,8 +284,13 @@ void HudApp::restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid) {
         else vr_->removeAppKey(appid, "preferredRefreshRate", ignored);
         if (hadSharp && origSharp > 0) vr_->setAppInt(appid, "sharpeningOverride", origSharp, ignored);
         else vr_->removeAppKey(appid, "sharpeningOverride", ignored);
+        restored = true;
+    } else {
+        restored = restoreDiskSteamVrVideo(paths_, appid, hadRes, origRes, hadHz, origHz, hadSharp, origSharp);
     }
-    db.clearStockVideo(appid);
+    if (restored || paths_.steamvrSettingsCandidates().empty()) {
+        db.clearStockVideo(appid);
+    }
 }
 
 void HudApp::syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const LiveConfig& live) {
@@ -288,6 +305,7 @@ void HudApp::syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const Liv
 }
 
 void HudApp::setLive(const LiveConfig& c, bool final) {
+    if (!requireUpscalerEnabled()) return;
     LiveConfig n = c;
     n.roi = clampRoi(n.roi);
     n.sharpness = clampSharpness(n.sharpness);
@@ -304,6 +322,7 @@ void HudApp::setTargetPx(int px) {
         setStatus(StatusLine::Error, "Select a game to set its SteamVR resolutionOverride");
         return;
     }
+    if (!requireUpscalerEnabled()) return;
     captureStockVideoIfNeeded(db_, selected_);
     db_.save(nullptr);
     std::string err = "SteamVR not connected";
@@ -331,6 +350,7 @@ void HudApp::setHz(int hz) {
         setStatus(StatusLine::Error, "Select a game to set its SteamVR preferredRefreshRate");
         return;
     }
+    if (!requireUpscalerEnabled()) return;
     captureStockVideoIfNeeded(db_, selected_);
     db_.save(nullptr);
     std::string err = "SteamVR not connected";
@@ -354,6 +374,7 @@ static std::string buildAppLaunchOpts(const HudPaths& paths, uint32_t appid, Gam
 }
 
 void HudApp::applyPreset(int index) {
+    if (!requireUpscalerEnabled()) return;
     std::vector<const Preset*> presets = curatedPresetsForApp(selected_);
     if (index < 0 || static_cast<size_t>(index) >= presets.size()) return;
     const Preset& p = *presets[static_cast<size_t>(index)];
@@ -444,16 +465,18 @@ void HudApp::setEnabled(bool enable) {
     HudPaths paths = paths_;
     LiveConfig live = live_;
     uint32_t appid = g->appid;
+    std::string installDir = g->installDir;
     GameRuntime runtime = g->runtime;
     SfEngineProfile engProf = g->engineProfile;
     bool cpuAffinity = g->cpuAffinity;
     bool fdm = g->fdm;
-    bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    bool supportsBoost = g->supportsBoostCfg;
+    bool gameBoost = supportsBoost && g->gameBoost;
     int targetPx = targetPx_ > 0 ? targetPx_ : 3024;
     int hz = hz_;
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
-    post([this, paths, live, appid, runtime, engProf, cpuAffinity, fdm, gameBoost, targetPx, hz, lo, vr, enable] () mutable {
+    post([this, paths, live, appid, installDir, runtime, engProf, cpuAffinity, fdm, supportsBoost, gameBoost, targetPx, hz, lo, vr, enable] () mutable {
         std::string err, verified;
         bool ok = false;
         bool setResOk = false;
@@ -500,12 +523,34 @@ void HudApp::setEnabled(bool enable) {
             if (!ok) writeFileAtomic(joinPath(paths.sharedHost(), strfmt("launch_options_%u.txt", appid)), newOpts + "\n", 0644);
         } else {
             std::string orig = db.origLaunchOptions(appid);
-            if (!lo) {
+            if (hasAnySrlLaunchMarker(orig)) orig = stripSrlLaunchOptions(orig);
+            if (lo) {
+                std::string cur, getErr;
+                if (!db.hasOrig(appid) && lo->get(appid, cur, getErr) && hasAnySrlLaunchMarker(cur)) {
+                    orig = stripSrlLaunchOptions(cur);
+                }
+                if (lo->set(appid, orig, verified, err)) {
+                    ok = true;
+                }
+            } else {
                 err = "Steam CEF client unavailable";
-            } else if (lo->set(appid, orig, verified, err)) {
+            }
+            if (!ok && restoreDiskLocalConfigLaunchOptions(paths, appid, orig)) {
+                verified = orig;
                 ok = true;
+                err.clear();
+            }
+            if (ok) {
                 db.recordDisabled(appid);
                 restoreStockVideoIfRecorded(db, appid);
+                if (supportsBoost || !findSourceBoostCfgDir(installDir).empty()) {
+                    applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
+                }
+                db.setGameBoostPreset(appid, GameBoostPreset::Off);
+                if (runtime != GameRuntime::LeptonAndroid && vr && vr->connected() && vr->activeSceneAppId() == appid) {
+                    uint32_t pid = vr->activeScenePid();
+                    if (pid > 0) applyProcessThreadAffinity(pid, false);
+                }
                 db.save(nullptr);
             }
         }
@@ -537,6 +582,8 @@ void HudApp::setEnabled(bool enable) {
                         if (setResOk) hasResOverride_ = true;
                     }
                 } else {
+                    game->boostPreset = GameBoostPreset::Off;
+                    game->gameBoost = false;
                     readDiskSteamVrVideo(paths_, appid, game->targetPx, game->hz, &game->hasResOverride);
                     if (vr_ && vr_->connected()) {
                         int v = 0;
@@ -554,8 +601,9 @@ void HudApp::setEnabled(bool enable) {
                 }
             }
             refreshCompositorLease(nowMs_, true);
-            setStatus(StatusLine::Ok, enable ? "Layer enabled \xC2\xB7 Launch Options set (takes effect on next game launch)"
-                                             : "Layer disabled \xC2\xB7 original Launch Options & SteamVR settings restored");
+            setStatus(StatusLine::Ok,
+                      enable ? "Upscaler ON \xC2\xB7 Choose settings below and reload the game"
+                             : "Upscaler OFF \xC2\xB7 Stock Launch Options, SteamVR settings & game cfgs restored");
         });
     });
 }
@@ -563,6 +611,7 @@ void HudApp::setEnabled(bool enable) {
 void HudApp::setCpuAffinity(bool enable) {
     GameInfo* g = findGame(selected_);
     if (!g || g->runtime == GameRuntime::LeptonAndroid || enableBusy_) return;
+    if (!requireUpscalerEnabled()) return;
     g->cpuAffinity = enable;
     db_.setCpuAffinity(g->appid, enable);
     db_.save(nullptr);
@@ -622,6 +671,7 @@ void HudApp::setCpuAffinity(bool enable) {
 void HudApp::setFdm(bool enable) {
     GameInfo* g = findGame(selected_);
     if (!g || g->runtime != GameRuntime::LeptonAndroid) return;
+    if (!requireUpscalerEnabled()) return;
     g->fdm = enable;
     db_.setFdm(g->appid, enable);
     db_.save(nullptr);
@@ -729,6 +779,7 @@ void HudApp::setGameBoost(bool enable) {
 void HudApp::setGameBoostPreset(GameBoostPreset preset) {
     GameInfo* g = findGame(selected_);
     if (!g || !g->supportsBoostCfg || enableBusy_) return;
+    if (!requireUpscalerEnabled()) return;
     enableBusy_ = true;
     HudPaths paths = paths_;
     uint32_t appid = g->appid;
@@ -818,22 +869,22 @@ void HudApp::launchSelected() {
         bool updatedLo = false;
         ProfilesDb db(paths.profilesJson());
         db.load();
-        LiveConfig mergedLive = live;
-        bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
-        if (runtime == GameRuntime::LeptonAndroid && effFdm) {
-            mergedLive.setExtra("fdm", "1");
-        }
-        writeLiveConfigs(paths, appid, mergedLive, nullptr);
-        if (supportsBoost && !applyGameBoostPreset(installDir, boostPreset, &err)) {
-            postResult([this, err] {
-                launchBusy_ = false;
-                setStatus(StatusLine::Error, "Pre-launch boost cfg failed: " + err);
-            });
-            return;
-        }
-        db.setCpuAffinity(appid, cpuAffinity);
-        if (supportsBoost) db.setGameBoostPreset(appid, boostPreset);
         if (layerEnabled) {
+            LiveConfig mergedLive = live;
+            bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
+            if (runtime == GameRuntime::LeptonAndroid && effFdm) {
+                mergedLive.setExtra("fdm", "1");
+            }
+            writeLiveConfigs(paths, appid, mergedLive, nullptr);
+            if (supportsBoost && !applyGameBoostPreset(installDir, boostPreset, &err)) {
+                postResult([this, err] {
+                    launchBusy_ = false;
+                    setStatus(StatusLine::Error, "Pre-launch boost cfg failed: " + err);
+                });
+                return;
+            }
+            db.setCpuAffinity(appid, cpuAffinity);
+            if (supportsBoost) db.setGameBoostPreset(appid, boostPreset);
             syncValveSharpeningForApp(db, appid, mergedLive);
             StageResult st = ensureLayersStaged(paths);
             if (!st.error.empty()) {
@@ -851,13 +902,21 @@ void HudApp::launchSelected() {
                     updatedLo = true;
                 }
             }
-        } else if (lo) {
-            std::string cur, loErr;
-            if (lo->get(appid, cur, loErr) && launchOptionsEnabled(cur)) {
-                std::string orig = db.origLaunchOptions(appid);
-                if (lo->set(appid, orig, verified, loErr)) {
-                    db.recordDisabled(appid);
-                    updatedLo = true;
+        } else {
+            if (supportsBoost) {
+                applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
+                db.setGameBoostPreset(appid, GameBoostPreset::Off);
+            }
+            restoreStockVideoIfRecorded(db, appid);
+            if (lo) {
+                std::string cur, loErr;
+                if (lo->get(appid, cur, loErr) && hasAnySrlLaunchMarker(cur)) {
+                    std::string orig = db.hasOrig(appid) ? db.origLaunchOptions(appid) : stripSrlLaunchOptions(cur);
+                    if (hasAnySrlLaunchMarker(orig)) orig = stripSrlLaunchOptions(orig);
+                    if (lo->set(appid, orig, verified, loErr)) {
+                        db.recordDisabled(appid);
+                        updatedLo = true;
+                    }
                 }
             }
         }
@@ -1059,9 +1118,10 @@ void HudApp::pollBackgroundAffinity(double nowMs) {
 }
 
 int HudApp::matchingPreset() const {
+    const GameInfo* g = selectedGame();
+    if (g && !g->enabled) return -1;
     std::vector<const Preset*> presets = curatedPresetsForApp(selected_);
     if (presets.empty()) return -1;
-    const GameInfo* g = selectedGame();
     for (size_t i = 0; i < presets.size(); ++i) {
         const Preset& p = *presets[i];
         if (live_.mode != p.mode || live_.roi != p.roi || live_.hud != p.hud || live_.renderPx != p.renderPx ||
@@ -1137,9 +1197,20 @@ bool HudApp::tick(double nowMs, bool visible) {
 // ---------------------------------------------------------------------------------------------
 // Widgets
 
+namespace {
+bool isPerGameSettingWidget(const std::string& id) {
+    if (startsWith(id, "live.")) return id != "live.advanced";
+    if (startsWith(id, "next.")) return true;
+    if (startsWith(id, "game.")) return id != "game.enable" && id != "game.launch";
+    return false;
+}
+}  // namespace
+
 int HudApp::segmented(Ui& ui, const std::string& id, const Rect& r, const std::vector<std::string>& labels, int selected,
                       bool enabled, uint32_t disabledMask) {
     const Theme& t = ui.theme;
+    bool lockedOff = isPerGameSettingWidget(id) && isSelectedUpscalerOff();
+    bool visEnabled = enabled && !lockedOff;
     float rad = std::min(14.0f, r.h * 0.5f);
     ui.dl.rrect(r, rad, t.well);
     ui.dl.stroke(r, rad, 1, t.stroke);
@@ -1151,68 +1222,91 @@ int HudApp::segmented(Ui& ui, const std::string& id, const Rect& r, const std::v
         float x = ui.anim(id + "#sel", tx, 22.0f);
         Rect s{x, r.y + pad, cw, r.h - 2 * pad};
         ui.dl.shadow(Rect{s.x, s.y + 2, s.w, s.h}, rad - 3, 6, rgb(0x000000, 0.35f));
-        ui.dl.rrect(s, rad - 3, enabled ? t.accentHi : t.strokeHi, enabled ? t.accent : t.stroke);
+        ui.dl.rrect(s, rad - 3, visEnabled ? t.accentHi : t.strokeHi, visEnabled ? t.accent : t.stroke);
     }
     int clicked = -1;
     for (int i = 0; i < n; ++i) {
-        bool itemEnabled = enabled && ((disabledMask & (1u << static_cast<uint32_t>(i))) == 0u);
+        bool maskAllowed = ((disabledMask & (1u << static_cast<uint32_t>(i))) == 0u);
+        bool hitEnabled = enabled && maskAllowed;
+        bool itemVisEnabled = visEnabled && maskAllowed;
         Rect c{r.x + pad + cw * static_cast<float>(i), r.y + pad, cw, r.h - 2 * pad};
-        Ui::Hit h = ui.interact(id + "." + std::to_string(i), c, itemEnabled);
+        Ui::Hit h = ui.interact(id + "." + std::to_string(i), c, hitEnabled);
         float hv = ui.anim(id + "." + std::to_string(i) + "#hover", h.hovered && i != selected ? 1.0f : 0.0f);
         if (hv > 0.01f) ui.dl.rrect(c, rad - 3, rgb(0xFFFFFF, 0.07f * hv));
         if (i > 0 && i != selected && i - 1 != selected)
             ui.dl.rrect(Rect{c.x - 0.5f, c.y + 11, 1, c.h - 22}, 0.5f, withAlpha(t.stroke, 0.8f));
-        Color tc = i == selected ? rgb(0xFFFFFF) : (itemEnabled ? t.text : t.faint);
+        Color tc = (i == selected && visEnabled) ? rgb(0xFFFFFF) : (itemVisEnabled ? t.text : t.faint);
         ui.dl.textIn(ui.font, c.inset(4), kBody, tc, labels[static_cast<size_t>(i)], Align::Center, i == selected ? 0.35f : 0.1f);
-        if (h.clicked && i != selected) clicked = i;
+        if (h.clicked) {
+            if (lockedOff) {
+                requireUpscalerEnabled();
+            } else if (i != selected) {
+                clicked = i;
+            }
+        }
     }
     return clicked;
 }
 
 bool HudApp::toggle(Ui& ui, const std::string& id, const Rect& r, bool on, bool enabled) {
     const Theme& t = ui.theme;
+    bool lockedOff = isPerGameSettingWidget(id) && isSelectedUpscalerOff();
+    bool visEnabled = enabled && !lockedOff;
     Ui::Hit h = ui.interact(id, r, enabled);
-    float k = ui.anim(id + "#on", on ? 1.0f : 0.0f, 18.0f);
+    float k = ui.anim(id + "#on", (on && visEnabled) ? 1.0f : 0.0f, 18.0f);
     Color track = lerp(t.well, t.accent, k);
-    if (!enabled) track = lerp(track, t.well, 0.6f);
+    if (!visEnabled) track = lerp(track, t.well, 0.6f);
     ui.dl.rrect(r, r.h * 0.5f, track);
     ui.dl.stroke(r, r.h * 0.5f, 1, lerp(t.strokeHi, t.accentHi, k));
     float kr = r.h * 0.5f - 4;
     float kx = r.x + 4 + kr + (r.w - 8 - 2 * kr) * k;
     ui.dl.shadow(Rect{kx - kr, r.cy() - kr + 1.5f, kr * 2, kr * 2}, kr, 3, rgb(0x000000, 0.45f));
-    ui.dl.circle(kx, r.cy(), kr + (h.hovered ? 1.5f : 0.0f), enabled ? rgb(0xFFFFFF) : t.dim);
+    ui.dl.circle(kx, r.cy(), kr + (h.hovered ? 1.5f : 0.0f), visEnabled ? rgb(0xFFFFFF) : t.dim);
+    if (h.clicked && lockedOff) {
+        requireUpscalerEnabled();
+        return false;
+    }
     return h.clicked;
 }
 
 bool HudApp::slider(Ui& ui, const std::string& id, const Rect& r, double& value, double lo, double hi, double step,
                     bool enabled, bool& released) {
     const Theme& t = ui.theme;
+    bool lockedOff = isPerGameSettingWidget(id) && isSelectedUpscalerOff();
+    bool visEnabled = enabled && !lockedOff;
     released = false;
     Rect track{r.x + 14, r.cy() - 4, r.w - 28, 8};
-    Ui::Hit h = ui.interact(id, r, enabled, /*captureDrag=*/true);
+    Ui::Hit h = ui.interact(id, r, enabled, /*captureDrag=*/!lockedOff);
     bool changed = false;
-    if (h.held) {
-        double f = std::max(0.0, std::min(1.0, static_cast<double>((ui.input().x - track.x) / std::max(1.0f, track.w))));
-        double v = lo + f * (hi - lo);
-        v = std::round(v / step) * step;
-        v = std::max(lo, std::min(hi, v));
-        if (std::fabs(v - value) > step * 0.25) {
-            value = v;
-            changed = true;
+    if (lockedOff) {
+        if (h.clicked || (h.hovered && ui.input().pressed)) {
+            requireUpscalerEnabled();
         }
+    } else {
+        if (h.held) {
+            double f = std::max(0.0, std::min(1.0, static_cast<double>((ui.input().x - track.x) / std::max(1.0f, track.w))));
+            double v = lo + f * (hi - lo);
+            v = std::round(v / step) * step;
+            v = std::max(lo, std::min(hi, v));
+            if (std::fabs(v - value) > step * 0.25) {
+                value = v;
+                changed = true;
+            }
+        }
+        if (ui.isActive(id) && ui.input().released) released = true;
     }
-    if (ui.isActive(id) && ui.input().released) released = true;
     double f = (value - lo) / (hi - lo);
     float fx = track.x + static_cast<float>(f) * track.w;
     ui.dl.rrect(track, 4, t.well);
     ui.dl.stroke(track, 4, 1, t.stroke);
-    ui.dl.rrect(Rect{track.x, track.y, fx - track.x, track.h}, 4, enabled ? t.accentHi : t.strokeHi, enabled ? t.accent : t.stroke);
-    float grow = ui.anim(id + "#knob", (h.hovered || h.held) ? 1.0f : 0.0f);
+    ui.dl.rrect(Rect{track.x, track.y, fx - track.x, track.h}, 4, visEnabled ? t.accentHi : t.strokeHi,
+                visEnabled ? t.accent : t.stroke);
+    float grow = ui.anim(id + "#knob", (visEnabled && (h.hovered || h.held)) ? 1.0f : 0.0f);
     float kr = 13 + 3 * grow;
-    if (h.held) ui.dl.circle(fx, r.cy(), kr + 10, withAlpha(t.accent, 0.18f));
+    if (visEnabled && h.held) ui.dl.circle(fx, r.cy(), kr + 10, withAlpha(t.accent, 0.18f));
     ui.dl.shadow(Rect{fx - kr, r.cy() - kr + 2, kr * 2, kr * 2}, kr, 4, rgb(0x000000, 0.5f));
-    ui.dl.circle(fx, r.cy(), kr, enabled ? rgb(0xFFFFFF) : t.dim);
-    ui.dl.circle(fx, r.cy(), kr - 5, enabled ? t.accent : t.strokeHi);
+    ui.dl.circle(fx, r.cy(), kr, visEnabled ? rgb(0xFFFFFF) : t.dim);
+    ui.dl.circle(fx, r.cy(), kr - 5, visEnabled ? t.accent : t.strokeHi);
     return changed;
 }
 
@@ -1662,6 +1756,7 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
                      "Tune Live Settings below \xE2\x80\x94 3 custom per-game save slots coming soon", Align::Center);
         return;
     }
+    bool lockedOff = isSelectedUpscalerOff();
     int active = matchingPreset();
     int count = static_cast<int>(presets.size());
     const float gap = 12;
@@ -1671,14 +1766,14 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
         Rect c{r.x + 18 + (w + gap) * static_cast<float>(i), r.y + 40, w, r.h - 52};
         std::string id = strfmt("preset.%d", i);
         Ui::Hit h = ui.interact(id, c);
-        float hv = ui.anim(id + "#hover", h.hovered ? 1.0f : 0.0f);
-        bool on = i == active;
+        float hv = ui.anim(id + "#hover", (!lockedOff && h.hovered) ? 1.0f : 0.0f);
+        bool on = (!lockedOff && i == active);
         float k = ui.anim(id + "#on", on ? 1.0f : 0.0f, 14.0f);
         ui.dl.shadow(Rect{c.x, c.y + 3 + 2 * hv, c.w, c.h}, 14, 6 + 6 * hv, rgb(0x000000, 0.30f + 0.15f * hv));
         ui.dl.rrect(c, 14, lerp(lerp(t.panelHi, rgb(0x26323F), hv), t.accentDeep, 0.55f * k),
                     lerp(lerp(t.well, t.panel, hv), rgb(0x0E2236), 0.6f * k));
         ui.dl.stroke(c, 14, on ? 2.0f : 1.0f, on ? t.accentHi : lerp(t.stroke, t.strokeHi, hv));
-        Color accent = i == 0 ? t.good : (i == 1 ? t.accentHi : t.warn);
+        Color accent = lockedOff ? t.faint : (i == 0 ? t.good : (i == 1 ? t.accentHi : t.warn));
         if (on) {
             float ccx = c.right() - 20, ccy = c.y + 18;
             ui.dl.circle(ccx, ccy, 10, t.accent);
@@ -1686,8 +1781,8 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
             ui.dl.line(ccx - 1, ccy + 3.5f, ccx + 5, ccy - 3.5f, 2.4f, rgb(0xFFFFFF));
         }
         ui.dl.textIn(ui.font, Rect{c.x + 14, c.y + 6, c.w - 46, 20}, kSmall, accent, p.caption, Align::Left, 0.45f);
-        ui.dl.textIn(ui.font, Rect{c.x + 14, c.y + 26, c.w - 22, 24}, kBody, t.text, p.name, Align::Left, 0.4f);
-        ui.dl.textIn(ui.font, Rect{c.x + 14, c.y + 50, c.w - 22, 18}, 15, t.dim, p.detail, Align::Left);
+        ui.dl.textIn(ui.font, Rect{c.x + 14, c.y + 26, c.w - 22, 24}, kBody, lockedOff ? t.dim : t.text, p.name, Align::Left, 0.4f);
+        ui.dl.textIn(ui.font, Rect{c.x + 14, c.y + 50, c.w - 22, 18}, 15, lockedOff ? t.faint : t.dim, p.detail, Align::Left);
         if (h.clicked) applyPreset(i);
     }
 }
@@ -2077,10 +2172,10 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
 
     float bx = divX + 12;
     float rightW = (r.x + x0 + innerW) - bx;
-    rowLabelInfo(ui, "game.boost.info", Rect{bx, y, 100.0f, optH}, "Boost", "Engine Boost Preset (sf_vr_boost.cfg)",
-                 "Off: untouched stock cfgs.  Perf: fast opaque cubemap water + grass off + mirror/scope savers (max FPS).  "
-                 "Bal: close shoreline water refraction (~6-14 m) fading to 3D world-cubemap water + 800u grass + 6x aniso + mirror skip.  "
-                 "Qual: full stereo planar + refractive water + full 1200u grass + 8x aniso + LUT (restart game when switching Bal <-> Qual).");
+    rowLabelInfo(ui, "game.boost.info", Rect{bx, y, 100.0f, optH}, "Boost", "Source .cfg Boost (sf_vr_boost.cfg)",
+                 "Optional game .cfg overrides (flashlight preserved; reverted automatically on Off, Upscaler OFF, or Uninstall).  "
+                 "Off: untouched stock game cfgs (pure upscaler only).  Perf: fast cubemap water + grass off.  "
+                 "Bal: shoreline water refraction (~6-14 m) + 800u grass + 6x aniso.  Qual: full stereo water + 1200u grass + 8x aniso.");
     float bstTw = ui.font.measure("Boost", kBody);
     int bstSel = static_cast<int>(g->boostPreset);
     float segX = bx + bstTw + 42.0f;
@@ -2173,6 +2268,113 @@ void HudApp::build(Ui& ui) {
     }
     drawToast(ui);
     drawTooltip(ui);
+}
+
+bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptionsClient* lo, std::string& report) {
+    ProfilesDb db(paths.profilesJson());
+    db.load();
+    std::vector<GameInfo> games = discoverGames(paths, db);
+
+    std::vector<uint32_t> allIds = db.recordedAppIds();
+    for (const GameInfo& g : games) {
+        if (std::find(allIds.begin(), allIds.end(), g.appid) == allIds.end()) {
+            allIds.push_back(g.appid);
+        }
+    }
+
+    std::map<uint32_t, std::string> liveOpts;
+    std::string cefBatchErr;
+    bool cefBatchOk = (lo != nullptr && !allIds.empty() && lo->getBatch(allIds, liveOpts, cefBatchErr));
+
+    size_t restoredCount = 0;
+    std::vector<std::string> notes;
+
+    for (uint32_t appid : allIds) {
+        const GameInfo* g = nullptr;
+        for (const GameInfo& gi : games) {
+            if (gi.appid == appid) {
+                g = &gi;
+                break;
+            }
+        }
+        bool touched = false;
+
+        // 1. Restore Steam LaunchOptions (via Steam CEF when running + localconfig.vdf disk fallback)
+        std::string curLo;
+        bool haveCurLo = false;
+        if (cefBatchOk && liveOpts.find(appid) != liveOpts.end()) {
+            curLo = liveOpts[appid];
+            haveCurLo = true;
+        } else if (lo) {
+            std::string gErr;
+            if (lo->get(appid, curLo, gErr)) haveCurLo = true;
+        }
+        std::string lastKnown = db.lastKnownLaunchOptions(appid);
+        bool loModified = db.hasOrig(appid) ||
+                          (haveCurLo && hasAnySrlLaunchMarker(curLo)) ||
+                          hasAnySrlLaunchMarker(lastKnown);
+        if (loModified) {
+            std::string orig = db.hasOrig(appid) ? db.origLaunchOptions(appid)
+                                                 : stripSrlLaunchOptions(haveCurLo ? curLo : lastKnown);
+            if (hasAnySrlLaunchMarker(orig)) orig = stripSrlLaunchOptions(orig);
+            bool setCef = false;
+            if (lo) {
+                std::string verified, sErr;
+                setCef = lo->set(appid, orig, verified, sErr);
+            }
+            bool setDisk = false;
+            if (!setCef) {
+                setDisk = restoreDiskLocalConfigLaunchOptions(paths, appid, orig);
+            }
+            db.recordDisabled(appid);
+            if (setCef || setDisk) touched = true;
+        }
+
+        // 2. Restore SteamVR resolutionOverride / preferredRefreshRate / sharpeningOverride
+        bool hadRes = false, hadHz = false, hadSharp = false;
+        int origRes = 0, origHz = 0, origSharp = 0;
+        if (db.getStockVideo(appid, hadRes, origRes, hadHz, origHz, &hadSharp, &origSharp)) {
+            if (vr && vr->connected()) {
+                std::string ignored;
+                if (hadRes && origRes > 0) vr->setAppInt(appid, "resolutionOverride", origRes, ignored);
+                else vr->removeAppKey(appid, "resolutionOverride", ignored);
+                if (hadHz && origHz > 0) vr->setAppInt(appid, "preferredRefreshRate", origHz, ignored);
+                else vr->removeAppKey(appid, "preferredRefreshRate", ignored);
+                if (hadSharp && origSharp > 0) vr->setAppInt(appid, "sharpeningOverride", origSharp, ignored);
+                else vr->removeAppKey(appid, "sharpeningOverride", ignored);
+            }
+            // Always mirror to disk steamvr.vrsettings as well in case SteamVR is closing or offline
+            restoreDiskSteamVrVideo(paths, appid, hadRes, origRes, hadHz, origHz, hadSharp, origSharp);
+            db.clearStockVideo(appid);
+            touched = true;
+        }
+
+        // 3. Remove Source Engine sf_vr_boost.cfg / hooks / dxsupport_override / custom VMTs & restore config.cfg
+        if (g && (g->supportsBoostCfg || !findSourceBoostCfgDir(g->installDir).empty())) {
+            bool hadSrcLeftovers = !verifySourceInstallDirStock(g->installDir).empty();
+            applyGameBoostPreset(g->installDir, GameBoostPreset::Off, nullptr);
+            if (hadSrcLeftovers) touched = true;
+        }
+        db.setGameBoostPreset(appid, GameBoostPreset::Off);
+
+        // 4. Reset live OS CPU thread affinity if this app is currently running
+        if (vr && vr->connected() && vr->activeSceneAppId() == appid) {
+            uint32_t pid = vr->activeScenePid();
+            if (pid > 0) applyProcessThreadAffinity(pid, false);
+        }
+
+        if (touched) {
+            ++restoredCount;
+            notes.push_back(strfmt("  - Restored stock state for %s (%u)", g ? g->name.c_str() : "AppID", appid));
+        }
+    }
+
+    revokeCompositorLease(paths);
+    db.save(nullptr);
+
+    report = strfmt("Restored %zu game(s) to 100%% stock settings.\n", restoredCount);
+    for (const std::string& n : notes) report += n + "\n";
+    return true;
 }
 
 }  // namespace sfhud

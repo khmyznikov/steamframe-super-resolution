@@ -50,9 +50,9 @@ Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of you
     * **`bRCAS`** — 5-tap bicubic interpolation + AMD FidelityFX contrast-adaptive sharpening.
     * **`SGSR 2`** — Temporal super-resolution using depth & motion (*OpenVR titles such as Half-Life 2: VR Mod*).
   * **`1-Pass Fuse`:** Runs upscaling directly inside SteamVR's final lens pass—skipping the extra render target completely to save `~2–3 ms` of GPU time and `~30%` GPU power for `120 Hz` play.
-* **Smart Per-Game Settings & `(i)` Tooltips:** Only shows options your selected game actually supports (**Hardware FDM** on Lepton Android games, **CPU Affinity** on Proton/Linux games, and **Engine Boost** on Source VR mods), with hover `(i)` explanations on every control.
+* **Smart Per-Game Settings & `(i)` Tooltips:** Only shows options your selected game actually supports (**Hardware FDM** on Lepton Android games, **CPU Affinity** on Proton/Linux games, and optional **Source `.cfg` Boost** on Source VR mods—`Off` by default for pure upscaling), with hover `(i)` explanations on every control.
 * **In-Game `Perf HUD` Bar + Frame-Time Graph:** Flip **Perf HUD** on in the top bar to float a compact translucent strip low in your view during gameplay—showing live **FPS**, **Reprojection %**, **GPU ms**, **Wattage**, and a color-coded **48-second GPU frame-time graph** without opening the dashboard.
-* **100% Reversible:** Flipping **Upscaler OFF** for any game automatically restores its original Steam Launch Options, SteamVR resolution/refresh rate, and stock game configs.
+* **100% Reversible & Zero Side Effects When OFF:** While **Upscaler** is **OFF**, games remain 100% untouched (clicking settings prompts you to turn **Upscaler ON** first). Flipping **Upscaler OFF**—or running **Uninstall**—automatically reverts Steam Launch Options, SteamVR resolution/refresh/sharpening overrides, and any optional Source `.cfg` files back to stock.
 
 ---
 
@@ -87,11 +87,11 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 3. Pick an installed standalone game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
 
 ### Clean Uninstall
-1. Toggle **Upscaler OFF** on any enabled games in the dashboard (restores their stock Steam & SteamVR settings).
-2. Click **Uninstall SRL** in the Desktop Application Launcher, or run:
-   ```sh
-   ~/.local/share/sf-vr-hud/uninstall.sh
-   ```
+Click **Uninstall SRL** in the Desktop Application Launcher, or run:
+```sh
+~/.local/share/sf-vr-hud/uninstall.sh
+```
+The uninstaller automatically runs `sf_vr_hud --restore-all-stock` across every game—reverting Steam Launch Options, SteamVR overrides (`steamvr.vrsettings`), and any Source `.cfg` tweaks back to original stock before removing SRL.
 
 ---
 

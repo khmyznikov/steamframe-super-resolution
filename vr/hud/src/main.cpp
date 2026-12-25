@@ -84,6 +84,8 @@ void usage() {
         "  --set-live APPID k=v,...   write live_<appid>.ini + live.ini (mode, compare, roi, hud, scale, render_px, sharpness)\n"
         "  --list-presets         print curated per-game presets (appid id mode compare roi sharpness hud render_px target_px hz)\n"
         "  --status               print discovered games + telemetry as JSON\n"
+        "  --verify-stock APPID   verify that APPID is in 100%% untouched stock state\n"
+        "  --restore-all-stock    revert LaunchOptions, SteamVR overrides & game .cfg files across all games\n"
         "  -V, --version          print build version string and exit\n"
         "  --verify-abi [JSON]    check pinned FnTables against a runtime openvr_api.json\n"
         "  --unregister           (SteamVR running) disable auto-launch + RemoveApplicationManifest\n",
@@ -647,7 +649,7 @@ int main(int argc, char** argv) {
     Options o;
     std::string writeIcon, writePerfPng, writeManifest, binaryPath, verifyJson;
     uint32_t iconSize = 256;
-    bool dumpLayout = false, status = false, verifyAbi = false, unregister = false;
+    bool dumpLayout = false, status = false, verifyAbi = false, unregister = false, restoreAllStock = false;
     bool layerBuildSet = false;
     long printLoAppid = -1;
     std::string printLoRuntime;
@@ -712,6 +714,7 @@ int main(int argc, char** argv) {
         else if (a == "--print-launch-options" && parseInt(next(), printLoAppid)) printLoRuntime = next();
         else if (a == "--set-live" && parseInt(next(), setLiveAppid)) setLiveSpec = next();
         else if (a == "--verify-stock" && parseInt(next(), verifyStockAppid) && verifyStockAppid > 0) {}
+        else if (a == "--restore-all-stock") restoreAllStock = true;
         else if (a == "--status") status = true;
         else if (a == "--list-presets") {
             for (const Preset& p : kCuratedPresets)
@@ -752,6 +755,28 @@ int main(int argc, char** argv) {
     if (verifyStockAppid > 0) {
         std::string rep;
         bool ok = verifyAppStockState(o.paths, static_cast<uint32_t>(verifyStockAppid), rep);
+        std::printf("%s", rep.c_str());
+        return ok ? 0 : 1;
+    }
+    if (restoreAllStock) {
+        OpenVrRuntime vr;
+        SteamVrBridge* vrPtr = nullptr;
+        if (!o.noWait && findProcessByComm("vrcompositor") >= 0) {
+            importCompositorEnvironment(nullptr);
+            std::string vrErr;
+            if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                vrPtr = &vr;
+            }
+        } else if (o.noWait && o.openvrLib != kDefaultOpenVrLib) {
+            std::string vrErr;
+            if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                vrPtr = &vr;
+            }
+        }
+        SteamCdpClient cdp(o.cdpUrl);
+        std::string rep;
+        bool ok = restoreAllAppsToStock(o.paths, vrPtr, o.noCdp ? nullptr : &cdp, rep);
+        if (vrPtr) vr.shutdown();
         std::printf("%s", rep.c_str());
         return ok ? 0 : 1;
     }

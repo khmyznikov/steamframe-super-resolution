@@ -468,6 +468,35 @@ void readDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, int& targetPx, 
     }
 }
 
+bool restoreDiskSteamVrVideo(const HudPaths& paths, uint32_t appid, bool hadRes, int origRes,
+                             bool hadHz, int origHz, bool hadSharp, int origSharp) {
+    if (!appid) return false;
+    bool updatedAny = false;
+    std::string secKey = strfmt("steam.app.%u", appid);
+    for (const std::string& cand : paths.steamvrSettingsCandidates()) {
+        std::string text;
+        Json root;
+        if (!readFile(cand, text) || !Json::parse(text, root) || !root.isObject()) continue;
+        if (!root.has(secKey)) {
+            if (!hadRes && !hadHz && !hadSharp) {
+                updatedAny = true;
+                continue;
+            }
+        }
+        Json sec = root.get(secKey).isObject() ? root.get(secKey) : Json::object();
+        if (hadRes && origRes > 0) sec.set("resolutionOverride", Json::number(origRes));
+        else sec.erase("resolutionOverride");
+        if (hadHz && origHz > 0) sec.set("preferredRefreshRate", Json::number(origHz));
+        else sec.erase("preferredRefreshRate");
+        if (hadSharp && origSharp > 0) sec.set("sharpeningOverride", Json::number(origSharp));
+        else sec.erase("sharpeningOverride");
+        if (sec.size() == 0) root.erase(secKey);
+        else root.set(secKey, std::move(sec));
+        if (writeFileAtomic(cand, root.dump(3) + "\n", 0644)) updatedAny = true;
+    }
+    return updatedAny;
+}
+
 SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDir) {
     if (appid == 658920u || !findSourceBoostCfgDir(installDir).empty()) {
         return SF_ENGINE_SOURCE_DXVK9;
@@ -497,6 +526,16 @@ void ProfilesDb::load() {
 
 bool ProfilesDb::save(std::string* err) const { return writeFileAtomic(path_, db_.dump(2) + "\n", 0644, err); }
 
+std::vector<uint32_t> ProfilesDb::recordedAppIds() const {
+    std::vector<uint32_t> ids;
+    if (!db_.isObject()) return ids;
+    for (const auto& kv : db_.items()) {
+        long v = 0;
+        if (parseInt(kv.first, v) && v > 0) ids.push_back(static_cast<uint32_t>(v));
+    }
+    return ids;
+}
+
 Json& ProfilesDb::rec(uint32_t appid) {
     std::string key = strfmt("%u", appid);
     if (!db_.get(key).isObject()) db_.set(key, Json::object());
@@ -515,8 +554,10 @@ std::string ProfilesDb::origLaunchOptions(uint32_t appid) const {
 
 void ProfilesDb::recordEnabled(uint32_t appid, const std::string& currentOptions, const std::string& newOptions) {
     Json& r = rec(appid);
-    if (!launchOptionsEnabled(currentOptions) && !r.has("orig_launch_options"))
-        r.set("orig_launch_options", Json::string(currentOptions));
+    if (!r.has("orig_launch_options")) {
+        std::string cleanOrig = hasAnySrlLaunchMarker(currentOptions) ? stripSrlLaunchOptions(currentOptions) : currentOptions;
+        r.set("orig_launch_options", Json::string(cleanOrig));
+    }
     r.set("last_known_launch_options", Json::string(newOptions));
     r.set("enabled", Json::boolean(true));
 }
@@ -965,13 +1006,178 @@ bool launchOptionsEnabled(const std::string& opts) {
            opts.find("ENABLE_SF_VR_UPSCALE=1") != std::string::npos;
 }
 
+bool hasAnySrlLaunchMarker(const std::string& opts) {
+    return launchOptionsEnabled(opts) ||
+           opts.find("libsf_vr_openvr_upscale.so") != std::string::npos ||
+           opts.find("sf_vr_boost.cfg") != std::string::npos ||
+           opts.find("SF_VR_LIVE_FILE=") != std::string::npos ||
+           opts.find("SF_VR_TELEMETRY_FILE=") != std::string::npos ||
+           opts.find("SF_VR_ENGINE_PROFILE=") != std::string::npos ||
+           opts.find("LEPTON_ENV_SF_VR_") != std::string::npos ||
+           opts.find("LEPTON_ENV_FDM_DEBUG=") != std::string::npos ||
+           opts.find("FEX_PROFILESTATS=0") != std::string::npos ||
+           opts.find("PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7") != std::string::npos;
+}
+
+std::string stripSrlLaunchOptions(const std::string& opts) {
+    if (trim(opts).empty()) return "";
+    // Tokenize respecting double quotes
+    std::vector<std::string> toks;
+    size_t i = 0, n = opts.size();
+    while (i < n) {
+        while (i < n && (opts[i] == ' ' || opts[i] == '\t')) ++i;
+        if (i >= n) break;
+        size_t start = i;
+        bool inQ = false;
+        while (i < n && (inQ || (opts[i] != ' ' && opts[i] != '\t'))) {
+            if (opts[i] == '"') inQ = !inQ;
+            ++i;
+        }
+        toks.push_back(opts.substr(start, i - start));
+    }
+    std::vector<std::string> kept;
+    for (size_t k = 0; k < toks.size(); ++k) {
+        const std::string& t = toks[k];
+        if (startsWith(t, "SF_VR_") || startsWith(t, "LEPTON_ENV_SF_VR_") ||
+            startsWith(t, "ENABLE_SF_VR_UPSCALE=") ||
+            startsWith(t, "ENABLE_VULKAN_FDM_INJECTION_LAYER=") ||
+            startsWith(t, "DISABLE_VULKAN_FDM_INJECTION_LAYER=") ||
+            startsWith(t, "LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=") ||
+            startsWith(t, "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=") ||
+            startsWith(t, "LEPTON_ENV_FDM_DEBUG=") ||
+            startsWith(t, "LEPTON_ENV_FOVE_LEVEL=") ||
+            t == "FEX_PROFILESTATS=0" ||
+            t == "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7" ||
+            t == "-nouserclip") {
+            continue;
+        }
+        if (startsWith(t, "LD_PRELOAD=") && t.find("libsf_vr_openvr_upscale.so") != std::string::npos) {
+            continue;
+        }
+        if (t == "taskset" && k + 2 < toks.size() && toks[k + 1] == "-c" && toks[k + 2] == "2-7") {
+            k += 2;
+            continue;
+        }
+        if (t == "env" && k + 2 < toks.size() && toks[k + 1] == "-u" && toks[k + 2] == "VK_INSTANCE_LAYERS") {
+            k += 2;
+            continue;
+        }
+        if (t == "+exec" && k + 1 < toks.size() && toks[k + 1] == "sf_vr_boost.cfg") {
+            k += 1;
+            continue;
+        }
+        kept.push_back(t);
+    }
+    if (kept.empty() || (kept.size() == 1 && kept[0] == "%command%")) return "";
+    std::string out;
+    for (size_t k = 0; k < kept.size(); ++k) {
+        if (k) out += ' ';
+        out += kept[k];
+    }
+    return out;
+}
+
+namespace {
+std::string escapeVdfString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
+// Finds exact byte spans of quoted tokens & braces in Valve KeyValues text for surgical value edits.
+struct VdfSpan {
+    std::string val;
+    size_t quoteStart = 0; // index of opening '"' (or '{' / '}')
+    size_t quoteEnd = 0;   // index one past closing '"'
+    bool isBrace = false;
+};
+
+std::vector<VdfSpan> vdfSpans(const std::string& text) {
+    std::vector<VdfSpan> out;
+    size_t i = 0, n = text.size();
+    while (i < n) {
+        char c = text[i];
+        if (c == '/' && i + 1 < n && text[i + 1] == '/') {
+            while (i < n && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '"') {
+            size_t qs = i++;
+            std::string tok;
+            while (i < n && text[i] != '"') {
+                if (text[i] == '\\' && i + 1 < n) {
+                    char e = text[i + 1];
+                    tok += (e == 'n') ? '\n' : (e == 't') ? '\t' : e;
+                    i += 2;
+                    continue;
+                }
+                tok += text[i++];
+            }
+            if (i < n && text[i] == '"') ++i;
+            out.push_back(VdfSpan{std::move(tok), qs, i, false});
+        } else if (c == '{' || c == '}') {
+            out.push_back(VdfSpan{std::string(1, c), i, i + 1, true});
+            ++i;
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+}  // namespace
+
+bool restoreDiskLocalConfigLaunchOptions(const HudPaths& paths, uint32_t appid, const std::string& origOpts) {
+    std::string userdataDir = joinPath(paths.steamRoot, "userdata");
+    if (!appid || !isDir(userdataDir)) return false;
+    std::string appStr = strfmt("%u", appid);
+    bool updatedAny = false;
+    for (const std::string& u : listDir(userdataDir)) {
+        std::string lcfgPath = joinPath(userdataDir, u + "/config/localconfig.vdf");
+        std::string lcfg;
+        if (!readFile(lcfgPath, lcfg, 16u << 20)) continue;
+        std::vector<VdfSpan> spans = vdfSpans(lcfg);
+        bool modified = false;
+        // Walk backwards if multiple matches exist so byte offsets stay valid
+        std::vector<std::pair<size_t, size_t>> edits;
+        for (size_t i = 0; i + 2 < spans.size(); ++i) {
+            if (!spans[i].isBrace && spans[i].val == appStr && spans[i + 1].isBrace && spans[i + 1].val == "{") {
+                int depth = 1;
+                for (size_t j = i + 2; j < spans.size() && depth > 0; ++j) {
+                    if (spans[j].isBrace && spans[j].val == "{") ++depth;
+                    else if (spans[j].isBrace && spans[j].val == "}") --depth;
+                    else if (depth == 1 && !spans[j].isBrace && toLower(spans[j].val) == "launchoptions" &&
+                             j + 1 < spans.size() && !spans[j + 1].isBrace) {
+                        if (spans[j + 1].val != origOpts) {
+                            edits.emplace_back(spans[j + 1].quoteStart, spans[j + 1].quoteEnd);
+                        }
+                    }
+                }
+            }
+        }
+        std::string replacement = "\"" + escapeVdfString(origOpts) + "\"";
+        for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+            lcfg.replace(it->first, it->second - it->first, replacement);
+            modified = true;
+        }
+        if (modified && writeFileAtomic(lcfgPath, lcfg, 0644)) {
+            updatedAny = true;
+        }
+    }
+    return updatedAny;
+}
+
 bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report) {
     std::vector<std::string> issues;
     ProfilesDb db(paths.profilesJson());
     db.load();
 
     auto hasOrphanedTuningVars = [](const std::string& s) {
-        return s.find("FEX_MAXINST=") != std::string::npos ||
+        return hasAnySrlLaunchMarker(s) ||
+               s.find("FEX_MAXINST=") != std::string::npos ||
                s.find("FEX_PROFILESTATS=") != std::string::npos ||
                s.find("PROTON_NO_NTSYNC=") != std::string::npos ||
                s.find("PROTON_CPU_TOPOLOGY=") != std::string::npos;
@@ -980,6 +1186,9 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
     std::string lo = db.lastKnownLaunchOptions(appid);
     if (launchOptionsEnabled(lo) || hasOrphanedTuningVars(lo)) {
         issues.push_back("LaunchOptions still contain SRL/FEX/Proton markers");
+    }
+    if (db.hasStockVideo(appid)) {
+        issues.push_back("unrestored SteamVR resolutionOverride/preferredRefreshRate/sharpeningOverride in toolkit_profiles.json");
     }
 
     // Check localconfig.vdf files under userdata/*/config/localconfig.vdf if present

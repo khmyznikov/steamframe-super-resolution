@@ -240,6 +240,17 @@ Json& Json::set(const std::string& key, Json v) {
     return obj_.back().second;
 }
 
+bool Json::erase(const std::string& key) {
+    if (type_ != Object) return false;
+    for (auto it = obj_.begin(); it != obj_.end(); ++it) {
+        if (it->first == key) {
+            obj_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 const Json& Json::at(size_t i) const {
     if (type_ == Array && i < arr_.size()) return arr_[i];
     if (type_ == Object && i < obj_.size()) return obj_[i].second;

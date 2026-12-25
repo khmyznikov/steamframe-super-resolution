@@ -157,8 +157,11 @@ if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>
 fi
 rm -f "$UNIT"
 
-if [ -x "$BIN" ] && [ "${SF_VR_HUD_NO_STEAMVR:-0}" != "1" ]; then
-  "$BIN" --unregister --manifest "$PREFIX/sf_vr_hud.vrmanifest" 2>/dev/null || true
+if [ -x "$BIN" ]; then
+  "$BIN" --restore-all-stock --steam-root "$STEAM_ROOT" 2>/dev/null || true
+  if [ "${SF_VR_HUD_NO_STEAMVR:-0}" != "1" ]; then
+    "$BIN" --unregister --manifest "$PREFIX/sf_vr_hud.vrmanifest" 2>/dev/null || true
+  fi
 fi
 
 rm -f \
@@ -169,9 +172,10 @@ rm -f \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_msrtss.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_compositor.json" \
   "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
+  "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
   "$APP_DIR/uninstall-srl.desktop"
 
-rm -rf "$PREFIX"
+rm -rf "$STEAM_ROOT/logs/sf-vr-openxr" "$PREFIX"
 if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
   host_systemctl daemon-reload 2>/dev/null || true
 fi

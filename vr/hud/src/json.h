@@ -40,6 +40,7 @@ public:
     const Json& get(const std::string& key) const;
     bool has(const std::string& key) const;
     Json& set(const std::string& key, Json v);
+    bool erase(const std::string& key);
     const std::vector<std::pair<std::string, Json>>& items() const { return obj_; }
 
     // Array access.

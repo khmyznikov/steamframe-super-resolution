@@ -119,10 +119,12 @@ public:
     const StatusLine& status() const { return status_; }
     int matchingPreset() const;
     bool advancedOpen() const { return advanced_; }
+    bool isSelectedUpscalerOff() const;
     std::string appVersion = buildVersion();  // e.g. "v0.1.0" (GH release tag) or "local · Dec 25, 2026 02:05"
     std::string footerInfo;  // e.g. "Vulkan · Turnip Adreno 750 · Noto Sans" (shown under Advanced)
 
 private:
+    bool requireUpscalerEnabled();
     const GameInfo* selectedGame() const;
     GameInfo* findGame(uint32_t appid);
     void setStatus(StatusLine::Kind k, const std::string& text);
@@ -236,5 +238,10 @@ private:
 
     StatusLine status_;
 };
+
+// Restores all tracked and discovered VR games back to 100% stock LaunchOptions, SteamVR settings
+// (via OpenVR IPC when running + direct steamvr.vrsettings JSON fallback when SteamVR is closed),
+// and stock game config files (removing sf_vr_boost.cfg, hooks, and restoring archived config.cfg cvars).
+bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptionsClient* lo, std::string& report);
 
 }  // namespace sfhud

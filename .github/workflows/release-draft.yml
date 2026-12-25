@@ -1,0 +1,231 @@
+name: Release 2 - Draft GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Run ID from 'Release 1 - Build Bundle' (leave blank to use latest successful main build)"
+        required: false
+        default: ""
+        type: string
+      version:
+        description: "Optional version tag override (leave blank to use the version built in Stage 1)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark the draft release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  draft-github-release:
+    name: Create / Update Draft GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve & verify Stage 1 build workflow run
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${INPUT_RUN_ID//[[:space:]]/}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release-build.yml/runs?branch=main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')"
+            if [ -z "$RUN_ID" ]; then
+              echo "::error::No successful 'Release 1 - Build Bundle' workflow run found on main."
+              exit 1
+            fi
+          fi
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid numeric build_run_id: '$RUN_ID'"
+            exit 1
+          fi
+
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")"
+          WF_PATH="$(echo "$RUN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')"
+          STATUS="$(echo "$RUN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+          CONCLUSION="$(echo "$RUN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("conclusion",""))')"
+          HEAD_BRANCH="$(echo "$RUN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_branch",""))')"
+          HTML_URL="$(echo "$RUN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("html_url",""))')"
+
+          if [[ "$WF_PATH" != *"release-build.yml" ]]; then
+            echo "::error::Run ${RUN_ID} belongs to '${WF_PATH}', expected release-build.yml."
+            exit 1
+          fi
+          if [ "$STATUS" != "completed" ] || [ "$CONCLUSION" != "success" ]; then
+            echo "::error::Build run ${RUN_ID} is not a completed successful run (status=${STATUS}, conclusion=${CONCLUSION})."
+            exit 1
+          fi
+          if [ "$HEAD_BRANCH" != "main" ]; then
+            echo "::error::Build run ${RUN_ID} was built from branch '${HEAD_BRANCH}', expected 'main'."
+            exit 1
+          fi
+
+          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "run_url=${HTML_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Download & verify Stage 1 release artifacts
+        id: artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.resolve.outputs.run_id }}
+          OVERRIDE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf ./dist
+          mkdir -p ./dist
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n srl-release-bundle -D ./dist
+          (cd ./dist && sha256sum -c SHA256SUMS)
+
+          META_VER="$(python3 -c 'import json; print(json.load(open("dist/release-metadata.json"))["version"])')"
+          FULL_SHA="$(python3 -c 'import json; print(json.load(open("dist/release-metadata.json"))["full_commit_sha"])')"
+          SHORT_SHA="$(python3 -c 'import json; print(json.load(open("dist/release-metadata.json"))["commit_sha"])')"
+          TARBALL="$(python3 -c 'import json; print(json.load(open("dist/release-metadata.json"))["tarball"])')"
+
+          FINAL_VER="${OVERRIDE_VERSION//[[:space:]]/}"
+          if [ -z "$FINAL_VER" ]; then
+            FINAL_VER="$META_VER"
+          elif [[ "$FINAL_VER" != v* ]]; then
+            FINAL_VER="v$FINAL_VER"
+          fi
+          if ! [[ "$FINAL_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${FINAL_VER}'."
+            exit 1
+          fi
+
+          # If version was overridden on draft, rename tarball & refresh SHA256SUMS/VERSION to match
+          if [ "$FINAL_VER" != "$META_VER" ]; then
+            STAGE="$(mktemp -d)"
+            tar -xzf "dist/${TARBALL}" -C "$STAGE"
+            OLD_DIR="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            NEW_NAME="steamframe-super-resolution-${FINAL_VER}-linux-arm64"
+            NEW_DIR="${STAGE}/${NEW_NAME}"
+            mv "$OLD_DIR" "$NEW_DIR"
+            printf '%s (%s)\n' "$FINAL_VER" "$SHORT_SHA" > "$NEW_DIR/VERSION"
+            sed -i "s|SRL_VERSION:-${META_VER}|SRL_VERSION:-${FINAL_VER}|g" "$NEW_DIR/install.sh" dist/install.sh
+            rm -f "dist/${TARBALL}"
+            TARBALL="${NEW_NAME}.tar.gz"
+            tar -C "$STAGE" -czf "dist/${TARBALL}" "$NEW_NAME"
+            rm -rf "$STAGE"
+            (cd dist && sha256sum "$TARBALL" install.sh Install-SRL.desktop > SHA256SUMS)
+          fi
+
+          echo "version=${FINAL_VER}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate draft release notes
+        env:
+          VERSION: ${{ steps.artifact.outputs.version }}
+          FULL_SHA: ${{ steps.artifact.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.artifact.outputs.short_sha }}
+          TARBALL: ${{ steps.artifact.outputs.tarball }}
+          BUILD_URL: ${{ steps.resolve.outputs.run_url }}
+          BUILD_RUN_ID: ${{ steps.resolve.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$VERSION" | head -n 1 || true)"
+          if [ -n "$PREV_TAG" ]; then
+            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..${FULL_SHA}" | head -n 40)"
+          else
+            CHANGELOG="$(git log --no-merges -n 20 --pretty=format:'- %s (`%h`)' "${FULL_SHA}")"
+          fi
+
+          cat > RELEASE_NOTES.md <<EOF
+          ## SteamFrame Super Resolution Layer (${VERSION})
+
+          Prebuilt \`linux-arm64\` bundle for **Valve Steam Frame** (\`Snapdragon 8 Gen 3\` / \`Adreno 750\`) — includes Host \`glibc\` OpenXR, Lepton Android \`Bionic\` OpenXR, Proton/Host OpenVR, \`vrcompositor\` \`1-Pass Fuse\`, Source \`MSRTSS\`/\`AlphaSS\` Vulkan layers, the native **Upscaler** SteamVR dashboard overlay (\`sf_vr_hud\`), and the \`60 FPS\` hardware video recorder (\`sf_vr_record\`).
+
+          ### Install Directly on Steam Frame (No Developer Mode or \`sudo\` Needed)
+
+          Open the **Desktop** app right inside your VR Library (\`Library -> Desktop\`, or \`Power -> Switch to Desktop\`):
+
+          #### Option A — Graphical Browser Download (Zero Terminal)
+          1. Open \`https://github.com/${GITHUB_REPOSITORY}/releases\` in **Chromium** (click *Install Chromium* on Desktop if you haven't installed a browser yet).
+          2. Download **\`${TARBALL}\`** and **\`Install-SRL.desktop\`** into \`~/Downloads\`.
+          3. Double-click **\`Install-SRL.desktop\`** in Dolphin and choose **Execute**.
+
+          #### Option B — One-Line Konsole Install
+          Open **Konsole** in Desktop and run:
+          \`\`\`sh
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION}/install.sh | bash
+          \`\`\`
+
+          Once installed, open the **SteamVR Dashboard** and select the **Upscaler** icon on the bottom bar! To uninstall cleanly at any time, launch **Uninstall SRL** from the Desktop Application Launcher or run \`~/.local/share/sf-vr-hud/uninstall.sh\`.
+
+          ---
+
+          ### Changes
+          ${CHANGELOG}
+
+          ---
+
+          ### Build Provenance & SHA-256 Checksums
+          - **Commit:** \`${SHORT_SHA}\`
+          - **Build Workflow Run:** [#${BUILD_RUN_ID}](${BUILD_URL})
+
+          \`\`\`text
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          EOF
+          sed -i 's/^          //' RELEASE_NOTES.md
+
+      - name: Create or update Draft GitHub Release
+        id: publish_draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.artifact.outputs.version }}
+          FULL_SHA: ${{ steps.artifact.outputs.full_sha }}
+          TARBALL: ${{ steps.artifact.outputs.tarball }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=(--draft --title "SteamFrame Super Resolution Layer ${VERSION}" --notes-file RELEASE_NOTES.md)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          # Check if a draft release for this tag already exists
+          EXISTING_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .tag_name" | head -n 1 || true)"
+          EXISTING_PUB="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == false) | .tag_name" | head -n 1 || true)"
+          if [ -n "$EXISTING_PUB" ]; then
+            echo "::error::A published (non-draft) release for '${VERSION}' already exists; choose a new version tag."
+            exit 1
+          fi
+
+          if [ -n "$EXISTING_TAG" ]; then
+            gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" "${EXTRA_FLAGS[@]}"
+            gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" --clobber \
+              "dist/${TARBALL}" dist/install.sh dist/Install-SRL.desktop dist/SHA256SUMS
+            REL_URL="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .html_url" | head -n 1)"
+          else
+            REL_URL="$(gh release create "$VERSION" -R "$GITHUB_REPOSITORY" \
+              --target "$FULL_SHA" \
+              "${EXTRA_FLAGS[@]}" \
+              "dist/${TARBALL}" dist/install.sh dist/Install-SRL.desktop dist/SHA256SUMS)"
+          fi
+
+          echo "release_url=${REL_URL}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Draft GitHub Release Ready"
+            echo ""
+            echo "- **Draft Release:** [${VERSION}](${REL_URL})"
+            echo "- **Source Build Run:** \`#${{ steps.resolve.outputs.run_id }}\`"
+            echo "- **Uploaded Assets:** \`${TARBALL}\`, \`install.sh\`, \`Install-SRL.desktop\`, \`SHA256SUMS\`"
+          } >> "$GITHUB_STEP_SUMMARY"

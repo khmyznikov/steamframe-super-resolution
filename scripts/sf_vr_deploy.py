@@ -43,6 +43,8 @@ def build_source_tarball(repo_root: Path = REPO_ROOT) -> bytes:
                     continue
                 arcname = "/".join(rel_parts)
                 data = p.read_bytes()
+                if p.suffix in {".sh", ".py", ".c", ".cpp", ".h", ".frag", ".vert", ".comp"}:
+                    data = data.replace(b"\r\n", b"\n")
                 ti = tarfile.TarInfo(name=arcname)
                 ti.size = len(data)
                 ti.mode = 0o755 if p.suffix == ".sh" else 0o644

@@ -245,7 +245,8 @@ def run_python_on_target(
 
 
 def _scp_cmd(ssh: str, ssh_key: str | None, remote_path: str, local_path: Path) -> list[str]:
-    cmd = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    # Limit burst rate (-l 200000 Kbit/s = 25 MB/s) so large 30s+ MP4 transfers never reset Windows USB-NCM
+    cmd = ["scp", "-q", "-l", "200000", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
     if ssh_key:
         cmd += ["-i", os.path.expanduser(ssh_key)]
     else:
@@ -267,17 +268,20 @@ def pull_or_move_mp4(
 ) -> None:
     local_mp4.parent.mkdir(parents=True, exist_ok=True)
     if ssh:
-        proc = subprocess.run(
-            _scp_cmd(ssh, ssh_key, remote_mp4, local_mp4),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed pulling {remote_mp4}: {proc.stderr.decode('utf-8', errors='replace')}"
+        last_err = ""
+        for _attempt in range(3):
+            proc = subprocess.run(
+                _scp_cmd(ssh, ssh_key, remote_mp4, local_mp4),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
             )
+            if proc.returncode == 0:
+                break
+            last_err = proc.stderr.decode("utf-8", errors="replace")
+        else:
+            raise RuntimeError(f"Failed pulling {remote_mp4}: {last_err}")
         if not keep_remote:
             subprocess.run(
                 _ssh_base(ssh, ssh_key) + [f"rm -rf {shlex.quote(remote_run_dir)}"],

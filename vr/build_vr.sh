@@ -6,6 +6,60 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-/tmp/sf-vr-build}"
 mkdir -p "$OUT_DIR/spv"
 
+HOST_ARCH="$(uname -m)"
+if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
+  CC="${CC:-gcc}"
+  CXX="${CXX:-g++}"
+else
+  CC="${CC:-aarch64-linux-gnu-gcc}"
+  CXX="${CXX:-aarch64-linux-gnu-g++}"
+fi
+
+# Expose architecture-neutral Khronos Vulkan headers when cross-compiling on x86_64 without
+# polluting target aarch64 glibc system headers with /usr/include.
+VK_INC_FLAGS=()
+if ! echo '#include <vulkan/vulkan.h>' | "$CC" -E -x c - >/dev/null 2>&1; then
+  if [ -d /usr/include/vulkan ]; then
+    mkdir -p "$OUT_DIR/.vk_inc"
+    ln -sfn /usr/include/vulkan "$OUT_DIR/.vk_inc/vulkan"
+    if [ -d /usr/include/vk_video ]; then
+      ln -sfn /usr/include/vk_video "$OUT_DIR/.vk_inc/vk_video"
+    fi
+    VK_INC_FLAGS=(-I"$OUT_DIR/.vk_inc")
+  fi
+fi
+
+# Provide a link-time libvulkan.so.1 stub when cross-compiling without multiarch libvulkan-dev:arm64.
+VK_LIB_FLAGS=(-lvulkan)
+if ! echo 'int main(){return 0;}' | "$CC" -x c - -lvulkan -o /dev/null 2>/dev/null; then
+  mkdir -p "$OUT_DIR/.vk_stub"
+  cat > "$OUT_DIR/.vk_stub/vk_stub.c" <<'EOF'
+#define S(n) void n(void) {}
+S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
+S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
+S(vkCmdBindPipeline) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
+S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRenderPass) S(vkCmdPipelineBarrier)
+S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor) S(vkCmdSetViewport) S(vkCmdWriteTimestamp)
+S(vkCreateBuffer) S(vkCreateCommandPool) S(vkCreateDescriptorPool) S(vkCreateDescriptorSetLayout)
+S(vkCreateDevice) S(vkCreateFence) S(vkCreateFramebuffer) S(vkCreateGraphicsPipelines)
+S(vkCreateImage) S(vkCreateImageView) S(vkCreateInstance) S(vkCreatePipelineLayout)
+S(vkCreateQueryPool) S(vkCreateRenderPass) S(vkCreateSampler) S(vkCreateSemaphore) S(vkCreateShaderModule)
+S(vkDestroyBuffer) S(vkDestroyCommandPool) S(vkDestroyDescriptorPool) S(vkDestroyDescriptorSetLayout)
+S(vkDestroyDevice) S(vkDestroyFence) S(vkDestroyFramebuffer) S(vkDestroyImage) S(vkDestroyImageView)
+S(vkDestroyInstance) S(vkDestroyPipeline) S(vkDestroyPipelineLayout) S(vkDestroyQueryPool)
+S(vkDestroyRenderPass) S(vkDestroySampler) S(vkDestroySemaphore) S(vkDestroyShaderModule)
+S(vkDeviceWaitIdle) S(vkEndCommandBuffer) S(vkEnumeratePhysicalDevices) S(vkFreeMemory)
+S(vkGetBufferMemoryRequirements) S(vkGetDeviceProcAddr) S(vkGetDeviceQueue) S(vkGetImageMemoryRequirements)
+S(vkGetInstanceProcAddr) S(vkGetPhysicalDeviceFormatProperties) S(vkGetPhysicalDeviceMemoryProperties)
+S(vkGetPhysicalDeviceProperties) S(vkGetQueryPoolResults) S(vkMapMemory) S(vkQueueSubmit)
+S(vkQueueWaitIdle) S(vkResetCommandBuffer) S(vkResetFences) S(vkUnmapMemory) S(vkUpdateDescriptorSets)
+S(vkWaitForFences)
+EOF
+  "$CC" -shared -fPIC -Wl,-soname,libvulkan.so.1 "$OUT_DIR/.vk_stub/vk_stub.c" -o "$OUT_DIR/.vk_stub/libvulkan.so.1"
+  ln -sfn libvulkan.so.1 "$OUT_DIR/.vk_stub/libvulkan.so"
+  VK_LIB_FLAGS=(-L"$OUT_DIR/.vk_stub" -lvulkan)
+fi
+
 NPU_CFLAGS=""
 if [ "${SF_ENABLE_NPU_PROTOTYPE:-0}" = "1" ]; then
   NPU_CFLAGS="-DSF_ENABLE_NPU_PROTOTYPE=1"
@@ -56,88 +110,156 @@ for spv_name, hdr_name, sym in items:
 PY
 
 # 2. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
-g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
-  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
+  "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
-  -lvulkan -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
+  "${VK_LIB_FLAGS[@]}" -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
 cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLayer_SF_vr_upscale.json"
 
 # 3b. Compile freestanding Host/Proton OpenVR Vulkan interceptor (zero libstdc++ / zero link-time libvulkan
 #     so pressure-vessel / SteamLinuxRuntime_4-arm64 loads it cleanly without container ABI clashes)
-gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
   -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"
 
 # 3c. Compile freestanding Adreno GMEM Tile MSRTSS Vulkan layer (zero libstdc++ / zero link-time libvulkan)
-gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_msrtss_layer.cpp" \
   -lpthread -o "$OUT_DIR/libVkLayer_SF_vr_msrtss.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_vr_msrtss.json"
 
 # 3d. Compile Phase 4 freestanding Compositor-Fused Calm SGSRv1 + Ridge FXAA Vulkan layer
-gcc -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_compositor_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
 
-# 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer when Lepton rootfs is present
+# 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer (against Lepton rootfs on-device,
+#    or exact Bionic ELF64 versioned stubs when building release bundles in CI)
 LEPTON_ROOTFS="${LEPTON_ROOTFS:-$HOME/.local/share/Steam/steamapps/common/Lepton/images/rootfs}"
 LEPTON_BIONIC_LIB="$LEPTON_ROOTFS/system/apex/com.android.runtime/lib64/bionic"
 LEPTON_SYS_LIB="$LEPTON_ROOTFS/system/lib64"
-if [ -f "$LEPTON_BIONIC_LIB/libc.so" ] && command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+if command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
   mkdir -p "$OUT_DIR/android"
   CLANG_RES_INC="$(clang++ -print-resource-dir)/include"
+  BIONIC_VK_INC="/usr/include"
+  if [ -d "$OUT_DIR/.vk_inc" ]; then
+    BIONIC_VK_INC="$OUT_DIR/.vk_inc"
+  fi
   clang++ --target=aarch64-linux-android29 -march=armv8.2-a -mno-outline-atomics -std=c++17 -O3 -fPIC -fvisibility=hidden \
     -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 $NPU_CFLAGS \
-    -nostdinc -isystem "$CLANG_RES_INC" -I/usr/include -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+    -nostdinc -isystem "$CLANG_RES_INC" -I"$BIONIC_VK_INC" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
     -c "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
     -o "$OUT_DIR/android/sf_vr_openxr_layer.o"
-  ld.lld -shared --no-undefined -soname libXrApiLayer_SF_vr_upscale.so \
-    "$OUT_DIR/android/sf_vr_openxr_layer.o" \
-    "$LEPTON_BIONIC_LIB/libc.so" \
-    "$LEPTON_BIONIC_LIB/libdl.so" \
-    "$LEPTON_SYS_LIB/liblog.so" \
-    "$LEPTON_SYS_LIB/libvulkan.so" \
-    -o "$OUT_DIR/android/libXrApiLayer_SF_vr_upscale.so"
+
+  if [ -f "$LEPTON_BIONIC_LIB/libc.so" ]; then
+    ld.lld -shared --no-undefined -soname libXrApiLayer_SF_vr_upscale.so \
+      "$OUT_DIR/android/sf_vr_openxr_layer.o" \
+      "$LEPTON_BIONIC_LIB/libc.so" \
+      "$LEPTON_BIONIC_LIB/libdl.so" \
+      "$LEPTON_SYS_LIB/liblog.so" \
+      "$LEPTON_SYS_LIB/libvulkan.so" \
+      -o "$OUT_DIR/android/libXrApiLayer_SF_vr_upscale.so"
+  else
+    STUB_DIR="$OUT_DIR/android/.bionic_stubs"
+    mkdir -p "$STUB_DIR"
+    cat > "$STUB_DIR/libc.c" <<'EOF'
+#define S(n) void n(void) {}
+S(atoi) S(clock_gettime) S(close) S(connect) S(dup) S(getenv) S(memcpy) S(memset)
+S(open) S(read) S(recv) S(recvmsg) S(rename) S(send) S(setsockopt) S(snprintf)
+S(socket) S(strcmp) S(strlen) S(strncmp) S(strncpy) S(strstr) S(unlink) S(write)
+EOF
+    printf 'LIBC {\n  global: *;\n};\n' > "$STUB_DIR/libc.map"
+    clang --target=aarch64-linux-android29 -nostdlib -fno-builtin -fPIC -c "$STUB_DIR/libc.c" -o "$STUB_DIR/libc.o"
+    ld.lld -shared -soname libc.so --version-script="$STUB_DIR/libc.map" "$STUB_DIR/libc.o" -o "$STUB_DIR/libc.so"
+
+    cat > "$STUB_DIR/libdl.c" <<'EOF'
+void dlopen(void) {} void dlsym(void) {} void dlclose(void) {} void dlerror(void) {}
+EOF
+    clang --target=aarch64-linux-android29 -nostdlib -fPIC -c "$STUB_DIR/libdl.c" -o "$STUB_DIR/libdl.o"
+    ld.lld -shared -soname libdl.so --version-script="$STUB_DIR/libc.map" "$STUB_DIR/libdl.o" -o "$STUB_DIR/libdl.so"
+
+    echo 'void __android_log_print(void) {}' > "$STUB_DIR/liblog.c"
+    printf 'LIBLOG {\n  global: __android_log_print;\n};\n' > "$STUB_DIR/liblog.map"
+    clang --target=aarch64-linux-android29 -nostdlib -fPIC -c "$STUB_DIR/liblog.c" -o "$STUB_DIR/liblog.o"
+    ld.lld -shared -soname liblog.so --version-script="$STUB_DIR/liblog.map" "$STUB_DIR/liblog.o" -o "$STUB_DIR/liblog.so"
+
+    cat > "$STUB_DIR/libvulkan.c" <<'EOF'
+#define S(n) void n(void) {}
+S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
+S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
+S(vkCmdBindPipeline) S(vkCmdCopyImage) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRenderPass)
+S(vkCmdPipelineBarrier) S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor)
+S(vkCmdSetViewport) S(vkCmdWriteTimestamp) S(vkCreateBuffer) S(vkCreateCommandPool)
+S(vkCreateDescriptorPool) S(vkCreateDescriptorSetLayout) S(vkCreateDevice) S(vkCreateFence)
+S(vkCreateFramebuffer) S(vkCreateGraphicsPipelines) S(vkCreateImage) S(vkCreateImageView)
+S(vkCreateInstance) S(vkCreatePipelineLayout) S(vkCreateQueryPool) S(vkCreateRenderPass)
+S(vkCreateSampler) S(vkCreateSemaphore) S(vkCreateShaderModule) S(vkDestroyBuffer)
+S(vkDestroyCommandPool) S(vkDestroyDescriptorPool) S(vkDestroyDescriptorSetLayout) S(vkDestroyDevice)
+S(vkDestroyFence) S(vkDestroyFramebuffer) S(vkDestroyImage) S(vkDestroyImageView) S(vkDestroyInstance)
+S(vkDestroyPipeline) S(vkDestroyPipelineLayout) S(vkDestroyQueryPool) S(vkDestroyRenderPass)
+S(vkDestroySampler) S(vkDestroySemaphore) S(vkDestroyShaderModule) S(vkDeviceWaitIdle)
+S(vkEndCommandBuffer) S(vkEnumeratePhysicalDevices) S(vkFreeMemory) S(vkGetBufferMemoryRequirements)
+S(vkGetDeviceProcAddr) S(vkGetDeviceQueue) S(vkGetImageMemoryRequirements)
+S(vkGetPhysicalDeviceMemoryProperties) S(vkGetPhysicalDeviceProperties) S(vkGetQueryPoolResults)
+S(vkQueueSubmit) S(vkQueueWaitIdle) S(vkResetCommandBuffer) S(vkResetFences) S(vkUpdateDescriptorSets)
+S(vkWaitForFences)
+EOF
+    clang --target=aarch64-linux-android29 -nostdlib -fPIC -c "$STUB_DIR/libvulkan.c" -o "$STUB_DIR/libvulkan.o"
+    ld.lld -shared -soname libvulkan.so "$STUB_DIR/libvulkan.o" -o "$STUB_DIR/libvulkan.so"
+
+    ld.lld -shared --no-undefined -soname libXrApiLayer_SF_vr_upscale.so \
+      "$OUT_DIR/android/sf_vr_openxr_layer.o" \
+      "$STUB_DIR/libc.so" \
+      "$STUB_DIR/libdl.so" \
+      "$STUB_DIR/liblog.so" \
+      "$STUB_DIR/libvulkan.so" \
+      -o "$OUT_DIR/android/libXrApiLayer_SF_vr_upscale.so"
+    rm -rf "$STUB_DIR"
+  fi
   rm -f "$OUT_DIR/android/sf_vr_openxr_layer.o"
 fi
 
 # 5. Compile end-to-end stereo VR benchmark & conformance binaries
-g++ -std=c++17 -O3 \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O3 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/vr_end_to_end_bench.cpp" \
-  -lvulkan -ldl -lpthread -o "$OUT_DIR/vr_end_to_end_bench"
+  "${VK_LIB_FLAGS[@]}" -ldl -lpthread -o "$OUT_DIR/vr_end_to_end_bench"
 
-g++ -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -DBUILD_MOCK_VRCLIENT=1 \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -DBUILD_MOCK_VRCLIENT=1 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/openvr_shim_test.cpp" \
   -o "$OUT_DIR/libmock_vrclient.so"
-g++ -std=c++17 -O2 \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O2 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/openvr_shim_test.cpp" \
-  -lvulkan -ldl -lpthread -o "$OUT_DIR/openvr_shim_test"
+  "${VK_LIB_FLAGS[@]}" -ldl -lpthread -o "$OUT_DIR/openvr_shim_test"
 
-g++ -std=c++17 -O2 \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O2 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/msrtss_layer_test.cpp" \
   -ldl -lpthread -o "$OUT_DIR/msrtss_layer_test"
 
-g++ -std=c++17 -O2 \
-  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+"$CXX" -std=c++17 -O2 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/compositor_layer_test.cpp" \
-  -lvulkan -ldl -lpthread -o "$OUT_DIR/compositor_layer_test"
+  "${VK_LIB_FLAGS[@]}" -ldl -lpthread -o "$OUT_DIR/compositor_layer_test"
 
 # 6. Native SteamVR dashboard flyout (sf_vr_hud; C++17 + OpenVR overlay + Vulkan) -> $OUT_DIR/hud
 if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
-  bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"
+  HUD_VK_INC=""
+  if [ -d "$OUT_DIR/.vk_inc" ]; then HUD_VK_INC="$OUT_DIR/.vk_inc"; fi
+  CXX="$CXX" LDFLAGS="${HUD_LDFLAGS:-${LDFLAGS:-}}" VULKAN_INCLUDE="$HUD_VK_INC" \
+    bash "$REPO_ROOT/vr/hud/build_hud.sh" "$OUT_DIR/hud"
 fi
 
-# 7. Zero-overhead VR mirror hardware recorder (CPU 0-1 NEON + Vulkan + Qualcomm Iris V4L2 M2M)
-gcc -std=c11 -O3 -Wall -Wextra \
+# 7. Zero-overhead VR mirror hardware recorder (CPU 0-1 NEON + EGL-PBO + Qualcomm Iris V4L2 M2M)
+"$CC" -std=c11 -O3 -Wall -Wextra "${VK_INC_FLAGS[@]}" \
   "$REPO_ROOT/vr/tools/sf_vr_record.c" \
   -ldl -lpthread -o "$OUT_DIR/sf_vr_record"
 
+rm -rf "$OUT_DIR/.vk_stub" "$OUT_DIR/.vk_inc"
 echo "Built VR bundle in $OUT_DIR"

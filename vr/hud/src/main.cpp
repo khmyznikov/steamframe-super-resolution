@@ -645,6 +645,7 @@ int main(int argc, char** argv) {
     std::string writeIcon, writePerfPng, writeManifest, binaryPath, verifyJson;
     uint32_t iconSize = 256;
     bool dumpLayout = false, status = false, verifyAbi = false, unregister = false;
+    bool layerBuildSet = false;
     long printLoAppid = -1;
     std::string printLoRuntime;
     long setLiveAppid = -1;
@@ -677,7 +678,7 @@ int main(int argc, char** argv) {
         else if (a == "--steam-root") o.paths.steamRoot = next();
         else if (a == "--shared-dir") sharedDir = next();
         else if (a == "--sysfs-root") o.paths.sysfsRoot = next();
-        else if (a == "--layer-build-dir") o.paths.layerBuildDir = next();
+        else if (a == "--layer-build-dir") { o.paths.layerBuildDir = next(); layerBuildSet = true; }
         else if (a == "--openxr-implicit-dir") o.paths.hostOpenxrDir = next();
         else if (a == "--cdp-url") o.cdpUrl = next();
         else if (a == "--font") o.font = next();
@@ -722,6 +723,10 @@ int main(int argc, char** argv) {
         }
     }
     o.paths.sharedHostOverride = sharedDir;
+    if (!layerBuildSet && !isDir(o.paths.layerBuildDir)) {
+        std::string installedLayers = joinPath(defaultDataDir(), "layers");
+        if (isDir(installedLayers)) o.paths.layerBuildDir = installedLayers;
+    }
 
     // sigaction without SA_RESTART so a blocking flock()/sleep() in --service mode returns EINTR on stop.
     struct sigaction sa {};

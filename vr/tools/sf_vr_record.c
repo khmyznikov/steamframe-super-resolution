@@ -652,7 +652,7 @@ static void import_vrcompositor_env(void) {
     struct dirent* de;
     while ((de = readdir(d)) != NULL) {
         if (!isdigit((unsigned char)de->d_name[0])) continue;
-        char cpath[64], comm[64] = {0};
+        char cpath[300], comm[64] = {0};
         snprintf(cpath, sizeof(cpath), "/proc/%s/comm", de->d_name);
         FILE* cf = fopen(cpath, "r");
         if (!cf) continue;
@@ -662,7 +662,7 @@ static void import_vrcompositor_env(void) {
         if (cl > 0 && comm[cl - 1] == '\n') comm[cl - 1] = '\0';
         if (strcmp(comm, "vrcompositor") != 0) continue;
 
-        char epath[64];
+        char epath[300];
         snprintf(epath, sizeof(epath), "/proc/%s/environ", de->d_name);
         int fd = open(epath, O_RDONLY);
         if (fd < 0) break;

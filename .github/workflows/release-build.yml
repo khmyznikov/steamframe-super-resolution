@@ -1,0 +1,94 @@
+name: Release 1 - Build Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag to build (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64-bundle:
+    name: Build & Verify Steam Frame (linux-arm64) Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Enforce main branch & validate version tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Release builds must be triggered from the main branch (got ${GITHUB_REF})."
+            exit 1
+          fi
+          if ! [[ "${INPUT_VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${INPUT_VERSION}' (expected e.g. v0.1.0)."
+            exit 1
+          fi
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install arm64 + Bionic cross-compilation & test toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            clang \
+            lld \
+            glslc \
+            libvulkan-dev \
+            qemu-user-static \
+            python3
+
+      - name: Build Host glibc + Lepton Android Bionic + OpenVR + Vulkan layers & HUD
+        run: |
+          HUD_LDFLAGS="-static-libstdc++ -static-libgcc" bash vr/build_vr.sh ./build
+
+      - name: Run C++ HUD & Stock-Restoration Suite (qemu-aarch64) + Python Unit Tests
+        run: |
+          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+            -E LD_LIBRARY_PATH="$(pwd)/build/hud" \
+            ./build/hud/sf_vr_hud_tests
+          python3 -B -m unittest discover -s tests -v
+
+      - name: Package prebuilt release archive, installers, & SHA256SUMS
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          bash scripts/package_release.sh ./build ./dist "${INPUT_VERSION}" "${GITHUB_REPOSITORY}"
+          (cd ./dist && sha256sum -c SHA256SUMS)
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: srl-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write job summary for Stage 2 (Draft GitHub Release)
+        run: |
+          VERSION_TAG="$(python3 -c 'import json; print(json.load(open("dist/release-metadata.json"))["version"])')"
+          {
+            echo "## SRL Prebuilt Release Bundle Ready"
+            echo ""
+            echo "- **Version:** \`${VERSION_TAG}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **Build Run ID (for _Release 2 - Draft GitHub Release_):** \`${GITHUB_RUN_ID}\`"
+            echo ""
+            echo "### Checksums (\`SHA256SUMS\`)"
+            echo "\`\`\`text"
+            cat dist/SHA256SUMS
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"

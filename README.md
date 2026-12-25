@@ -52,13 +52,24 @@ Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of you
 
 ## Quick Start (Install on Steam Frame)
 
-Open a terminal (or SSH session) on your Steam Frame as the regular `steamos` user—no root/`sudo` or OS modifications required:
+No Developer Mode, `sudo`, or PC is required. Launch the **Desktop** app right inside your VR Library (`Library -> Desktop`, or `Power -> Switch to Desktop`):
 
+#### Option A — Prebuilt Graphical Install (Inside Headset)
+1. Open [**Releases**](https://github.com/khmyznikov/steamframe-super-resolution/releases) in **Chromium** (click *Install Chromium* on Desktop if you haven't installed a browser yet).
+2. Download `steamframe-super-resolution-<version>-linux-arm64.tar.gz` and `Install-SRL.desktop` into `~/Downloads`.
+3. Double-click **`Install-SRL.desktop`** in Dolphin and choose **Execute**.
+
+#### Option B — One-Line Konsole Install (Prebuilt)
+Open **Konsole** in Desktop (or SSH) and run:
+
+```sh
+curl -fsSL https://github.com/khmyznikov/steamframe-super-resolution/releases/latest/download/install.sh | bash
+```
+
+#### Option C — Build from Source (Contributors)
 ```sh
 git clone https://github.com/khmyznikov/steamframe-super-resolution.git ~/steamframe-super-resolution
 cd ~/steamframe-super-resolution
-
-# Build the SRL layers + dashboard overlay and install the user service
 ./vr/build_vr.sh ~/steamframe-super-resolution/build
 SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
   ./vr/hud/install_hud.sh ~/steamframe-super-resolution/build/hud
@@ -71,9 +82,9 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 
 ### Clean Uninstall
 1. Toggle **Upscaler OFF** on any enabled games in the dashboard (restores their stock Steam & SteamVR settings).
-2. Remove the dashboard service and files:
+2. Click **Uninstall SRL** in the Desktop Application Launcher, or run:
    ```sh
-   ~/steamframe-super-resolution/vr/hud/install_hud.sh --uninstall
+   ~/.local/share/sf-vr-hud/uninstall.sh
    ```
 
 ---
@@ -82,7 +93,6 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 
 * **User-Savable Presets (3 Slots per Game):** Save, load, and clear up to 3 custom presets (`Slot 1`–`Slot 3`) on any VR game directly from the dashboard.
 * **Expanded Curated Game Library:** Hardware-tested curated presets for *Synth Riders*, *Beat Saber*, *SUPERHOT VR*, *Moss*, and more.
-* **One-Step Release Bundles:** Prebuilt `arm64` release archives so you can install without compiling locally.
 
 ---
 

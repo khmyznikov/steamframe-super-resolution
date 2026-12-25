@@ -10,6 +10,13 @@
 set -euo pipefail
 
 HUD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# When run inside Steam Frame's VR Nested Desktop (steamos-nested-desktop), XDG_RUNTIME_DIR is
+# /run/user/<uid>/nested_plasma with an isolated dbus-run-session; rebind the real user systemd bus.
+REAL_XDG="/run/user/$(id -u)"
+if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && [ -S "$REAL_XDG/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$REAL_XDG" ]; then
+  export XDG_RUNTIME_DIR="$REAL_XDG"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$REAL_XDG/bus"
+fi
 PREFIX="${SF_VR_HUD_PREFIX:-$HOME/.local/share/sf-vr-hud}"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/sf-vr-hud.service"

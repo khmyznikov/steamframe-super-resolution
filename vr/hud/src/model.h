@@ -30,7 +30,7 @@ inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "near
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1600, 1728, 1920, 2016, 2160};
 inline constexpr int kTargetPxOptions[] = {2160, 2496, 2880, 3024, 3408};
 inline constexpr int kHzOptions[] = {72, 80, 90, 120};
-inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 3029110, 4185400, 4628740};
+inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 1070560, 1391110, 1628350, 3029110, 4185400, 4427310, 4628740};
 inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
 inline constexpr const char* kVkMsrtssSoName = "libVkLayer_SF_vr_msrtss.so";
@@ -198,6 +198,7 @@ struct GameInfo {
     std::string name;
     std::string installDir;
     GameRuntime runtime = GameRuntime::HostProton;
+    bool dualXrAndOvr = false;     // true when install tree ships both openxr_loader and openvr_api
     SfEngineProfile engineProfile = SF_ENGINE_GENERIC;
     bool enabled = false;
     bool launchOptionsKnown = false;  // true when read live from Steam (CEF), false when from profiles DB
@@ -219,9 +220,10 @@ struct AcfInfo {
     std::string installDir;
 };
 bool parseAcf(const std::string& text, AcfInfo& out);
+bool isSteamRuntimeToolName(const std::string& name);
 std::vector<std::string> parseLibraryFolders(const std::string& vdfText);
 std::vector<std::string> steamLibraryRoots(const std::string& steamRoot);
-GameRuntime detectRuntime(const std::string& installPath);
+GameRuntime detectRuntime(const std::string& installPath, bool* outDualXrAndOvr = nullptr);
 
 // Disassembled from Steam Frame vrcompositor (GetAppSharpeningEnabled @ 0x2a89d0..0x2a8b44):
 //   global steamvr.sharpening defaults to true; per-app steam.app.<appid> sharpeningOverride:

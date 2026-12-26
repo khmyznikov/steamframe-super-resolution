@@ -228,6 +228,35 @@ static void testDiscovery() {
         CHECK_EQ(games[2].targetPx, 3024);
         CHECK_EQ(games[2].hz, 90);
     }
+
+    // Runtime tool filtering (e.g. Proton Experimental ARM64 4427310) & dual-DLL / Managed C# runtime detection
+    CHECK(isSteamRuntimeToolName("Proton Experimental (ARM64)"));
+    CHECK(isSteamRuntimeToolName("Steam Linux Runtime 4.0 - Arm64"));
+    CHECK(!isSteamRuntimeToolName("Pistol Whip"));
+
+    // Managed/Unity.XR.OpenXR.dll (Blade & Sorcery 629730) must NOT falsely classify an OpenVR game as HostProton
+    std::string bsDir = root + "/bs_tree";
+    put(bsDir + "/BladeAndSorcery_Data/Managed/Unity.XR.OpenXR.dll", "cs");
+    put(bsDir + "/BladeAndSorcery_Data/Plugins/x86_64/openvr_api.dll", "dll");
+    bool dual = true;
+    CHECK(detectRuntime(bsDir, &dual) == GameRuntime::OpenVrLegacy);
+    CHECK(!dual);
+
+    // UE4 shipping both ThirdParty/OpenXR/win64/openxr_loader.dll and ThirdParty/OpenVR/.../openvr_api.dll
+    // defaults offline to OpenVrLegacy with dual=true (Kayak VR / The Wizards / Fisherman's Tale)
+    std::string ueDualDir = root + "/ue_dual";
+    put(ueDualDir + "/Engine/Binaries/ThirdParty/OpenXR/win64/openxr_loader.dll", "dll");
+    put(ueDualDir + "/Engine/Binaries/ThirdParty/OpenVR/OpenVRv1_5_17/Win64/openvr_api.dll", "dll");
+    CHECK(detectRuntime(ueDualDir, &dual) == GameRuntime::OpenVrLegacy);
+    CHECK(dual);
+
+    // Unity shipping UnityOpenXR.dll + openxr_loader.dll + openvr_api.dll (Hellsweeper VR) selects HostProton
+    std::string hsDir = root + "/hs_dual";
+    put(hsDir + "/HellsweeperVR_Data/Plugins/x86_64/UnityOpenXR.dll", "dll");
+    put(hsDir + "/HellsweeperVR_Data/Plugins/x86_64/openxr_loader.dll", "dll");
+    put(hsDir + "/HellsweeperVR_Data/Plugins/x86_64/openvr_api.dll", "dll");
+    CHECK(detectRuntime(hsDir, &dual) == GameRuntime::HostProton);
+    CHECK(dual);
 }
 
 static void testLaunchOptionsAndProfiles() {

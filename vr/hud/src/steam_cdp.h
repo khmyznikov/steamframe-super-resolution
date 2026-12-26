@@ -23,6 +23,14 @@ public:
         err = "Steam CEF launch not supported";
         return false;
     }
+    // Queries SteamClient.Apps.GetLaunchOptionsForApp(id) for dual-DLL apps (returns eType: 16=OpenXR, 5=OpenVR).
+    virtual bool getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
+                                         std::string& err) {
+        (void)appids;
+        (void)outEType;
+        err = "Steam CEF launch option type query not supported";
+        return false;
+    }
 };
 
 class SteamCdpClient : public LaunchOptionsClient {
@@ -33,6 +41,8 @@ public:
     bool get(uint32_t appid, std::string& out, std::string& err) override;
     bool set(uint32_t appid, const std::string& options, std::string& verified, std::string& err) override;
     bool launchGame(uint32_t appid, std::string& err) override;
+    bool getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
+                                 std::string& err) override;
 
 private:
     std::string url_;

@@ -414,8 +414,38 @@ bool SteamCdpClient::set(uint32_t appid, const std::string& options, std::string
 
 bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
     Json v;
-    std::string expr = strfmt("(async () => { SteamClient.Apps.RunGame(\"%u\", \"\", -1, 100); return true; })()", appid);
+    std::string expr = strfmt(
+        "(async () => { let idx = -1; try { const opts = await SteamClient.Apps.GetLaunchOptionsForApp(%u);"
+        " if (Array.isArray(opts) && opts.length > 1) {"
+        " const vrOpt = opts.find((o) => o && o.bIsVRLaunchOption);"
+        " if (vrOpt && typeof vrOpt.nIndex === 'number') idx = vrOpt.nIndex; } } catch (e) {}"
+        " SteamClient.Apps.RunGame(\"%u\", \"\", idx, 100); return true; })()",
+        appid, appid);
     return evaluate(expr, v, err);
+}
+
+bool SteamCdpClient::getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
+                                             std::string& err) {
+    if (appids.empty()) return true;
+    std::string ids;
+    for (uint32_t id : appids) ids += (ids.empty() ? "" : ",") + std::to_string(id);
+    std::string expr =
+        "(async () => { const ids = [" + ids +
+        "]; const out = {};"
+        " for (const id of ids) { try { const opts = await SteamClient.Apps.GetLaunchOptionsForApp(id);"
+        " if (Array.isArray(opts) && opts.length > 0) {"
+        " const vrOpt = opts.find((o) => o && o.bIsVRLaunchOption) || opts[0];"
+        " if (vrOpt && typeof vrOpt.eType === 'number') out[id] = vrOpt.eType; } } catch (e) {} }"
+        " return out; })()";
+    Json v;
+    if (!evaluate(expr, v, err)) return false;
+    for (const auto& kv : v.items()) {
+        long id = 0;
+        if (parseInt(kv.first, id) && kv.second.isNumber()) {
+            outEType[static_cast<uint32_t>(id)] = static_cast<int>(kv.second.asNumber(0));
+        }
+    }
+    return true;
 }
 
 }  // namespace sfhud

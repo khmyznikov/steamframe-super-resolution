@@ -3037,6 +3037,29 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
 
     // 2. Create REAL runtime high-res compositor XrSwapchain (`compSc`)
     XrSwapchainCreateInfo compCi = *createInfo;
+    bool isSbsAtlas = (createInfo->arraySize == 1 && createInfo->width >= (createInfo->height * 3u) / 2u);
+    uint32_t maxCompW = (!sd.fullEyeMode && id.origRecW > 0) ? (isSbsAtlas ? (2u * id.origRecW) : id.origRecW) : 0u;
+    uint32_t maxCompH = (!sd.fullEyeMode && id.origRecH > 0) ? id.origRecH : 0u;
+
+    if (maxCompW > 0 && maxCompH > 0 && createInfo->width >= maxCompW && createInfo->height >= maxCompH) {
+        // Swapchain is already at or above the compositor's target eye resolution (e.g. UE5 splash/UI
+        // or vr.PixelDensity >= 1.0): pass appSc through directly with zero oversized compSc allocation!
+        *swapchain = appSc;
+        SpinGuard lk;
+        for (uint32_t i = 0; i < kMaxSwapchains; i++) {
+            if (!gSwapchains[i].used) {
+                gSwapchains[i] = SwapchainData{};
+                gSwapchains[i].used = true;
+                gSwapchains[i].appHandle = appSc;
+                gSwapchains[i].compSwapchain = appSc;
+                gSwapchains[i].session = session;
+                gSwapchains[i].upscaled = false;
+                break;
+            }
+        }
+        return XR_SUCCESS;
+    }
+
     if (!sd.fullEyeMode && id.scaledRecW > 0 &&
         createInfo->width == id.scaledRecW && createInfo->height == id.scaledRecH) {
         compCi.width = id.origRecW;
@@ -3052,6 +3075,8 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                       : 0.50f;
         compCi.width  = ((static_cast<uint32_t>(static_cast<float>(createInfo->width)  / s + 0.5f) + 1u) / 2u) * 2u;
         compCi.height = ((static_cast<uint32_t>(static_cast<float>(createInfo->height) / s + 0.5f) + 1u) / 2u) * 2u;
+        if (maxCompW > 0 && compCi.width > maxCompW) compCi.width = maxCompW;
+        if (maxCompH > 0 && compCi.height > maxCompH) compCi.height = maxCompH;
     }
     if (!sd.isGles) {
         compCi.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
@@ -3900,29 +3925,47 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     (void)isEnabled;
 #endif
 
-    // Append XR_FB_foveation + XR_META_foveation_eye_tracked when active so SteamVR vrclient.so
-    // (both Host Linux and Lepton Android!) exposes live stereo eye gaze via xrGetFoveationEyeTrackedStateMETA!
+    // Append XR_FB_swapchain_update_state + XR_FB_foveation + XR_META_foveation_eye_tracked when active
+    // so SteamVR vrclient.so (which requires XR_FB_swapchain_update_state whenever XR_FB_foveation is enabled!)
+    // exposes live stereo eye gaze via xrGetFoveationEyeTrackedStateMETA without triggering a double nextCreate
+    // fallback in wineopenxr, and automatically heals titles (e.g. Hellsweeper VR) that omit XR_FB_swapchain_update_state.
     bool enabledEyeExt = false;
     XrResult res = XR_ERROR_INITIALIZATION_FAILED;
     if (active && info->enabledExtensionCount < 120u) {
         const char* extBuf[128] = {};
         uint32_t extCnt = 0;
-        bool hasFbFov = false, hasMetaEye = false;
+        bool hasFbSwapUpdate = false, hasFbFov = false, hasMetaEye = false;
         for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
             const char* e = info->enabledExtensionNames ? info->enabledExtensionNames[i] : nullptr;
             if (!e) continue;
             extBuf[extCnt++] = e;
+            if (strcmp(e, "XR_FB_swapchain_update_state") == 0)  hasFbSwapUpdate = true;
             if (strcmp(e, "XR_FB_foveation") == 0)               hasFbFov = true;
             if (strcmp(e, "XR_META_foveation_eye_tracked") == 0) hasMetaEye = true;
         }
-        if (!hasFbFov)   extBuf[extCnt++] = "XR_FB_foveation";
-        if (!hasMetaEye) extBuf[extCnt++] = "XR_META_foveation_eye_tracked";
+        if (!hasFbSwapUpdate) extBuf[extCnt++] = "XR_FB_swapchain_update_state";
+        if (!hasFbFov)        extBuf[extCnt++] = "XR_FB_foveation";
+        if (!hasMetaEye)      extBuf[extCnt++] = "XR_META_foveation_eye_tracked";
         XrInstanceCreateInfo modInfo = *info;
         modInfo.enabledExtensionCount = extCnt;
         modInfo.enabledExtensionNames = extBuf;
         res = nextCreate(&modInfo, &nextLayerInfo, instance);
         if (res == XR_SUCCESS) {
             enabledEyeExt = true;
+        } else if (hasFbFov && !hasFbSwapUpdate) {
+            // App requested XR_FB_foveation without XR_FB_swapchain_update_state on a runtime without META eye tracking
+            const char* fixBuf[128] = {};
+            uint32_t fixCnt = 0;
+            for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+                const char* e = info->enabledExtensionNames ? info->enabledExtensionNames[i] : nullptr;
+                if (e) fixBuf[fixCnt++] = e;
+            }
+            fixBuf[fixCnt++] = "XR_FB_swapchain_update_state";
+            XrInstanceCreateInfo fixInfo = *info;
+            fixInfo.enabledExtensionCount = fixCnt;
+            fixInfo.enabledExtensionNames = fixBuf;
+            res = nextCreate(&fixInfo, &nextLayerInfo, instance);
+            if (res != XR_SUCCESS) res = nextCreate(info, &nextLayerInfo, instance);
         } else {
             // Non-SteamVR / unit-test runtime without XR_META_foveation_eye_tracked: retry cleanly unmodified!
             res = nextCreate(info, &nextLayerInfo, instance);

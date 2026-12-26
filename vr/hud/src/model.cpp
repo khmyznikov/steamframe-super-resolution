@@ -403,15 +403,32 @@ std::vector<std::string> steamLibraryRoots(const std::string& steamRoot) {
     return roots;
 }
 
-GameRuntime detectRuntime(const std::string& installPath) {
+bool isSteamRuntimeToolName(const std::string& name) {
+    return startsWith(name, "Proton ") ||
+           startsWith(name, "Steam Linux Runtime") ||
+           startsWith(name, "Steamworks Common") ||
+           startsWith(name, "Lepton") ||
+           name == "SteamVR";
+}
+
+GameRuntime detectRuntime(const std::string& installPath, bool* outDualXrAndOvr) {
+    if (outDualXrAndOvr) *outDualXrAndOvr = false;
     for (const std::string& name : listDir(installPath))
         if (endsWith(toLower(name), ".apk")) return GameRuntime::LeptonAndroid;
 
-    // Bounded breadth-first walk (Python uses unbounded rglob; UE4 trees can hold 100k+ files).
+    // Bounded breadth-first walk (UE4/UE5 trees can hold 100k+ files).
+    // Note:
+    //  1. Ignore C# managed assemblies like Managed/Unity.XR.OpenXR.dll (e.g. Blade & Sorcery 629730);
+    //     only native OpenXR loader binaries (openxr_loader.dll / libopenxr_loader*.so) count as OpenXR.
+    //  2. Unreal Engine 4.25-4.27 packages Engine/Binaries/ThirdParty/OpenXR/win64/openxr_loader.dll
+    //     even when SteamVR (openvr_api.dll) is the active runtime (e.g. A Fisherman's Tale, Kayak VR,
+    //     The Wizards - Dark Times, Redout). When both exist without UnityOpenXR.dll, default offline
+    //     to OpenVrLegacy and let Steam CEF GetLaunchOptionsForApp upgrade OpenXR titles (e.g. Hubris).
     bool hasOpenXr = false, hasOpenVr = false;
+    bool hasUnityOpenXr = false, openxrOutsideUeThirdParty = false;
     std::vector<std::pair<std::string, int>> queue{{installPath, 0}};
     size_t visited = 0;
-    for (size_t qi = 0; qi < queue.size() && visited < 60000 && !hasOpenXr; ++qi) {
+    for (size_t qi = 0; qi < queue.size() && visited < 60000; ++qi) {
         std::string dir = queue[qi].first;
         int depth = queue[qi].second;
         DIR* d = opendir(dir.c_str());
@@ -423,18 +440,37 @@ GameRuntime detectRuntime(const std::string& installPath) {
             bool isDirectory = e->d_type == DT_DIR;
             if (e->d_type == DT_UNKNOWN) isDirectory = isDir(full);
             if (isDirectory) {
-                if (depth < 10) queue.emplace_back(full, depth + 1);
+                std::string ld = toLower(e->d_name);
+                if (depth < 10 && ld != "managed" && ld != "content" && ld != "streamingassets" &&
+                    ld != "movies" && ld != "localization" && ld != "shadercache") {
+                    queue.emplace_back(full, depth + 1);
+                }
                 continue;
             }
             std::string lname = toLower(e->d_name);
-            if (endsWith(lname, ".dll") || endsWith(lname, ".so")) {
-                if (lname.find("openxr") != std::string::npos) hasOpenXr = true;
-                else if (lname == "openvr_api.dll" || lname == "libopenvr_api.so") hasOpenVr = true;
+            if (endsWith(lname, ".dll") || endsWith(lname, ".so") || lname.find(".so.") != std::string::npos) {
+                if (lname == "openxr_loader.dll" || startsWith(lname, "libopenxr_loader")) {
+                    hasOpenXr = true;
+                    std::string lfull = toLower(full);
+                    if (lfull.find("engine/binaries/thirdparty/openxr") == std::string::npos) {
+                        openxrOutsideUeThirdParty = true;
+                    }
+                } else if (lname == "unityopenxr.dll" || lname == "libunityopenxr.so") {
+                    hasUnityOpenXr = true;
+                } else if (lname == "openvr_api.dll" || lname == "libopenvr_api.so") {
+                    hasOpenVr = true;
+                }
             }
         }
         closedir(d);
     }
+    if (outDualXrAndOvr) *outDualXrAndOvr = (hasOpenXr && hasOpenVr);
+    if (hasOpenXr && !hasOpenVr) return GameRuntime::HostProton;
     if (!hasOpenXr && hasOpenVr) return GameRuntime::OpenVrLegacy;
+    if (hasOpenXr && hasOpenVr) {
+        if (hasUnityOpenXr || openxrOutsideUeThirdParty) return GameRuntime::HostProton;
+        return GameRuntime::OpenVrLegacy;
+    }
     return GameRuntime::HostProton;
 }
 
@@ -914,7 +950,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             AcfInfo acf;
             if (!readFile(joinPath(steamapps, f), text) || !parseAcf(text, acf)) continue;
             if (std::find(std::begin(kSkipRuntimeAppIds), std::end(kSkipRuntimeAppIds), acf.appid) !=
-                std::end(kSkipRuntimeAppIds))
+                std::end(kSkipRuntimeAppIds) || isSteamRuntimeToolName(acf.name))
                 continue;
             if (std::any_of(games.begin(), games.end(), [&](const GameInfo& g) { return g.appid == acf.appid; }))
                 continue;
@@ -924,7 +960,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.appid = acf.appid;
             g.name = acf.name;
             g.installDir = idir;
-            g.runtime = detectRuntime(idir);
+            g.runtime = detectRuntime(idir, &g.dualXrAndOvr);
             g.engineProfile = detectEngineProfile(acf.appid, idir);
             g.launchOptions = db.lastKnownLaunchOptions(acf.appid);
             g.enabled = launchOptionsEnabled(g.launchOptions);

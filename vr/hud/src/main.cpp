@@ -842,11 +842,30 @@ int main(int argc, char** argv) {
     if (status) {
         ProfilesDb db(o.paths.profilesJson());
         db.load();
+        std::vector<GameInfo> found = discoverGames(o.paths, db);
+        if (!o.noCdp) {
+            std::vector<uint32_t> dualIds;
+            for (const GameInfo& g : found)
+                if (g.dualXrAndOvr) dualIds.push_back(g.appid);
+            if (!dualIds.empty()) {
+                SteamCdpClient cdp(o.cdpUrl);
+                std::map<uint32_t, int> launchTypes;
+                std::string typeErr;
+                if (cdp.getPrimaryVrLaunchTypes(dualIds, launchTypes, typeErr)) {
+                    for (GameInfo& g : found) {
+                        auto tit = launchTypes.find(g.appid);
+                        if (tit == launchTypes.end()) continue;
+                        if (tit->second == 16) g.runtime = GameRuntime::HostProton;
+                        else if (tit->second == 5) g.runtime = GameRuntime::OpenVrLegacy;
+                    }
+                }
+            }
+        }
         Json out = Json::object();
         out.set("version", Json::string(buildVersion()));
         out.set("release_build", Json::boolean(isReleaseBuild()));
         Json games = Json::array();
-        for (const GameInfo& g : discoverGames(o.paths, db)) {
+        for (const GameInfo& g : found) {
             Json j = Json::object();
             j.set("appid", Json::number(g.appid));
             j.set("name", Json::string(g.name));

@@ -24,6 +24,7 @@ struct VRTextureBounds_t {
     float uMin, vMin, uMax, vMax;
 };
 
+#pragma pack(push, 4)
 struct VRVulkanTextureData_t {
     uint64_t m_nImage;
     VkDevice_T* m_pDevice;
@@ -36,6 +37,8 @@ struct VRVulkanTextureData_t {
     uint32_t m_nFormat;
     uint32_t m_nSampleCount;
 };
+#pragma pack(pop)
+static_assert(sizeof(VRVulkanTextureData_t) == 60, "Linux OpenVR VRVulkanTextureData_t must be 60 bytes (#pragma pack(4))");
 
 struct Texture_t {
     void* handle;

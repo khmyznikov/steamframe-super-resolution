@@ -174,8 +174,11 @@ void HudApp::refreshGames() {
         std::string cefErr;
         if (lo && !found.empty()) {
             std::vector<uint32_t> ids;
-            for (const GameInfo& g : found)
+            std::vector<uint32_t> dualIds;
+            for (const GameInfo& g : found) {
                 if (g.supported()) ids.push_back(g.appid);
+                if (g.dualXrAndOvr) dualIds.push_back(g.appid);
+            }
             std::map<uint32_t, std::string> opts;
             if (lo->getBatch(ids, opts, cefErr)) {
                 for (GameInfo& g : found) {
@@ -184,6 +187,19 @@ void HudApp::refreshGames() {
                     g.launchOptions = it->second;
                     g.launchOptionsKnown = true;
                     g.enabled = launchOptionsEnabled(it->second);
+                }
+            }
+            if (!dualIds.empty()) {
+                std::map<uint32_t, int> launchTypes;
+                std::string typeErr;
+                if (lo->getPrimaryVrLaunchTypes(dualIds, launchTypes, typeErr)) {
+                    for (GameInfo& g : found) {
+                        auto tit = launchTypes.find(g.appid);
+                        if (tit == launchTypes.end()) continue;
+                        // Steam eType: 16 = #Steam_LaunchOption_openxr, 5 = #Steam_LaunchOption_VR (OpenVR)
+                        if (tit->second == 16) g.runtime = GameRuntime::HostProton;
+                        else if (tit->second == 5) g.runtime = GameRuntime::OpenVrLegacy;
+                    }
                 }
             }
         }

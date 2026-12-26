@@ -44,18 +44,31 @@ def library_roots(root):
 def classify_install(install_path, compat_path):
     apks, dlls, sos = [], [], []
     has_source_cfg = False
+    openxr_outside_ue_tp = False
+    has_unity_openxr = False
     for r, dirs, files in os.walk(install_path):
+        dirs[:] = [
+            d for d in dirs
+            if d.lower() not in ("managed", "content", "streamingassets", "movies", "localization", "shadercache")
+        ]
         rel = os.path.relpath(r, install_path).replace("\\", "/")
+        rel_l = rel.lower()
         if rel.endswith("/cfg") and os.path.basename(os.path.dirname(r)) in ("hlvr", "episodic", "ep2", "hl2"):
             has_source_cfg = True
         for f in files:
             fl = f.lower()
             if fl.endswith(".apk"):
                 apks.append(f)
-            elif fl in ("openxr_loader.dll", "openvr_api.dll", "dxvk_d3d9.dll", "shaderapivk.dll", "unityplayer.dll", "d3d11.dll", "d3d12.dll"):
+            elif fl in ("openxr_loader.dll", "openvr_api.dll", "unityopenxr.dll", "dxvk_d3d9.dll", "shaderapivk.dll", "unityplayer.dll", "d3d11.dll", "d3d12.dll"):
                 dlls.append(f)
+                if fl == "openxr_loader.dll" and "engine/binaries/thirdparty/openxr" not in rel_l:
+                    openxr_outside_ue_tp = True
+                elif fl == "unityopenxr.dll":
+                    has_unity_openxr = True
             elif fl.endswith(".so"):
                 sos.append(f)
+                if fl.startswith("libopenxr_loader"):
+                    openxr_outside_ue_tp = True
     baked_libs = []
     prefs_files = []
     if os.path.isdir(compat_path):
@@ -67,12 +80,16 @@ def classify_install(install_path, compat_path):
             for p in glob.glob(os.path.join(data_ov, "*", "shared_prefs", "*.xml")):
                 prefs_files.append(p)
 
+    has_oxr = any(x.lower() == "openxr_loader.dll" for x in dlls) or any(x.lower().startswith("libopenxr_loader") for x in sos)
+    has_ovr = any(x.lower() == "openvr_api.dll" for x in dlls) or any(x.lower() == "libopenvr_api.so" for x in sos)
     if apks:
         runtime = "lepton_android"
-    elif any(x.lower() == "openxr_loader.dll" for x in dlls):
+    elif has_oxr and not has_ovr:
         runtime = "host_openxr"
-    elif any(x.lower() == "openvr_api.dll" for x in dlls):
+    elif has_ovr and not has_oxr:
         runtime = "openvr_legacy"
+    elif has_oxr and has_ovr:
+        runtime = "host_openxr" if (has_unity_openxr or openxr_outside_ue_tp) else "openvr_legacy"
     elif sos:
         runtime = "linux_native"
     else:
@@ -128,7 +145,9 @@ for lib in library_roots(steam_root):
         info = parse_acf(open(acf_file, encoding="utf-8", errors="ignore").read())
         if not info:
             continue
-        if info["appid"] == 228980:
+        if info["appid"] in (228980, 250820, 3029110, 4185400, 4427310, 4628740):
+            continue
+        if any(info["name"].startswith(p) for p in ("Proton ", "Steam Linux Runtime", "Steamworks Common", "Lepton")) or info["name"] == "SteamVR":
             continue
         idir = os.path.join(sa, "common", info["installdir"])
         if not os.path.isdir(idir):

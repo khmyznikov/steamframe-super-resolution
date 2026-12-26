@@ -166,6 +166,7 @@ static_assert(sizeof(VRTextureWithDepth_t) == 96, "VRTextureWithDepth_t ABI mism
 static_assert(sizeof(VRTextureWithPoseAndDepth_t) == 144, "VRTextureWithPoseAndDepth_t ABI mismatch");
 static_assert(sizeof(TrackedDevicePose_t) == 80, "TrackedDevicePose_t ABI mismatch");
 
+#pragma pack(push, 4)
 struct VRVulkanTextureData_t {
     uint64_t         m_nImage;
     VkDevice         m_pDevice;
@@ -183,6 +184,10 @@ struct VRVulkanTextureArrayData_t : VRVulkanTextureData_t {
     uint32_t m_unArrayIndex;
     uint32_t m_unArraySize;
 };
+#pragma pack(pop)
+
+static_assert(sizeof(VRVulkanTextureData_t) == 60, "VRVulkanTextureData_t Linux #pragma pack(4) ABI mismatch");
+static_assert(sizeof(VRVulkanTextureArrayData_t) == 68, "VRVulkanTextureArrayData_t Linux #pragma pack(4) ABI mismatch");
 
 static constexpr int32_t kSubmitLensDistortionAlreadyApplied = 1;
 static constexpr int32_t kSubmitTextureWithPose              = 8;
@@ -483,6 +488,10 @@ struct OpenVrState {
     int         compHandoffSlot = 9;
     void*       origCompVtbl[kMaxVtblSlots] = {};
     void*       hookCompVtbl[kMaxVtblSlots] = {};
+    void*       comp029Obj = nullptr;
+    void*       comp029GetSubmitTexFn = nullptr;
+    void*       comp029SubmitFn = nullptr;
+    bool        triedComp029 = false;
 
     struct ProjJitterSlot {
         float         jx = 0.0f;
@@ -2706,8 +2715,9 @@ static int hook_CompositorSubmit(
 
     VkFormat appFmt = VK_FORMAT_UNDEFINED, unormFmt = VK_FORMAT_UNDEFINED;
     bool isSrgb = false;
-    if (vd->m_nImage == 0 || vd->m_pDevice == VK_NULL_HANDLE || vd->m_pQueue == VK_NULL_HANDLE ||
-        vd->m_nWidth < 64 || vd->m_nHeight < 64 || !classifyVkFmt(vd->m_nFormat, appFmt, unormFmt, isSrgb)) {
+    if (vd->m_nImage == 0 || vd->m_pDevice == VK_NULL_HANDLE || vd->m_pPhysicalDevice == VK_NULL_HANDLE ||
+        vd->m_pInstance == VK_NULL_HANDLE || vd->m_pQueue == VK_NULL_HANDLE ||
+        vd->m_nWidth < 384 || vd->m_nHeight < 384 || !classifyVkFmt(vd->m_nFormat, appFmt, unormFmt, isSrgb)) {
         return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
     }
 
@@ -2732,14 +2742,16 @@ static int hook_CompositorSubmit(
     int32_t srcY = static_cast<int32_t>(static_cast<float>(vd->m_nHeight) * vLo + 0.5f);
     uint32_t eyeInW = static_cast<uint32_t>(static_cast<float>(vd->m_nWidth)  * (uHi - uLo) + 0.5f);
     uint32_t eyeInH = static_cast<uint32_t>(static_cast<float>(vd->m_nHeight) * (vHi - vLo) + 0.5f);
-    if (eyeInW < 64 || eyeInH < 64) {
+    if (eyeInW < 384 || eyeInH < 384) {
         return origSubmit(self, eEye, pTexture, pBounds, nSubmitFlags);
     }
 
     VkImage outVkImg = VK_NULL_HANDLE;
     uint32_t outW = 0, outH = 0;
     float eyeGazeTanX = 0.0f, eyeGazeTanY = 0.0f;
+    void* zcCompObj = nullptr;
     void* getSubmitTexPtr = nullptr;
+    void* zcSubmitPtr = nullptr;
     int32_t snapDispMode = DISP_SGSR1;
     int32_t snapCompareMode = COMPARE_FGPU;
     int32_t snapRoiLowPx = 616;
@@ -2814,11 +2826,34 @@ static int hook_CompositorSubmit(
         }
         gSt.submittedW = (outW > 0) ? outW : eyeInW;
         gSt.submittedH = (outW > 0) ? outH : eyeInH;
-        // Phase 3 Zero-Copy GetSubmitTexture is now active for ALL upscaled modes including SGSR 2!
-        if (outW > 0 && gSt.zeroCopyOn && gSt.zcWarmupFrames == 0 &&
-            gSt.compVer >= 29 && self == gSt.compObj &&
-            gSt.origCompVtbl[5] != nullptr) {
-            getSubmitTexPtr = gSt.origCompVtbl[5];
+        // Phase 3 Zero-Copy GetSubmitTexture is active for ALL upscaled modes including SGSR 2,
+        // and bridges <029 apps (Unity XRSDKOpenVR / UE4 OpenVRv1_5_17) through host IVRCompositor_029!
+        if (outW > 0 && gSt.zeroCopyOn && gSt.zcWarmupFrames == 0 && self == gSt.compObj) {
+            if (gSt.compVer >= 29 && gSt.origCompVtbl[5] != nullptr && gSt.origCompVtbl[6] != nullptr) {
+                zcCompObj = self;
+                getSubmitTexPtr = gSt.origCompVtbl[5];
+                zcSubmitPtr = gSt.origCompVtbl[6];
+            } else if (gSt.compVer < 29) {
+                if (!gSt.triedComp029 && gSt.coreObj && gSt.origCoreVtbl[3]) {
+                    gSt.triedComp029 = true;
+                    using PFN_GetGen = void* (*)(void*, const char*, int*);
+                    int err29 = 0;
+                    void* c29 = reinterpret_cast<PFN_GetGen>(gSt.origCoreVtbl[3])(gSt.coreObj, "IVRCompositor_029", &err29);
+                    if (c29 && err29 == 0) {
+                        void** vt29 = *reinterpret_cast<void***>(c29);
+                        if (vt29 && vt29 != gSt.hookCompVtbl && vt29[5] != nullptr && vt29[6] != nullptr) {
+                            gSt.comp029Obj = c29;
+                            gSt.comp029GetSubmitTexFn = vt29[5];
+                            gSt.comp029SubmitFn = vt29[6];
+                        }
+                    }
+                }
+                if (gSt.comp029Obj && gSt.comp029GetSubmitTexFn && gSt.comp029SubmitFn) {
+                    zcCompObj = gSt.comp029Obj;
+                    getSubmitTexPtr = gSt.comp029GetSubmitTexFn;
+                    zcSubmitPtr = gSt.comp029SubmitFn;
+                }
+            }
         }
 
         snapDispMode = gSt.dispMode;
@@ -2880,7 +2915,7 @@ static int hook_CompositorSubmit(
 
     // Phase 3 Zero-Copy: acquire SteamVR's shared CVRSharedVulkanTexture outside SpinGuard
     uint64_t zcBorrowedImg = 0;
-    if (getSubmitTexPtr != nullptr) {
+    if (getSubmitTexPtr != nullptr && zcCompObj != nullptr) {
         VRVulkanTextureData_t descVd = *vd;
         descVd.m_nWidth = outW;
         descVd.m_nHeight = outH;
@@ -2897,7 +2932,7 @@ static int hook_CompositorSubmit(
         bool needsFlush = false;
         using PFN_GetSubmitTex = int (*)(void*, Texture_t*, bool*, int, const Texture_t*, const VRTextureBounds_t*, int);
         int zcRc = reinterpret_cast<PFN_GetSubmitTex>(getSubmitTexPtr)(
-            self, &borrowedTex, &needsFlush, eEye, descTex, passBounds, cleanFlags);
+            zcCompObj, &borrowedTex, &needsFlush, eEye, descTex, passBounds, cleanFlags);
         if (zcRc == 0 && borrowedVd.m_nImage != 0 && borrowedVd.m_nImage != vd->m_nImage &&
             borrowedVd.m_pDevice == vd->m_pDevice &&
             borrowedVd.m_nWidth == outW && borrowedVd.m_nHeight == outH &&
@@ -3427,7 +3462,9 @@ static int hook_CompositorSubmit(
     auto* modTex = reinterpret_cast<Texture_t*>(modTexStorage);
     modTex->handle = &outVd;
 
-    int rc = origSubmit(self, eEye, modTex, passBounds, cleanFlags);
+    int rc = (useZeroCopy && zcSubmitPtr != nullptr && zcCompObj != nullptr)
+                 ? reinterpret_cast<PFN_Submit>(zcSubmitPtr)(zcCompObj, eEye, modTex, passBounds, cleanFlags)
+                 : origSubmit(self, eEye, modTex, passBounds, cleanFlags);
 
     char telemDst[256] = {};
     char telemBuf[1024] = {};
@@ -3481,6 +3518,10 @@ static void hook_CoreCleanup(void* self) {
         gSt.eyeBlinkHoldFrames = 0;
         gSt.compObj = nullptr;
         gSt.compVer = 0;
+        gSt.comp029Obj = nullptr;
+        gSt.comp029GetSubmitTexFn = nullptr;
+        gSt.comp029SubmitFn = nullptr;
+        gSt.triedComp029 = false;
         gSt.projFifoWrite = gSt.projFifoRead = 0;
         gSt.lastProjEye = -1;
     }

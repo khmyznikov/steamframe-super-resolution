@@ -1027,7 +1027,8 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     if (runtime == GameRuntime::FlatTheater) {
         const char* tasksetFlat = cpuAffinity ? "taskset -c 2-7 " : "";
         return strfmt(
-            "SF_VR_ENABLE_FLAT_VRS=1 SF_VR_FLAT_APPID=%u SF_VR_FLAT_DIR=%s %s%%command%%",
+            "SF_VR_ENABLE_FLAT_VRS=1 SF_VR_FLAT_APPID=%u SF_VR_FLAT_DIR=%s "
+            "DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\" %s%%command%%",
             appid, paths.flatAppDirHost(appid).c_str(), tasksetFlat);
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
@@ -1081,6 +1082,7 @@ bool hasAnySrlLaunchMarker(const std::string& opts) {
            opts.find("SF_VR_TELEMETRY_FILE=") != std::string::npos ||
            opts.find("SF_VR_FLAT_APPID=") != std::string::npos ||
            opts.find("SF_VR_FLAT_DIR=") != std::string::npos ||
+           opts.find("dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1") != std::string::npos ||
            opts.find("SF_VR_ENGINE_PROFILE=") != std::string::npos ||
            opts.find("LEPTON_ENV_SF_VR_") != std::string::npos ||
            opts.find("LEPTON_ENV_FDM_DEBUG=") != std::string::npos ||
@@ -1117,6 +1119,7 @@ std::string stripSrlLaunchOptions(const std::string& opts) {
             startsWith(t, "LEPTON_ENV_FOVE_LEVEL=") ||
             t == "FEX_PROFILESTATS=0" ||
             t == "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7" ||
+            t == "DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\"" ||
             t == "-nouserclip") {
             continue;
         }

@@ -55,7 +55,7 @@ SfFlatConfig readFlatLiveConfig(const HudPaths& paths, uint32_t appid) {
     cfg.enabled = true;
     cfg.mode = SF_FLAT_MODE_THEATER_VRS;
     cfg.eyetrack = true;
-    cfg.foveaDeg = 11.0f;
+    cfg.foveaDeg = 13.0f;
     cfg.midDeg = 24.0f;
     cfg.maxFragment = 2u;
     std::string text;
@@ -343,9 +343,8 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
     std::memcpy(pkt.screenAxisV, samp.screenAxisV, sizeof(pkt.screenAxisV));
     std::memcpy(pkt.contentRect, samp.contentRect, sizeof(pkt.contentRect));
 
-    // Feed-forward gaze velocity lead (~22 ms lookahead) + dynamic saccade dilation (0 ms attack, 115 ms decay)
-    // to compensate for the ~25-33 ms DXVK -> Wayland -> Gamescope -> vrcompositor Theater presentation queue.
-    float dynamicBoostDeg = 0.0f;
+    // Feed-forward gaze velocity lead (~20 ms lookahead, 15 deg/s deadzone, <= 4.5 deg cap).
+    // Cone angle (cosFovea / cosMid) stays 100% constant during eye motion so the circle never ripples/pulses!
     if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
         if (active_.hasPrevGaze && pkt.sampleMonoNs > active_.prevGazeNs) {
             double dt = static_cast<double>(pkt.sampleMonoNs - active_.prevGazeNs) * 1e-9;
@@ -356,15 +355,14 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
                 dotPrev = std::max(-1.0f, std::min(1.0f, dotPrev));
                 double dAngDeg = std::acos(static_cast<double>(dotPrev)) * (180.0 / 3.14159265358979323846);
                 float instDegS = static_cast<float>(std::min(700.0, dAngDeg / dt));
-                active_.smoothSpeedDegS = 0.55f * instDegS + 0.45f * active_.smoothSpeedDegS;
+                active_.smoothSpeedDegS = 0.50f * instDegS + 0.50f * active_.smoothSpeedDegS;
 
                 float invDt = static_cast<float>(1.0 / dt);
-                active_.velVec[0] = 0.55f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.45f * active_.velVec[0];
-                active_.velVec[1] = 0.55f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.45f * active_.velVec[1];
-                active_.velVec[2] = 0.55f * ((samp.gazeDir[2] - active_.prevGazeDir[2]) * invDt) + 0.45f * active_.velVec[2];
+                active_.velVec[0] = 0.50f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.50f * active_.velVec[0];
+                active_.velVec[1] = 0.50f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.50f * active_.velVec[1];
+                active_.velVec[2] = 0.50f * ((samp.gazeDir[2] - active_.prevGazeDir[2]) * invDt) + 0.50f * active_.velVec[2];
 
-                // 1. Velocity lead along tangent direction (12 deg/s deadzone prevents jitter while fixated)
-                float effSpeed = std::max(0.0f, active_.smoothSpeedDegS - 12.0f);
+                float effSpeed = std::max(0.0f, active_.smoothSpeedDegS - 15.0f);
                 if (effSpeed > 0.0f) {
                     float vgDot = active_.velVec[0] * samp.gazeDir[0] +
                                   active_.velVec[1] * samp.gazeDir[1] +
@@ -375,7 +373,7 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
                         active_.velVec[2] - vgDot * samp.gazeDir[2],
                     };
                     if (sfNormalize3(tang)) {
-                        float leadRad = std::min(0.10472f, effSpeed * (3.14159265f / 180.0f) * 0.022f);  // <= 6.0 deg
+                        float leadRad = std::min(0.07854f, effSpeed * (3.14159265f / 180.0f) * 0.020f);  // <= 4.5 deg
                         float cL = std::cos(leadRad), sL = std::sin(leadRad);
                         float pred[3] = {
                             cL * samp.gazeDir[0] + sL * tang[0],
@@ -384,7 +382,6 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
                         };
                         if (sfNormalize3(pred)) {
                             std::memcpy(pkt.gazeDirection, pred, sizeof(pkt.gazeDirection));
-                            // Project predicted gaze ray onto anchored screen plane so UV reticle stays locked to cone
                             const float* U = samp.screenAxisU;
                             const float* V = samp.screenAxisV;
                             float nx = U[1] * V[2] - U[2] * V[1];
@@ -409,36 +406,21 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
                         }
                     }
                 }
-
-                // 2. Dynamic saccade cone dilation: instant bloom on fast eye flicks, 115 ms smooth settle
-                float targetBoost = std::min(9.5f, std::max(0.0f, (active_.smoothSpeedDegS - 32.0f) * 0.036f));
-                if (targetBoost >= active_.saccadeBoostDeg) {
-                    active_.saccadeBoostDeg = targetBoost;
-                } else {
-                    active_.saccadeBoostDeg *= std::exp(-static_cast<float>(dt) / 0.115f);
-                }
             } else {
                 active_.smoothSpeedDegS = 0.0f;
                 active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
-                active_.saccadeBoostDeg = 4.5f;  // brief bloom when returning from blink / off-screen
             }
-        } else {
-            active_.smoothSpeedDegS = 0.0f;
-            active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
-            active_.saccadeBoostDeg = 4.5f;
         }
         std::memcpy(active_.prevGazeDir, samp.gazeDir, sizeof(active_.prevGazeDir));
         active_.prevGazeNs = pkt.sampleMonoNs;
         active_.hasPrevGaze = true;
-        dynamicBoostDeg = active_.saccadeBoostDeg;
     } else {
         active_.hasPrevGaze = false;
         active_.smoothSpeedDegS = 0.0f;
-        active_.saccadeBoostDeg = 0.0f;
     }
 
-    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.5f + dynamicBoostDeg);
-    pkt.cosMid = sfCosDegClamped(active_.cfg.midDeg + 1.5f + dynamicBoostDeg * 0.75f);
+    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.0f);
+    pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + 1.0f);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
 }

@@ -340,88 +340,17 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         }
     }
 
-    // 5. Measure TRUE world-space screen tangent basis directly via 2x2 finite-difference Jacobian
-    //    of ComputeOverlayIntersection! Unlike GetOverlayWidthInMeters / GetTransformForOverlayCoordinates
-    //    (which ignore SteamVR's DashboardScale / Theater window resize), ComputeOverlayIntersection
-    //    reflects the exact scaled world geometry, distance, tilt, and local curvature in real time.
-    const float hmdRight[3] = {
-        hmdPose.mDeviceToAbsoluteTracking.m[0][0],
-        hmdPose.mDeviceToAbsoluteTracking.m[1][0],
-        hmdPose.mDeviceToAbsoluteTracking.m[2][0],
-    };
-    const float hmdUp[3] = {
-        hmdPose.mDeviceToAbsoluteTracking.m[0][1],
-        hmdPose.mDeviceToAbsoluteTracking.m[1][1],
-        hmdPose.mDeviceToAbsoluteTracking.m[2][1],
-    };
-    auto probeHit = [&](float stepR, float stepU, float ptOut[3], float& uGameOut, float& vGameOut) -> bool {
-        float dir[3] = {
-            out.gazeDir[0] + stepR * hmdRight[0] + stepU * hmdUp[0],
-            out.gazeDir[1] + stepR * hmdRight[1] + stepU * hmdUp[1],
-            out.gazeDir[2] + stepR * hmdRight[2] + stepU * hmdUp[2],
-        };
-        if (!sfNormalize3(dir)) return false;
-        ovr::VROverlayIntersectionParams_t p{
-            {out.eyeOrigin[0], out.eyeOrigin[1], out.eyeOrigin[2]},
-            {dir[0], dir[1], dir[2]},
-            ovr::TrackingUniverseStanding,
-        };
-        ovr::VROverlayIntersectionResults_t r{};
-        if (!fn.ComputeOverlayIntersection(ov, &p, &r) || r.fDistance <= 0.05f || r.fDistance >= 250.0f) {
-            return false;
-        }
-        ptOut[0] = r.vPoint.v[0];
-        ptOut[1] = r.vPoint.v[1];
-        ptOut[2] = r.vPoint.v[2];
-        sfOverlayUvToVulkanUv(r.vUVs.v[0], r.vUVs.v[1], uGameOut, vGameOut);
-        return true;
-    };
-
-    // Step ~1.0 deg inward toward UV center (0.5, 0.5) so probes stay inside the window even near borders
-    const float kStepTan = 0.017455f;
-    const float signR = (out.gazeGameUV[0] > 0.5f) ? -1.0f : 1.0f;
-    const float signU = (out.gazeGameUV[1] < 0.5f) ? -1.0f : 1.0f;  // vGame=0 is top, so step -up when vGame < 0.5
-    float pt1[3] = {}, u1 = 0.0f, v1 = 0.0f;
-    float pt2[3] = {}, u2 = 0.0f, v2 = 0.0f;
-    bool gotH = probeHit(signR * kStepTan, 0.0f, pt1, u1, v1) ||
-                probeHit(-signR * kStepTan, 0.0f, pt1, u1, v1) ||
-                probeHit(signR * 0.0045f, 0.0f, pt1, u1, v1);
-    bool gotV = probeHit(0.0f, signU * kStepTan, pt2, u2, v2) ||
-                probeHit(0.0f, -signU * kStepTan, pt2, u2, v2) ||
-                probeHit(0.0f, signU * 0.0045f, pt2, u2, v2);
-
-    if (gotH && gotV &&
-        sfBuildJacobianScreenBasis(hitPt, out.gazeGameUV[0], out.gazeGameUV[1],
-                                   pt1, u1, v1, pt2, u2, v2,
-                                   out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
-        float wLen = std::sqrt(out.screenAxisU[0] * out.screenAxisU[0] +
-                               out.screenAxisU[1] * out.screenAxisU[1] +
-                               out.screenAxisU[2] * out.screenAxisU[2]);
-        float hLen = std::sqrt(out.screenAxisV[0] * out.screenAxisV[0] +
-                               out.screenAxisV[1] * out.screenAxisV[1] +
-                               out.screenAxisV[2] * out.screenAxisV[2]);
-        if (wLen > 0.05f && hLen > 0.05f) {
-            cachedRightUnit_[0] = out.screenAxisU[0] / wLen;
-            cachedRightUnit_[1] = out.screenAxisU[1] / wLen;
-            cachedRightUnit_[2] = out.screenAxisU[2] / wLen;
-            cachedUpUnit_[0] = -out.screenAxisV[0] / hLen;
-            cachedUpUnit_[1] = -out.screenAxisV[1] / hLen;
-            cachedUpUnit_[2] = -out.screenAxisV[2] / hLen;
-            cachedWidthM_ = wLen;
-            cachedHeightM_ = hLen;
-            cachedTheaterHandle_ = ov;
-            cachedTheaterKey_ = chosenKey;
-        }
-        out.mappingValid = true;
-        return true;
-    }
-
-    // Fallback to cached Jacobian basis or GetTransformForOverlayCoordinates if a border probe missed
+    // 5. Refresh physical screen tangent basis at ~8 Hz around the FIXED screen center (not the moving gaze ray!)
+    //    so eye movements cause 0.0% size ripple, while window resizes (DashboardScale) snap within 125 ms.
     double now = monoMs();
-    if (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_ || (now - lastBasisSampleMs_) >= 250.0) {
+    if (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_ || (now - lastBasisSampleMs_) >= 125.0) {
+        const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
         cachedTheaterHandle_ = ov;
         cachedTheaterKey_ = chosenKey;
         lastBasisSampleMs_ = now;
+
+        // Shoot symmetric central-difference rays around the screen center (or current hit on first sample)
+        float refDir[3] = {out.gazeDir[0], out.gazeDir[1], out.gazeDir[2]};
         if (fn.GetTransformForOverlayCoordinates) {
             ovr::HmdVector2_t ms{1.0f, 1.0f};
             if (fn.GetOverlayMouseScale) {
@@ -429,26 +358,91 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
                 if (ms.v[0] <= 0.0f) ms.v[0] = 1.0f;
                 if (ms.v[1] <= 0.0f) ms.v[1] = 1.0f;
             }
-            ovr::HmdMatrix34_t xL{}, xR{}, xB{}, xT{};
-            if (fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding, {0.25f * ms.v[0], 0.50f * ms.v[1]}, &xL) == ovr::VROverlayError_None &&
-                fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding, {0.75f * ms.v[0], 0.50f * ms.v[1]}, &xR) == ovr::VROverlayError_None &&
-                fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding, {0.50f * ms.v[0], 0.25f * ms.v[1]}, &xB) == ovr::VROverlayError_None &&
-                fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding, {0.50f * ms.v[0], 0.75f * ms.v[1]}, &xT) == ovr::VROverlayError_None) {
-                float rx = (xR.m[0][3] - xL.m[0][3]) * 2.0f;
-                float ry = (xR.m[1][3] - xL.m[1][3]) * 2.0f;
-                float rz = (xR.m[2][3] - xL.m[2][3]) * 2.0f;
-                float ux = (xT.m[0][3] - xB.m[0][3]) * 2.0f;
-                float uy = (xT.m[1][3] - xB.m[1][3]) * 2.0f;
-                float uz = (xT.m[2][3] - xB.m[2][3]) * 2.0f;
-                float wLen = std::sqrt(rx * rx + ry * ry + rz * rz);
-                float hLen = std::sqrt(ux * ux + uy * uy + uz * uz);
-                if (wLen > 0.1f && hLen > 0.1f) {
-                    cachedRightUnit_[0] = rx / wLen;
-                    cachedRightUnit_[1] = ry / wLen;
-                    cachedRightUnit_[2] = rz / wLen;
-                    cachedUpUnit_[0] = ux / hLen;
-                    cachedUpUnit_[1] = uy / hLen;
-                    cachedUpUnit_[2] = uz / hLen;
+            ovr::HmdMatrix34_t xC{};
+            if (fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding,
+                                                     {0.50f * ms.v[0], 0.50f * ms.v[1]}, &xC) == ovr::VROverlayError_None) {
+                float cd[3] = {
+                    xC.m[0][3] - out.eyeOrigin[0],
+                    xC.m[1][3] - out.eyeOrigin[1],
+                    xC.m[2][3] - out.eyeOrigin[2],
+                };
+                if (sfNormalize3(cd)) {
+                    ovr::VROverlayIntersectionParams_t cp{
+                        {out.eyeOrigin[0], out.eyeOrigin[1], out.eyeOrigin[2]},
+                        {cd[0], cd[1], cd[2]},
+                        ovr::TrackingUniverseStanding,
+                    };
+                    ovr::VROverlayIntersectionResults_t cr{};
+                    if (fn.ComputeOverlayIntersection(ov, &cp, &cr) && cr.fDistance > 0.05f && cr.fDistance < 250.0f) {
+                        refDir[0] = cd[0];
+                        refDir[1] = cd[1];
+                        refDir[2] = cd[2];
+                    }
+                }
+            }
+        }
+
+        const float hmdRight[3] = {
+            hmdPose.mDeviceToAbsoluteTracking.m[0][0],
+            hmdPose.mDeviceToAbsoluteTracking.m[1][0],
+            hmdPose.mDeviceToAbsoluteTracking.m[2][0],
+        };
+        const float hmdUp[3] = {
+            hmdPose.mDeviceToAbsoluteTracking.m[0][1],
+            hmdPose.mDeviceToAbsoluteTracking.m[1][1],
+            hmdPose.mDeviceToAbsoluteTracking.m[2][1],
+        };
+        auto probeRef = [&](float stepR, float stepU, float ptOut[3], float& uGameOut, float& vGameOut) -> bool {
+            float dir[3] = {
+                refDir[0] + stepR * hmdRight[0] + stepU * hmdUp[0],
+                refDir[1] + stepR * hmdRight[1] + stepU * hmdUp[1],
+                refDir[2] + stepR * hmdRight[2] + stepU * hmdUp[2],
+            };
+            if (!sfNormalize3(dir)) return false;
+            ovr::VROverlayIntersectionParams_t p{
+                {out.eyeOrigin[0], out.eyeOrigin[1], out.eyeOrigin[2]},
+                {dir[0], dir[1], dir[2]},
+                ovr::TrackingUniverseStanding,
+            };
+            ovr::VROverlayIntersectionResults_t r{};
+            if (!fn.ComputeOverlayIntersection(ov, &p, &r) || r.fDistance <= 0.05f || r.fDistance >= 250.0f) {
+                return false;
+            }
+            ptOut[0] = r.vPoint.v[0];
+            ptOut[1] = r.vPoint.v[1];
+            ptOut[2] = r.vPoint.v[2];
+            sfOverlayUvToVulkanUv(r.vUVs.v[0], r.vUVs.v[1], uGameOut, vGameOut);
+            return true;
+        };
+
+        float pC[3] = {}, uC = 0.0f, vC = 0.0f;
+        float pR[3] = {}, uR = 0.0f, vR = 0.0f;
+        float pU[3] = {}, uU = 0.0f, vU = 0.0f;
+        const float kCalibTan = 0.035f;  // ~2.0 deg baseline around fixed screen center
+        bool okC = probeRef(0.0f, 0.0f, pC, uC, vC);
+        bool sgnR = (uC > 0.5f) ? -1.0f : 1.0f;
+        bool sgnU = (vC < 0.5f) ? -1.0f : 1.0f;
+        float sr = (uC > 0.5f) ? -kCalibTan : kCalibTan;
+        float su = (vC < 0.5f) ? -kCalibTan : kCalibTan;
+        (void)sgnR; (void)sgnU;
+        bool okR = okC && (probeRef(sr, 0.0f, pR, uR, vR) || probeRef(-sr, 0.0f, pR, uR, vR));
+        bool okU = okC && (probeRef(0.0f, su, pU, uU, vU) || probeRef(0.0f, -su, pU, uU, vU));
+
+        float jO[3] = {}, jU[3] = {}, jV[3] = {};
+        if (okR && okU && sfBuildJacobianScreenBasis(pC, uC, vC, pR, uR, vR, pU, uU, vU, jO, jU, jV)) {
+            float wLen = std::sqrt(jU[0] * jU[0] + jU[1] * jU[1] + jU[2] * jU[2]);
+            float hLen = std::sqrt(jV[0] * jV[0] + jV[1] * jV[1] + jV[2] * jV[2]);
+            if (wLen > 0.05f && hLen > 0.05f) {
+                cachedRightUnit_[0] = jU[0] / wLen;
+                cachedRightUnit_[1] = jU[1] / wLen;
+                cachedRightUnit_[2] = jU[2] / wLen;
+                cachedUpUnit_[0] = -jV[0] / hLen;
+                cachedUpUnit_[1] = -jV[1] / hLen;
+                cachedUpUnit_[2] = -jV[2] / hLen;
+                // Hysteresis lock: ignore <2.5% micro-noise so circle diameter stays 100% rock-steady,
+                // while snapping immediately when the user resizes the window (>2.5% change).
+                float relDiff = std::fabs(wLen - cachedWidthM_) / std::max(cachedWidthM_, 0.05f);
+                if (handleChanged || relDiff > 0.025f) {
                     cachedWidthM_ = wLen;
                     cachedHeightM_ = hLen;
                 }

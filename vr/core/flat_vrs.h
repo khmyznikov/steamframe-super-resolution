@@ -81,7 +81,10 @@ static inline void sfFlatVrsGenerateFixedCenterMap(
             if (d2 <= r1Sq) {
                 b = kSfFlatVrsRate1x1;
                 ++c1;
-            } else if (d2 <= r2Sq || outerByte == kSfFlatVrsRate2x2) {
+            } else if (d2 <= r2Sq) {
+                b = (outerByte == kSfFlatVrsRate4x4) ? kSfFlatVrsRate2x2 : kSfFlatVrsRate2x1;
+                ++c2;
+            } else if (outerByte == kSfFlatVrsRate2x2) {
                 b = kSfFlatVrsRate2x2;
                 ++c2;
             } else {
@@ -165,15 +168,18 @@ static inline void sfFlatVrsGenerateAngularMap(
                 float q2  = rowX * rowX + rowY * rowY + rowZ * rowZ;
                 if (dot > 0.0f && (dot * dot) >= (cosFovSq * q2)) {
                     b = kSfFlatVrsRate1x1;
-                } else if (outerByte == kSfFlatVrsRate2x2 || (dot > 0.0f && (dot * dot) >= (cosMidSq * q2))) {
+                } else if (dot > 0.0f && (dot * dot) >= (cosMidSq * q2)) {
+                    // Balanced uses a gentle 2x1 (full vertical res) parafoveal transition ring before outer 2x2
+                    b = (outerByte == kSfFlatVrsRate4x4) ? kSfFlatVrsRate2x2 : kSfFlatVrsRate2x1;
+                } else if (outerByte == kSfFlatVrsRate2x2) {
                     b = kSfFlatVrsRate2x2;
                 } else {
                     b = kSfFlatVrsRate4x4;
                 }
             }
             if (b == kSfFlatVrsRate1x1) ++c1;
-            else if (b == kSfFlatVrsRate2x2) ++c2;
-            else ++c4;
+            else if (b == kSfFlatVrsRate4x4) ++c4;
+            else ++c2;
             rowDst[tx] = b;
 
             rowX += stepUx;

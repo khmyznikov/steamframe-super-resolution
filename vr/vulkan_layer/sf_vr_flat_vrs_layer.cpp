@@ -318,6 +318,7 @@ struct InstanceSlot {
     PFN_vkGetPhysicalDeviceMemoryProperties        GetMemProps = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties   GetQueueProps = nullptr;
     PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetShadingRates = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR  GetSurfCaps = nullptr;
 };
 
 struct ImageMeta {
@@ -930,6 +931,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(
             s.GetMemProps     = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(nextGipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties"));
             s.GetQueueProps   = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(nextGipa(*pInstance, "vkGetPhysicalDeviceQueueFamilyProperties"));
             s.GetShadingRates = reinterpret_cast<PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR>(nextGipa(*pInstance, "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+            s.GetSurfCaps     = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(nextGipa(*pInstance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
             break;
         }
     }
@@ -1502,13 +1504,46 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
     const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain
 ) {
     PFN_vkCreateSwapchainKHR pfn = nullptr;
+    VkPhysicalDevice physDev = VK_NULL_HANDLE;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR pfnSurfCaps = nullptr;
+    bool allowed = false;
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
-        if (d) pfn = d->CreateSwapchainKHR;
+        if (d) {
+            pfn = d->CreateSwapchainKHR;
+            physDev = d->physDev;
+            allowed = d->allowedProcess;
+            if (d->inst) pfnSurfCaps = d->inst->GetSurfCaps;
+        }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = pfn(device, pCreateInfo, pAllocator, pSwapchain);
+
+    // Trim redundant extra FIFO backbuffers (e.g. DXVK's minImageCount+1 = 4) down to surface minimum
+    // so eye-tracked VRS frames don't sit behind extra pre-rendered FIFO frames in Gamescope.
+    VkSwapchainCreateInfoKHR trimmedSci{};
+    const VkSwapchainCreateInfoKHR* useSci = pCreateInfo;
+    if (allowed && pCreateInfo && pCreateInfo->surface != VK_NULL_HANDLE &&
+        pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR &&
+        pCreateInfo->minImageCount > 2u && physDev != VK_NULL_HANDLE && pfnSurfCaps) {
+        VkSurfaceCapabilitiesKHR caps{};
+        if (pfnSurfCaps(physDev, pCreateInfo->surface, &caps) == VK_SUCCESS) {
+            uint32_t targetCount = caps.minImageCount > 2u ? caps.minImageCount : 2u;
+            if (caps.maxImageCount > 0u && targetCount > caps.maxImageCount) {
+                targetCount = caps.maxImageCount;
+            }
+            if (targetCount < pCreateInfo->minImageCount) {
+                trimmedSci = *pCreateInfo;
+                trimmedSci.minImageCount = targetCount;
+                useSci = &trimmedSci;
+            }
+        }
+    }
+
+    VkResult r = pfn(device, useSci, pAllocator, pSwapchain);
+    if (r != VK_SUCCESS && useSci != pCreateInfo) {
+        r = pfn(device, pCreateInfo, pAllocator, pSwapchain);
+    }
     if (r != VK_SUCCESS || !pCreateInfo || !pSwapchain) return r;
 
     uint32_t w = pCreateInfo->imageExtent.width;

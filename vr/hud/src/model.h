@@ -211,6 +211,8 @@ struct GameInfo {
     std::string name;
     std::string installDir;
     GameRuntime runtime = GameRuntime::HostProton;
+    GameRuntime nativeVrRuntime = GameRuntime::HostProton;  // preserved VR runtime for hybrid VR+Flat titles
+    bool supportsHybridFlat = false;  // true when Steam defines both VR and Flat desktop launch options
     bool dualXrAndOvr = false;     // true when install tree ships both openxr_loader and openvr_api
     SfEngineProfile engineProfile = SF_ENGINE_GENERIC;
     bool enabled = false;
@@ -289,6 +291,10 @@ public:
     void clearOrigFlatRes(uint32_t appid);
     std::string flatRes(uint32_t appid, const std::string& defaultVal = "1920x1080") const;
     void setFlatRes(uint32_t appid, const std::string& res);
+    std::string preferredTargetMode(uint32_t appid) const;  // "" (auto), "vr", or "flat"
+    void setPreferredTargetMode(uint32_t appid, const std::string& mode);
+    bool supportsHybrid(uint32_t appid) const;
+    void setSupportsHybrid(uint32_t appid, bool hybrid);
     const Json& json() const { return db_; }
 
 private:

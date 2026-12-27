@@ -11,6 +11,9 @@
 
 namespace sfhud {
 
+// Bit flag OR'd into getPrimaryVrLaunchTypes result when an app has both VR and non-VR flat launch options.
+inline constexpr int kLaunchFlagHasFlat = 0x100;
+
 class LaunchOptionsClient {
 public:
     virtual ~LaunchOptionsClient() = default;

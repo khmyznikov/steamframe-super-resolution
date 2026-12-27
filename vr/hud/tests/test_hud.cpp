@@ -673,6 +673,7 @@ struct FakeBridge : SteamVrBridge {
 struct FakeLaunchOptions : LaunchOptionsClient {
     std::map<uint32_t, std::string> opts;
     uint32_t launchedFlatAppId = 0;
+    uint32_t launchedVrCefAppId = 0;
     bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string&) override {
         for (uint32_t id : ids)
             if (opts.count(id)) out[id] = opts[id];
@@ -685,6 +686,10 @@ struct FakeLaunchOptions : LaunchOptionsClient {
     bool set(uint32_t id, const std::string& o, std::string& verified, std::string&) override {
         opts[id] = o;
         verified = o;
+        return true;
+    }
+    bool launchGame(uint32_t appid, std::string&) override {
+        launchedVrCefAppId = appid;
         return true;
     }
     bool launchFlatGame(uint32_t appid, std::string&) override {
@@ -1737,10 +1742,18 @@ static void testFlatTheaterSessionAndUi() {
     put(p.steamRoot + "/steamapps/common/Redout/Engine/Binaries/ThirdParty/OpenVR/openvr_api.dll", "dll");
     put(p.steamRoot + "/steamapps/common/Redout/Engine/Binaries/ThirdParty/OpenXR/openxr_loader.dll", "dll");
 
+    // Also add Hybrid VR+Flat title Ragnarock (1345820): OpenVR DLL + Steam reports both VR (eType=5) & Flat (0x100)
+    put(p.steamRoot + "/steamapps/appmanifest_1345820.acf", acf(1345820, "Ragnarock", "Ragnarock"));
+    put(p.steamRoot + "/steamapps/common/Ragnarock/Ragnarock.exe", "pe");
+    put(p.steamRoot + "/steamapps/common/Ragnarock/Engine/Binaries/ThirdParty/OpenVR/openvr_api.dll", "dll");
+    put(p.layerBuildDir + "/" + kOpenVrShimSoName, "ELF_OVR");
+    put(p.layerBuildDir + "/" + kVkCompositorSoName, "ELF_COMP");
+
     FakeBridge vr;
     FakeLaunchOptions lo;
     lo.opts[1544360] = "-windowed %command% -dx11";
-    lo.vrTypes[517710] = 0;  // Steam reports exclusively flat launch options (bIsVRLaunchOption == 0)
+    lo.vrTypes[517710] = 0;                        // Flat-only Steam launch options
+    lo.vrTypes[1345820] = 5 | kLaunchFlagHasFlat;  // Hybrid OpenVR + Flat launch options
 
     FontAtlas font;
     font.loadBuiltin();
@@ -1753,16 +1766,61 @@ static void testFlatTheaterSessionAndUi() {
 
     const GameInfo* lego = nullptr;
     const GameInfo* redout = nullptr;
+    const GameInfo* ragna = nullptr;
     for (const GameInfo& g : app.games()) {
         if (g.appid == 1544360u) lego = &g;
         if (g.appid == 517710u) redout = &g;
+        if (g.appid == 1345820u) ragna = &g;
     }
     CHECK(lego != nullptr);
     CHECK(redout != nullptr);
-    if (!lego || !redout) return;
+    CHECK(ragna != nullptr);
+    if (!lego || !redout || !ragna) return;
     CHECK(lego->runtime == GameRuntime::FlatTheater);
+    CHECK(!lego->supportsHybridFlat);
     CHECK(redout->runtime == GameRuntime::FlatTheater);
+    CHECK(ragna->runtime == GameRuntime::OpenVrLegacy);
+    CHECK(ragna->supportsHybridFlat);
     CHECK(!redout->cpuAffinity);
+
+    // Verify Hybrid VR <-> Flat mode switcher on 1345820 while enabled!
+    app.selectApp(1345820);
+    d.frame();
+    CHECK(findWidget(ui, "game.hybridmode.0").w > 0);
+    CHECK(findWidget(ui, "game.hybridmode.1").w > 0);
+    CHECK(d.click("game.enable"));  // Enable in VR mode first
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_FLAT_VRS=1") == std::string::npos);
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(lo.launchedVrCefAppId, 1345820u);  // Explicitly picks bIsVRLaunchOption via Steam CEF!
+
+    // Switch live from VR -> Flat: tears down SteamVR overrides, writes SF_VR_ENABLE_FLAT_VRS=1, unlocks 1080p!
+    CHECK(d.click("game.hybridmode.1"));
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos);
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_OPENVR=1") == std::string::npos);
+    CHECK_EQ(lo.resOverrides[1345820], std::string("1920x1080"));
+    CHECK(findWidget(ui, "flat.res.0").w > 0);
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(lo.launchedFlatAppId, 1345820u);
+    lo.launchedFlatAppId = 0u;
+
+    // Switch back Flat -> VR: restores Default flat res, writes SF_VR_ENABLE_OPENVR=1!
+    CHECK(d.click("game.hybridmode.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[1345820].find("SF_VR_ENABLE_FLAT_VRS=1") == std::string::npos);
+    CHECK_EQ(lo.resOverrides[1345820], std::string("Default"));
+    CHECK(d.click("game.enable"));  // Disable -> 100% stock!
+    app.waitJobs();
+    std::string ragStockRep;
+    CHECK(verifyAppStockState(p, 1345820, ragStockRep));
     CHECK(!lego->cpuAffinity);  // default OFF per Astra 8.4
     CHECK(!lego->enabled);
 

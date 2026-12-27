@@ -108,6 +108,7 @@ public:
     void setGameBoostPreset(GameBoostPreset preset);
     void setFlatConfig(const SfFlatConfig& c);
     void setFlatResolution(const std::string& res);
+    void setHybridFlatMode(bool wantFlat);
     void launchSelected();
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);

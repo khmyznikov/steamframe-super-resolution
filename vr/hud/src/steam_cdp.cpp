@@ -445,12 +445,12 @@ bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
 
 bool SteamCdpClient::launchFlatGame(uint32_t appid, std::string& err) {
     Json v;
-    // Prefer DX11 / Vulkan / Classic flat launch options over D3D12 (vkd3d-proton app-owned VRS) when multiple exist.
+    // Prefer DX11 / Vulkan / Classic flat launch options over D3D12 (vkd3d-proton app-owned VRS) and skip legacy OSVR/FoveVR.
     std::string expr = strfmt(
         "(async () => { let idx = -1; try { const opts = await SteamClient.Apps.GetLaunchOptionsForApp(%u);"
         " if (Array.isArray(opts) && opts.length > 0) {"
-        " const flats = opts.filter((o) => o && !o.bIsVRLaunchOption);"
         " const labelOf = (o) => String((o && o.strDescription) || '') + ' ' + String((o && o.strGameName) || '');"
+        " const flats = opts.filter((o) => o && !o.bIsVRLaunchOption && !/(osvr|fovevr)/i.test(labelOf(o)));"
         " const pref = flats.find((o) => /(dx11|d3d11|directx\\s*11|vulkan|classic)/i.test(labelOf(o))) || flats[0] || opts[0];"
         " if (pref && typeof pref.nIndex === 'number') idx = pref.nIndex; } } catch (e) {}"
         " SteamClient.Apps.RunGame(\"%u\", \"\", idx, 100); return true; })()",
@@ -463,15 +463,17 @@ bool SteamCdpClient::getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids
     if (appids.empty()) return true;
     std::string ids;
     for (uint32_t id : appids) ids += (ids.empty() ? "" : ",") + std::to_string(id);
-    // Returns vrOpt.eType (16=OpenXR, 5=OpenVR) when any VR launch option exists, or 0 when Steam defines
-    // exclusively non-VR flat launch options (e.g. UE4/UE5 flat games like Redout 517710 that ship unused OpenVR DLLs).
+    // Low byte: vrOpt.eType (16=OpenXR, 5=OpenVR, 1=generic VR) or 0 when Steam defines zero VR launch options.
+    // Bit 0x100 (kLaunchFlagHasFlat): set when Steam ALSO defines >=1 true flat desktop launch option (hybrid VR+Flat title).
     std::string expr =
         "(async () => { const ids = [" + ids +
         "]; const out = {};"
+        " const labelOf = (o) => String((o && o.strDescription) || '') + ' ' + String((o && o.strGameName) || '');"
         " for (const id of ids) { try { const opts = await SteamClient.Apps.GetLaunchOptionsForApp(id);"
         " if (Array.isArray(opts) && opts.length > 0) {"
         " const vrOpt = opts.find((o) => o && o.bIsVRLaunchOption);"
-        " if (vrOpt && typeof vrOpt.eType === 'number') out[id] = vrOpt.eType;"
+        " const hasFlat = opts.some((o) => o && !o.bIsVRLaunchOption && !/(osvr|fovevr)/i.test(labelOf(o)));"
+        " if (vrOpt && typeof vrOpt.eType === 'number') out[id] = (vrOpt.eType & 0xff) | (hasFlat ? 0x100 : 0);"
         " else if (!vrOpt) out[id] = 0; } } catch (e) {} }"
         " return out; })()";
     Json v;

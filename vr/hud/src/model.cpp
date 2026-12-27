@@ -753,6 +753,23 @@ void ProfilesDb::setFlatRes(uint32_t appid, const std::string& res) {
     rec(appid).set("flat_res", Json::string(res.empty() ? "Default" : res));
 }
 
+std::string ProfilesDb::preferredTargetMode(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).get("preferred_mode").asString("");
+}
+
+void ProfilesDb::setPreferredTargetMode(uint32_t appid, const std::string& mode) {
+    if (mode.empty()) rec(appid).erase("preferred_mode");
+    else rec(appid).set("preferred_mode", Json::string(mode));
+}
+
+bool ProfilesDb::supportsHybrid(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).get("supports_hybrid").asBool(false);
+}
+
+void ProfilesDb::setSupportsHybrid(uint32_t appid, bool hybrid) {
+    rec(appid).set("supports_hybrid", Json::boolean(hybrid));
+}
+
 namespace {
 
 bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr, uint64_t& ticks) {
@@ -1009,9 +1026,19 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.name = acf.name;
             g.installDir = idir;
             g.runtime = detectRuntime(idir, &g.dualXrAndOvr);
+            g.nativeVrRuntime = g.runtime;
+            g.supportsHybridFlat = (g.runtime != GameRuntime::LeptonAndroid && g.runtime != GameRuntime::FlatTheater) &&
+                                   db.supportsHybrid(acf.appid);
             g.engineProfile = detectEngineProfile(acf.appid, idir);
             g.launchOptions = db.lastKnownLaunchOptions(acf.appid);
             if (g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos) {
+                if (g.nativeVrRuntime != GameRuntime::FlatTheater && g.nativeVrRuntime != GameRuntime::LeptonAndroid) {
+                    g.supportsHybridFlat = true;
+                }
+                g.runtime = GameRuntime::FlatTheater;
+            } else if (g.supportsHybridFlat && db.preferredTargetMode(acf.appid) == "flat" &&
+                       g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos &&
+                       g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") == std::string::npos) {
                 g.runtime = GameRuntime::FlatTheater;
             }
             g.enabled = launchOptionsEnabled(g.launchOptions);

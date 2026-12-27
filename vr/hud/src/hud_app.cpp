@@ -201,20 +201,51 @@ void HudApp::refreshGames() {
                 std::map<uint32_t, int> launchTypes;
                 std::string typeErr;
                 if (lo->getPrimaryVrLaunchTypes(typeQueryIds, launchTypes, typeErr)) {
+                    ProfilesDb persistDb(paths.profilesJson());
+                    persistDb.load();
+                    bool dbDirty = false;
                     for (GameInfo& g : found) {
                         auto tit = launchTypes.find(g.appid);
                         if (tit == launchTypes.end()) continue;
+                        int vrType = tit->second & 0xff;
+                        bool hasFlatOpt = (tit->second & kLaunchFlagHasFlat) != 0;
                         // Steam eType: 16 = OpenXR, 5 = OpenVR, 0 = flat-only launch options (no VR launch option)
-                        if (tit->second == 0 &&
+                        if (vrType == 0 &&
                             g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos &&
                             g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") == std::string::npos) {
                             g.runtime = GameRuntime::FlatTheater;
+                            g.nativeVrRuntime = GameRuntime::FlatTheater;
+                            g.supportsHybridFlat = false;
                             g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
-                        } else if (g.dualXrAndOvr) {
-                            if (tit->second == 16) g.runtime = GameRuntime::HostProton;
-                            else if (tit->second == 5) g.runtime = GameRuntime::OpenVrLegacy;
+                        } else {
+                            if (g.dualXrAndOvr) {
+                                if (vrType == 16) g.nativeVrRuntime = GameRuntime::HostProton;
+                                else if (vrType == 5) g.nativeVrRuntime = GameRuntime::OpenVrLegacy;
+                            }
+                            if (g.nativeVrRuntime != GameRuntime::FlatTheater &&
+                                g.nativeVrRuntime != GameRuntime::LeptonAndroid) {
+                                g.supportsHybridFlat = hasFlatOpt;
+                                if (persistDb.supportsHybrid(g.appid) != hasFlatOpt) {
+                                    persistDb.setSupportsHybrid(g.appid, hasFlatOpt);
+                                    dbDirty = true;
+                                }
+                                bool activeFlat = g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos;
+                                bool activeVr = g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+                                                g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos;
+                                if (activeFlat) {
+                                    g.runtime = GameRuntime::FlatTheater;
+                                } else if (activeVr || !hasFlatOpt) {
+                                    g.runtime = g.nativeVrRuntime;
+                                } else if (persistDb.preferredTargetMode(g.appid) == "flat") {
+                                    g.runtime = GameRuntime::FlatTheater;
+                                    g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
+                                } else {
+                                    g.runtime = g.nativeVrRuntime;
+                                }
+                            }
                         }
                     }
+                    if (dbDirty) persistDb.save(nullptr);
                 }
             }
         }
@@ -304,6 +335,160 @@ void HudApp::setFlatResolution(const std::string& res) {
             } else {
                 setStatus(StatusLine::Error, "SetAppResolutionOverride failed: " + err);
             }
+        });
+    });
+}
+
+static std::string buildAppLaunchOpts(const HudPaths& paths, uint32_t appid, GameRuntime runtime,
+                                      SfEngineProfile engineProfile, bool cpuAffinity, bool gameBoost,
+                                      bool fdm, const LiveConfig& live);
+
+void HudApp::setHybridFlatMode(bool wantFlat) {
+    GameInfo* g = findGame(selected_);
+    if (!g || !g->supportsHybridFlat || enableBusy_ || launchBusy_) return;
+    GameRuntime newRt = wantFlat ? GameRuntime::FlatTheater : g->nativeVrRuntime;
+    if (g->runtime == newRt) return;
+
+    uint32_t appid = g->appid;
+    bool wasEnabled = g->enabled;
+    g->runtime = newRt;
+    if (!db_.hasCpuAffinity(appid)) {
+        g->cpuAffinity = !wantFlat;
+    }
+    db_.setPreferredTargetMode(appid, wantFlat ? "flat" : "vr");
+    db_.save(nullptr);
+
+    if (wantFlat) {
+        flatLive_ = readFlatLiveConfig(paths_, appid);
+    } else {
+        live_ = readLiveConfig(paths_, appid, &liveFromAppFile_);
+        readDiskSteamVrVideo(paths_, appid, targetPx_, hz_, &hasResOverride_);
+    }
+
+    if (!wasEnabled) {
+        setStatus(StatusLine::Info,
+                  wantFlat ? "Switched target mode to Flat Theater \xC2\xB7 Toggle ON to enable eye-tracked VRS"
+                           : "Switched target mode to 3D VR \xC2\xB7 Toggle ON to enable VR Super-Resolution");
+        return;
+    }
+
+    // Game is currently ON: cleanly tear down old mode's overrides and apply the new mode's LaunchOptions + video!
+    if (!wantFlat) {
+        flatSessions_.revokeApp(paths_, appid);
+        SfFlatConfig offCfg = flatLive_;
+        offCfg.enabled = false;
+        offCfg.mode = SF_FLAT_MODE_OFF;
+        writeFlatLiveConfig(paths_, appid, offCfg, nullptr);
+    }
+    enableBusy_ = true;
+    HudPaths paths = paths_;
+    LiveConfig live = live_;
+    SfFlatConfig flatCfg = flatLive_;
+    GameRuntime vrRt = g->nativeVrRuntime;
+    SfEngineProfile engProf = g->engineProfile;
+    bool cpuAff = g->cpuAffinity;
+    bool fdm = g->fdm;
+    bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    int targetPx = targetPx_ > 0 ? targetPx_ : 3024;
+    int hz = hz_;
+    LaunchOptionsClient* lo = lo_;
+    SteamVrBridge* vr = vr_;
+
+    post([this, paths, appid, wantFlat, vrRt, engProf, cpuAff, fdm, gameBoost, targetPx, hz, live, flatCfg, lo, vr]() mutable {
+        ProfilesDb db(paths.profilesJson());
+        db.load();
+        db.setPreferredTargetMode(appid, wantFlat ? "flat" : "vr");
+        std::string err, verified;
+        bool ok = false;
+
+        StageResult st = ensureLayersStaged(paths);
+        if (!st.error.empty()) {
+            err = "layer staging: " + st.error;
+        } else if (!lo) {
+            err = "Steam CEF client unavailable";
+        } else {
+            // Recompose cleanly from original stock LaunchOptions so VR & Flat env vars never stack!
+            std::string curLo, gErr;
+            lo->get(appid, curLo, gErr);
+            std::string baseOrig = db.hasOrig(appid) ? db.origLaunchOptions(appid) : stripSrlLaunchOptions(curLo);
+            if (hasAnySrlLaunchMarker(baseOrig)) baseOrig = stripSrlLaunchOptions(baseOrig);
+
+            if (wantFlat) {
+                if (db.hasStockVideo(appid)) restoreStockVideoIfRecorded(db, appid);
+                flatCfg.enabled = true;
+                if (flatCfg.mode == SF_FLAT_MODE_OFF) {
+                    flatCfg.mode = flatCfg.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
+                }
+                std::string srlOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAff, false);
+                std::string fullOpts = baseOrig.empty() ? srlOpts : (srlOpts + " " + baseOrig);
+                // Preserve user args around %command% cleanly via recordEnabled after setting baseOrig -> srlOpts
+                if (writeFlatLiveConfig(paths, appid, flatCfg, &err) && lo->set(appid, srlOpts, verified, err)) {
+                    ok = true;
+                    db.recordEnabled(appid, baseOrig, srlOpts);
+                    std::string curFlatRes = "Default", resErr, verRes;
+                    if (!db.hasOrigFlatRes(appid) && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
+                        db.recordOrigFlatRes(appid, curFlatRes);
+                    }
+                    std::string wantRes = db.flatRes(appid, "1920x1080");
+                    db.setFlatRes(appid, wantRes);
+                    lo->setResolutionOverride(appid, wantRes, verRes, resErr);
+                }
+                (void)fullOpts;
+            } else {
+                if (db.hasOrigFlatRes(appid)) {
+                    std::string origFlatRes = db.origFlatRes(appid);
+                    std::string verRes, resErr;
+                    lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
+                    restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                    db.clearOrigFlatRes(appid);
+                }
+                captureStockVideoIfNeeded(db, appid);
+                if (live.renderPx <= 0) live.renderPx = 1728;
+                if (targetPx > 0) {
+                    live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                }
+                std::string vrOpts = buildAppLaunchOpts(paths, appid, vrRt, engProf, cpuAff, gameBoost, fdm, live);
+                if (writeLiveConfigs(paths, appid, live, nullptr) && lo->set(appid, vrOpts, verified, err)) {
+                    ok = true;
+                    db.recordEnabled(appid, baseOrig, vrOpts);
+                    if (vr && vr->connected()) {
+                        std::string ignored;
+                        int curRes = 0;
+                        if (!(vr->getAppInt(appid, "resolutionOverride", curRes) && curRes > 0) && targetPx > 0) {
+                            vr->setAppInt(appid, "resolutionOverride", targetPx, ignored);
+                        }
+                        int curHz = 0;
+                        if (!(vr->getAppInt(appid, "preferredRefreshRate", curHz) && curHz > 0) && hz > 0) {
+                            vr->setAppInt(appid, "preferredRefreshRate", hz, ignored);
+                        }
+                    }
+                    syncValveSharpeningForApp(db, appid, live);
+                }
+            }
+            db.save(nullptr);
+        }
+
+        postResult([this, appid, wantFlat, ok, err, verified, flatCfg, live] {
+            enableBusy_ = false;
+            db_.load();
+            if (!ok) {
+                setStatus(StatusLine::Error, "Mode switch failed: " + err);
+                return;
+            }
+            if (GameInfo* gi = findGame(appid)) {
+                gi->launchOptions = verified;
+                gi->launchOptionsKnown = true;
+                gi->enabled = launchOptionsEnabled(verified);
+                gi->flatRes = wantFlat ? db_.flatRes(appid, "1920x1080") : std::string("Default");
+            }
+            if (selected_ == appid) {
+                if (wantFlat) flatLive_ = flatCfg;
+                else live_ = live;
+            }
+            refreshCompositorLease(nowMs_, true);
+            setStatus(StatusLine::Ok,
+                      wantFlat ? "Switched to Flat Theater VRS (1080p) \xC2\xB7 Click Launch for flat DX11"
+                               : "Switched to 3D VR Super-Resolution \xC2\xB7 Click Launch for SteamVR");
         });
     });
 }
@@ -672,16 +857,18 @@ void HudApp::setEnabled(bool enable) {
             }
             if (ok) {
                 db.recordDisabled(appid);
-                if (isFlat) {
-                    if (db.hasOrigFlatRes(appid)) {
-                        std::string origFlatRes = db.origFlatRes(appid);
-                        std::string verRes, resErr;
-                        if (lo) lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
-                        restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
-                        db.clearOrigFlatRes(appid);
-                    }
-                } else {
+                // Always clean up BOTH Flat and VR overrides (hybrid titles can be disabled from either tab!)
+                if (db.hasOrigFlatRes(appid)) {
+                    std::string origFlatRes = db.origFlatRes(appid);
+                    std::string verRes, resErr;
+                    if (lo) lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
+                    restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                    db.clearOrigFlatRes(appid);
+                }
+                if (db.hasStockVideo(appid)) {
                     restoreStockVideoIfRecorded(db, appid);
+                }
+                if (!isFlat) {
                     if (supportsBoost || !findSourceBoostCfgDir(installDir).empty()) {
                         applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
                     }
@@ -1029,6 +1216,7 @@ void HudApp::launchSelected() {
     std::string name = g->name;
     std::string installDir = g->installDir;
     GameRuntime runtime = g->runtime;
+    bool isHybrid = g->supportsHybridFlat;
     SfEngineProfile engProf = g->engineProfile;
     bool layerEnabled = g->enabled;
     bool cpuAffinity = g->cpuAffinity;
@@ -1044,7 +1232,7 @@ void HudApp::launchSelected() {
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
 
-    post([this, paths, appid, name, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, supportsBoost, boostPreset, gameBoost, live, flatSnap, lo, vr] {
+    post([this, paths, appid, name, installDir, runtime, isHybrid, engProf, layerEnabled, cpuAffinity, fdm, supportsBoost, boostPreset, gameBoost, live, flatSnap, lo, vr] {
         std::string err, verified;
         bool updatedLo = false;
         ProfilesDb db(paths.profilesJson());
@@ -1142,6 +1330,10 @@ void HudApp::launchSelected() {
         bool launched = false;
         if (usesFlatTheaterBroker(runtime)) {
             if (lo) launched = lo->launchFlatGame(appid, err);
+        } else if (isHybrid) {
+            // Hybrid games have both Flat (often nIndex=0) and VR (nIndex>0) options; explicitly pick bIsVRLaunchOption!
+            if (lo) launched = lo->launchGame(appid, err);
+            if (!launched && vr && vr->connected()) launched = vr->launchApp(appid, err);
         } else {
             if (vr && vr->connected()) launched = vr->launchApp(appid, err);
             if (!launched && lo) launched = lo->launchGame(appid, err);
@@ -1987,11 +2179,14 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     card(ui, r, "", "");
     const GameInfo* g = selectedGame();
     bool isFlat = g && usesFlatTheaterBroker(g->runtime);
+    bool isHybrid = g && g->supportsHybridFlat;
     std::string name = g ? g->name : std::string("All games");
-    std::string sub = g ? (isFlat ? strfmt("Flat \xC2\xB7 SteamVR Theater \xC2\xB7 EXPERIMENTAL \xC2\xB7 AppID %u", g->appid)
-                                  : strfmt("%s \xC2\xB7 AppID %u", runtimeLabel(g->runtime), g->appid))
+    std::string sub = g ? (isFlat ? strfmt("%sFlat \xC2\xB7 SteamVR Theater \xC2\xB7 AppID %u",
+                                           isHybrid ? "Hybrid \xC2\xB7 " : "", g->appid)
+                                  : strfmt("%s%s \xC2\xB7 AppID %u",
+                                           isHybrid ? "Hybrid \xC2\xB7 " : "", runtimeLabel(g->runtime), g->appid))
                         : std::string("Default for games without their own profile");
-    float rightW = g ? 404.0f : 270.0f;
+    float rightW = !g ? 270.0f : (isHybrid ? 548.0f : 404.0f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 8, r.w - rightW - 30, 34}, kName, t.text, name, Align::Left, 0.45f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 44, r.w - rightW - 30, 22}, kSmall, isFlat ? t.warn : t.dim, sub, Align::Left);
 
@@ -2017,6 +2212,15 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     Rect launchBtn{sw.x - 190 - 122, r.cy() - 21, 122, 42};
     if (button(ui, "game.launch", launchBtn, launchLbl, /*primary=*/!isRunning, !enableBusy_ && !launchBusy_ && !isRunning)) {
         launchSelected();
+    }
+
+    if (isHybrid) {
+        static const std::vector<std::string> kHybridModes = {"VR", "Flat"};
+        Rect modeSeg{launchBtn.x - 10.0f - 132.0f, r.cy() - 20.0f, 132.0f, 40.0f};
+        int hm = segmented(ui, "game.hybridmode", modeSeg, kHybridModes, isFlat ? 1 : 0, !enableBusy_ && !launchBusy_);
+        if (hm >= 0) {
+            setHybridFlatMode(hm == 1);
+        }
     }
 }
 

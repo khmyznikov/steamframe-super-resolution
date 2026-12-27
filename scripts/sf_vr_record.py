@@ -47,6 +47,7 @@ class RecordPreset:
     bitrate_mbps: int
     eye: str
     crop: int
+    overlay: str = "system.HeadsetView"
 
 
 PRESETS: dict[str, RecordPreset] = {
@@ -54,6 +55,7 @@ PRESETS: dict[str, RecordPreset] = {
     "max16x9": RecordPreset(width=2048, height=1152, fps=60, bitrate_mbps=40, eye="right", crop=1),
     "square": RecordPreset(width=1920, height=1920, fps=60, bitrate_mbps=45, eye="right", crop=0),
     "sbs": RecordPreset(width=2048, height=1024, fps=60, bitrate_mbps=40, eye="both", crop=0),
+    "window": RecordPreset(width=1920, height=1080, fps=60, bitrate_mbps=45, eye="right", crop=0, overlay="window"),
 }
 
 REMOTE_STATUS_PY = r'''
@@ -137,6 +139,7 @@ rec_cmd = [
     rec_bin,
     "--output", ivf_path,
     "--backend", req["backend"],
+    "--overlay", req.get("overlay", "system.HeadsetView"),
     "--width", str(req["width"]),
     "--height", str(req["height"]),
     "--fps", str(req["fps"]),
@@ -317,11 +320,13 @@ def resolve_record_params(args: argparse.Namespace) -> dict:
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     label = args.label or f"srl_{args.preset}_{ts}"
+    overlay = args.overlay if args.overlay is not None else preset.overlay
     return {
         "run_id": f"{label}_{ts}_{os.getpid()}",
         "label": label,
         "preset": args.preset,
         "backend": args.backend,
+        "overlay": overlay,
         "width": width,
         "height": height,
         "fps": fps,
@@ -355,7 +360,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rec = sub.add_parser("record", help="Record hardware-encoded MP4 clip and pull to output directory")
     add_target_args(rec)
     rec.add_argument("--preset", choices=sorted(PRESETS.keys()), default="1080p60",
-                     help="Capture preset: 1080p60 (default), max16x9 (2048x1152), square (1920x1920 full-FOV 1:1), or sbs")
+                     help="Capture preset: 1080p60 (default), max16x9, square, sbs, or window (1:1 flat Theater window)")
+    rec.add_argument("--overlay", default=None,
+                     help="OpenVR overlay key: system.HeadsetView (default) or 'window' for direct Theater window")
     rec.add_argument("--label", default=None, help="Output filename stem (default: srl_<preset>_<timestamp>)")
     rec.add_argument("--output-dir", default="artifacts/recordings", help="Destination directory for MP4 + JSON")
     rec.add_argument("--duration", type=float, default=12.0, help="Clip duration in seconds (default: 12)")

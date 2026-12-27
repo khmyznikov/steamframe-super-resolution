@@ -37,6 +37,12 @@ class TestSfVrRecord(unittest.TestCase):
         self.assertEqual(mx["eye"], "left")
         self.assertFalse(mx["audio"])
 
+        win = sf_vr_record.resolve_record_params(
+            parser.parse_args(["record", "--local", "--preset", "window"])
+        )
+        self.assertEqual(win["overlay"], "window")
+        self.assertEqual((win["width"], win["height"], win["bitrate_mbps"]), (1920, 1080, 45))
+
     def test_rejects_odd_or_tiny_dimensions(self):
         parser = sf_vr_record.build_arg_parser()
         with self.assertRaises(ValueError):

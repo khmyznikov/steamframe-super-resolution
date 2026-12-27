@@ -1177,6 +1177,7 @@ typedef struct {
     int tex_w;
     int tex_h;
     bool slot_valid[PBO_RING_SLOTS];
+    bool slot_vflip[PBO_RING_SLOTS];
     int slot_x0[PBO_RING_SLOTS];
     int slot_y0[PBO_RING_SLOTS];
     uint64_t slot_pts_ns[PBO_RING_SLOTS];
@@ -1272,7 +1273,7 @@ static void egl_pbo_harvest(EglPboReadback* g, int slot, int out_w, int out_h,
             if (y0 + out_h > g->tex_h) y0 = 0;
             const uint8_t* sub = ptr + ((size_t)y0 * (size_t)g->tex_w + (size_t)x0) * 4u;
             uint64_t t0 = mono_ns();
-            rgba_to_nv12_bt709(sub, g->tex_w * 4, out_w, out_h, false, false, dst_y, dst_uv, enc->stride);
+            rgba_to_nv12_bt709(sub, g->tex_w * 4, out_w, out_h, false, g->slot_vflip[slot], dst_y, dst_uv, enc->stride);
             *neon_ns_acc += (mono_ns() - t0);
             (void)iris_submit_slot(enc, eslot, g->slot_pts_ns[slot], ivf);
         }
@@ -1336,10 +1337,42 @@ static const char* query_ovr_dev_exts(VkPhysicalDevice pd, char* buf, size_t cap
     return buf;
 }
 
+static uint32_t find_active_steam_appid(void) {
+    DIR* d = opendir("/proc");
+    if (!d) return 0u;
+    uint32_t found = 0u;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        int pid = atoi(e->d_name);
+        if (pid <= 0) continue;
+        char p[64], buf[1024];
+        snprintf(p, sizeof(p), "/proc/%d/cmdline", pid);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        for (ssize_t i = 0; i < n; i++) {
+            if (strncmp(buf + i, "AppId=", 6) == 0) {
+                unsigned long v = strtoul(buf + i + 6, NULL, 10);
+                if (v > 0 && v < 0xFFFFFFFFUL) {
+                    found = (uint32_t)v;
+                    break;
+                }
+            }
+        }
+        if (found) break;
+    }
+    closedir(d);
+    return found;
+}
+
 static void usage(const char* argv0) {
     fprintf(stderr,
         "Usage: %s --output FILE.ivf [options]\n"
         "  --backend egl|vulkan|v4l2|self-test  Capture source (default: egl)\n"
+        "  --overlay KEY                    Overlay key: system.HeadsetView (default) or 'window' for 1:1 Theater window\n"
         "  --width W --height H             Capture size (default: 1920x1080)\n"
         "  --fps N                          Max capture framerate (default: 60)\n"
         "  --bitrate-mbps N                 Hardware encoder target Mbps (default: 30)\n"
@@ -1360,6 +1393,7 @@ int main(int argc, char** argv) {
 
     const char* out_path = NULL;
     const char* backend = "egl";
+    const char* overlay_arg = "system.HeadsetView";
     const char* enc_dev = "/dev/video-enc0";
     const char* v4l2_dev = "/dev/video99";
     int req_w = 1920;
@@ -1375,6 +1409,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+        else if (strcmp(argv[i], "--overlay") == 0 && i + 1 < argc) overlay_arg = argv[++i];
         else if (strcmp(argv[i], "--self-test") == 0) backend = "self-test";
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) req_w = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) req_h = atoi(argv[++i]);
@@ -1483,10 +1518,15 @@ int main(int argc, char** argv) {
     void (*HV_SetCrop)(bool) = hv ? (void (*)(bool))hv[4] : NULL;
     bool (*HV_GetCrop)(void) = hv ? (bool (*)(void))hv[5] : NULL;
 
+    bool is_headset_view = (strcmp(overlay_arg, "system.HeadsetView") == 0);
+    bool is_auto_window = (strcmp(overlay_arg, "window") == 0 ||
+                           strcmp(overlay_arg, "auto") == 0 ||
+                           strcmp(overlay_arg, "desktopgame") == 0);
+
     uint32_t orig_w = 1920, orig_h = 1080;
     int orig_mode = 0;
     bool orig_crop = false;
-    if (hv) {
+    if (hv && is_headset_view) {
         HV_GetSize(&orig_w, &orig_h);
         orig_mode = HV_GetMode();
         orig_crop = HV_GetCrop();
@@ -1539,11 +1579,15 @@ int main(int argc, char** argv) {
         int (*ReleaseOverlayView)(VROverlayView_t*) = (int (*)(VROverlayView_t*))ovv[1];
 
         uint64_t ov_handle = 0;
-        if (FindOverlay("system.HeadsetView", &ov_handle) != 0 || ov_handle == 0) {
-            fprintf(stderr, "sf_vr_record: system.HeadsetView overlay not found\n");
-            egl_pbo_destroy(&gl);
-            exit_code = 1;
-            goto restore_hv;
+        char chosen_key[128] = {0};
+        if (!is_auto_window) {
+            snprintf(chosen_key, sizeof(chosen_key), "%s", overlay_arg);
+            if (FindOverlay(chosen_key, &ov_handle) != 0 || ov_handle == 0) {
+                fprintf(stderr, "sf_vr_record: overlay '%s' not found\n", chosen_key);
+                egl_pbo_destroy(&gl);
+                exit_code = 1;
+                goto restore_hv;
+            }
         }
 
         int tex_w = 0, tex_h = 0, out_w = 0, out_h = 0;
@@ -1553,18 +1597,54 @@ int main(int argc, char** argv) {
         bool printed_wait = false;
         while (!g_stop) {
             if (poll_stdin_quit()) { g_stop = 1; break; }
+            if (is_auto_window && ov_handle == 0) {
+                uint32_t aid = find_active_steam_appid();
+                char dyn_key[96] = {0};
+                if (aid > 0u) snprintf(dyn_key, sizeof(dyn_key), "valve.steam.desktopgame.%u", aid);
+                const char* cands[6] = {
+                    aid > 0u ? dyn_key : "valve.steam.desktopgame.0",
+                    "valve.steam.desktopgame.0",
+                    "valve.steam.desktopgame.1",
+                    "valve.steam.desktopgame.2",
+                    "valve.steam.desktopgame.3",
+                    "valve.steam.desktopgame",
+                };
+                for (int ci = 0; ci < 6; ci++) {
+                    uint64_t h = 0;
+                    if (FindOverlay(cands[ci], &h) == 0 && h != 0) {
+                        VROverlayView_t tv;
+                        memset(&tv, 0, sizeof(tv));
+                        if (AcquireOverlayView(h, NULL, &tv, sizeof(tv)) == 0 && tv.texture.handle) {
+                            int tw = 0, th = 0;
+                            gl.glBindTexture(0x0DE1u, (unsigned int)(uintptr_t)tv.texture.handle);
+                            gl.glGetTexLevelParameteriv(0x0DE1u, 0, 0x1000u, &tw);
+                            gl.glGetTexLevelParameteriv(0x0DE1u, 0, 0x1001u, &th);
+                            gl.glBindTexture(0x0DE1u, 0);
+                            ReleaseOverlayView(&tv);
+                            if (tw >= 320 && th >= 240) {
+                                ov_handle = h;
+                                snprintf(chosen_key, sizeof(chosen_key), "%s", cands[ci]);
+                                break;
+                            }
+                        } else if (tv.texture.handle) {
+                            ReleaseOverlayView(&tv);
+                        }
+                    }
+                }
+            }
+
             uint32_t cur_stats[28] = {0};
             if (GetCumulativeStats) GetCumulativeStats(cur_stats, sizeof(cur_stats));
             OvrPose_t hmd_pose;
             memset(&hmd_pose, 0, sizeof(hmd_pose));
             if (GetPoses) GetPoses(1 /* TrackingUniverseStanding */, 0.0f, &hmd_pose, 1);
-            bool hmd_presenting = !GetCumulativeStats ||
+            bool hmd_presenting = !is_headset_view || !GetCumulativeStats ||
                                   (cur_stats[1] > base_presents + 2u) ||
                                   hmd_pose.bPoseIsValid;
 
             VROverlayView_t view;
             memset(&view, 0, sizeof(view));
-            int aerr = AcquireOverlayView(ov_handle, NULL, &view, sizeof(view));
+            int aerr = (ov_handle != 0) ? AcquireOverlayView(ov_handle, NULL, &view, sizeof(view)) : -1;
             if (hmd_presenting && aerr == 0 && view.texture.handle) {
                 if (awake_start == 0) awake_start = mono_ns();
                 unsigned int tid = (unsigned int)(uintptr_t)view.texture.handle;
@@ -1572,27 +1652,33 @@ int main(int argc, char** argv) {
                 gl.glGetTexLevelParameteriv(0x0DE1u, 0, 0x1000u /* GL_TEXTURE_WIDTH */, &tex_w);
                 gl.glGetTexLevelParameteriv(0x0DE1u, 0, 0x1001u /* GL_TEXTURE_HEIGHT */, &tex_h);
                 gl.glBindTexture(0x0DE1u, 0);
-                int x0 = (int)(tex_w * view.textureBounds.uMin + 0.5f);
-                int y0 = (int)(tex_h * view.textureBounds.vMin + 0.5f);
-                int x1 = (int)(tex_w * view.textureBounds.uMax + 0.5f);
-                int y1 = (int)(tex_h * view.textureBounds.vMax + 0.5f);
+                float u0f = view.textureBounds.uMin < view.textureBounds.uMax ? view.textureBounds.uMin : view.textureBounds.uMax;
+                float u1f = view.textureBounds.uMin > view.textureBounds.uMax ? view.textureBounds.uMin : view.textureBounds.uMax;
+                float v0f = view.textureBounds.vMin < view.textureBounds.vMax ? view.textureBounds.vMin : view.textureBounds.vMax;
+                float v1f = view.textureBounds.vMin > view.textureBounds.vMax ? view.textureBounds.vMin : view.textureBounds.vMax;
+                int x0 = (int)(tex_w * u0f + 0.5f);
+                int y0 = (int)(tex_h * v0f + 0.5f);
+                int x1 = (int)(tex_w * u1f + 0.5f);
+                int y1 = (int)(tex_h * v1f + 0.5f);
                 out_w = (x1 - x0) & ~1;
                 out_h = (y1 - y0) & ~1;
                 if (out_w <= 0) out_w = tex_w & ~1;
                 if (out_h <= 0) out_h = tex_h & ~1;
                 ReleaseOverlayView(&view);
-                if ((out_w == req_w && out_h == req_h) || (mono_ns() - awake_start) > 1500000000ULL) {
+                if (!is_headset_view || (out_w == req_w && out_h == req_h) || (mono_ns() - awake_start) > 1500000000ULL) {
                     break;
                 }
             } else {
                 if (aerr == 0 && view.texture.handle) ReleaseOverlayView(&view);
                 if (!printed_wait && (mono_ns() - wait_start) > 250000000ULL) {
-                    fprintf(stderr, "sf_vr_record: waiting for active HMD view (wake/wear headset)...\n");
+                    fprintf(stderr, "sf_vr_record: waiting for active %s...\n",
+                            is_headset_view ? "HMD view (wake/wear headset)" : "Theater game window");
                     fflush(stderr);
                     printed_wait = true;
                 }
                 if (wait_limit_ns > 0 && (mono_ns() - wait_start) > wait_limit_ns) {
-                    fprintf(stderr, "sf_vr_record: timed out waiting for HMD wake (standby)\n");
+                    fprintf(stderr, "sf_vr_record: timed out waiting for %s\n",
+                            is_headset_view ? "HMD wake (standby)" : "active Theater game window");
                     egl_pbo_destroy(&gl);
                     exit_code = 3;
                     goto restore_hv;
@@ -1608,7 +1694,7 @@ int main(int argc, char** argv) {
         }
 
         int sq_dx = 0, sq_dy = 0;
-        if (req_w == req_h && out_w != out_h) {
+        if (is_headset_view && req_w == req_h && out_w != out_h) {
             int sq = (out_w < out_h ? out_w : out_h) & ~1;
             sq_dx = (out_w - sq) / 2;
             sq_dy = (out_h - sq) / 2;
@@ -1628,8 +1714,8 @@ int main(int argc, char** argv) {
             goto restore_hv;
         }
 
-        fprintf(stderr, "sf_vr_record: recording %dx%d (tex %dx%d) @ %d fps (%d Mbps %s, EGL-PBO->NEON->Iris, CPU 0-1)...\n",
-                out_w, out_h, tex_w, tex_h, fps, bitrate_mbps, hevc ? "HEVC" : "H.264");
+        fprintf(stderr, "sf_vr_record: recording %s %dx%d (tex %dx%d) @ %d fps (%d Mbps %s, EGL-PBO->NEON->Iris, CPU 0-1)...\n",
+                chosen_key, out_w, out_h, tex_w, tex_h, fps, bitrate_mbps, hevc ? "HEVC" : "H.264");
         fflush(stderr);
 
         uint64_t rec_start = mono_ns();
@@ -1662,8 +1748,11 @@ int main(int argc, char** argv) {
                     gl.glGetTexImage(0x0DE1u, 0, 0x1908u /* GL_RGBA */, 0x1401u /* GL_UNSIGNED_BYTE */, (void*)0);
                     gl.glBindBuffer(0x88EBu, 0);
                     gl.glFlush();
-                    gl.slot_x0[slot] = (int)(tex_w * view.textureBounds.uMin + 0.5f) + sq_dx;
-                    gl.slot_y0[slot] = (int)(tex_h * view.textureBounds.vMin + 0.5f) + sq_dy;
+                    float u0f = view.textureBounds.uMin < view.textureBounds.uMax ? view.textureBounds.uMin : view.textureBounds.uMax;
+                    float v0f = view.textureBounds.vMin < view.textureBounds.vMax ? view.textureBounds.vMin : view.textureBounds.vMax;
+                    gl.slot_x0[slot] = (int)(tex_w * u0f + 0.5f) + sq_dx;
+                    gl.slot_y0[slot] = (int)(tex_h * v0f + 0.5f) + sq_dy;
+                    gl.slot_vflip[slot] = (view.textureBounds.vMin > view.textureBounds.vMax);
                     gl.slot_pts_ns[slot] = mono_ns();
                     gl.slot_valid[slot] = true;
                     submitted++;
@@ -1943,7 +2032,7 @@ int main(int argc, char** argv) {
     }
 
 restore_hv:
-    if (hv) {
+    if (hv && is_headset_view) {
         HV_SetSize(orig_w, orig_h);
         HV_SetMode(orig_mode);
         HV_SetCrop(orig_crop);

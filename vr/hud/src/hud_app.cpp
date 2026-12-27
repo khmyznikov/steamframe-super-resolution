@@ -179,10 +179,10 @@ void HudApp::refreshGames() {
         std::string cefErr;
         if (lo && !found.empty()) {
             std::vector<uint32_t> ids;
-            std::vector<uint32_t> dualIds;
+            std::vector<uint32_t> typeQueryIds;
             for (const GameInfo& g : found) {
                 if (g.supported()) ids.push_back(g.appid);
-                if (g.dualXrAndOvr) dualIds.push_back(g.appid);
+                if (g.runtime != GameRuntime::LeptonAndroid) typeQueryIds.push_back(g.appid);
             }
             std::map<uint32_t, std::string> opts;
             if (lo->getBatch(ids, opts, cefErr)) {
@@ -197,16 +197,23 @@ void HudApp::refreshGames() {
                     }
                 }
             }
-            if (!dualIds.empty()) {
+            if (!typeQueryIds.empty()) {
                 std::map<uint32_t, int> launchTypes;
                 std::string typeErr;
-                if (lo->getPrimaryVrLaunchTypes(dualIds, launchTypes, typeErr)) {
+                if (lo->getPrimaryVrLaunchTypes(typeQueryIds, launchTypes, typeErr)) {
                     for (GameInfo& g : found) {
                         auto tit = launchTypes.find(g.appid);
                         if (tit == launchTypes.end()) continue;
-                        // Steam eType: 16 = #Steam_LaunchOption_openxr, 5 = #Steam_LaunchOption_VR (OpenVR)
-                        if (tit->second == 16) g.runtime = GameRuntime::HostProton;
-                        else if (tit->second == 5) g.runtime = GameRuntime::OpenVrLegacy;
+                        // Steam eType: 16 = OpenXR, 5 = OpenVR, 0 = flat-only launch options (no VR launch option)
+                        if (tit->second == 0 &&
+                            g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos &&
+                            g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") == std::string::npos) {
+                            g.runtime = GameRuntime::FlatTheater;
+                            g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
+                        } else if (g.dualXrAndOvr) {
+                            if (tit->second == 16) g.runtime = GameRuntime::HostProton;
+                            else if (tit->second == 5) g.runtime = GameRuntime::OpenVrLegacy;
+                        }
                     }
                 }
             }
@@ -656,7 +663,9 @@ void HudApp::setEnabled(bool enable) {
             } else {
                 err = "Steam CEF client unavailable";
             }
-            if (!ok && restoreDiskLocalConfigLaunchOptions(paths, appid, orig)) {
+            // Always mirror immediately to on-disk localconfig.vdf as well (Steam CEF debounces VDF flush by ~2s)
+            bool diskRestored = restoreDiskLocalConfigLaunchOptions(paths, appid, orig);
+            if (!ok && diskRestored) {
                 verified = orig;
                 ok = true;
                 err.clear();
@@ -667,8 +676,8 @@ void HudApp::setEnabled(bool enable) {
                     if (db.hasOrigFlatRes(appid)) {
                         std::string origFlatRes = db.origFlatRes(appid);
                         std::string verRes, resErr;
-                        bool setResCef = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
-                        if (!setResCef) restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                        if (lo) lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
+                        restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
                         db.clearOrigFlatRes(appid);
                     }
                 } else {

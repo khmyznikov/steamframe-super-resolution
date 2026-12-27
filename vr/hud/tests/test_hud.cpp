@@ -691,6 +691,22 @@ struct FakeLaunchOptions : LaunchOptionsClient {
         launchedFlatAppId = appid;
         return true;
     }
+    std::map<uint32_t, int> vrTypes;
+    std::map<uint32_t, std::string> resOverrides;
+    bool getPrimaryVrLaunchTypes(const std::vector<uint32_t>& ids, std::map<uint32_t, int>& out, std::string&) override {
+        for (uint32_t id : ids)
+            if (vrTypes.count(id)) out[id] = vrTypes[id];
+        return true;
+    }
+    bool getResolutionOverride(uint32_t appid, std::string& out, std::string&) override {
+        out = resOverrides.count(appid) ? resOverrides[appid] : "Default";
+        return true;
+    }
+    bool setResolutionOverride(uint32_t appid, const std::string& r, std::string& verified, std::string&) override {
+        resOverrides[appid] = r;
+        verified = r;
+        return true;
+    }
 };
 
 static Rect findWidget(const Ui& ui, const std::string& id) {
@@ -1715,9 +1731,16 @@ static void testFlatTheaterSessionAndUi() {
     put(p.steamRoot + "/steamapps/common/LEGO Builders Journey/LEGO Builders Journey.exe", "pe");
     put(p.steamRoot + "/steamapps/common/LEGO Builders Journey/UnityPlayer.dll", "pe");
 
+    // Also add UE4 flat title Redout (517710) shipping unused ThirdParty OpenVR+OpenXR DLLs while Steam has 0 VR launch opts
+    put(p.steamRoot + "/steamapps/appmanifest_517710.acf", acf(517710, "Redout: Enhanced Edition", "Redout"));
+    put(p.steamRoot + "/steamapps/common/Redout/redout/Binaries/Win64/redout-Win64-Shipping.exe", "pe");
+    put(p.steamRoot + "/steamapps/common/Redout/Engine/Binaries/ThirdParty/OpenVR/openvr_api.dll", "dll");
+    put(p.steamRoot + "/steamapps/common/Redout/Engine/Binaries/ThirdParty/OpenXR/openxr_loader.dll", "dll");
+
     FakeBridge vr;
     FakeLaunchOptions lo;
     lo.opts[1544360] = "-windowed %command% -dx11";
+    lo.vrTypes[517710] = 0;  // Steam reports exclusively flat launch options (bIsVRLaunchOption == 0)
 
     FontAtlas font;
     font.loadBuiltin();
@@ -1729,12 +1752,17 @@ static void testFlatTheaterSessionAndUi() {
     d.frame();
 
     const GameInfo* lego = nullptr;
+    const GameInfo* redout = nullptr;
     for (const GameInfo& g : app.games()) {
         if (g.appid == 1544360u) lego = &g;
+        if (g.appid == 517710u) redout = &g;
     }
     CHECK(lego != nullptr);
-    if (!lego) return;
+    CHECK(redout != nullptr);
+    if (!lego || !redout) return;
     CHECK(lego->runtime == GameRuntime::FlatTheater);
+    CHECK(redout->runtime == GameRuntime::FlatTheater);
+    CHECK(!redout->cpuAffinity);
     CHECK(!lego->cpuAffinity);  // default OFF per Astra 8.4
     CHECK(!lego->enabled);
 
@@ -1770,6 +1798,10 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(fileExists(p.vkFlatVrsSoHost()));
     CHECK(lo.opts[1544360].find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos);
     CHECK(lo.opts[1544360].find("SF_VR_FLAT_APPID=1544360") != std::string::npos);
+    CHECK_EQ(lo.resOverrides[1544360], std::string("1920x1080"));
+    CHECK(d.click("flat.res.2"));  // Switch Window res -> 2560x1440 (1440p SSAA)
+    app.waitJobs();
+    CHECK_EQ(lo.resOverrides[1544360], std::string("2560x1440"));
 
     // Launch flat game -> calls launchFlatGame (NOT VR launchApp!)
     CHECK(d.click("game.launch"));

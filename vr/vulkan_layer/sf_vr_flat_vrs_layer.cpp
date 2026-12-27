@@ -112,7 +112,9 @@ static bool isRejectedProcess(const char* comm, const char* exeBase) {
         "python", "python3", "bash", "sh", "zsh", "env", "taskset",
         "wineserver", "wineboot.exe", "services.exe", "winedevice.exe", "plugplay.exe",
         "svchost.exe", "rpcss.exe", "tabtip.exe", "explorer.exe", "conhost.exe", "steam.exe",
-        "start.exe", "cmd.exe", "fossilize_replay", "crashpad_handler",
+        "start.exe", "cmd.exe", "xalia.exe", "unrealcefsubprocess.exe", "cefprocess.exe",
+        "crashreportclient.exe", "unitycrashhandler64.exe", "unitycrashhandler32.exe",
+        "fossilize_replay", "crashpad_handler",
     };
     for (size_t i = 0; i < sizeof(kDenyExact) / sizeof(kDenyExact[0]); ++i) {
         if (strEqCase(comm, kDenyExact[i]) || (exeBase[0] && strEqCase(exeBase, kDenyExact[i]))) {

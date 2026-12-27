@@ -80,6 +80,28 @@ int main() {
     CHECK(std::fabs(recY - hitPt[1]) < 1e-5f);
     CHECK(std::fabs(recZ - hitPt[2]) < 1e-5f);
 
+    // 4b. Verify 2x2 ComputeOverlayIntersection Jacobian recovers exact scaled world dimensions
+    //     under SteamVR DashboardScale = 3.2x (8.54m x 4.81m @ z=-4.66m, where GetOverlayWidthInMeters stays 2.67m!)
+    {
+        const float trueW = 2.67f * 3.2f;   // 8.544m
+        const float trueH = 1.50f * 3.2f;   // 4.800m
+        const float orig[3] = {-0.5f * trueW, 2.14f + 0.5f * trueH, -4.66f};
+        auto evalScreen = [&](float u, float v, float p[3]) {
+            p[0] = orig[0] + u * trueW;
+            p[1] = orig[1] - v * trueH;
+            p[2] = orig[2];
+        };
+        float p0[3], p1[3], p2[3], jO[3], jU[3], jV[3];
+        evalScreen(0.42f, 0.58f, p0);
+        evalScreen(0.431f, 0.5805f, p1);
+        evalScreen(0.4195f, 0.568f, p2);
+        CHECK(sfBuildJacobianScreenBasis(p0, 0.42f, 0.58f, p1, 0.431f, 0.5805f, p2, 0.4195f, 0.568f, jO, jU, jV));
+        CHECK(std::fabs(jU[0] - trueW) < 1e-3f);
+        CHECK(std::fabs(jV[1] - (-trueH)) < 1e-3f);
+        CHECK(std::fabs(jO[0] - orig[0]) < 1e-3f);
+        CHECK(std::fabs(jO[1] - orig[1]) < 1e-3f);
+    }
+
     // 5. Angular VRS map generation: verify 85-deg TV (~12% 1x1) vs 35-deg small window (>65% 1x1)
     std::vector<uint8_t> map(240 * 135, 0xFF);
     const float eye0[3] = {0.0f, 1.2f, 0.0f};

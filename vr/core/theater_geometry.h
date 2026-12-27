@@ -97,7 +97,7 @@ static inline bool sfBuildAnchoredScreenBasis(
     float outAxisU[3],
     float outAxisV[3]
 ) {
-    if (widthMeters < 0.05f || widthMeters > 50.0f || heightMeters < 0.05f || heightMeters > 50.0f) {
+    if (widthMeters < 0.05f || widthMeters > 300.0f || heightMeters < 0.05f || heightMeters > 300.0f) {
         return false;
     }
     float ru[3] = {rightUnit[0], rightUnit[1], rightUnit[2]};
@@ -116,6 +116,60 @@ static inline bool sfBuildAnchoredScreenBasis(
     outScreenOrigin[0] = hitPoint[0] - gazeGameU * outAxisU[0] - gazeGameV * outAxisV[0];
     outScreenOrigin[1] = hitPoint[1] - gazeGameU * outAxisU[1] - gazeGameV * outAxisV[1];
     outScreenOrigin[2] = hitPoint[2] - gazeGameU * outAxisU[2] - gazeGameV * outAxisV[2];
+    return __builtin_isfinite(outScreenOrigin[0]) &&
+           __builtin_isfinite(outScreenOrigin[1]) &&
+           __builtin_isfinite(outScreenOrigin[2]);
+}
+
+// Reconstructs the exact world-space tangent basis (screenOrigin, axisU, axisV) directly from three
+// IVROverlay::ComputeOverlayIntersection hits (primary gaze hit0 + two small angular offset probes hit1, hit2).
+// Unlike GetOverlayWidthInMeters / GetTransformForOverlayCoordinates (which ignore SteamVR's DashboardScale /
+// Theater window zoom), the 2x2 UV->world Jacobian of ComputeOverlayIntersection captures the true physical
+// screen scale, distance, tilt, and local cylinder tangent at any window resize setting.
+static inline bool sfBuildJacobianScreenBasis(
+    const float hit0[3], float u0, float v0,
+    const float hit1[3], float u1, float v1,
+    const float hit2[3], float u2, float v2,
+    float outScreenOrigin[3],
+    float outAxisU[3],
+    float outAxisV[3]
+) {
+    const float du1 = u1 - u0;
+    const float dv1 = v1 - v0;
+    const float du2 = u2 - u0;
+    const float dv2 = v2 - v0;
+    const float det = du1 * dv2 - du2 * dv1;
+    if (!__builtin_isfinite(det) || __builtin_fabsf(det) < 1e-6f) {
+        return false;
+    }
+    const float invDet = 1.0f / det;
+    const float dp1x = hit1[0] - hit0[0], dp1y = hit1[1] - hit0[1], dp1z = hit1[2] - hit0[2];
+    const float dp2x = hit2[0] - hit0[0], dp2y = hit2[1] - hit0[1], dp2z = hit2[2] - hit0[2];
+
+    outAxisU[0] = ( dv2 * dp1x - dv1 * dp2x) * invDet;
+    outAxisU[1] = ( dv2 * dp1y - dv1 * dp2y) * invDet;
+    outAxisU[2] = ( dv2 * dp1z - dv1 * dp2z) * invDet;
+
+    outAxisV[0] = (-du2 * dp1x + du1 * dp2x) * invDet;
+    outAxisV[1] = (-du2 * dp1y + du1 * dp2y) * invDet;
+    outAxisV[2] = (-du2 * dp1z + du1 * dp2z) * invDet;
+
+    const float uLen2 = outAxisU[0] * outAxisU[0] + outAxisU[1] * outAxisU[1] + outAxisU[2] * outAxisU[2];
+    const float vLen2 = outAxisV[0] * outAxisV[0] + outAxisV[1] * outAxisV[1] + outAxisV[2] * outAxisV[2];
+    if (!__builtin_isfinite(uLen2) || !__builtin_isfinite(vLen2) ||
+        uLen2 < (0.05f * 0.05f) || uLen2 > (300.0f * 300.0f) ||
+        vLen2 < (0.05f * 0.05f) || vLen2 > (300.0f * 300.0f)) {
+        return false;
+    }
+
+    const float uvDot = outAxisU[0] * outAxisV[0] + outAxisU[1] * outAxisV[1] + outAxisU[2] * outAxisV[2];
+    if ((uvDot * uvDot) > 0.15f * uLen2 * vLen2) {
+        return false;  // Reject degenerate grazing/edge hits where U and V are non-orthogonal
+    }
+
+    outScreenOrigin[0] = hit0[0] - u0 * outAxisU[0] - v0 * outAxisV[0];
+    outScreenOrigin[1] = hit0[1] - u0 * outAxisU[1] - v0 * outAxisV[1];
+    outScreenOrigin[2] = hit0[2] - u0 * outAxisU[2] - v0 * outAxisV[2];
     return __builtin_isfinite(outScreenOrigin[0]) &&
            __builtin_isfinite(outScreenOrigin[1]) &&
            __builtin_isfinite(outScreenOrigin[2]);

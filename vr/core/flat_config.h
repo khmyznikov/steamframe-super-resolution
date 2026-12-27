@@ -18,8 +18,8 @@ struct SfFlatConfig {
     bool       enabled     = false;
     SfFlatMode mode        = SF_FLAT_MODE_OFF;
     bool       eyetrack    = true;
-    float      foveaDeg    = 15.0f;
-    float      midDeg      = 28.0f;
+    float      foveaDeg    = 9.0f;
+    float      midDeg      = 22.0f;
     uint32_t   maxFragment = 2u;   // 2 = Balanced (1x1 -> 2x2), 4 = Experimental Perf (1x1 -> 2x2 -> 4x4)
     bool       debug       = false;
 };
@@ -87,8 +87,8 @@ static inline bool sfFlatParseFloat(const char* s, size_t n, float& out) {
 }
 
 static inline void sfClampFlatConfig(SfFlatConfig& c) {
-    if (c.foveaDeg < 8.0f) c.foveaDeg = 8.0f;
-    if (c.foveaDeg > 35.0f) c.foveaDeg = 35.0f;
+    if (c.foveaDeg < 4.0f) c.foveaDeg = 4.0f;
+    if (c.foveaDeg > 28.0f) c.foveaDeg = 28.0f;
     if (c.midDeg < c.foveaDeg + 4.0f) c.midDeg = c.foveaDeg + 4.0f;
     if (c.midDeg > 55.0f) c.midDeg = 55.0f;
     c.maxFragment = (c.maxFragment >= 4u) ? 4u : 2u;

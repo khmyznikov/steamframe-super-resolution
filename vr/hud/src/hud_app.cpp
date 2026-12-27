@@ -2527,11 +2527,11 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal angle",
                  "1x1 Native Foveal Half-Angle",
                  "Angular radius (in degrees from your gaze ray) rendered at 100% native 1x1 pixel shading. "
-                 "On an 85\xC2\xB0 virtual TV, 15\xC2\xB0 covers ~12% of the screen; on smaller windows it automatically widens.");
+                 "9\xC2\xB0 radius (~20\xC2\xB0 cone) covers ~9% of an 85\xC2\xB0 cinema screen and ~20% of a 55\xC2\xB0 TV.");
     double fovDeg = flatLive_.foveaDeg;
     bool rel = false;
     float sw = cw - 110.0f;
-    if (slider(ui, "flat.fovea", Rect{ctrlCard.x + x0 + lw, y, sw, rowH}, fovDeg, 10.0, 25.0, 1.0, true, rel) || rel) {
+    if (slider(ui, "flat.fovea", Rect{ctrlCard.x + x0 + lw, y, sw, rowH}, fovDeg, 4.0, 22.0, 1.0, true, rel) || rel) {
         SfFlatConfig c = flatLive_;
         c.foveaDeg = static_cast<float>(fovDeg);
         c.midDeg = std::max(c.midDeg, c.foveaDeg + 10.0f);

@@ -55,8 +55,8 @@ SfFlatConfig readFlatLiveConfig(const HudPaths& paths, uint32_t appid) {
     cfg.enabled = true;
     cfg.mode = SF_FLAT_MODE_THEATER_VRS;
     cfg.eyetrack = true;
-    cfg.foveaDeg = 15.0f;
-    cfg.midDeg = 28.0f;
+    cfg.foveaDeg = 9.0f;
+    cfg.midDeg = 22.0f;
     cfg.maxFragment = 2u;
     std::string text;
     if (appid != 0u && readFile(paths.flatLiveHost(appid), text)) {
@@ -343,9 +343,9 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
     std::memcpy(pkt.screenAxisV, samp.screenAxisV, sizeof(pkt.screenAxisV));
     std::memcpy(pkt.contentRect, samp.contentRect, sizeof(pkt.contentRect));
 
-    // Add 1.5-deg tracking/saccade guard margin to fovea and mid-ring half-angles (Astra 6.7)
-    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.5f);
-    pkt.cosMid = sfCosDegClamped(active_.cfg.midDeg + 1.5f);
+    // Add 1.0-deg saccade guard margin to fovea and mid-ring half-angles
+    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.0f);
+    pkt.cosMid = sfCosDegClamped(active_.cfg.midDeg + 1.0f);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
 }

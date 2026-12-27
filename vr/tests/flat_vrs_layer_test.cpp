@@ -588,6 +588,298 @@ void main() {
     // Confirm session_<pid>_<nonce>.json was automatically unlinked on vkDestroyDevice!
     CHECK(!findSessionNonce(testDir, nonce), "vkDestroyDevice must unlink session_<pid>_<nonce>.json");
 
+    // 7. vkd3d-proton (D3D12) compatibility test: pre-enabled FSR features at vkCreateDevice,
+    //    monolithic pipeline with VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, flags=0 CB,
+    //    vkCmdSetFragmentShadingRateKHR({1,1}, {KEEP, KEEP}), and vkCmdCopyImage -> swapchain debug ring!
+    {
+        VkApplicationInfo ai7{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "vkd3d_test", 1, "vkd3d", 1, VK_API_VERSION_1_3};
+        VkInstanceCreateInfo ici7{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai7};
+        VkInstance inst7 = VK_NULL_HANDLE;
+        CHECK(vkCreateInstance(&ici7, nullptr, &inst7) == VK_SUCCESS, "vkd3d inst");
+        uint32_t pdc7 = 1;
+        VkPhysicalDevice pd7 = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(inst7, &pdc7, &pd7);
+        float qp7 = 1.0f;
+        VkDeviceQueueCreateInfo dq7{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &qp7};
+        VkPhysicalDeviceVulkan13Features v13_7{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        v13_7.dynamicRendering = VK_TRUE;
+        VkPhysicalDeviceFragmentShadingRateFeaturesKHR preFsr{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR, &v13_7,
+            VK_TRUE, VK_TRUE, VK_TRUE};
+        const char* exts7[] = {VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME};
+        VkDeviceCreateInfo dci7{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &preFsr, 0, 1, &dq7, 0, nullptr, 1, exts7};
+        VkDevice dev7 = VK_NULL_HANDLE;
+        CHECK(vkCreateDevice(pd7, &dci7, nullptr, &dev7) == VK_SUCCESS, "vkd3d pre-enabled FSR device");
+
+        auto pfnSetFsr7 = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
+            vkGetDeviceProcAddr(dev7, "vkCmdSetFragmentShadingRateKHR"));
+        CHECK(pfnSetFsr7 != nullptr, "vkCmdSetFragmentShadingRateKHR resolved through layer");
+
+        VkQueue q7 = VK_NULL_HANDLE;
+        vkGetDeviceQueue(dev7, 0, 0, &q7);
+        VkPhysicalDeviceMemoryProperties mp7{};
+        vkGetPhysicalDeviceMemoryProperties(pd7, &mp7);
+
+        auto mkImg7 = [&](uint32_t iw, uint32_t ih, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+                          VkImage& im, VkDeviceMemory& mm, VkImageView& iv) {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                 {iw, ih, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u,
+                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            vkCreateImage(dev7, &ci, nullptr, &im);
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev7, im, &mr);
+            uint32_t mt = findMemType(mp7, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev7, &ma, nullptr, &mm);
+            vkBindImageMemory(dev7, im, mm, 0);
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D,
+                                      fmt, {}, {asp, 0, 1, 0, 1}};
+            vkCreateImageView(dev7, &vci, nullptr, &iv);
+        };
+
+        // First >=640x360 color attachment becomes synthetic swapchain image; second is D3D12 offscreen backbuffer!
+        VkImage swImg7{}, rtImg7{}, dpImg7{};
+        VkDeviceMemory swMem7{}, rtMem7{}, dpMem7{};
+        VkImageView swView7{}, rtView7{}, dpView7{};
+        mkImg7(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, swImg7, swMem7, swView7);
+        mkImg7(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, rtImg7, rtMem7, rtView7);
+        mkImg7(W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+               VK_IMAGE_ASPECT_DEPTH_BIT, dpImg7, dpMem7, dpView7);
+
+        VkBuffer rbBuf7{};
+        VkDeviceMemory rbMem7{};
+        void* rbPtr7 = nullptr;
+        {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, VkDeviceSize(W) * H * 4,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            vkCreateBuffer(dev7, &bci, nullptr, &rbBuf7);
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev7, rbBuf7, &mr);
+            uint32_t mt = findMemType(mp7, mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev7, &ma, nullptr, &rbMem7);
+            vkBindBufferMemory(dev7, rbBuf7, rbMem7, 0);
+            vkMapMemory(dev7, rbMem7, 0, VkDeviceSize(W) * H * 4, 0, &rbPtr7);
+        }
+
+        uint64_t nonce7 = 0ULL;
+        CHECK(findSessionNonce(testDir, nonce7), "vkd3d session json published");
+        char gp7[320];
+        std::snprintf(gp7, sizeof(gp7), "%s/gaze_%llx.bin", testDir, static_cast<unsigned long long>(nonce7));
+        int gfd7 = open(gp7, O_RDWR);
+        auto* shm7 = static_cast<SfTheaterGazePacket*>(
+            mmap(nullptr, sizeof(SfTheaterGazePacket), PROT_READ | PROT_WRITE, MAP_SHARED, gfd7, 0));
+
+        VkShaderModule vs7{}, fs7{};
+        VkShaderModuleCreateInfo vsci7{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vertSpv.size() * 4, vertSpv.data()};
+        VkShaderModuleCreateInfo fsci7{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fragSpv.size() * 4, fragSpv.data()};
+        vkCreateShaderModule(dev7, &vsci7, nullptr, &vs7);
+        vkCreateShaderModule(dev7, &fsci7, nullptr, &fs7);
+        VkPipelineLayoutCreateInfo plci7{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayout pl7{};
+        vkCreatePipelineLayout(dev7, &plci7, nullptr, &pl7);
+
+        VkPipelineShaderStageCreateInfo stg7[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs7, "main"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs7, "main"},
+        };
+        VkDynamicState dyn7[3] = {
+            VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR};
+        VkPipelineDynamicStateCreateInfo dyns7{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 3, dyn7};
+        VkPipelineRenderingCreateInfo prci7{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt,
+                                            VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED};
+        VkPipelineDepthStencilStateCreateInfo dss7 = dss;
+        dss7.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        VkPipelineColorBlendAttachmentState cba7 = cba;
+        cba7.blendEnable = VK_TRUE;
+        cba7.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba7.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        cba7.colorBlendOp = VK_BLEND_OP_ADD;
+        cba7.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba7.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        cba7.alphaBlendOp = VK_BLEND_OP_ADD;
+        VkPipelineColorBlendStateCreateInfo cbs7{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0,
+                                                 VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba7};
+        VkGraphicsPipelineCreateInfo gpci7{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci7, 0,
+                                           2, stg7, &vis, &ias, nullptr, &vps, &rs, &ms, &dss7, &cbs7, &dyns7, pl7};
+        VkPipeline pipe7{};
+        CHECK(vkCreateGraphicsPipelines(dev7, VK_NULL_HANDLE, 1, &gpci7, nullptr, &pipe7) == VK_SUCCESS &&
+              pipe7 != VK_NULL_HANDLE, "vkd3d monolithic pipeline with dynamic FSR");
+
+        VkCommandPool cp7{};
+        VkCommandPoolCreateInfo cpci7{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+        vkCreateCommandPool(dev7, &cpci7, nullptr, &cp7);
+        VkCommandBuffer cb7{};
+        VkCommandBufferAllocateInfo cbai7{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp7,
+                                          VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(dev7, &cbai7, &cb7);
+
+        // Begin CB with flags = 0 (like vkd3d-proton!), call SetFragmentShadingRate({1,1}, {KEEP, KEEP}),
+        // render to offscreen rtImg7, and vkCmdCopyImage -> swImg7!
+        VkCommandBufferBeginInfo bi7{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        vkBeginCommandBuffer(cb7, &bi7);
+        VkImageMemoryBarrier barInit[3]{};
+        for (int b = 0; b < 3; ++b) {
+            barInit[b].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            barInit[b].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            barInit[b].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barInit[b].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
+        barInit[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barInit[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barInit[0].image = rtImg7;
+        barInit[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barInit[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        barInit[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barInit[1].image = dpImg7;
+        barInit[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        barInit[2].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barInit[2].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barInit[2].image = swImg7;
+        barInit[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 3, barInit);
+
+        VkRenderingAttachmentInfo ca7{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, rtView7,
+                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_RESOLVE_MODE_NONE,
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                      VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingAttachmentInfo da7{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, dpView7,
+                                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_RESOLVE_MODE_NONE,
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                      VK_ATTACHMENT_STORE_OP_STORE};
+        da7.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo ri7{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 1, &ca7, &da7, nullptr};
+        vkCmdBeginRendering(cb7, &ri7);
+        vkCmdBindPipeline(cb7, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe7);
+        VkExtent2D one7{1, 1};
+        VkFragmentShadingRateCombinerOpKHR keepKeep[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+        pfnSetFsr7(cb7, &one7, keepKeep);
+        VkViewport vp7{0, 0, float(W), float(H), 0, 1};
+        VkRect2D sc7{{0, 0}, {W, H}};
+        vkCmdSetViewport(cb7, 0, 1, &vp7);
+        vkCmdSetScissor(cb7, 0, 1, &sc7);
+        // Issue >=16 draws so Mesa Turnip autotune selects GMEM tile binning (like real D3D12 scene passes)
+        // rather than 1-draw sysmem bypass where Adreno tile VRS is skipped.
+        for (int dr = 0; dr < 32; ++dr) {
+            vkCmdDraw(cb7, 3, 1, 0, 0);
+        }
+        vkCmdEndRendering(cb7);
+
+        VkImageMemoryBarrier toSrc7{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, rtImg7,
+                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toSrc7);
+        VkImageCopy ic7{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
+                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+        vkCmdCopyImage(cb7, rtImg7, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       swImg7, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic7);
+
+        VkImageMemoryBarrier toRb7{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, swImg7,
+                                   {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRb7);
+        VkBufferImageCopy bic7{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+        vkCmdCopyImageToBuffer(cb7, swImg7, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf7, 1, &bic7);
+        vkEndCommandBuffer(cb7);
+
+        // Publish live gaze at center (0.5, 0.5) for nonce7 right before submit!
+        const float eye0[3] = {0.0f, 1.2f, 0.0f};
+        const float hitPt[3] = {0.0f, 1.2f, -2.0f};
+        const float gdir[3] = {0.0f, 0.0f, -1.0f};
+        const float rightU[3] = {1.0f, 0.0f, 0.0f}, upU[3] = {0.0f, 1.0f, 0.0f};
+        float scrO[3]{}, axU[3]{}, axV[3]{};
+        sfBuildAnchoredScreenBasis(hitPt, 0.5f, 0.5f, rightU, 3.66f, upU, 2.06f, scrO, axU, axV);
+        SfTheaterGazePacket pkt7{};
+        pkt7.magic = kSfTheaterGazeMagic; pkt7.version = kSfTheaterGazeVersion; pkt7.size = kSfTheaterGazeSize;
+        pkt7.sessionNonce = nonce7; pkt7.sampleMonoNs = monoNs(); pkt7.appid = 1544360u;
+        pkt7.flags = kSfTheaterRequiredActiveFlags; pkt7.renderWidth = W; pkt7.renderHeight = H;
+        pkt7.swapchainGeneration = 1ULL; pkt7.gazeUV[0] = 0.5f; pkt7.gazeUV[1] = 0.5f;
+        std::memcpy(pkt7.eyeOrigin, eye0, 12); std::memcpy(pkt7.gazeDirection, gdir, 12);
+        std::memcpy(pkt7.screenOrigin, scrO, 12); std::memcpy(pkt7.screenAxisU, axU, 12);
+        std::memcpy(pkt7.screenAxisV, axV, 12);
+        pkt7.cosFovea = sfCosDegClamped(15.0f); pkt7.cosMid = sfCosDegClamped(28.0f);
+        pkt7.contentRect[2] = 1.0f; pkt7.contentRect[3] = 1.0f; pkt7.maxFragmentSize = 4u;
+        sfWriteTheaterGazePacket(shm7, pkt7);
+
+        // Submit 3 frames so Mesa Turnip's tu_autotune observes passed samples and enters GMEM tile binning
+        // (matching real D3D12 gameplay without needing TU_DEBUG=gmem).
+        for (int frame7 = 0; frame7 < 3; ++frame7) {
+            if (frame7 > 0) {
+                vkResetCommandBuffer(cb7, 0);
+                vkBeginCommandBuffer(cb7, &bi7);
+                vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 3, barInit);
+                vkCmdBeginRendering(cb7, &ri7);
+                vkCmdBindPipeline(cb7, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe7);
+                pfnSetFsr7(cb7, &one7, keepKeep);
+                vkCmdSetViewport(cb7, 0, 1, &vp7);
+                vkCmdSetScissor(cb7, 0, 1, &sc7);
+                for (int dr = 0; dr < 32; ++dr) vkCmdDraw(cb7, 3, 1, 0, 0);
+                vkCmdEndRendering(cb7);
+                vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &toSrc7);
+                vkCmdCopyImage(cb7, rtImg7, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               swImg7, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic7);
+                vkCmdPipelineBarrier(cb7, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRb7);
+                vkCmdCopyImageToBuffer(cb7, swImg7, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf7, 1, &bic7);
+                vkEndCommandBuffer(cb7);
+            }
+            pkt7.sampleMonoNs = monoNs();
+            sfWriteTheaterGazePacket(shm7, pkt7);
+            VkSubmitInfo si7{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb7};
+            CHECK(vkQueueSubmit(q7, 1, &si7, VK_NULL_HANDLE) == VK_SUCCESS, "vkd3d submit");
+            vkQueueWaitIdle(q7);
+        }
+
+        const auto* px7 = static_cast<const uint8_t*>(rbPtr7);
+        // Center (960, 560 just below reticle) must be 1x1 (R == 0), while corner (32, 32) must be coarse VRS (R > 0)!
+        uint8_t centerR7 = px7[(size_t(560) * W + 960) * 4 + 0];
+        uint8_t cornerR7 = px7[(size_t(32) * W + 32) * 4 + 0];
+        CHECK(centerR7 == 0, "vkd3d center must be 1x1");
+        CHECK(cornerR7 > 0, "vkd3d corner must be coarse VRS (combiner upgraded KEEP->REPLACE!)");
+
+        // And midline y=540 must contain cyan eye-sight debug ring pixels drawn after vkCmdCopyImage -> swImg7!
+        int cyan7 = 0;
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint8_t* p = px7 + (size_t(540) * W + x) * 4;
+            if (p[1] > 180 && p[2] > 200) ++cyan7;
+        }
+        CHECK(cyan7 >= 4, "vkd3d vkCmdCopyImage -> swapchain must inject cyan Foveal HUD ring");
+
+        munmap(shm7, sizeof(SfTheaterGazePacket));
+        close(gfd7);
+        vkDestroyCommandPool(dev7, cp7, nullptr);
+        vkDestroyPipeline(dev7, pipe7, nullptr);
+        vkDestroyPipelineLayout(dev7, pl7, nullptr);
+        vkDestroyShaderModule(dev7, vs7, nullptr);
+        vkDestroyShaderModule(dev7, fs7, nullptr);
+        vkDestroyBuffer(dev7, rbBuf7, nullptr);
+        vkFreeMemory(dev7, rbMem7, nullptr);
+        vkDestroyImageView(dev7, swView7, nullptr); vkDestroyImage(dev7, swImg7, nullptr); vkFreeMemory(dev7, swMem7, nullptr);
+        vkDestroyImageView(dev7, rtView7, nullptr); vkDestroyImage(dev7, rtImg7, nullptr); vkFreeMemory(dev7, rtMem7, nullptr);
+        vkDestroyImageView(dev7, dpView7, nullptr); vkDestroyImage(dev7, dpImg7, nullptr); vkFreeMemory(dev7, dpMem7, nullptr);
+        vkDestroyDevice(dev7, nullptr);
+        vkDestroyInstance(inst7, nullptr);
+    }
+
     char rmCmd[320];
     std::snprintf(rmCmd, sizeof(rmCmd), "rm -rf %s", testDir);
     (void)std::system(rmCmd);

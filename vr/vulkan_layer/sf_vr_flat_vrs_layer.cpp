@@ -417,6 +417,7 @@ struct DeviceSlot {
     VkSwapchainKHR        lastSwapchain = VK_NULL_HANDLE;
     uint32_t              swapchainImgCount = 0u;
     VkImage               swapchainImages[kMaxSwapImages]{};
+    VkImageView           swapchainDebugViews[kMaxSwapImages]{};
 
     // Non-blocking GPU timestamp query pool (32 CB pairs = 64 queries)
     float                 timestampPeriodNs = 0.0f;
@@ -529,6 +530,11 @@ struct DeviceSlot {
     PFN_vkCmdBeginRenderPass2       CmdBeginRenderPass2 = nullptr;
     PFN_vkCmdPipelineBarrier        CmdPipelineBarrier = nullptr;
     PFN_vkCmdCopyBufferToImage      CmdCopyBufferToImage = nullptr;
+    PFN_vkCmdCopyImage              CmdCopyImage = nullptr;
+    PFN_vkCmdCopyImage2             CmdCopyImage2 = nullptr;
+    PFN_vkCmdBlitImage              CmdBlitImage = nullptr;
+    PFN_vkCmdBlitImage2             CmdBlitImage2 = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR = nullptr;
     PFN_vkQueueSubmit               QueueSubmit = nullptr;
     PFN_vkQueueSubmit2              QueueSubmit2 = nullptr;
 };
@@ -986,7 +992,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     if (!pfnCreate) return VK_ERROR_INITIALIZATION_FAILED;
 
     bool appHasFsrExt = false, appHasFdmExt = false, appHasCrp2Ext = false, appHasMultiviewExt = false;
-    bool appUsesVrsOrFdm = false;
+    bool appUsesFdm = false;
+    bool appAlreadyEnabledVrs = false;
     bool appRequestsDynRender = false;
     const VkPhysicalDeviceFragmentShadingRateFeaturesKHR* existingFsrNode = nullptr;
 
@@ -1000,19 +1007,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             else if (strcmp(ext, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) == 0) appHasCrp2Ext = true;
             else if (strcmp(ext, VK_KHR_MULTIVIEW_EXTENSION_NAME) == 0)        appHasMultiviewExt = true;
         }
-        if (appHasFdmExt) appUsesVrsOrFdm = true;
+        if (appHasFdmExt) appUsesFdm = true;
 
         const auto* cur = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
         while (cur) {
             if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR) {
                 existingFsrNode = reinterpret_cast<const VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(cur);
-                if (existingFsrNode->pipelineFragmentShadingRate ||
-                    existingFsrNode->primitiveFragmentShadingRate ||
-                    existingFsrNode->attachmentFragmentShadingRate) {
-                    appUsesVrsOrFdm = true;
+                // Note: vkd3d-proton (D3D12) unconditionally enables FSR features at vkCreateDevice to advertise
+                // D3D12 VRS Tier 2 support even when the game never binds a VRS image! Accept pre-enabled FSR
+                // devices and detect true app-owned VRS attachments dynamically per pass in vkCmdBeginRendering.
+                if (existingFsrNode->pipelineFragmentShadingRate &&
+                    existingFsrNode->attachmentFragmentShadingRate && appHasFsrExt) {
+                    appAlreadyEnabledVrs = true;
                 }
             } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT) {
-                appUsesVrsOrFdm = true;
+                appUsesFdm = true;
             } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
                 const auto* v13 = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(cur);
                 if (v13->dynamicRendering) appRequestsDynRender = true;
@@ -1026,7 +1035,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
 
     bool driverSupportsVrs = false;
     bool hwHas4x4 = false;
-    if (procAllowed && !appUsesVrsOrFdm && appRequestsDynRender && inst &&
+    if (procAllowed && !appUsesFdm && appRequestsDynRender && inst &&
         inst->EnumDevExts && inst->GetPhysProps2 && inst->GetPhysFeat2 && inst->GetFmtProps) {
         uint32_t cnt = 0u;
         bool hasFsrExtOnDev = false;
@@ -1103,12 +1112,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
         VK_FALSE,  // primitiveFragmentShadingRate (unused)
         VK_TRUE    // attachmentFragmentShadingRate
     };
-    // Small stack arena to clone pNext prefix if existingFsrNode with all-FALSE fields was present
     uint64_t cloneArena[256] = {};
-    bool wantAugment = procAllowed && driverSupportsVrs && !appUsesVrsOrFdm &&
+    bool vrsDeviceReady = false;
+    bool wantAugment = procAllowed && driverSupportsVrs && !appUsesFdm && !appAlreadyEnabledVrs &&
                        pCreateInfo->enabledExtensionCount < 250u;
 
-    if (wantAugment) {
+    if (procAllowed && driverSupportsVrs && !appUsesFdm && appAlreadyEnabledVrs) {
+        // vkd3d-proton already enabled VK_KHR_fragment_shading_rate + attachmentFragmentShadingRate + pipelineFragmentShadingRate!
+        vrsDeviceReady = true;
+    } else if (wantAugment) {
         uint32_t nExt = pCreateInfo->enabledExtensionCount;
         for (uint32_t i = 0; i < nExt; ++i) extList[i] = pCreateInfo->ppEnabledExtensionNames[i];
         if (inst && inst->apiVersion < VK_API_VERSION_1_2) {
@@ -1122,8 +1134,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
         if (!existingFsrNode) {
             injectedFsr.pNext = const_cast<void*>(modDci.pNext);
             modDci.pNext = &injectedFsr;
+            vrsDeviceReady = true;
         } else {
-            // Existing all-FALSE FSR struct in chain: cannot duplicate sType; fall back cleanly if non-trivial
             wantAugment = false;
             (void)cloneArena;
         }
@@ -1132,6 +1144,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     VkResult res = pfnCreate(physicalDevice, wantAugment ? &modDci : pCreateInfo, pAllocator, pDevice);
     if (res != VK_SUCCESS && wantAugment) {
         wantAugment = false;
+        vrsDeviceReady = false;
         res = pfnCreate(physicalDevice, pCreateInfo, pAllocator, pDevice);
     }
     if (res != VK_SUCCESS) return res;
@@ -1147,14 +1160,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             d.physDev = physicalDevice;
             d.inst = inst;
             d.allowedProcess = procAllowed;
-            d.vrsCapable = wantAugment;
-            d.applicationVrs = appUsesVrsOrFdm;
+            d.vrsCapable = vrsDeviceReady;
+            d.applicationVrs = appUsesFdm;
             d.hwHas4x4 = hwHas4x4;
             d.lastCov1x1 = 1.0f;
             strncpy(d.statusReason,
                     !procAllowed ? "process_filtered"
-                    : appUsesVrsOrFdm ? "app_owned_vrs"
-                    : wantAugment ? "ready" : "unsupported_device",
+                    : appUsesFdm ? "app_owned_vrs"
+                    : vrsDeviceReady ? "ready" : "unsupported_device",
                     sizeof(d.statusReason) - 1);
 
             if (inst && inst->GetMemProps) inst->GetMemProps(physicalDevice, &d.memProps);
@@ -1248,6 +1261,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
             }
             d.CmdPipelineBarrier         = reinterpret_cast<PFN_vkCmdPipelineBarrier>(nextGdpa(*pDevice, "vkCmdPipelineBarrier"));
             d.CmdCopyBufferToImage       = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(nextGdpa(*pDevice, "vkCmdCopyBufferToImage"));
+            d.CmdCopyImage               = reinterpret_cast<PFN_vkCmdCopyImage>(nextGdpa(*pDevice, "vkCmdCopyImage"));
+            d.CmdCopyImage2              = reinterpret_cast<PFN_vkCmdCopyImage2>(nextGdpa(*pDevice, "vkCmdCopyImage2"));
+            if (!d.CmdCopyImage2) {
+                d.CmdCopyImage2          = reinterpret_cast<PFN_vkCmdCopyImage2>(nextGdpa(*pDevice, "vkCmdCopyImage2KHR"));
+            }
+            d.CmdBlitImage               = reinterpret_cast<PFN_vkCmdBlitImage>(nextGdpa(*pDevice, "vkCmdBlitImage"));
+            d.CmdBlitImage2              = reinterpret_cast<PFN_vkCmdBlitImage2>(nextGdpa(*pDevice, "vkCmdBlitImage2"));
+            if (!d.CmdBlitImage2) {
+                d.CmdBlitImage2          = reinterpret_cast<PFN_vkCmdBlitImage2>(nextGdpa(*pDevice, "vkCmdBlitImage2KHR"));
+            }
+            d.CmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(nextGdpa(*pDevice, "vkCmdSetFragmentShadingRateKHR"));
             d.QueueSubmit                = reinterpret_cast<PFN_vkQueueSubmit>(nextGdpa(*pDevice, "vkQueueSubmit"));
             d.QueueSubmit2               = reinterpret_cast<PFN_vkQueueSubmit2>(nextGdpa(*pDevice, "vkQueueSubmit2"));
             if (!d.QueueSubmit2) {
@@ -1287,6 +1311,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
             for (uint32_t i = 0; i < kMaxRateResources; ++i) {
                 destroyRateResourceLocked(*d, d->resources[i]);
             }
+            for (uint32_t i = 0; i < kMaxSwapImages; ++i) {
+                if (d->swapchainDebugViews[i] && d->DestroyImageView) {
+                    d->DestroyImageView(device, d->swapchainDebugViews[i], nullptr);
+                    d->swapchainDebugViews[i] = VK_NULL_HANDLE;
+                }
+            }
             if (d->debugPipe && d->DestroyPipeline) d->DestroyPipeline(device, d->debugPipe, nullptr);
             if (d->debugPipeLayout && d->DestroyPipelineLayout) d->DestroyPipelineLayout(device, d->debugPipeLayout, nullptr);
             if (d->debugVertMod && d->DestroyShaderModule) d->DestroyShaderModule(device, d->debugVertMod, nullptr);
@@ -1324,6 +1354,10 @@ static const void* clonePNextPrefixToTarget(
                 sz = sizeof(VkPipelineLibraryCreateInfoKHR); break;
             case VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO:
                 sz = sizeof(VkPipelineCreationFeedbackCreateInfo); break;
+            case VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR:
+                sz = sizeof(VkPipelineFragmentShadingRateStateCreateInfoKHR); break;
+            case VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT:
+                sz = sizeof(VkPipelineRobustnessCreateInfoEXT); break;
             default:
                 return nullptr;  // Unknown prefix struct before Flags2 -> abort safe clone
         }
@@ -1379,10 +1413,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
         // Leave legacy VkRenderPass pipelines untouched (we only inject into dynamic rendering!)
         if (src.renderPass != VK_NULL_HANDLE) continue;
 
+        bool hasDynFsrState = false;
         if (src.pDynamicState) {
             for (uint32_t ds = 0; ds < src.pDynamicState->dynamicStateCount; ++ds) {
                 if (src.pDynamicState->pDynamicStates[ds] == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) {
-                    sawAppVrsConflict = true;
+                    hasDynFsrState = true;
                 }
             }
         }
@@ -1391,11 +1426,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
         bool isGplLink = false;
         VkGraphicsPipelineLibraryFlagsEXT gplFlags = 0u;
         const VkPipelineCreateFlags2CreateInfoKHR* origFlags2 = nullptr;
+        const VkPipelineFragmentShadingRateStateCreateInfoKHR* origStaticFsr = nullptr;
 
         const auto* cur = reinterpret_cast<const VkBaseInStructure*>(src.pNext);
         while (cur) {
             if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR) {
-                sawAppVrsConflict = true;
+                origStaticFsr = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(cur);
             } else if (cur->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
                 isGplPart = true;
                 gplFlags = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(cur)->flags;
@@ -1407,7 +1443,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             }
             cur = cur->pNext;
         }
-        if (sawAppVrsConflict) break;
 
         VkPipelineCreateFlags effFlags = origFlags2 ? static_cast<VkPipelineCreateFlags>(origFlags2->flags) : src.flags;
         bool isLib = (effFlags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u;
@@ -1437,7 +1472,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             needAttachBit = true;
         }
 
-        if (!needStaticFsr && !needAttachBit) continue;
+        // Prepend default {1,1} + {KEEP, REPLACE} static FSR state whenever caller omitted it (Turnip uses it for GMEM VRS setup),
+        // and also upgrade dynamic vkCmdSetFragmentShadingRateKHR({1,1}, {KEEP, KEEP}) calls at record time for vkd3d-proton!
+        if (origStaticFsr != nullptr) {
+            needStaticFsr = false;
+        }
+        // Skip cloning Flags2 if vkd3d-proton already set RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR!
+        if (needAttachBit && origFlags2 &&
+            (origFlags2->flags & VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0ULL) {
+            needAttachBit = false;
+        }
+
+        if (!needStaticFsr && !needAttachBit) {
+            ++patchedCnt;
+            continue;
+        }
 
         const void* newHead = src.pNext;
         if (needAttachBit) {
@@ -1522,28 +1571,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
 
     // Trim redundant extra FIFO backbuffers (e.g. DXVK's minImageCount+1 = 4) down to surface minimum
-    // so eye-tracked VRS frames don't sit behind extra pre-rendered FIFO frames in Gamescope.
+    // and ensure COLOR_ATTACHMENT_BIT when supported so Foveal HUD ring works even on Copy/Blit presenters (vkd3d-proton).
     VkSwapchainCreateInfoKHR trimmedSci{};
     const VkSwapchainCreateInfoKHR* useSci = pCreateInfo;
     if (allowed && pCreateInfo && pCreateInfo->surface != VK_NULL_HANDLE &&
-        pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR &&
-        pCreateInfo->minImageCount > 2u && physDev != VK_NULL_HANDLE && pfnSurfCaps) {
+        physDev != VK_NULL_HANDLE && pfnSurfCaps) {
         VkSurfaceCapabilitiesKHR caps{};
         if (pfnSurfCaps(physDev, pCreateInfo->surface, &caps) == VK_SUCCESS) {
-            uint32_t targetCount = caps.minImageCount > 2u ? caps.minImageCount : 2u;
-            if (caps.maxImageCount > 0u && targetCount > caps.maxImageCount) {
-                targetCount = caps.maxImageCount;
+            trimmedSci = *pCreateInfo;
+            bool modified = false;
+            if (pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR && pCreateInfo->minImageCount > 2u) {
+                uint32_t targetCount = caps.minImageCount > 2u ? caps.minImageCount : 2u;
+                if (caps.maxImageCount > 0u && targetCount > caps.maxImageCount) {
+                    targetCount = caps.maxImageCount;
+                }
+                if (targetCount < pCreateInfo->minImageCount) {
+                    trimmedSci.minImageCount = targetCount;
+                    modified = true;
+                }
             }
-            if (targetCount < pCreateInfo->minImageCount) {
-                trimmedSci = *pCreateInfo;
-                trimmedSci.minImageCount = targetCount;
-                useSci = &trimmedSci;
+            if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+                !(trimmedSci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+                trimmedSci.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                modified = true;
             }
+            if (modified) useSci = &trimmedSci;
         }
     }
 
     VkResult r = pfn(device, useSci, pAllocator, pSwapchain);
     if (r != VK_SUCCESS && useSci != pCreateInfo) {
+        useSci = pCreateInfo;
         r = pfn(device, pCreateInfo, pAllocator, pSwapchain);
     }
     if (r != VK_SUCCESS || !pCreateInfo || !pSwapchain) return r;
@@ -1556,18 +1614,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
         if (d && d->allowedProcess && w >= 320u && h >= 240u) {
+            for (uint32_t i = 0; i < kMaxSwapImages; ++i) {
+                if (d->swapchainDebugViews[i] && d->DestroyImageView) {
+                    d->DestroyImageView(device, d->swapchainDebugViews[i], nullptr);
+                    d->swapchainDebugViews[i] = VK_NULL_HANDLE;
+                }
+            }
             d->swapchainW = w;
             d->swapchainH = h;
             d->swapchainFormat = pCreateInfo->imageFormat;
             d->swapchainGen++;
             d->lastSwapchain = *pSwapchain;
             d->swapchainImgCount = 0u;
+            bool canColorAttach = ((useSci->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) && d->CreateImageView;
             if (d->GetSwapchainImagesKHR) {
                 uint32_t ic = 0u;
                 if (d->GetSwapchainImagesKHR(device, *pSwapchain, &ic, nullptr) == VK_SUCCESS && ic > 0u) {
                     if (ic > kMaxSwapImages) ic = kMaxSwapImages;
                     if (d->GetSwapchainImagesKHR(device, *pSwapchain, &ic, d->swapchainImages) == VK_SUCCESS) {
                         d->swapchainImgCount = ic;
+                        if (canColorAttach) {
+                            for (uint32_t i = 0; i < ic; ++i) {
+                                VkImageViewCreateInfo ivci{};
+                                ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                                ivci.image = d->swapchainImages[i];
+                                ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                                ivci.format = pCreateInfo->imageFormat;
+                                ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                                d->CreateImageView(device, &ivci, nullptr, &d->swapchainDebugViews[i]);
+                            }
+                        }
                     }
                 }
             }
@@ -1680,7 +1756,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
                         d->swapchainH = pCreateInfo->extent.height;
                         d->swapchainFormat = pCreateInfo->format;
                         if (d->swapchainImgCount < kMaxSwapImages) {
-                            d->swapchainImages[d->swapchainImgCount++] = *pImage;
+                            uint32_t sIdx = d->swapchainImgCount++;
+                            d->swapchainImages[sIdx] = *pImage;
+                            if (d->CreateImageView) {
+                                VkImageViewCreateInfo ivci{};
+                                ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                                ivci.image = *pImage;
+                                ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                                ivci.format = pCreateInfo->format;
+                                ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                                d->CreateImageView(device, &ivci, nullptr, &d->swapchainDebugViews[sIdx]);
+                            }
                         }
                         if (d->swapchainGen == 0ULL) d->swapchainGen = 1ULL;
                         pubW = d->swapchainW;
@@ -1987,8 +2073,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(
                 cbm->recordingGen++;
                 cbm->tsPairSlot = -1;
                 VkCommandBufferUsageFlags u = pBeginInfo ? pBeginInfo->flags : 0u;
-                cbm->oneTimeSubmit = ((u & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) &&
-                                     ((u & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u);
+                // Accept both ONE_TIME_SUBMIT (DXVK) and flags=0 reusable non-simultaneous CBs (vkd3d-proton D3D12)!
+                cbm->oneTimeSubmit = ((u & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u);
                 if (dPtr->allowedProcess && cbm->isPrimary && cbm->oneTimeSubmit && dPtr->tsPool != VK_NULL_HANDLE) {
                     harvestSubmittedTimestampsLocked(*dPtr);
                     uint32_t cand = dPtr->nextTsPair & (kNumTsPairs - 1u);
@@ -2235,12 +2321,224 @@ static bool ensureResourceDebugDescriptorSetLocked(DeviceSlot& d, FlatRateResour
     d.UpdateDescriptorSets(d.device, 1u, &wds, 0u, nullptr);
     return true;
 }
+static VKAPI_ATTR void VKAPI_CALL layer_CmdSetFragmentShadingRateKHR(
+    VkCommandBuffer commandBuffer, const VkExtent2D* pFragmentSize,
+    const VkFragmentShadingRateCombinerOpKHR combinerOps[2]
+) {
+    PFN_vkCmdSetFragmentShadingRateKHR pfn = nullptr;
+    bool upgradeCombiner = false;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdSetFragmentShadingRateKHR;
+            upgradeCombiner = d->allowedProcess && d->vrsCapable && !d->applicationVrs && d->cfg.enabled &&
+                              (d->cfg.mode == SF_FLAT_MODE_NEUTRAL ||
+                               d->cfg.mode == SF_FLAT_MODE_FIXED ||
+                               d->cfg.mode == SF_FLAT_MODE_THEATER_VRS);
+        }
+    }
+    if (!pfn) return;
+    if (upgradeCombiner && pFragmentSize && combinerOps) {
+        VkFragmentShadingRateCombinerOpKHR modOps[2] = {combinerOps[0], combinerOps[1]};
+        if (pFragmentSize->width == 1u && pFragmentSize->height == 1u &&
+            modOps[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
+            // Upgrade vkd3d-proton's default {1,1} + {KEEP, KEEP} so our VRS attachment takes effect on scene passes
+            // (passes without a VRS attachment automatically evaluate attachment rate as {1,1} per Vulkan spec!).
+            modOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+        } else if ((pFragmentSize->width > 1u || pFragmentSize->height > 1u) &&
+                   modOps[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
+            modOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR;
+        }
+        pfn(commandBuffer, pFragmentSize, modOps);
+        return;
+    }
+    pfn(commandBuffer, pFragmentSize, combinerOps);
+}
+
+static void maybeDrawDebugRingOnTransferredSwapchain(
+    VkCommandBuffer commandBuffer, VkImage dstImage, VkImageLayout dstImageLayout
+) {
+    PFN_vkCmdBeginRendering pfnBegin = nullptr;
+    PFN_vkCmdEndRendering pfnEnd = nullptr;
+    PFN_vkCmdPipelineBarrier pfnBar = nullptr;
+    PFN_vkCmdBindPipeline pfnBindPipe = nullptr;
+    PFN_vkCmdBindDescriptorSets pfnBindDs = nullptr;
+    PFN_vkCmdSetViewport pfnSetVp = nullptr;
+    PFN_vkCmdSetScissor pfnSetSc = nullptr;
+    PFN_vkCmdDraw pfnDraw = nullptr;
+    VkPipeline dbgPipe = VK_NULL_HANDLE;
+    VkPipelineLayout dbgLayout = VK_NULL_HANDLE;
+    VkDescriptorSet dbgDs = VK_NULL_HANDLE;
+    VkImageView swapView = VK_NULL_HANDLE;
+    uint32_t swapW = 0u, swapH = 0u;
+
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (!d || !d->allowedProcess || !d->cfg.enabled || !d->cfg.debug) return;
+        CmdBufMeta* cbm = findCmdBufLocked(*d, commandBuffer);
+        if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->oneTimeSubmit || cbm->drewDebugRing) return;
+
+        int32_t sIdx = -1;
+        for (uint32_t i = 0; i < d->swapchainImgCount; ++i) {
+            if (d->swapchainImages[i] == dstImage && d->swapchainDebugViews[i] != VK_NULL_HANDLE) {
+                sIdx = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if (sIdx < 0 || !ensureDebugRingPipelineLocked(*d, d->swapchainFormat)) return;
+
+        int32_t rIdx = cbm->boundResIdx;
+        if (rIdx < 0) {
+            rIdx = acquireRateResourceLocked(*d, *cbm, d->swapchainW, d->swapchainH);
+        }
+        if (rIdx < 0 || static_cast<uint32_t>(rIdx) >= kMaxRateResources ||
+            !ensureResourceDebugDescriptorSetLocked(*d, d->resources[rIdx])) {
+            return;
+        }
+        FlatRateResource& res = d->resources[rIdx];
+        res.needDebugUbo = true;
+        cbm->drewDebugRing = true;
+        d->debugRingDraws++;
+        pfnBegin = d->CmdBeginRendering;
+        pfnEnd = d->CmdEndRendering;
+        pfnBar = d->CmdPipelineBarrier;
+        pfnBindPipe = d->CmdBindPipeline;
+        pfnBindDs = d->CmdBindDescriptorSets;
+        pfnSetVp = d->CmdSetViewport;
+        pfnSetSc = d->CmdSetScissor;
+        pfnDraw = d->CmdDraw;
+        dbgPipe = d->debugPipe;
+        dbgLayout = d->debugPipeLayout;
+        dbgDs = res.debugDs;
+        swapView = d->swapchainDebugViews[sIdx];
+        swapW = d->swapchainW;
+        swapH = d->swapchainH;
+    }
+
+    if (swapView == VK_NULL_HANDLE || !pfnBegin || !pfnEnd || !pfnBar || !pfnBindPipe ||
+        !pfnBindDs || !pfnSetVp || !pfnSetSc || !pfnDraw) {
+        return;
+    }
+
+    VkImageMemoryBarrier toCol{};
+    toCol.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toCol.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toCol.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    toCol.oldLayout = dstImageLayout;
+    toCol.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    toCol.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toCol.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toCol.image = dstImage;
+    toCol.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    pfnBar(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+           0u, 0u, nullptr, 0u, nullptr, 1u, &toCol);
+
+    VkRenderingAttachmentInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    cai.imageView = swapView;
+    cai.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    cai.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    cai.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {swapW, swapH}};
+    ri.layerCount = 1u;
+    ri.colorAttachmentCount = 1u;
+    ri.pColorAttachments = &cai;
+
+    pfnBegin(commandBuffer, &ri);
+    pfnBindPipe(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, dbgPipe);
+    pfnBindDs(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, dbgLayout, 0u, 1u, &dbgDs, 0u, nullptr);
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(swapW), static_cast<float>(swapH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {swapW, swapH}};
+    pfnSetVp(commandBuffer, 0u, 1u, &vp);
+    pfnSetSc(commandBuffer, 0u, 1u, &sc);
+    pfnDraw(commandBuffer, 3u, 1u, 0u, 0u);
+    pfnEnd(commandBuffer);
+
+    VkImageMemoryBarrier restore{};
+    restore.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    restore.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    restore.dstAccessMask = (dstImageLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ? VK_ACCESS_TRANSFER_WRITE_BIT : 0u;
+    restore.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    restore.newLayout = dstImageLayout;
+    restore.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restore.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restore.image = dstImage;
+    restore.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    pfnBar(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+           0u, 0u, nullptr, 0u, nullptr, 1u, &restore);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdCopyImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
+    VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageCopy* pRegions
+) {
+    PFN_vkCmdCopyImage pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) pfn = d->CmdCopyImage;
+    }
+    if (!pfn) return;
+    pfn(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
+    maybeDrawDebugRingOnTransferredSwapchain(commandBuffer, dstImage, dstImageLayout);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdCopyImage2(
+    VkCommandBuffer commandBuffer, const VkCopyImageInfo2* pCopyImageInfo
+) {
+    PFN_vkCmdCopyImage2 pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) pfn = d->CmdCopyImage2;
+    }
+    if (!pfn || !pCopyImageInfo) return;
+    pfn(commandBuffer, pCopyImageInfo);
+    maybeDrawDebugRingOnTransferredSwapchain(commandBuffer, pCopyImageInfo->dstImage, pCopyImageInfo->dstImageLayout);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdBlitImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
+    VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter
+) {
+    PFN_vkCmdBlitImage pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) pfn = d->CmdBlitImage;
+    }
+    if (!pfn) return;
+    pfn(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
+    maybeDrawDebugRingOnTransferredSwapchain(commandBuffer, dstImage, dstImageLayout);
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_CmdBlitImage2(
+    VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo
+) {
+    PFN_vkCmdBlitImage2 pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) pfn = d->CmdBlitImage2;
+    }
+    if (!pfn || !pBlitImageInfo) return;
+    pfn(commandBuffer, pBlitImageInfo);
+    maybeDrawDebugRingOnTransferredSwapchain(commandBuffer, pBlitImageInfo->dstImage, pBlitImageInfo->dstImageLayout);
+}
+
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo
 ) {
     PFN_vkCmdBeginRendering pfnBegin = nullptr;
     PFN_vkCmdPipelineBarrier pfnBar = nullptr;
     PFN_vkCmdCopyBufferToImage pfnCopy = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR pfnSetFsr = nullptr;
     VkImage rateImg = VK_NULL_HANDLE;
     VkImageView rateView = VK_NULL_HANDLE;
     VkBuffer stageBuf = VK_NULL_HANDLE;
@@ -2254,6 +2552,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         pfnBegin = d->CmdBeginRendering;
         pfnBar = d->CmdPipelineBarrier;
         pfnCopy = d->CmdCopyBufferToImage;
+        pfnSetFsr = d->CmdSetFragmentShadingRateKHR;
         if (!pRenderingInfo || !d->allowedProcess) {
             // Fast exit outside lock below
         } else {
@@ -2287,16 +2586,41 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 }
             }
 
-            // Conservative scene pass eligibility check (Astra 5.3 + B3)
+            // Conservative scene pass eligibility check (supports DXVK + vkd3d-proton + 50..100% r.ScreenPercentage)
+            bool pNextClean = (pRenderingInfo->pNext == nullptr);
+            if (pRenderingInfo->pNext != nullptr) {
+                const auto* rn = reinterpret_cast<const VkBaseInStructure*>(pRenderingInfo->pNext);
+                if (rn->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR) {
+                    const auto* rfsr = reinterpret_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(rn);
+                    if (rfsr->imageView != VK_NULL_HANDLE) {
+                        // Game genuinely bound its own D3D12/Vulkan VRS attachment image!
+                        d->applicationVrs = true;
+                        strncpy(d->statusReason, "app_owned_vrs", sizeof(d->statusReason) - 1);
+                    } else if (rn->pNext == nullptr) {
+                        pNextClean = true;
+                    }
+                }
+            }
+
+            const uint32_t extW = pRenderingInfo->renderArea.extent.width;
+            const uint32_t extH = pRenderingInfo->renderArea.extent.height;
+            bool extentMatchesScene = false;
+            if (d->swapchainW >= 640u && d->swapchainH >= 360u &&
+                extW >= (d->swapchainW / 2u) && extW <= d->swapchainW &&
+                extH >= (d->swapchainH / 2u) && extH <= d->swapchainH) {
+                uint64_t lhs = static_cast<uint64_t>(extW) * static_cast<uint64_t>(d->swapchainH);
+                uint64_t rhs = static_cast<uint64_t>(extH) * static_cast<uint64_t>(d->swapchainW);
+                uint64_t diff = (lhs > rhs) ? (lhs - rhs) : (rhs - lhs);
+                extentMatchesScene = (diff * 20ULL <= lhs);  // Aspect ratio within <= 5% (rejects square shadow maps!)
+            }
+
             const VkRenderingFlags allowedFlags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
             bool ok = d->vrsCapable && !d->applicationVrs &&
-                      pRenderingInfo->pNext == nullptr &&
+                      pNextClean &&
                       (pRenderingInfo->flags & ~allowedFlags) == 0u &&
                       pRenderingInfo->renderArea.offset.x == 0 &&
                       pRenderingInfo->renderArea.offset.y == 0 &&
-                      d->swapchainW >= 640u && d->swapchainH >= 360u &&
-                      pRenderingInfo->renderArea.extent.width == d->swapchainW &&
-                      pRenderingInfo->renderArea.extent.height == d->swapchainH &&
+                      extentMatchesScene &&
                       pRenderingInfo->layerCount == 1u &&
                       pRenderingInfo->viewMask == 0u &&
                       pRenderingInfo->colorAttachmentCount >= 1u &&
@@ -2335,8 +2659,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                     if (activeInject) {
                         int32_t rIdx = cbm->boundResIdx;
                         if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
-                            d->resources[rIdx].renderW == d->swapchainW &&
-                            d->resources[rIdx].renderH == d->swapchainH) {
+                            d->resources[rIdx].renderW == extW &&
+                            d->resources[rIdx].renderH == extH) {
                             FlatRateResource& res = d->resources[rIdx];
                             if (!res.needVrsMap) {
                                 res.needVrsMap = true;
@@ -2350,7 +2674,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                             d->selectedInstances++;
                             strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
                         } else if (rIdx < 0) {
-                            rIdx = acquireRateResourceLocked(*d, *cbm, d->swapchainW, d->swapchainH);
+                            rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
                             if (rIdx >= 0) {
                                 FlatRateResource& res = d->resources[rIdx];
                                 res.needVrsMap = true;
@@ -2413,6 +2737,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         pfnBar(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
                0u, 0u, nullptr, 0u, nullptr, 1u, &toFsr);
+    }
+
+    if (pfnSetFsr) {
+        const VkExtent2D kOneByOne{1u, 1u};
+        const VkFragmentShadingRateCombinerOpKHR kOps[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+        };
+        pfnSetFsr(commandBuffer, &kOneByOne, kOps);
     }
 
     VkRenderingFragmentShadingRateAttachmentInfoKHR fsrAtt{
@@ -2543,7 +2876,7 @@ static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, ui
     bool hostCoherent = true;
     bool needVrsMap = false;
     bool needDebugUbo = false;
-    uint32_t renderW = 0u, renderH = 0u, rateW = 0u, rateH = 0u;
+    uint32_t renderW = 0u, renderH = 0u, rateW = 0u, rateH = 0u, swapW = 0u, swapH = 0u;
     uint64_t scGen = 0ULL;
     SfFlatConfig cfg{};
     bool hwHas4x4 = false;
@@ -2571,6 +2904,8 @@ static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, ui
         renderH = r.renderH;
         rateW = r.rateW;
         rateH = r.rateH;
+        swapW = d.swapchainW > 0u ? d.swapchainW : renderW;
+        swapH = d.swapchainH > 0u ? d.swapchainH : renderH;
         scGen = d.swapchainGen;
         cfg = d.cfg;
         hwHas4x4 = d.hwHas4x4;
@@ -2589,7 +2924,7 @@ static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, ui
     SfTheaterGazePacket pkt{};
     bool validGazePkt = (cfg.mode == SF_FLAT_MODE_THEATER_VRS && cfg.eyetrack && gazeShm &&
                          sfReadTheaterGazePacket(gazeShm, pkt) &&
-                         sfValidateTheaterGazePacket(pkt, nonce, appid, renderW, renderH, scGen, submitMonoNs));
+                         sfValidateTheaterGazePacket(pkt, nonce, appid, swapW, swapH, scGen, submitMonoNs));
 
     if (needDebugUbo) {
         SfFlatDebugRingUniforms ubo{};
@@ -2689,7 +3024,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
         if (dPtr) pfn = dPtr->QueueSubmit;
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (dPtr && dPtr->allowedProcess && dPtr->vrsCapable && pSubmits) {
+    if (dPtr && dPtr->allowedProcess && pSubmits) {
         uint64_t nowNs = nowMonoNs();
         for (uint32_t s = 0; s < submitCount; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
@@ -2711,7 +3046,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
         if (dPtr) pfn = dPtr->QueueSubmit2;
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (dPtr && dPtr->allowedProcess && dPtr->vrsCapable && pSubmits) {
+    if (dPtr && dPtr->allowedProcess && pSubmits) {
         uint64_t nowNs = nowMonoNs();
         for (uint32_t s = 0; s < submitCount; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferInfoCount; ++c) {
@@ -2823,6 +3158,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetDeviceProcAddr(VkDevice devi
     if (strcmp(pName, "vkCmdBeginRenderPass") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBeginRenderPass);
     if (strcmp(pName, "vkCmdBeginRenderPass2") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2KHR") == 0)  return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBeginRenderPass2);
+    if (strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0)
+                                                         return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetFragmentShadingRateKHR);
+    if (strcmp(pName, "vkCmdCopyImage") == 0)            return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdCopyImage);
+    if (strcmp(pName, "vkCmdCopyImage2") == 0 ||
+        strcmp(pName, "vkCmdCopyImage2KHR") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdCopyImage2);
+    if (strcmp(pName, "vkCmdBlitImage") == 0)            return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBlitImage);
+    if (strcmp(pName, "vkCmdBlitImage2") == 0 ||
+        strcmp(pName, "vkCmdBlitImage2KHR") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBlitImage2);
     if (strcmp(pName, "vkQueueSubmit") == 0)             return reinterpret_cast<PFN_vkVoidFunction>(&layer_QueueSubmit);
     if (strcmp(pName, "vkQueueSubmit2") == 0 ||
         strcmp(pName, "vkQueueSubmit2KHR") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_QueueSubmit2);
@@ -2873,6 +3216,13 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetInstanceProcAddr(VkInstance 
         strcmp(pName, "vkCmdBeginRenderPass") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2KHR") == 0 ||
+        strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0 ||
+        strcmp(pName, "vkCmdCopyImage") == 0 ||
+        strcmp(pName, "vkCmdCopyImage2") == 0 ||
+        strcmp(pName, "vkCmdCopyImage2KHR") == 0 ||
+        strcmp(pName, "vkCmdBlitImage") == 0 ||
+        strcmp(pName, "vkCmdBlitImage2") == 0 ||
+        strcmp(pName, "vkCmdBlitImage2KHR") == 0 ||
         strcmp(pName, "vkQueueSubmit") == 0 ||
         strcmp(pName, "vkQueueSubmit2") == 0 ||
         strcmp(pName, "vkQueueSubmit2KHR") == 0) {

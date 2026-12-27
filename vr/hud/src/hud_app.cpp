@@ -268,6 +268,39 @@ void HudApp::setFlatConfig(const SfFlatConfig& c) {
     setStatus(StatusLine::Ok, strfmt("Theater VRS \xE2\x86\x92 flat/%u/live.ini (hot-reload \xE2\x89\xA4 200 ms)", g->appid));
 }
 
+void HudApp::setFlatResolution(const std::string& res) {
+    GameInfo* g = findGame(selected_);
+    if (!g || !usesFlatTheaterBroker(g->runtime) || enableBusy_) return;
+    if (!requireUpscalerEnabled()) return;
+    uint32_t appid = g->appid;
+    g->flatRes = res;
+    db_.setFlatRes(appid, res);
+    db_.save(nullptr);
+    LaunchOptionsClient* lo = lo_;
+    HudPaths paths = paths_;
+    post([this, paths, appid, res, lo] {
+        ProfilesDb db(paths.profilesJson());
+        db.load();
+        std::string curRes = "Default", err, ver;
+        if (!db.hasOrigFlatRes(appid) && lo && lo->getResolutionOverride(appid, curRes, err)) {
+            db.recordOrigFlatRes(appid, curRes);
+        }
+        db.setFlatRes(appid, res);
+        db.save(nullptr);
+        bool ok = lo && lo->setResolutionOverride(appid, res, ver, err);
+        postResult([this, appid, res, ok, err] {
+            db_.load();
+            if (GameInfo* gi = findGame(appid)) gi->flatRes = res;
+            if (ok) {
+                setStatus(StatusLine::Ok, "Window res set to " + (res == "Default" ? std::string("720p Stock") : res) +
+                                          " (restart game to apply)");
+            } else {
+                setStatus(StatusLine::Error, "SetAppResolutionOverride failed: " + err);
+            }
+        });
+    });
+}
+
 void HudApp::writeLiveNow() {
     std::string err;
     liveDirty_ = false;
@@ -560,6 +593,14 @@ void HudApp::setEnabled(bool enable) {
                     ok = true;
                     err.clear();
                     db.recordEnabled(appid, cur, newOpts);
+                    // Unlock 1920x1080 (or user-selected flat_res) via Steam PerAppId ResolutionOverride!
+                    std::string curFlatRes = "Default", resErr, verRes;
+                    if (!db.hasOrigFlatRes(appid) && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
+                        db.recordOrigFlatRes(appid, curFlatRes);
+                    }
+                    std::string wantFlatRes = db.flatRes(appid, "1920x1080");
+                    db.setFlatRes(appid, wantFlatRes);
+                    lo->setResolutionOverride(appid, wantFlatRes, verRes, resErr);
                     db.save(nullptr);
                 }
             } else {
@@ -622,7 +663,15 @@ void HudApp::setEnabled(bool enable) {
             }
             if (ok) {
                 db.recordDisabled(appid);
-                if (!isFlat) {
+                if (isFlat) {
+                    if (db.hasOrigFlatRes(appid)) {
+                        std::string origFlatRes = db.origFlatRes(appid);
+                        std::string verRes, resErr;
+                        bool setResCef = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
+                        if (!setResCef) restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                        db.clearOrigFlatRes(appid);
+                    }
+                } else {
                     restoreStockVideoIfRecorded(db, appid);
                     if (supportsBoost || !findSourceBoostCfgDir(installDir).empty()) {
                         applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
@@ -648,6 +697,7 @@ void HudApp::setEnabled(bool enable) {
                 game->launchOptionsKnown = true;
                 game->enabled = launchOptionsEnabled(verified);
                 if (isFlat) {
+                    game->flatRes = enable ? db_.flatRes(appid, "1920x1080") : std::string("Default");
                     if (selected_ == appid) flatLive_ = flatCfg;
                 } else if (enable) {
                     if (setResOk) {
@@ -2454,7 +2504,7 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     if (!g) return;
 
     const float gap = 10.0f;
-    Rect statusCard{r.x, r.y, r.w, 162.0f};
+    Rect statusCard{r.x, r.y, r.w, 150.0f};
     card(ui, statusCard, "THEATER FOVEATED RENDERING \xC2\xB7 EXPERIMENTAL",
          "Eye-tracked Adreno 750 8x8 attachment VRS for big virtual screens");
 
@@ -2492,19 +2542,34 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     };
     statCell(sx, sy, "STATUS", statusTxt, stCol);
     statCell(sx + colW + 12.0f, sy, "GAME WINDOW & PRESENT FPS", resTxt, t.text);
-    statCell(sx, sy + 52.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
-    statCell(sx + colW + 12.0f, sy + 52.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
+    statCell(sx, sy + 48.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
+    statCell(sx + colW + 12.0f, sy + 48.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
 
     Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, r.h - statusCard.h - gap};
-    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Best on an 80\xC2\xB0\xE2\x80\x93" "95\xC2\xB0 cinema screen @ 1080p");
+    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Unlocks 1080p/1440p cinema clarity at 720p GPU budget");
 
-    const float lw = 178.0f, x0 = 22.0f, rowH = 48.0f;
+    const float lw = 178.0f, x0 = 22.0f, rowH = 44.0f, rowGap = 8.0f;
     float cw = ctrlCard.w - x0 - lw - 22.0f;
-    float y = ctrlCard.y + 44.0f;
+    float y = ctrlCard.y + 42.0f;
 
+    rowLabelInfo(ui, "flat.res.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Window res",
+                 "Gamescope Virtual Display Resolution",
+                 "SteamOS caps flat games to 1280x720 by default. Selecting 1080p or 1440p unlocks crisp cinema "
+                 "resolution inside your 1x1 gaze cone while VRS shades the periphery at 2x1/2x2 (applies on next launch; "
+                 "automatically restored to Stock when disabled).");
+    static const std::vector<std::string> kFlatResLabels = {"720p (Stock)", "1080p (Cinema)", "1440p (SSAA)"};
+    static const char* const kFlatResValues[] = {"Default", "1920x1080", "2560x1440"};
+    int resIdx = (g->flatRes == "Default") ? 0 : (g->flatRes == "2560x1440" ? 2 : 1);
+    int nr = segmented(ui, "flat.res", Rect{ctrlCard.x + x0 + lw, y + 2, std::min(500.0f, cw), rowH - 4},
+                       kFlatResLabels, resIdx, !enableBusy_);
+    if (nr >= 0) {
+        setFlatResolution(kFlatResValues[nr]);
+    }
+
+    y += rowH + rowGap;
     rowLabelInfo(ui, "flat.quality.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Quality",
                  "Peripheral Shading Rate Tier",
-                 "Balanced (2x2): Keeps 1x1 native game shading inside your gaze and 2x2 outside (cleanest peripheral UI/edges).  "
+                 "Balanced (2x2): Keeps 1x1 native game shading inside your gaze, 2x1 parafoveal ring, and 2x2 outside.  "
                  "Perf (4x4 Exp): Uses 2x2 mid-ring + 4x4 outer corners on huge cinema screens.  "
                  "Observe: Collects DXVK pass telemetry with zero rendering changes.");
     static const std::vector<std::string> kFlatQualOpts = {"Balanced (2x2)", "Perf (4x4 Exp)", "Observe Only"};
@@ -2523,11 +2588,11 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         setFlatConfig(c);
     }
 
-    y += rowH + 10.0f;
+    y += rowH + rowGap;
     rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal angle",
                  "1x1 Native Foveal Half-Angle",
                  "Angular radius (in degrees from your gaze ray) rendered at 100% native 1x1 pixel shading. "
-                 "9\xC2\xB0 radius (~20\xC2\xB0 cone) covers ~9% of an 85\xC2\xB0 cinema screen and ~20% of a 55\xC2\xB0 TV.");
+                 "13\xC2\xB0 radius (~26\xC2\xB0 cone) + 2x1 parafoveal cushion gives seamless motion on cinema screens.");
     double fovDeg = flatLive_.foveaDeg;
     bool rel = false;
     float sw = cw - 110.0f;
@@ -2541,10 +2606,10 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + sw, y, 110.0f, rowH}, 22, t.text,
                  strfmt("%.0f\xC2\xB0", static_cast<double>(flatLive_.foveaDeg)), Align::Right, 0.4f);
 
-    y += rowH + 10.0f;
+    y += rowH + rowGap;
     rowLabelInfo(ui, "flat.eyetrack.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye Track",
                  "Live Theater Gaze Intersection",
-                 "Projects your 3D eye gaze onto the SteamVR Theater screen at 100 Hz. Automatically neutralizes to "
+                 "Projects your 3D eye gaze onto the SteamVR Theater screen at 250 Hz. Automatically neutralizes to "
                  "full 1x1 native shading whenever eye tracking is unavailable or you look off-screen.");
     bool etOn = flatLive_.eyetrack;
     Rect etSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
@@ -2568,7 +2633,7 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         setCpuAffinity(!g->cpuAffinity);
     }
 
-    y += rowH + 10.0f;
+    y += rowH + rowGap;
     rowLabelInfo(ui, "flat.debug.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal HUD",
                  "Live Eye-Sight Debug Circle",
                  "Draws a crisp anti-aliased cyan boundary circle + pupil reticle directly on the Theater game screen "
@@ -2729,7 +2794,15 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
         }
         db.setGameBoostPreset(appid, GameBoostPreset::Off);
 
-        // 3b. Revoke any flat theater session lease & live.ini for this appid
+        // 3b. Revoke any flat theater session lease, live.ini, and Steam ResolutionOverride2 for this appid
+        if (db.hasOrigFlatRes(appid)) {
+            std::string origFlatRes = db.origFlatRes(appid);
+            std::string verRes, rErr;
+            bool setResCef = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, rErr);
+            if (!setResCef) restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+            db.clearOrigFlatRes(appid);
+            touched = true;
+        }
         if (isDir(paths.flatAppDirHost(appid))) {
             FlatSessionManager revoker;
             revoker.revokeApp(paths, appid);

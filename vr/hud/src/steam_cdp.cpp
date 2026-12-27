@@ -412,6 +412,25 @@ bool SteamCdpClient::set(uint32_t appid, const std::string& options, std::string
     return true;
 }
 
+bool SteamCdpClient::getResolutionOverride(uint32_t appid, std::string& out, std::string& err) {
+    Json v;
+    std::string expr = strfmt("(async () => await SteamClient.Apps.GetResolutionOverrideForApp(%u))()", appid);
+    if (!evaluate(expr, v, err)) return false;
+    out = v.isString() && !v.asString().empty() ? v.asString() : std::string("Default");
+    return true;
+}
+
+bool SteamCdpClient::setResolutionOverride(uint32_t appid, const std::string& res, std::string& verified, std::string& err) {
+    Json v;
+    std::string target = res.empty() ? "Default" : res;
+    std::string expr = "(async () => { const id = " + std::to_string(appid) + "; SteamClient.Apps.SetAppResolutionOverride(id, " +
+                       jsonEscape(target) + "); await new Promise((r) => setTimeout(r, 120));"
+                       " return await SteamClient.Apps.GetResolutionOverrideForApp(id); })()";
+    if (!evaluate(expr, v, err)) return false;
+    verified = v.isString() && !v.asString().empty() ? v.asString() : target;
+    return true;
+}
+
 bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
     Json v;
     std::string expr = strfmt(

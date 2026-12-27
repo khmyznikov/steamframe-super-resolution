@@ -34,6 +34,18 @@ public:
         err = "Steam CEF launch option type query not supported";
         return false;
     }
+    virtual bool getResolutionOverride(uint32_t appid, std::string& out, std::string& err) {
+        (void)appid;
+        out = "Default";
+        err.clear();
+        return true;
+    }
+    virtual bool setResolutionOverride(uint32_t appid, const std::string& res, std::string& verified, std::string& err) {
+        (void)appid;
+        verified = res;
+        err.clear();
+        return true;
+    }
 };
 
 class SteamCdpClient : public LaunchOptionsClient {
@@ -47,6 +59,8 @@ public:
     bool launchFlatGame(uint32_t appid, std::string& err) override;
     bool getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
                                  std::string& err) override;
+    bool getResolutionOverride(uint32_t appid, std::string& out, std::string& err) override;
+    bool setResolutionOverride(uint32_t appid, const std::string& res, std::string& verified, std::string& err) override;
 
 private:
     std::string url_;

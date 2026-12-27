@@ -219,6 +219,7 @@ struct GameInfo {
     int targetPx = 3024;
     int hz = 90;
     bool hasResOverride = false;   // true when steam.app.<appid> explicitly sets resolutionOverride
+    std::string flatRes = "1920x1080"; // Steam Gamescope PerAppId resolution ("Default" = 720p, "1920x1080", "2560x1440")
     bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
     bool fdm = false;              // Lepton OpenXR: keep Valve eye-tracked FDM injection layer active
     bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)
@@ -282,6 +283,12 @@ public:
     void setGameBoost(uint32_t appid, bool on);
     GameBoostPreset gameBoostPreset(uint32_t appid, GameBoostPreset defaultVal = GameBoostPreset::Off) const;
     void setGameBoostPreset(uint32_t appid, GameBoostPreset preset);
+    bool hasOrigFlatRes(uint32_t appid) const;
+    std::string origFlatRes(uint32_t appid) const;
+    void recordOrigFlatRes(uint32_t appid, const std::string& origRes);
+    void clearOrigFlatRes(uint32_t appid);
+    std::string flatRes(uint32_t appid, const std::string& defaultVal = "1920x1080") const;
+    void setFlatRes(uint32_t appid, const std::string& res);
     const Json& json() const { return db_; }
 
 private:
@@ -300,6 +307,7 @@ bool launchOptionsEnabled(const std::string& opts);
 bool hasAnySrlLaunchMarker(const std::string& opts);
 std::string stripSrlLaunchOptions(const std::string& opts);
 bool restoreDiskLocalConfigLaunchOptions(const HudPaths& paths, uint32_t appid, const std::string& origOpts);
+bool restoreDiskLocalConfigFlatRes(const HudPaths& paths, uint32_t appid, const std::string& origRes);
 bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report);
 
 // Per-thread Snapdragon 8 Gen 3 CPU affinity planner & applier (Main -> CPU 7 Prime, Render & dxvk-cs -> free

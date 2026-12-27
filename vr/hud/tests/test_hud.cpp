@@ -1741,6 +1741,9 @@ static void testFlatTheaterSessionAndUi() {
     app.selectApp(1544360);
     d.frame();
     // Dedicated Flat Theater UI rendered (no VR next.target / live.mode widgets!)
+    CHECK(findWidget(ui, "flat.res.0").w > 0);
+    CHECK(findWidget(ui, "flat.res.1").w > 0);
+    CHECK(findWidget(ui, "flat.res.2").w > 0);
     CHECK(findWidget(ui, "flat.quality.0").w > 0);
     CHECK(findWidget(ui, "flat.quality.1").w > 0);
     CHECK(findWidget(ui, "flat.fovea").w > 0);
@@ -1748,6 +1751,10 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(findWidget(ui, "flat.debug").w > 0);
     CHECK(findWidget(ui, "next.target.0").w <= 0);
     CHECK(findWidget(ui, "live.mode.0").w <= 0);
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
 
     // Locked while OFF: clicking flat.eyetrack shows toast without enabling
     CHECK(d.click("flat.eyetrack"));

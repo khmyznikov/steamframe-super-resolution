@@ -724,6 +724,35 @@ void ProfilesDb::setGameBoostPreset(uint32_t appid, GameBoostPreset preset) {
     r.set("game_boost", Json::boolean(preset != GameBoostPreset::Off));
 }
 
+bool ProfilesDb::hasOrigFlatRes(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).has("orig_flat_res");
+}
+
+std::string ProfilesDb::origFlatRes(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).get("orig_flat_res").asString("Default");
+}
+
+void ProfilesDb::recordOrigFlatRes(uint32_t appid, const std::string& origRes) {
+    Json& r = rec(appid);
+    if (!r.has("orig_flat_res")) {
+        r.set("orig_flat_res", Json::string(origRes.empty() ? "Default" : origRes));
+    }
+}
+
+void ProfilesDb::clearOrigFlatRes(uint32_t appid) {
+    Json& r = rec(appid);
+    r.erase("orig_flat_res");
+}
+
+std::string ProfilesDb::flatRes(uint32_t appid, const std::string& defaultVal) const {
+    std::string s = db_.get(strfmt("%u", appid)).get("flat_res").asString("");
+    return s.empty() ? defaultVal : s;
+}
+
+void ProfilesDb::setFlatRes(uint32_t appid, const std::string& res) {
+    rec(appid).set("flat_res", Json::string(res.empty() ? "Default" : res));
+}
+
 namespace {
 
 bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr, uint64_t& ticks) {
@@ -989,6 +1018,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.cpuAffinity = db.cpuAffinity(acf.appid,
                                            g.runtime != GameRuntime::LeptonAndroid &&
                                                g.runtime != GameRuntime::FlatTheater);
+            g.flatRes = db.flatRes(acf.appid, "1920x1080");
             g.fdm = db.fdm(acf.appid, false);
             g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
             if (g.supportsBoostCfg) {
@@ -1242,6 +1272,44 @@ bool restoreDiskLocalConfigLaunchOptions(const HudPaths& paths, uint32_t appid, 
     return updatedAny;
 }
 
+bool restoreDiskLocalConfigFlatRes(const HudPaths& paths, uint32_t appid, const std::string& origRes) {
+    std::string userdataDir = joinPath(paths.steamRoot, "userdata");
+    if (!appid || !isDir(userdataDir)) return false;
+    std::string appStr = strfmt("%u", appid);
+    std::string target = origRes.empty() ? "Default" : origRes;
+    bool updatedAny = false;
+    for (const std::string& u : listDir(userdataDir)) {
+        std::string lcfgPath = joinPath(userdataDir, u + "/config/localconfig.vdf");
+        std::string lcfg;
+        if (!readFile(lcfgPath, lcfg, 16u << 20)) continue;
+        std::vector<VdfSpan> spans = vdfSpans(lcfg);
+        std::vector<std::pair<size_t, size_t>> edits;
+        for (size_t i = 0; i + 2 < spans.size(); ++i) {
+            if (!spans[i].isBrace && spans[i].val == appStr && spans[i + 1].isBrace && spans[i + 1].val == "{") {
+                int depth = 1;
+                for (size_t j = i + 2; j < spans.size() && depth > 0; ++j) {
+                    if (spans[j].isBrace && spans[j].val == "{") ++depth;
+                    else if (spans[j].isBrace && spans[j].val == "}") --depth;
+                    else if (depth == 1 && !spans[j].isBrace && toLower(spans[j].val) == "resolutionoverride2" &&
+                             j + 1 < spans.size() && !spans[j + 1].isBrace) {
+                        if (spans[j + 1].val != target) {
+                            edits.emplace_back(spans[j + 1].quoteStart, spans[j + 1].quoteEnd);
+                        }
+                    }
+                }
+            }
+        }
+        if (!edits.empty()) {
+            std::string repl = "\"" + escapeVdfString(target) + "\"";
+            for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+                lcfg.replace(it->first, it->second - it->first, repl);
+            }
+            if (writeFileAtomic(lcfgPath, lcfg, 0644)) updatedAny = true;
+        }
+    }
+    return updatedAny;
+}
+
 bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& report) {
     std::vector<std::string> issues;
     ProfilesDb db(paths.profilesJson());
@@ -1284,6 +1352,9 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
                                     toks[j + 1].find("libsf_vr_openvr_upscale.so") != std::string::npos) {
                                     issues.push_back("localconfig.vdf LaunchOptions modified: " + toks[j + 1]);
                                 }
+                            } else if (depth == 1 && toLower(toks[j]) == "resolutionoverride2" && j + 1 < toks.size() &&
+                                       db.hasOrigFlatRes(appid) && toks[j + 1] != db.origFlatRes(appid)) {
+                                issues.push_back("localconfig.vdf ResolutionOverride2 modified: " + toks[j + 1]);
                             }
                         }
                     }

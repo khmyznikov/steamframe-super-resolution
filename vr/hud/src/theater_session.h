@@ -102,6 +102,12 @@ private:
         SfFlatConfig cfg{};
         uint32_t cfgGen = 1u;
         uint32_t mapGen = 1u;
+        bool hasPrevGaze = false;
+        uint64_t prevGazeNs = 0ULL;
+        float prevGazeDir[3] = {0.0f, 0.0f, -1.0f};
+        float velVec[3] = {0.0f, 0.0f, 0.0f};
+        float smoothSpeedDegS = 0.0f;
+        float saccadeBoostDeg = 0.0f;
     };
 
     void closeActive();

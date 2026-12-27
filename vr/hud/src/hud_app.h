@@ -111,6 +111,7 @@ public:
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);
     bool needsFastBackgroundPoll() const { return fastGazeNeeded_ || flatSessions_.needsFastPoll(); }
+    bool hasActiveFlatVrs() const { return flatSessions_.needsFastPoll(); }
     void waitJobs() { jobs_.waitIdle(); drainResults(); }
     // Writes any throttled live change immediately (hide / quit / shutdown).
     void flushLive() {

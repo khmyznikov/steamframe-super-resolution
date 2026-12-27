@@ -1497,11 +1497,12 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
 
-    // ---- Mode 2: Surfaceless EGL + 3-Slot Async PBO (UBWC-accurate, 60 FPS, zero v4l2cam) ----
+    // Mode 2: Surfaceless EGL + 3-Slot Async PBO (UBWC-accurate, 60 FPS, zero v4l2cam)
     if (strcmp(backend, "egl") == 0) {
         void** ov = (void**)VR_GetGenericInterface("FnTable:IVROverlay_027", &ovr_err);
         void** ovv = (void**)VR_GetGenericInterface("FnTable:IVROverlayView_003", &ovr_err);
         void** comp_vt = (void**)VR_GetGenericInterface("FnTable:IVRCompositor_027", &ovr_err);
+        void** sys_vt = (void**)VR_GetGenericInterface("FnTable:IVRSystem_022", &ovr_err);
         if (!ov || !ovv) {
             fprintf(stderr, "sf_vr_record: missing OpenVR OverlayView interfaces\n");
             exit_code = 1;
@@ -1509,6 +1510,18 @@ int main(int argc, char** argv) {
         }
         void (*GetCumulativeStats)(uint32_t*, uint32_t) =
             comp_vt ? (void (*)(uint32_t*, uint32_t))comp_vt[11] : NULL;
+        #pragma pack(push, 8)
+        typedef struct {
+            float m[3][4];
+            float vVel[3];
+            float vAngVel[3];
+            int32_t eTrackingResult;
+            bool bPoseIsValid;
+            bool bDeviceIsConnected;
+        } OvrPose_t;
+        #pragma pack(pop)
+        void (*GetPoses)(int32_t, float, OvrPose_t*, uint32_t) =
+            sys_vt ? (void (*)(int32_t, float, OvrPose_t*, uint32_t))sys_vt[11] : NULL;
         uint32_t init_stats[28] = {0};
         if (GetCumulativeStats) GetCumulativeStats(init_stats, sizeof(init_stats));
         uint32_t base_presents = init_stats[1];  // Compositor_CumulativeStats::m_nNumFramePresents
@@ -1542,7 +1555,12 @@ int main(int argc, char** argv) {
             if (poll_stdin_quit()) { g_stop = 1; break; }
             uint32_t cur_stats[28] = {0};
             if (GetCumulativeStats) GetCumulativeStats(cur_stats, sizeof(cur_stats));
-            bool hmd_presenting = !GetCumulativeStats || (cur_stats[1] > base_presents + 2u);
+            OvrPose_t hmd_pose;
+            memset(&hmd_pose, 0, sizeof(hmd_pose));
+            if (GetPoses) GetPoses(1 /* TrackingUniverseStanding */, 0.0f, &hmd_pose, 1);
+            bool hmd_presenting = !GetCumulativeStats ||
+                                  (cur_stats[1] > base_presents + 2u) ||
+                                  hmd_pose.bPoseIsValid;
 
             VROverlayView_t view;
             memset(&view, 0, sizeof(view));

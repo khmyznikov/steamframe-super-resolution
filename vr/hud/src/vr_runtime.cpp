@@ -257,9 +257,9 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         }
     }
 
-    // 3. Query HMD standing pose + live eye gaze NDC
+    // 3. Query HMD standing pose (+18 ms lookahead for Gamescope swapchain queue) + live eye gaze NDC
     ovr::TrackedDevicePose_t hmdPose{};
-    fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.0f, &hmdPose, 1);
+    fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.018f, &hmdPose, 1);
     if (!hmdPose.bPoseIsValid || !sfIsRigidMat34(hmdPose.mDeviceToAbsoluteTracking.m)) {
         return false;
     }

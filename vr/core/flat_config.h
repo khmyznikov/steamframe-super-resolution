@@ -18,8 +18,8 @@ struct SfFlatConfig {
     bool       enabled     = false;
     SfFlatMode mode        = SF_FLAT_MODE_OFF;
     bool       eyetrack    = true;
-    float      foveaDeg    = 9.0f;
-    float      midDeg      = 22.0f;
+    float      foveaDeg    = 11.0f;
+    float      midDeg      = 24.0f;
     uint32_t   maxFragment = 2u;   // 2 = Balanced (1x1 -> 2x2), 4 = Experimental Perf (1x1 -> 2x2 -> 4x4)
     bool       debug       = false;
 };

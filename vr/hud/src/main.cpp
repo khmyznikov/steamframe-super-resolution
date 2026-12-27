@@ -574,7 +574,8 @@ int runVr(const Options& o, char** argv) {
                         vr.fn.HideOverlay(perfOv);
                         perfShown = false;
                     }
-                    double bgSleepMs = app.needsFastBackgroundPoll() ? std::min(o.hiddenPollMs, 10.0) : o.hiddenPollMs;
+                    double fastMs = app.hasActiveFlatVrs() ? 3.5 : 10.0;
+                    double bgSleepMs = app.needsFastBackgroundPoll() ? std::min(o.hiddenPollMs, fastMs) : o.hiddenPollMs;
                     usleep(static_cast<useconds_t>(bgSleepMs * 1000.0));
                     continue;
                 }

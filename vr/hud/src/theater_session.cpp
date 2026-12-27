@@ -55,8 +55,8 @@ SfFlatConfig readFlatLiveConfig(const HudPaths& paths, uint32_t appid) {
     cfg.enabled = true;
     cfg.mode = SF_FLAT_MODE_THEATER_VRS;
     cfg.eyetrack = true;
-    cfg.foveaDeg = 9.0f;
-    cfg.midDeg = 22.0f;
+    cfg.foveaDeg = 11.0f;
+    cfg.midDeg = 24.0f;
     cfg.maxFragment = 2u;
     std::string text;
     if (appid != 0u && readFile(paths.flatLiveHost(appid), text)) {
@@ -343,9 +343,102 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
     std::memcpy(pkt.screenAxisV, samp.screenAxisV, sizeof(pkt.screenAxisV));
     std::memcpy(pkt.contentRect, samp.contentRect, sizeof(pkt.contentRect));
 
-    // Add 1.0-deg saccade guard margin to fovea and mid-ring half-angles
-    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.0f);
-    pkt.cosMid = sfCosDegClamped(active_.cfg.midDeg + 1.0f);
+    // Feed-forward gaze velocity lead (~22 ms lookahead) + dynamic saccade dilation (0 ms attack, 115 ms decay)
+    // to compensate for the ~25-33 ms DXVK -> Wayland -> Gamescope -> vrcompositor Theater presentation queue.
+    float dynamicBoostDeg = 0.0f;
+    if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
+        if (active_.hasPrevGaze && pkt.sampleMonoNs > active_.prevGazeNs) {
+            double dt = static_cast<double>(pkt.sampleMonoNs - active_.prevGazeNs) * 1e-9;
+            if (dt >= 0.0012 && dt <= 0.080) {
+                float dotPrev = samp.gazeDir[0] * active_.prevGazeDir[0] +
+                                samp.gazeDir[1] * active_.prevGazeDir[1] +
+                                samp.gazeDir[2] * active_.prevGazeDir[2];
+                dotPrev = std::max(-1.0f, std::min(1.0f, dotPrev));
+                double dAngDeg = std::acos(static_cast<double>(dotPrev)) * (180.0 / 3.14159265358979323846);
+                float instDegS = static_cast<float>(std::min(700.0, dAngDeg / dt));
+                active_.smoothSpeedDegS = 0.55f * instDegS + 0.45f * active_.smoothSpeedDegS;
+
+                float invDt = static_cast<float>(1.0 / dt);
+                active_.velVec[0] = 0.55f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.45f * active_.velVec[0];
+                active_.velVec[1] = 0.55f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.45f * active_.velVec[1];
+                active_.velVec[2] = 0.55f * ((samp.gazeDir[2] - active_.prevGazeDir[2]) * invDt) + 0.45f * active_.velVec[2];
+
+                // 1. Velocity lead along tangent direction (12 deg/s deadzone prevents jitter while fixated)
+                float effSpeed = std::max(0.0f, active_.smoothSpeedDegS - 12.0f);
+                if (effSpeed > 0.0f) {
+                    float vgDot = active_.velVec[0] * samp.gazeDir[0] +
+                                  active_.velVec[1] * samp.gazeDir[1] +
+                                  active_.velVec[2] * samp.gazeDir[2];
+                    float tang[3] = {
+                        active_.velVec[0] - vgDot * samp.gazeDir[0],
+                        active_.velVec[1] - vgDot * samp.gazeDir[1],
+                        active_.velVec[2] - vgDot * samp.gazeDir[2],
+                    };
+                    if (sfNormalize3(tang)) {
+                        float leadRad = std::min(0.10472f, effSpeed * (3.14159265f / 180.0f) * 0.022f);  // <= 6.0 deg
+                        float cL = std::cos(leadRad), sL = std::sin(leadRad);
+                        float pred[3] = {
+                            cL * samp.gazeDir[0] + sL * tang[0],
+                            cL * samp.gazeDir[1] + sL * tang[1],
+                            cL * samp.gazeDir[2] + sL * tang[2],
+                        };
+                        if (sfNormalize3(pred)) {
+                            std::memcpy(pkt.gazeDirection, pred, sizeof(pkt.gazeDirection));
+                            // Project predicted gaze ray onto anchored screen plane so UV reticle stays locked to cone
+                            const float* U = samp.screenAxisU;
+                            const float* V = samp.screenAxisV;
+                            float nx = U[1] * V[2] - U[2] * V[1];
+                            float ny = U[2] * V[0] - U[0] * V[2];
+                            float nz = U[0] * V[1] - U[1] * V[0];
+                            float denom = pred[0] * nx + pred[1] * ny + pred[2] * nz;
+                            if (std::fabs(denom) > 1e-6f) {
+                                float ox = samp.screenOrigin[0] - samp.eyeOrigin[0];
+                                float oy = samp.screenOrigin[1] - samp.eyeOrigin[1];
+                                float oz = samp.screenOrigin[2] - samp.eyeOrigin[2];
+                                float tHit = (ox * nx + oy * ny + oz * nz) / denom;
+                                float uu = U[0] * U[0] + U[1] * U[1] + U[2] * U[2];
+                                float vv = V[0] * V[0] + V[1] * V[1] + V[2] * V[2];
+                                if (tHit > 0.05f && uu > 1e-4f && vv > 1e-4f) {
+                                    float rx = samp.eyeOrigin[0] + tHit * pred[0] - samp.screenOrigin[0];
+                                    float ry = samp.eyeOrigin[1] + tHit * pred[1] - samp.screenOrigin[1];
+                                    float rz = samp.eyeOrigin[2] + tHit * pred[2] - samp.screenOrigin[2];
+                                    pkt.gazeUV[0] = std::max(0.0f, std::min(1.0f, (rx * U[0] + ry * U[1] + rz * U[2]) / uu));
+                                    pkt.gazeUV[1] = std::max(0.0f, std::min(1.0f, (rx * V[0] + ry * V[1] + rz * V[2]) / vv));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Dynamic saccade cone dilation: instant bloom on fast eye flicks, 115 ms smooth settle
+                float targetBoost = std::min(9.5f, std::max(0.0f, (active_.smoothSpeedDegS - 32.0f) * 0.036f));
+                if (targetBoost >= active_.saccadeBoostDeg) {
+                    active_.saccadeBoostDeg = targetBoost;
+                } else {
+                    active_.saccadeBoostDeg *= std::exp(-static_cast<float>(dt) / 0.115f);
+                }
+            } else {
+                active_.smoothSpeedDegS = 0.0f;
+                active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
+                active_.saccadeBoostDeg = 4.5f;  // brief bloom when returning from blink / off-screen
+            }
+        } else {
+            active_.smoothSpeedDegS = 0.0f;
+            active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
+            active_.saccadeBoostDeg = 4.5f;
+        }
+        std::memcpy(active_.prevGazeDir, samp.gazeDir, sizeof(active_.prevGazeDir));
+        active_.prevGazeNs = pkt.sampleMonoNs;
+        active_.hasPrevGaze = true;
+        dynamicBoostDeg = active_.saccadeBoostDeg;
+    } else {
+        active_.hasPrevGaze = false;
+        active_.smoothSpeedDegS = 0.0f;
+        active_.saccadeBoostDeg = 0.0f;
+    }
+
+    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.5f + dynamicBoostDeg);
+    pkt.cosMid = sfCosDegClamped(active_.cfg.midDeg + 1.5f + dynamicBoostDeg * 0.75f);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
 }
@@ -375,7 +468,8 @@ void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const Profile
         }
     }
 
-    if ((nowMs - lastGazePublishMs_) >= 9.5) {
+    // 250 Hz (~3.5 ms) gaze broker cadence keeps broker sampling lag under 2 ms average
+    if ((nowMs - lastGazePublishMs_) >= 3.3) {
         lastGazePublishMs_ = nowMs;
         publishGazeTick(vr);
     }

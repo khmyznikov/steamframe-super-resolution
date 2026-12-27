@@ -424,6 +424,20 @@ bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
     return evaluate(expr, v, err);
 }
 
+bool SteamCdpClient::launchFlatGame(uint32_t appid, std::string& err) {
+    Json v;
+    // Prefer DX11 / Vulkan / Classic flat launch options over D3D12 (vkd3d-proton app-owned VRS) when multiple exist.
+    std::string expr = strfmt(
+        "(async () => { let idx = -1; try { const opts = await SteamClient.Apps.GetLaunchOptionsForApp(%u);"
+        " if (Array.isArray(opts) && opts.length > 0) {"
+        " const flats = opts.filter((o) => o && !o.bIsVRLaunchOption);"
+        " const pref = flats.find((o) => /(dx11|d3d11|vulkan|classic)/i.test(String(o.strDescription || ''))) || flats[0] || opts[0];"
+        " if (pref && typeof pref.nIndex === 'number') idx = pref.nIndex; } } catch (e) {}"
+        " SteamClient.Apps.RunGame(\"%u\", \"\", idx, 100); return true; })()",
+        appid, appid);
+    return evaluate(expr, v, err);
+}
+
 bool SteamCdpClient::getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
                                              std::string& err) {
     if (appids.empty()) return true;

@@ -634,7 +634,29 @@ struct FakeBridge : SteamVrBridge {
         settings.erase(strfmt("steam.app.%u/%s", appid, key));
         return true;
     }
+    bool theaterVisible = false;
+    float theaterUV[2] = {0.5f, 0.5f};
     uint32_t activeSceneAppId() override { return active; }
+    bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override {
+        out = TheaterOverlaySample{};
+        if (!theaterVisible) return false;
+        out.overlayAppId = appid;
+        out.overlayKey = "valve.steam.desktopgame.0";
+        out.overlayVisible = true;
+        out.poseValid = true;
+        out.gazeValid = true;
+        out.gazeGameUV[0] = theaterUV[0];
+        out.gazeGameUV[1] = theaterUV[1];
+        out.eyeOrigin[0] = 0.0f; out.eyeOrigin[1] = 1.2f; out.eyeOrigin[2] = 0.0f;
+        float hitPt[3] = {(theaterUV[0] - 0.5f) * 3.66f, 1.2f + (0.5f - theaterUV[1]) * 2.06f, -2.0f};
+        out.gazeDir[0] = hitPt[0]; out.gazeDir[1] = hitPt[1] - 1.2f; out.gazeDir[2] = -2.0f;
+        sfNormalize3(out.gazeDir);
+        const float rU[3] = {1.0f, 0.0f, 0.0f}, uU[3] = {0.0f, 1.0f, 0.0f};
+        out.mappingValid = sfBuildAnchoredScreenBasis(
+            hitPt, theaterUV[0], theaterUV[1], rU, 3.66f, uU, 2.06f,
+            out.screenOrigin, out.screenAxisU, out.screenAxisV);
+        return out.mappingValid;
+    }
     bool launchApp(uint32_t appid, std::string&) override {
         launchedAppId = appid;
         return true;
@@ -650,6 +672,7 @@ struct FakeBridge : SteamVrBridge {
 
 struct FakeLaunchOptions : LaunchOptionsClient {
     std::map<uint32_t, std::string> opts;
+    uint32_t launchedFlatAppId = 0;
     bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string&) override {
         for (uint32_t id : ids)
             if (opts.count(id)) out[id] = opts[id];
@@ -662,6 +685,10 @@ struct FakeLaunchOptions : LaunchOptionsClient {
     bool set(uint32_t id, const std::string& o, std::string& verified, std::string&) override {
         opts[id] = o;
         verified = o;
+        return true;
+    }
+    bool launchFlatGame(uint32_t appid, std::string&) override {
+        launchedFlatAppId = appid;
         return true;
     }
 };
@@ -1678,6 +1705,129 @@ static void testIsolationLeaseAndVerifyStock() {
     }
 }
 
+static void testFlatTheaterSessionAndUi() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    // Stage fake flat VRS .so so ensureLayersStaged stages VkLayer_SF_vr_flat_vrs.json
+    put(p.layerBuildDir + "/" + kVkFlatVrsSoName, "ELF_FLAT_VRS");
+    // Add flat-only title LEGO Builder's Journey (1544360): .exe present, zero OpenXR/OpenVR/APK
+    put(p.steamRoot + "/steamapps/appmanifest_1544360.acf", acf(1544360, "LEGO Builder's Journey", "LEGO Builders Journey"));
+    put(p.steamRoot + "/steamapps/common/LEGO Builders Journey/LEGO Builders Journey.exe", "pe");
+    put(p.steamRoot + "/steamapps/common/LEGO Builders Journey/UnityPlayer.dll", "pe");
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    lo.opts[1544360] = "-windowed %command% -dx11";
+
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, &vr, &lo, false);
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+
+    const GameInfo* lego = nullptr;
+    for (const GameInfo& g : app.games()) {
+        if (g.appid == 1544360u) lego = &g;
+    }
+    CHECK(lego != nullptr);
+    if (!lego) return;
+    CHECK(lego->runtime == GameRuntime::FlatTheater);
+    CHECK(!lego->cpuAffinity);  // default OFF per Astra 8.4
+    CHECK(!lego->enabled);
+
+    app.selectApp(1544360);
+    d.frame();
+    // Dedicated Flat Theater UI rendered (no VR next.target / live.mode widgets!)
+    CHECK(findWidget(ui, "flat.quality.0").w > 0);
+    CHECK(findWidget(ui, "flat.quality.1").w > 0);
+    CHECK(findWidget(ui, "flat.fovea").w > 0);
+    CHECK(findWidget(ui, "flat.eyetrack").w > 0);
+    CHECK(findWidget(ui, "next.target.0").w <= 0);
+    CHECK(findWidget(ui, "live.mode.0").w <= 0);
+
+    // Locked while OFF: clicking flat.eyetrack shows toast without enabling
+    CHECK(d.click("flat.eyetrack"));
+    CHECK(app.status().text.find("Turn Theater VRS ON") != std::string::npos);
+
+    // Enable Theater VRS -> stages VkLayer_SF_vr_flat_vrs.json, sets SF_VR_ENABLE_FLAT_VRS=1, never touches SteamVR video!
+    int prevVrSets = vr.setCalls;
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(vr.setCalls, prevVrSets);  // ZERO SteamVR resolutionOverride/preferredRefreshRate/sharpeningOverride writes!
+    CHECK(fileExists(p.hostVulkanFlatManifest()));
+    CHECK(fileExists(p.vkFlatVrsSoHost()));
+    CHECK(lo.opts[1544360].find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos);
+    CHECK(lo.opts[1544360].find("SF_VR_FLAT_APPID=1544360") != std::string::npos);
+
+    // Launch flat game -> calls launchFlatGame (NOT VR launchApp!)
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(lo.launchedFlatAppId, 1544360u);
+    CHECK_EQ(vr.launchedAppId, 0u);
+
+    // Simulate active flat game session handshake (`synthetic_test: true`) + live theater overlay gaze!
+    std::string flatDir = p.flatAppDirHost(1544360);
+    mkdirs(flatDir);
+    put(flatDir + "/session_9999_abcdef01.json",
+        "{\n"
+        "  \"schema\": 1,\n"
+        "  \"appid\": 1544360,\n"
+        "  \"pid\": 9999,\n"
+        "  \"nonce\": \"abcdef01\",\n"
+        "  \"swapchain_gen\": 2,\n"
+        "  \"width\": 1920,\n"
+        "  \"height\": 1080,\n"
+        "  \"synthetic_test\": true\n"
+        "}\n");
+    vr.theaterVisible = true;
+    vr.theaterUV[0] = 0.70f;
+    vr.theaterUV[1] = 0.30f;
+
+    app.pollBackgroundAffinity(d.now + 300.0);
+    CHECK(app.needsFastBackgroundPoll());
+
+    std::string gazeRaw = slurp(flatDir + "/gaze_abcdef01.bin");
+    CHECK_EQ(gazeRaw.size(), sizeof(SfTheaterGazePacket));
+    if (gazeRaw.size() == sizeof(SfTheaterGazePacket)) {
+        SfTheaterGazePacket pkt{};
+        std::memcpy(&pkt, gazeRaw.data(), sizeof(pkt));
+        CHECK_EQ(pkt.magic, kSfTheaterGazeMagic);
+        CHECK_EQ(pkt.sessionNonce, uint64_t(0xabcdef01ULL));
+        CHECK_EQ(pkt.appid, 1544360u);
+        CHECK((pkt.flags & kSfTheaterRequiredActiveFlags) == kSfTheaterRequiredActiveFlags);
+        CHECK_NEAR(pkt.gazeUV[0], 0.70f, 1e-4);
+        CHECK_NEAR(pkt.gazeUV[1], 0.30f, 1e-4);
+    }
+
+    // verifyAppStockState MUST fail while active flat lease & LaunchOptions exist!
+    std::string stockRep;
+    CHECK(!verifyAppStockState(p, 1544360, stockRep));
+
+    // Starting a VR Scene game (`vr.active = 885000`) immediately revokes the flat gaze packet!
+    vr.active = 885000;
+    app.pollBackgroundAffinity(d.now + 600.0);
+    gazeRaw = slurp(flatDir + "/gaze_abcdef01.bin");
+    if (gazeRaw.size() == sizeof(SfTheaterGazePacket)) {
+        SfTheaterGazePacket pkt{};
+        std::memcpy(&pkt, gazeRaw.data(), sizeof(pkt));
+        CHECK_EQ(pkt.flags, 0u);
+    }
+    vr.active = 0;
+
+    // Re-activate flat session, then toggle Theater VRS OFF -> revokes gaze packet & restores exact stock LaunchOptions!
+    app.pollBackgroundAffinity(d.now + 900.0);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[1544360], std::string("-windowed %command% -dx11"));
+    bool cleanAfterDisable = verifyAppStockState(p, 1544360, stockRep);
+    if (!cleanAfterDisable) std::fprintf(stderr, "stockRep for 1544360: %s\n", stockRep.c_str());
+    CHECK(cleanAfterDisable);
+}
+
 int main() {
     struct {
         const char* name;
@@ -1697,6 +1847,7 @@ int main() {
         {"png_manifest", testPngAndManifest},
         {"openvr_min", testOpenVrMin},
         {"isolation_lease_verify_stock", testIsolationLeaseAndVerifyStock},
+        {"flat_theater_vrs", testFlatTheaterSessionAndUi},
     };
     for (auto& t : tests) {
         int before = gFailures;

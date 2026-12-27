@@ -13,6 +13,7 @@
 
 #include "model.h"
 #include "steam_cdp.h"
+#include "theater_session.h"
 #include "ui.h"
 
 namespace sfhud {
@@ -33,6 +34,11 @@ public:
     virtual bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
         (void)outLeftNdc;
         (void)outRightNdc;
+        return false;
+    }
+    virtual bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) {
+        (void)appid;
+        out = TheaterOverlaySample{};
         return false;
     }
     virtual uint32_t activeSceneAppId() = 0;
@@ -100,10 +106,11 @@ public:
     bool tickPerfOverlay(double nowMs, bool force = false);
     void setGameBoost(bool enable);
     void setGameBoostPreset(GameBoostPreset preset);
+    void setFlatConfig(const SfFlatConfig& c);
     void launchSelected();
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);
-    bool needsFastBackgroundPoll() const { return fastGazeNeeded_; }
+    bool needsFastBackgroundPoll() const { return fastGazeNeeded_ || flatSessions_.needsFastPoll(); }
     void waitJobs() { jobs_.waitIdle(); drainResults(); }
     // Writes any throttled live change immediately (hide / quit / shutdown).
     void flushLive() {
@@ -150,6 +157,7 @@ private:
     float nextLaunchCardHeight() const;
     void drawLive(Ui& ui, const Rect& r);
     void drawNextLaunch(Ui& ui, const Rect& r);
+    void drawFlatTheaterPanel(Ui& ui, const Rect& r);
     void drawToast(Ui& ui);
     void drawTooltip(Ui& ui);
 
@@ -218,6 +226,9 @@ private:
     } tooltip_;
 
     LayerTelemetry layerTelem_;
+    SfFlatConfig flatLive_;
+    FlatLayerTelemetry flatTelem_;
+    FlatSessionManager flatSessions_;
     HwTelemetry hw_;
     CompositorSample compPrev_;
     CompositorRates rates_;

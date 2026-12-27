@@ -1,0 +1,114 @@
+// Independent SteamVR Theater session & 100 Hz gaze broker for flat (non-VR) Vulkan games.
+// Completely decoupled from VR scene lifecycle (activeSceneAppId / compositor_lease / OpenXR gaze_broker).
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+
+#include "core/flat_config.h"
+#include "core/theater_geometry.h"
+#include "core/theater_session.h"
+#include "model.h"
+
+namespace sfhud {
+
+class SteamVrBridge;
+
+struct TheaterOverlaySample {
+    bool poseValid = false;
+    bool gazeValid = false;
+    bool overlayVisible = false;
+    bool mappingValid = false;
+    uint32_t overlayAppId = 0u;
+    std::string overlayKey;
+    float gazeGameUV[2] = {0.5f, 0.5f};
+    float eyeOrigin[3] = {0.0f, 0.0f, 0.0f};
+    float gazeDir[3] = {0.0f, 0.0f, -1.0f};
+    float screenOrigin[3] = {0.0f, 0.0f, 0.0f};
+    float screenAxisU[3] = {1.0f, 0.0f, 0.0f};
+    float screenAxisV[3] = {0.0f, -1.0f, 0.0f};
+    float contentRect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+};
+
+struct FlatLayerTelemetry {
+    bool valid = false;
+    double ageSec = 1e9;
+    uint32_t appid = 0u;
+    uint32_t pid = 0u;
+    std::string mode;
+    std::string reason;
+    bool enabled = false;
+    bool vrsCapable = false;
+    bool applicationVrs = false;
+    bool gpl = false;
+    uint32_t swapW = 0u, swapH = 0u;
+    uint32_t rateW = 0u, rateH = 0u;
+    double presentFps = 0.0;
+    double gazeAgeMs = 0.0;
+    double cpuMapUs = 0.0;
+    uint64_t renderingInstances = 0ULL;
+    uint64_t selectedInstances = 0ULL;
+    uint64_t secondaryInstances = 0ULL;
+    uint64_t mapUploads = 0ULL;
+    uint64_t neutralFallbacks = 0ULL;
+    double cov1x1 = 1.0;
+    double cov2x2 = 0.0;
+    double cov4x4 = 0.0;
+};
+
+SfFlatConfig readFlatLiveConfig(const HudPaths& paths, uint32_t appid);
+bool writeFlatLiveConfig(const HudPaths& paths, uint32_t appid, const SfFlatConfig& cfg, std::string* err = nullptr);
+std::string formatFlatLiveIni(const SfFlatConfig& cfg);
+FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid);
+
+class FlatSessionManager {
+public:
+    FlatSessionManager() = default;
+    ~FlatSessionManager();
+
+    FlatSessionManager(const FlatSessionManager&) = delete;
+    FlatSessionManager& operator=(const FlatSessionManager&) = delete;
+
+    // Polls active flat game handshakes (4 Hz discovery, 100 Hz gaze publishing when active).
+    void tick(double nowMs, const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr);
+
+    // Immediately revokes any mapped gaze_<nonce>.bin for `appid` (sets flags=0 -> pending CBs go 1x1).
+    void revokeApp(const HudPaths& paths, uint32_t appid);
+    void closeAll();
+
+    bool hasActiveSession() const { return active_.valid; }
+    bool needsFastPoll() const { return active_.valid && active_.cfg.enabled && active_.cfg.mode == SF_FLAT_MODE_THEATER_VRS; }
+    uint32_t activeFlatAppId() const { return active_.valid ? active_.appid : 0u; }
+    uint32_t activeFlatPid() const { return active_.valid ? active_.pid : 0u; }
+    const TheaterOverlaySample& lastOverlaySample() const { return lastSample_; }
+
+private:
+    struct ActiveMapping {
+        bool valid = false;
+        uint32_t appid = 0u;
+        uint32_t pid = 0u;
+        uint64_t nonce = 0ULL;
+        uint64_t swapchainGen = 0ULL;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        bool syntheticTest = false;
+        int shmFd = -1;
+        SfTheaterGazePacket* shmPtr = nullptr;
+        SfFlatConfig cfg{};
+        uint32_t cfgGen = 1u;
+        uint32_t mapGen = 1u;
+    };
+
+    void closeActive();
+    void discoverActiveSession(const HudPaths& paths, const ProfilesDb& db);
+    void publishGazeTick(SteamVrBridge* vr);
+
+    ActiveMapping active_{};
+    TheaterOverlaySample lastSample_{};
+    double lastDiscoveryMs_ = -1e9;
+    double lastGazePublishMs_ = -1e9;
+    double lastCfgReloadMs_ = -1e9;
+};
+
+}  // namespace sfhud

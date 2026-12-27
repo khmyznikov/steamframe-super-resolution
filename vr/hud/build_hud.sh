@@ -78,7 +78,7 @@ spv_header "$GEN/hud_ui_frag.spv" kHudUiFragSpv "$GEN/hud_ui_frag_spv.h"
 INCLUDES=(-I"$GEN" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" -I"$REPO_ROOT/vr/engines/source" -I"$HUD_DIR/src")
 if [ -n "${VULKAN_INCLUDE:-}" ]; then INCLUDES+=(-I"$VULKAN_INCLUDE"); fi
 FLAGS=(-std=c++17 $CXXFLAGS -Wall -Wextra -Wno-missing-field-initializers -fno-strict-aliasing -pthread "${INCLUDES[@]}")
-CORE=(json util model steam_cdp vk_loader font draw renderer ui hud_app vr_runtime)
+CORE=(json util model steam_cdp vk_loader font draw renderer ui theater_session hud_app vr_runtime)
 pids=()
 for src in "${CORE[@]}" main; do
   "$CXX" "${FLAGS[@]}" -c "$HUD_DIR/src/$src.cpp" -o "$OBJ/$src.o" &

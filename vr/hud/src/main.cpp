@@ -784,8 +784,10 @@ int main(int argc, char** argv) {
     if (printLoAppid >= 0) {
         GameRuntime rt = printLoRuntime == "lepton" ? GameRuntime::LeptonAndroid
                        : printLoRuntime == "openvr" ? GameRuntime::OpenVrLegacy
+                       : printLoRuntime == "flat"   ? GameRuntime::FlatTheater
                                                     : GameRuntime::HostProton;
-        std::printf("%s\n", buildLaunchOptions(o.paths, static_cast<uint32_t>(printLoAppid), rt).c_str());
+        bool defAff = (rt != GameRuntime::LeptonAndroid && rt != GameRuntime::FlatTheater);
+        std::printf("%s\n", buildLaunchOptions(o.paths, static_cast<uint32_t>(printLoAppid), rt, defAff, false).c_str());
         return 0;
     }
     if (setLiveAppid >= 0) {

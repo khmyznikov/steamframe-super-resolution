@@ -35,6 +35,7 @@ inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
 inline constexpr const char* kVkMsrtssSoName = "libVkLayer_SF_vr_msrtss.so";
 inline constexpr const char* kVkCompositorSoName = "libVkLayer_SF_vr_compositor.so";
+inline constexpr const char* kVkFlatVrsSoName = "libVkLayer_SF_vr_flat_vrs.so";
 inline constexpr const char* kLayerManifestName = "XrApiLayer_SF_vr_upscale.json";
 inline constexpr const char* kEnableMarker = "SF_VR_ENABLE_OPENXR=1";
 
@@ -170,9 +171,13 @@ struct HudPaths {
     std::string openvrShimHost() const;
     std::string vkMsrtssSoHost() const;
     std::string vkCompositorSoHost() const;
+    std::string vkFlatVrsSoHost() const;
+    std::string flatAppDirHost(uint32_t appid) const;
+    std::string flatLiveHost(uint32_t appid) const;
     std::string hostImplicitManifest() const;
     std::string hostVulkanImplicitManifest() const;
     std::string hostVulkanCompositorManifest() const;
+    std::string hostVulkanFlatManifest() const;
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
@@ -189,8 +194,16 @@ bool revokeCompositorLease(const HudPaths& paths);
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]);
 
-enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy };
+enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy, FlatTheater };
 const char* runtimeLabel(GameRuntime r);
+
+inline constexpr bool usesFlatTheaterBroker(GameRuntime r) { return r == GameRuntime::FlatTheater; }
+inline constexpr bool usesOpenXrGazeBroker(GameRuntime r) {
+    return r == GameRuntime::LeptonAndroid || r == GameRuntime::HostProton;
+}
+inline constexpr bool usesVrVideoOverrides(GameRuntime r) { return r != GameRuntime::FlatTheater; }
+inline constexpr bool usesCompositorLease(GameRuntime r) { return r != GameRuntime::FlatTheater; }
+
 SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDir);
 
 struct GameInfo {
@@ -302,6 +315,7 @@ struct StageResult {
     bool openvrShim = false;
     bool vulkanLayer = false;
     bool compositorLayer = false;
+    bool flatVrsLayer = false;
     std::string error;
 };
 // Stages the Lepton Bionic + host glibc implicit OpenXR layers from the layer build dir.

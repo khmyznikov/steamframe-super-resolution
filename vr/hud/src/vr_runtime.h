@@ -34,6 +34,7 @@ public:
     bool getAppInt(uint32_t appid, const char* key, int& value) override;
     bool removeAppKey(uint32_t appid, const char* key, std::string& err) override;
     bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) override;
+    bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override;
     uint32_t activeSceneAppId() override;
     uint32_t activeScenePid() override;
     bool launchApp(uint32_t appid, std::string& err) override;
@@ -50,15 +51,26 @@ public:
     struct {
         ovr::fn::CreateOverlay CreateOverlay = nullptr;
         ovr::fn::CreateDashboardOverlay CreateDashboardOverlay = nullptr;
+        ovr::fn::FindOverlay FindOverlay = nullptr;
         ovr::fn::DestroyOverlay DestroyOverlay = nullptr;
         ovr::fn::SetOverlayAlpha SetOverlayAlpha = nullptr;
         ovr::fn::SetOverlayTexture SetOverlayTexture = nullptr;
         ovr::fn::SetOverlayFromFile SetOverlayFromFile = nullptr;
         ovr::fn::SetOverlayInputMethod SetOverlayInputMethod = nullptr;
         ovr::fn::SetOverlayMouseScale SetOverlayMouseScale = nullptr;
+        ovr::fn::GetOverlayMouseScale GetOverlayMouseScale = nullptr;
         ovr::fn::SetOverlayFlag SetOverlayFlag = nullptr;
         ovr::fn::SetOverlayWidthInMeters SetOverlayWidthInMeters = nullptr;
+        ovr::fn::GetOverlayWidthInMeters GetOverlayWidthInMeters = nullptr;
+        ovr::fn::GetOverlayTexelAspect GetOverlayTexelAspect = nullptr;
+        ovr::fn::GetOverlayCurvature GetOverlayCurvature = nullptr;
+        ovr::fn::GetOverlayTextureBounds GetOverlayTextureBounds = nullptr;
+        ovr::fn::GetOverlayTransformType GetOverlayTransformType = nullptr;
+        ovr::fn::GetOverlayTransformAbsolute GetOverlayTransformAbsolute = nullptr;
         ovr::fn::SetOverlayTransformTrackedDeviceRelative SetOverlayTransformTrackedDeviceRelative = nullptr;
+        ovr::fn::GetTransformForOverlayCoordinates GetTransformForOverlayCoordinates = nullptr;
+        ovr::fn::ComputeOverlayIntersection ComputeOverlayIntersection = nullptr;
+        ovr::fn::GetOverlayTextureSize GetOverlayTextureSize = nullptr;
         ovr::fn::ShowOverlay ShowOverlay = nullptr;
         ovr::fn::HideOverlay HideOverlay = nullptr;
         ovr::fn::IsOverlayVisible IsOverlayVisible = nullptr;
@@ -80,6 +92,9 @@ public:
         ovr::fn::GetCumulativeStats GetCumulativeStats = nullptr;
         ovr::fn::GetVulkanInstanceExtensionsRequired GetVulkanInstanceExtensionsRequired = nullptr;
         ovr::fn::GetVulkanDeviceExtensionsRequired GetVulkanDeviceExtensionsRequired = nullptr;
+        ovr::fn::GetProjectionMatrix GetProjectionMatrix = nullptr;
+        ovr::fn::GetEyeToHeadTransform GetEyeToHeadTransform = nullptr;
+        ovr::fn::GetDeviceToAbsoluteTrackingPose GetDeviceToAbsoluteTrackingPose = nullptr;
         ovr::fn::GetOutputDevice GetOutputDevice = nullptr;
         ovr::fn::GetFloatTrackedDeviceProperty GetFloatTrackedDeviceProperty = nullptr;
         ovr::fn::PollNextEvent PollNextEvent = nullptr;
@@ -96,6 +111,16 @@ private:
     ovr::VROverlayHandle_t mainOverlay_ = 0;
     bool initialized_ = false;
     bool triedSys026_ = false;
+    bool eyeCalibCached_ = false;
+    ovr::HmdMatrix44_t eyeProj_[2]{};
+    ovr::HmdMatrix34_t eyeToHead_[2]{};
+    ovr::VROverlayHandle_t cachedTheaterHandle_ = 0;
+    std::string cachedTheaterKey_;
+    double lastBasisSampleMs_ = -1e9;
+    float cachedRightUnit_[3] = {1.0f, 0.0f, 0.0f};
+    float cachedUpUnit_[3] = {0.0f, 1.0f, 0.0f};
+    float cachedWidthM_ = 2.67f;
+    float cachedHeightM_ = 1.50f;
 };
 
 int findProcessByComm(const std::string& comm);

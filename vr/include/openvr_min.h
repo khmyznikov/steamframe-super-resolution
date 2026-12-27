@@ -32,6 +32,28 @@ enum EVRApplicationType : int32_t {
     VRApplication_Utility = 4,
 };
 
+enum EVREye : int32_t { Eye_Left = 0, Eye_Right = 1 };
+
+enum ETrackingUniverseOrigin : int32_t {
+    TrackingUniverseSeated = 0,
+    TrackingUniverseStanding = 1,
+    TrackingUniverseRawAndUncalibrated = 2,
+};
+
+enum EVROverlayTransformType : int32_t {
+    VROverlayTransform_Invalid = -1,
+    VROverlayTransform_Absolute = 0,
+    VROverlayTransform_TrackedDeviceRelative = 1,
+    VROverlayTransform_SystemOverlay = 2,
+    VROverlayTransform_TrackedComponent = 3,
+    VROverlayTransform_Cursor = 4,
+    VROverlayTransform_DashboardTab = 5,
+    VROverlayTransform_DashboardThumb = 6,
+    VROverlayTransform_Mountable = 7,
+    VROverlayTransform_Projection = 8,
+    VROverlayTransform_Subview = 9,
+};
+
 enum ETextureType : int32_t { TextureType_Invalid = -1, TextureType_Vulkan = 2 };
 enum EColorSpace : int32_t { ColorSpace_Auto = 0, ColorSpace_Gamma = 1, ColorSpace_Linear = 2 };
 
@@ -87,6 +109,21 @@ struct VkQueue_T;
 struct HmdVector2_t { float v[2]; };
 struct HmdVector3_t { float v[3]; };
 struct HmdMatrix34_t { float m[3][4]; };
+struct HmdMatrix44_t { float m[4][4]; };
+struct VRTextureBounds_t { float uMin, vMin, uMax, vMax; };
+
+struct VROverlayIntersectionParams_t {
+    HmdVector3_t vSource;
+    HmdVector3_t vDirection;
+    ETrackingUniverseOrigin eOrigin;
+};
+
+struct VROverlayIntersectionResults_t {
+    HmdVector3_t vPoint;
+    HmdVector3_t vNormal;
+    HmdVector2_t vUVs;
+    float fDistance;
+};
 
 struct Texture_t {
     void* handle;  // VRVulkanTextureData_t* for TextureType_Vulkan
@@ -221,6 +258,10 @@ struct VREvent_t {
 static_assert(sizeof(Texture_t) == 16, "Texture_t ABI");
 static_assert(sizeof(VRVulkanTextureData_t) == 64, "VRVulkanTextureData_t ABI");
 static_assert(sizeof(TrackedDevicePose_t) == 80, "TrackedDevicePose_t ABI");
+static_assert(sizeof(HmdMatrix44_t) == 64, "HmdMatrix44_t ABI");
+static_assert(sizeof(VRTextureBounds_t) == 16, "VRTextureBounds_t ABI");
+static_assert(sizeof(VROverlayIntersectionParams_t) == 28, "VROverlayIntersectionParams_t ABI");
+static_assert(sizeof(VROverlayIntersectionResults_t) == 36, "VROverlayIntersectionResults_t ABI");
 static_assert(sizeof(Compositor_FrameTiming) == 184, "Compositor_FrameTiming ABI (Linux pack 4)");
 static_assert(offsetof(Compositor_FrameTiming, m_flTotalRenderGpuMs) == 40, "FrameTiming GPU ms offset");
 static_assert(sizeof(Compositor_CumulativeStats) == 112, "Compositor_CumulativeStats ABI");
@@ -241,7 +282,20 @@ typedef EVROverlayError (*SetOverlayInputMethod)(VROverlayHandle_t, EVROverlayIn
 typedef EVROverlayError (*SetOverlayMouseScale)(VROverlayHandle_t, const HmdVector2_t*);
 typedef EVROverlayError (*SetOverlayFlag)(VROverlayHandle_t, EVROverlayFlags, bool);
 typedef EVROverlayError (*SetOverlayWidthInMeters)(VROverlayHandle_t, float);
+typedef EVROverlayError (*GetOverlayWidthInMeters)(VROverlayHandle_t, float*);
+typedef EVROverlayError (*GetOverlayTexelAspect)(VROverlayHandle_t, float*);
+typedef EVROverlayError (*GetOverlayCurvature)(VROverlayHandle_t, float*);
+typedef EVROverlayError (*GetOverlayTextureBounds)(VROverlayHandle_t, VRTextureBounds_t*);
+typedef EVROverlayError (*GetOverlayTransformType)(VROverlayHandle_t, EVROverlayTransformType*);
+typedef EVROverlayError (*GetOverlayTransformAbsolute)(VROverlayHandle_t, ETrackingUniverseOrigin*, HmdMatrix34_t*);
 typedef EVROverlayError (*SetOverlayTransformTrackedDeviceRelative)(VROverlayHandle_t, TrackedDeviceIndex_t, const HmdMatrix34_t*);
+typedef EVROverlayError (*GetOverlayTransformTrackedDeviceRelative)(VROverlayHandle_t, TrackedDeviceIndex_t*, HmdMatrix34_t*);
+typedef EVROverlayError (*GetTransformForOverlayCoordinates)(VROverlayHandle_t, ETrackingUniverseOrigin, HmdVector2_t, HmdMatrix34_t*);
+typedef EVROverlayError (*GetOverlayMouseScale)(VROverlayHandle_t, HmdVector2_t*);
+typedef bool (*ComputeOverlayIntersection)(VROverlayHandle_t, const VROverlayIntersectionParams_t*, VROverlayIntersectionResults_t*);
+typedef EVROverlayError (*GetOverlayTextureSize)(VROverlayHandle_t, uint32_t*, uint32_t*);
+typedef uint32_t (*GetOverlayKey)(VROverlayHandle_t, char*, uint32_t, EVROverlayError*);
+typedef uint32_t (*GetOverlayRenderingPid)(VROverlayHandle_t);
 typedef EVROverlayError (*ShowOverlay)(VROverlayHandle_t);
 typedef EVROverlayError (*HideOverlay)(VROverlayHandle_t);
 typedef bool (*IsOverlayVisible)(VROverlayHandle_t);
@@ -268,6 +322,10 @@ typedef void (*GetCumulativeStats)(Compositor_CumulativeStats*, uint32_t);
 typedef uint32_t (*GetVulkanInstanceExtensionsRequired)(char*, uint32_t);
 typedef uint32_t (*GetVulkanDeviceExtensionsRequired)(VkPhysicalDevice_T*, char*, uint32_t);
 // IVRSystem
+typedef HmdMatrix44_t (*GetProjectionMatrix)(EVREye, float, float);
+typedef void (*GetProjectionRaw)(EVREye, float*, float*, float*, float*);
+typedef HmdMatrix34_t (*GetEyeToHeadTransform)(EVREye);
+typedef void (*GetDeviceToAbsoluteTrackingPose)(ETrackingUniverseOrigin, float, TrackedDevicePose_t*, uint32_t);
 typedef void (*GetOutputDevice)(uint64_t*, ETextureType, VkInstance_T*);
 typedef float (*GetFloatTrackedDeviceProperty)(TrackedDeviceIndex_t, ETrackedDeviceProperty, ETrackedPropertyError*);
 typedef bool (*PollNextEvent)(VREvent_t*, uint32_t);
@@ -380,17 +438,35 @@ constexpr int methodIndex(const char* const (&table)[N], const char* name) {
 }
 
 // Compile-time slot checks for every method the HUD calls.
+static_assert(methodIndex(kIVROverlayMethods, "FindOverlay") == 0, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "CreateOverlay") == 1, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayKey") == 3, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayRenderingPid") == 9, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "SetOverlayAlpha") == 15, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTexelAspect") == 18, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayWidthInMeters") == 22, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayCurvature") == 24, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTextureBounds") == 30, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTransformType") == 31, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTransformAbsolute") == 33, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTransformTrackedDeviceRelative") == 34, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTransformTrackedDeviceRelative") == 35, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "ShowOverlay") == 41, "IVROverlay_027 slot");
-static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTexture") == 58, "IVROverlay_027 slot");
-static_assert(methodIndex(kIVROverlayMethods, "CreateDashboardOverlay") == 65, "IVROverlay_027 slot");
-static_assert(methodIndex(kIVROverlayMethods, "PollNextOverlayEvent") == 46, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "IsOverlayVisible") == 43, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetTransformForOverlayCoordinates") == 44, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "PollNextOverlayEvent") == 46, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayMouseScale") == 49, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "ComputeOverlayIntersection") == 51, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTexture") == 58, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTextureSize") == 64, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "CreateDashboardOverlay") == 65, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVRApplicationsMethods, "GetCurrentSceneProcessId") == 29, "IVRApplications_007 slot");
 static_assert(methodIndex(kIVRSettingsMethods, "SetInt32") == 2, "IVRSettings_003 slot");
 static_assert(methodIndex(kIVRCompositorMethods, "GetCumulativeStats") == 11, "IVRCompositor_027 slot");
+static_assert(methodIndex(kIVRSystemMethods, "GetProjectionMatrix") == 1, "IVRSystem_022 slot");
+static_assert(methodIndex(kIVRSystemMethods, "GetProjectionRaw") == 2, "IVRSystem_022 slot");
+static_assert(methodIndex(kIVRSystemMethods, "GetEyeToHeadTransform") == 4, "IVRSystem_022 slot");
+static_assert(methodIndex(kIVRSystemMethods, "GetDeviceToAbsoluteTrackingPose") == 11, "IVRSystem_022 slot");
 static_assert(methodIndex(kIVRSystemMethods, "PollNextEvent") == 29, "IVRSystem_022 slot");
 
 // Resolve a C FnTable slot by method name. `table` is the pointer returned by

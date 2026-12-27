@@ -159,7 +159,12 @@ bool HudApp::isSelectedUpscalerOff() const {
 
 bool HudApp::requireUpscalerEnabled() {
     if (!isSelectedUpscalerOff()) return true;
-    setStatus(StatusLine::Info, "Turn Upscaler ON first to apply settings, then reload the game");
+    const GameInfo* g = selectedGame();
+    if (g && usesFlatTheaterBroker(g->runtime)) {
+        setStatus(StatusLine::Info, "Turn Theater VRS ON first to adjust settings");
+    } else {
+        setStatus(StatusLine::Info, "Turn Upscaler ON first to apply settings, then reload the game");
+    }
     return false;
 }
 
@@ -187,6 +192,9 @@ void HudApp::refreshGames() {
                     g.launchOptions = it->second;
                     g.launchOptionsKnown = true;
                     g.enabled = launchOptionsEnabled(it->second);
+                    if (it->second.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos) {
+                        g.runtime = GameRuntime::FlatTheater;
+                    }
                 }
             }
             if (!dualIds.empty()) {
@@ -224,15 +232,18 @@ void HudApp::selectApp(uint32_t appid) {
     if (liveDirty_) writeLiveNow();
     selected_ = appid;
     live_ = readLiveConfig(paths_, appid, &liveFromAppFile_);
+    flatLive_ = readFlatLiveConfig(paths_, appid);
+    flatTelem_ = readFlatLayerTelemetry(paths_, appid);
     targetPx_ = 3024;
     hz_ = 90;
     hasResOverride_ = false;
-    if (const GameInfo* g = selectedGame()) {
+    const GameInfo* g = selectedGame();
+    if (g) {
         targetPx_ = g->targetPx;
         hz_ = g->hz;
         hasResOverride_ = g->hasResOverride;
     }
-    if (appid && vr_ && vr_->connected()) {
+    if (appid && (!g || usesVrVideoOverrides(g->runtime)) && vr_ && vr_->connected()) {
         int v = 0;
         if (vr_->getAppInt(appid, "resolutionOverride", v) && v > 0) {
             targetPx_ = v;
@@ -240,6 +251,21 @@ void HudApp::selectApp(uint32_t appid) {
         }
         if (vr_->getAppInt(appid, "preferredRefreshRate", v) && v > 0) hz_ = v;
     }
+}
+
+void HudApp::setFlatConfig(const SfFlatConfig& c) {
+    const GameInfo* g = selectedGame();
+    if (!g || !usesFlatTheaterBroker(g->runtime)) return;
+    if (!requireUpscalerEnabled()) return;
+    SfFlatConfig clamped = c;
+    sfClampFlatConfig(clamped);
+    flatLive_ = clamped;
+    std::string err;
+    if (!writeFlatLiveConfig(paths_, g->appid, clamped, &err)) {
+        setStatus(StatusLine::Error, "Flat config write failed: " + err);
+        return;
+    }
+    setStatus(StatusLine::Ok, strfmt("Theater VRS \xE2\x86\x92 flat/%u/live.ini (hot-reload \xE2\x89\xA4 200 ms)", g->appid));
 }
 
 void HudApp::writeLiveNow() {
@@ -477,9 +503,23 @@ void HudApp::setEnabled(bool enable) {
     const GameInfo* g = selectedGame();
     if (!g || !g->supported() || enableBusy_) return;
     enableBusy_ = true;
-    setStatus(StatusLine::Info, enable ? "Enabling VR layer\xE2\x80\xA6" : "Restoring stock Launch Options & SteamVR settings\xE2\x80\xA6");
+    const bool isFlat = usesFlatTheaterBroker(g->runtime);
+    const bool hadActiveFlat = isFlat && (flatSessions_.activeFlatAppId() == g->appid);
+    if (!enable && isFlat) {
+        // Immediately revoke active gaze packet on the UI thread so pending submissions go 1x1 right away!
+        flatSessions_.revokeApp(paths_, g->appid);
+        SfFlatConfig offCfg = flatLive_;
+        offCfg.enabled = false;
+        offCfg.mode = SF_FLAT_MODE_OFF;
+        writeFlatLiveConfig(paths_, g->appid, offCfg, nullptr);
+        flatLive_ = offCfg;
+    }
+    setStatus(StatusLine::Info,
+              enable ? (isFlat ? "Enabling Theater Foveated Rendering\xE2\x80\xA6" : "Enabling VR layer\xE2\x80\xA6")
+                     : "Restoring stock Launch Options & settings\xE2\x80\xA6");
     HudPaths paths = paths_;
     LiveConfig live = live_;
+    SfFlatConfig flatCfg = flatLive_;
     uint32_t appid = g->appid;
     std::string installDir = g->installDir;
     GameRuntime runtime = g->runtime;
@@ -492,7 +532,7 @@ void HudApp::setEnabled(bool enable) {
     int hz = hz_;
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
-    post([this, paths, live, appid, installDir, runtime, engProf, cpuAffinity, fdm, supportsBoost, gameBoost, targetPx, hz, lo, vr, enable] () mutable {
+    post([this, paths, live, flatCfg, appid, installDir, runtime, engProf, cpuAffinity, fdm, supportsBoost, gameBoost, targetPx, hz, lo, vr, enable, isFlat, hadActiveFlat] () mutable {
         std::string err, verified;
         bool ok = false;
         bool setResOk = false;
@@ -500,43 +540,67 @@ void HudApp::setEnabled(bool enable) {
         db.load();
         bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
         if (enable) {
-            captureStockVideoIfNeeded(db, appid);
-            if (live.renderPx <= 0) live.renderPx = 1728;
-            if (targetPx > 0) {
-                live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
-            }
-            StageResult st = ensureLayersStaged(paths);
-            std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, effFdm, live);
-            std::string cur;
-            if (!st.error.empty()) {
-                // Never point Launch Options at a layer that failed to stage.
-                err = "layer staging: " + st.error;
-            } else if (runtime == GameRuntime::OpenVrLegacy && !st.openvrShim) {
-                err = std::string("layer staging: missing ") + kOpenVrShimSoName;
-            } else if (!lo) {
-                err = "Steam CEF client unavailable";
-            } else if (writeLiveConfigs(paths, appid, live, nullptr) && lo->get(appid, cur, err) &&
-                       lo->set(appid, newOpts, verified, err)) {
-                ok = true;
-                err.clear();
-                db.recordEnabled(appid, cur, newOpts);
-                if (vr && vr->connected()) {
-                    std::string ignored;
-                    int curRes = 0;
-                    if (vr->getAppInt(appid, "resolutionOverride", curRes) && curRes > 0) {
-                        setResOk = true;
-                    } else if (targetPx > 0 && vr->setAppInt(appid, "resolutionOverride", targetPx, ignored)) {
-                        setResOk = true;
-                    }
-                    int curHz = 0;
-                    if (!(vr->getAppInt(appid, "preferredRefreshRate", curHz) && curHz > 0) && hz > 0) {
-                        vr->setAppInt(appid, "preferredRefreshRate", hz, ignored);
-                    }
+            if (isFlat) {
+                flatCfg.enabled = true;
+                if (flatCfg.mode == SF_FLAT_MODE_OFF) {
+                    flatCfg.mode = flatCfg.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
                 }
-                syncValveSharpeningForApp(db, appid, live);
-                db.save(nullptr);
+                StageResult st = ensureLayersStaged(paths);
+                std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false);
+                std::string cur;
+                if (!st.error.empty()) {
+                    err = "layer staging: " + st.error;
+                } else if (!st.flatVrsLayer) {
+                    err = std::string("layer staging: missing ") + kVkFlatVrsSoName;
+                } else if (!lo) {
+                    err = "Steam CEF client unavailable";
+                } else if (writeFlatLiveConfig(paths, appid, flatCfg, &err) &&
+                           lo->get(appid, cur, err) &&
+                           lo->set(appid, newOpts, verified, err)) {
+                    ok = true;
+                    err.clear();
+                    db.recordEnabled(appid, cur, newOpts);
+                    db.save(nullptr);
+                }
+            } else {
+                captureStockVideoIfNeeded(db, appid);
+                if (live.renderPx <= 0) live.renderPx = 1728;
+                if (targetPx > 0) {
+                    live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                }
+                StageResult st = ensureLayersStaged(paths);
+                std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, effFdm, live);
+                std::string cur;
+                if (!st.error.empty()) {
+                    // Never point Launch Options at a layer that failed to stage.
+                    err = "layer staging: " + st.error;
+                } else if (runtime == GameRuntime::OpenVrLegacy && !st.openvrShim) {
+                    err = std::string("layer staging: missing ") + kOpenVrShimSoName;
+                } else if (!lo) {
+                    err = "Steam CEF client unavailable";
+                } else if (writeLiveConfigs(paths, appid, live, nullptr) && lo->get(appid, cur, err) &&
+                           lo->set(appid, newOpts, verified, err)) {
+                    ok = true;
+                    err.clear();
+                    db.recordEnabled(appid, cur, newOpts);
+                    if (vr && vr->connected()) {
+                        std::string ignored;
+                        int curRes = 0;
+                        if (vr->getAppInt(appid, "resolutionOverride", curRes) && curRes > 0) {
+                            setResOk = true;
+                        } else if (targetPx > 0 && vr->setAppInt(appid, "resolutionOverride", targetPx, ignored)) {
+                            setResOk = true;
+                        }
+                        int curHz = 0;
+                        if (!(vr->getAppInt(appid, "preferredRefreshRate", curHz) && curHz > 0) && hz > 0) {
+                            vr->setAppInt(appid, "preferredRefreshRate", hz, ignored);
+                        }
+                    }
+                    syncValveSharpeningForApp(db, appid, live);
+                    db.save(nullptr);
+                }
+                if (!ok) writeFileAtomic(joinPath(paths.sharedHost(), strfmt("launch_options_%u.txt", appid)), newOpts + "\n", 0644);
             }
-            if (!ok) writeFileAtomic(joinPath(paths.sharedHost(), strfmt("launch_options_%u.txt", appid)), newOpts + "\n", 0644);
         } else {
             std::string orig = db.origLaunchOptions(appid);
             if (hasAnySrlLaunchMarker(orig)) orig = stripSrlLaunchOptions(orig);
@@ -558,19 +622,21 @@ void HudApp::setEnabled(bool enable) {
             }
             if (ok) {
                 db.recordDisabled(appid);
-                restoreStockVideoIfRecorded(db, appid);
-                if (supportsBoost || !findSourceBoostCfgDir(installDir).empty()) {
-                    applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
-                }
-                db.setGameBoostPreset(appid, GameBoostPreset::Off);
-                if (runtime != GameRuntime::LeptonAndroid && vr && vr->connected() && vr->activeSceneAppId() == appid) {
-                    uint32_t pid = vr->activeScenePid();
-                    if (pid > 0) applyProcessThreadAffinity(pid, false);
+                if (!isFlat) {
+                    restoreStockVideoIfRecorded(db, appid);
+                    if (supportsBoost || !findSourceBoostCfgDir(installDir).empty()) {
+                        applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
+                    }
+                    db.setGameBoostPreset(appid, GameBoostPreset::Off);
+                    if (runtime != GameRuntime::LeptonAndroid && vr && vr->connected() && vr->activeSceneAppId() == appid) {
+                        uint32_t pid = vr->activeScenePid();
+                        if (pid > 0) applyProcessThreadAffinity(pid, false);
+                    }
                 }
                 db.save(nullptr);
             }
         }
-        postResult([this, ok, setResOk, live, targetPx, err, verified, appid, enable] {
+        postResult([this, ok, setResOk, live, flatCfg, targetPx, err, verified, appid, enable, isFlat, hadActiveFlat] {
             enableBusy_ = false;
             db_.load();
             if (!ok) {
@@ -581,7 +647,9 @@ void HudApp::setEnabled(bool enable) {
                 game->launchOptions = verified;
                 game->launchOptionsKnown = true;
                 game->enabled = launchOptionsEnabled(verified);
-                if (enable) {
+                if (isFlat) {
+                    if (selected_ == appid) flatLive_ = flatCfg;
+                } else if (enable) {
                     if (setResOk) {
                         game->hasResOverride = true;
                         int v = 0;
@@ -617,9 +685,17 @@ void HudApp::setEnabled(bool enable) {
                 }
             }
             refreshCompositorLease(nowMs_, true);
-            setStatus(StatusLine::Ok,
-                      enable ? "Upscaler ON \xC2\xB7 Choose settings below and reload the game"
-                             : "Upscaler OFF \xC2\xB7 Stock Launch Options, SteamVR settings & game cfgs restored");
+            if (isFlat) {
+                setStatus(StatusLine::Ok,
+                          enable ? "Theater VRS ON (Experimental) \xC2\xB7 Launch or restart game on a large virtual screen"
+                                 : (hadActiveFlat
+                                        ? "Theater VRS OFF \xC2\xB7 Neutralized to 1x1; exit game to unload Vulkan layer"
+                                        : "Theater VRS OFF \xC2\xB7 Stock Launch Options restored"));
+            } else {
+                setStatus(StatusLine::Ok,
+                          enable ? "Upscaler ON \xC2\xB7 Choose settings below and reload the game"
+                                 : "Upscaler OFF \xC2\xB7 Stock Launch Options, SteamVR settings & game cfgs restored");
+            }
         });
     });
 }
@@ -632,9 +708,11 @@ void HudApp::setCpuAffinity(bool enable) {
     db_.setCpuAffinity(g->appid, enable);
     db_.save(nullptr);
 
-    LiveConfig c = live_;
-    c.setExtra("affinity", enable ? "1" : "0");
-    setLive(c, true);
+    if (!usesFlatTheaterBroker(g->runtime)) {
+        LiveConfig c = live_;
+        c.setExtra("affinity", enable ? "1" : "0");
+        setLive(c, true);
+    }
 
     HudPaths paths = paths_;
     uint32_t appid = g->appid;
@@ -652,9 +730,12 @@ void HudApp::setCpuAffinity(bool enable) {
         if (layerEnabled && lo) {
             ProfilesDb db(paths.profilesJson());
             db.load();
-            bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
             std::string cur;
-            std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, enable, gameBoost, effFdm, liveSnap);
+            std::string newOpts = usesFlatTheaterBroker(runtime)
+                                      ? buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, enable, false)
+                                      : buildAppLaunchOpts(paths, appid, runtime, engProf, enable, gameBoost,
+                                                           fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0,
+                                                           liveSnap);
             if (lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verified, loErr)) {
                 db.recordEnabled(appid, cur, newOpts);
                 db.setCpuAffinity(appid, enable);
@@ -663,7 +744,7 @@ void HudApp::setCpuAffinity(bool enable) {
             }
         }
         bool liveApplied = false;
-        if (layerEnabled && vr && vr->connected() && vr->activeSceneAppId() == appid) {
+        if (!usesFlatTheaterBroker(runtime) && layerEnabled && vr && vr->connected() && vr->activeSceneAppId() == appid) {
             uint32_t pid = vr->activeScenePid();
             if (pid > 0) liveApplied = applyProcessThreadAffinity(pid, enable);
         }
@@ -874,18 +955,56 @@ void HudApp::launchSelected() {
     GameBoostPreset boostPreset = supportsBoost ? g->boostPreset : GameBoostPreset::Off;
     bool gameBoost = (boostPreset != GameBoostPreset::Off);
     LiveConfig live = live_;
-    if (runtime != GameRuntime::LeptonAndroid) {
+    SfFlatConfig flatSnap = flatLive_;
+    if (runtime != GameRuntime::LeptonAndroid && !usesFlatTheaterBroker(runtime)) {
         live.setExtra("affinity", cpuAffinity ? "1" : "0");
     }
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
 
-    post([this, paths, appid, name, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, supportsBoost, boostPreset, gameBoost, live, lo, vr] {
+    post([this, paths, appid, name, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, supportsBoost, boostPreset, gameBoost, live, flatSnap, lo, vr] {
         std::string err, verified;
         bool updatedLo = false;
         ProfilesDb db(paths.profilesJson());
         db.load();
-        if (layerEnabled) {
+        if (usesFlatTheaterBroker(runtime)) {
+            if (layerEnabled) {
+                SfFlatConfig fc = flatSnap;
+                fc.enabled = true;
+                if (fc.mode == SF_FLAT_MODE_OFF) {
+                    fc.mode = fc.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
+                }
+                writeFlatLiveConfig(paths, appid, fc, nullptr);
+                db.setCpuAffinity(appid, cpuAffinity);
+                StageResult st = ensureLayersStaged(paths);
+                if (!st.error.empty() || !st.flatVrsLayer) {
+                    std::string stErr = !st.error.empty() ? st.error : (std::string("missing ") + kVkFlatVrsSoName);
+                    postResult([this, stErr] {
+                        launchBusy_ = false;
+                        setStatus(StatusLine::Error, "Layer staging failed: " + stErr);
+                    });
+                    return;
+                }
+                if (lo) {
+                    std::string cur, loErr;
+                    std::string wantOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false);
+                    if (lo->get(appid, cur, loErr) && cur != wantOpts && lo->set(appid, wantOpts, verified, loErr)) {
+                        db.recordEnabled(appid, cur, wantOpts);
+                        updatedLo = true;
+                    }
+                }
+            } else if (lo) {
+                std::string cur, loErr;
+                if (lo->get(appid, cur, loErr) && hasAnySrlLaunchMarker(cur)) {
+                    std::string orig = db.hasOrig(appid) ? db.origLaunchOptions(appid) : stripSrlLaunchOptions(cur);
+                    if (hasAnySrlLaunchMarker(orig)) orig = stripSrlLaunchOptions(orig);
+                    if (lo->set(appid, orig, verified, loErr)) {
+                        db.recordDisabled(appid);
+                        updatedLo = true;
+                    }
+                }
+            }
+        } else if (layerEnabled) {
             LiveConfig mergedLive = live;
             bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
             if (runtime == GameRuntime::LeptonAndroid && effFdm) {
@@ -939,8 +1058,12 @@ void HudApp::launchSelected() {
         db.save(nullptr);
 
         bool launched = false;
-        if (vr && vr->connected()) launched = vr->launchApp(appid, err);
-        if (!launched && lo) launched = lo->launchGame(appid, err);
+        if (usesFlatTheaterBroker(runtime)) {
+            if (lo) launched = lo->launchFlatGame(appid, err);
+        } else {
+            if (vr && vr->connected()) launched = vr->launchApp(appid, err);
+            if (!launched && lo) launched = lo->launchGame(appid, err);
+        }
 
         postResult([this, appid, name, runtime, layerEnabled, cpuAffinity, supportsBoost, boostPreset, gameBoost, launched, err, updatedLo, verified] {
             launchBusy_ = false;
@@ -1016,7 +1139,8 @@ void HudApp::refreshCompositorLease(double nowMs, bool force) {
     LiveConfig lc;
     if (active != 0) {
         const GameInfo* g = findGame(active);
-        bool isEnabled = g ? g->enabled : launchOptionsEnabled(db_.lastKnownLaunchOptions(active));
+        bool isEnabled = g ? (g->enabled && usesCompositorLease(g->runtime))
+                           : launchOptionsEnabled(db_.lastKnownLaunchOptions(active));
         if (isEnabled) {
             lc = activeSceneLiveCached(active, nowMs);
             wantActive = (lc.getExtraInt("compfuse", 0) != 0) && (lc.mode != "off");
@@ -1061,7 +1185,7 @@ void HudApp::refreshGazeBroker(double nowMs) {
     const GameInfo* g = findGame(active);
     bool isOpenXrEnabled = false;
     if (g) {
-        isOpenXrEnabled = g->enabled && (g->runtime != GameRuntime::OpenVrLegacy);
+        isOpenXrEnabled = g->enabled && usesOpenXrGazeBroker(g->runtime);
     } else {
         // Support immediate 90-100 Hz gaze broker even before the user opens the dashboard for the first time!
         std::string lo = db_.lastKnownLaunchOptions(active);
@@ -1099,8 +1223,8 @@ void HudApp::onSceneChanged(double nowMs) {
         return;
     }
     const GameInfo* g = findGame(active);
-    // CRITICAL ISOLATION: NEVER modify OS thread CPU affinity for disabled or unconfigured games!
-    if (g && g->enabled && g->runtime != GameRuntime::LeptonAndroid) {
+    // CRITICAL ISOLATION: NEVER modify OS thread CPU affinity for disabled, unconfigured, or flat games!
+    if (g && g->enabled && g->runtime != GameRuntime::LeptonAndroid && !usesFlatTheaterBroker(g->runtime)) {
         affinityTrackAppId_ = active;
         affinityTrackStartMs_ = nowMs;
         affinityTrackNextMs_ = nowMs + 1000.0;
@@ -1112,6 +1236,7 @@ void HudApp::onSceneChanged(double nowMs) {
 void HudApp::pollBackgroundAffinity(double nowMs) {
     refreshCompositorLease(nowMs, false);
     refreshGazeBroker(nowMs);
+    flatSessions_.tick(nowMs, paths_, db_, vr_);
     if (!affinityTrackAppId_ || !vr_ || !vr_->connected()) return;
     if (nowMs - affinityTrackStartMs_ > 22000.0) {
         affinityTrackAppId_ = 0;
@@ -1186,6 +1311,10 @@ void HudApp::refreshTelemetry(double nowMs) {
         displayHz_ = vr_->displayHz();
     }
     layerTelem_ = readLayerTelemetry(paths_, activeAppId_ ? activeAppId_ : selected_);
+    uint32_t flatId = flatSessions_.activeFlatAppId() ? flatSessions_.activeFlatAppId() : selected_;
+    if (flatId != 0u) {
+        flatTelem_ = readFlatLayerTelemetry(paths_, flatId);
+    }
 }
 
 bool HudApp::tick(double nowMs, bool visible) {
@@ -1217,6 +1346,7 @@ namespace {
 bool isPerGameSettingWidget(const std::string& id) {
     if (startsWith(id, "live.")) return id != "live.advanced";
     if (startsWith(id, "next.")) return true;
+    if (startsWith(id, "flat.")) return true;
     if (startsWith(id, "game.")) return id != "game.enable" && id != "game.launch";
     return false;
 }
@@ -1720,12 +1850,14 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
     card(ui, r, "", "");
     const GameInfo* g = selectedGame();
+    bool isFlat = g && usesFlatTheaterBroker(g->runtime);
     std::string name = g ? g->name : std::string("All games");
-    std::string sub = g ? strfmt("%s \xC2\xB7 AppID %u", runtimeLabel(g->runtime), g->appid)
+    std::string sub = g ? (isFlat ? strfmt("Flat \xC2\xB7 SteamVR Theater \xC2\xB7 EXPERIMENTAL \xC2\xB7 AppID %u", g->appid)
+                                  : strfmt("%s \xC2\xB7 AppID %u", runtimeLabel(g->runtime), g->appid))
                         : std::string("Default for games without their own profile");
     float rightW = g ? 404.0f : 270.0f;
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 8, r.w - rightW - 30, 34}, kName, t.text, name, Align::Left, 0.45f);
-    ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 44, r.w - rightW - 30, 22}, kSmall, t.dim, sub, Align::Left);
+    ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 44, r.w - rightW - 30, 22}, kSmall, isFlat ? t.warn : t.dim, sub, Align::Left);
 
     if (!g) return;
     if (!g->supported()) {
@@ -1737,12 +1869,14 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     }
     Rect sw{r.right() - 20 - 74, r.cy() - 20, 74, 40};
     if (toggle(ui, "game.enable", sw, g->enabled, !enableBusy_ && !launchBusy_)) setEnabled(!g->enabled);
-    std::string state = enableBusy_ ? "Applying\xE2\x80\xA6" : g->enabled ? "Upscaler ON" : "Upscaler OFF";
+    std::string state = enableBusy_ ? "Applying\xE2\x80\xA6"
+                      : isFlat ? (g->enabled ? "Theater VRS ON" : "Theater VRS OFF")
+                               : (g->enabled ? "Upscaler ON" : "Upscaler OFF");
     ui.dl.textIn(ui.font, Rect{sw.x - 178, r.y + 10, 166, 28}, kBody, g->enabled ? t.text : t.dim, state, Align::Right, 0.4f);
     ui.dl.textIn(ui.font, Rect{sw.x - 178, r.y + 40, 166, 20}, kCaps, t.faint,
                  g->launchOptionsKnown ? "via Launch Options" : "Launch Options (cached)", Align::Right);
 
-    bool isRunning = (g->appid == activeAppId_);
+    bool isRunning = (g->appid == activeAppId_) || (isFlat && g->appid == flatSessions_.activeFlatAppId());
     std::string launchLbl = launchBusy_ ? "Starting\xE2\x80\xA6" : (isRunning ? "Running" : "Launch");
     Rect launchBtn{sw.x - 190 - 122, r.cy() - 21, 122, 42};
     if (button(ui, "game.launch", launchBtn, launchLbl, /*primary=*/!isRunning, !enableBusy_ && !launchBusy_ && !isRunning)) {
@@ -2237,6 +2371,127 @@ void HudApp::drawTooltip(Ui& ui) {
                       tooltip_.text, lineH);
 }
 
+void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
+    const Theme& t = ui.theme;
+    const GameInfo* g = selectedGame();
+    if (!g) return;
+
+    const float gap = 10.0f;
+    Rect statusCard{r.x, r.y, r.w, 162.0f};
+    card(ui, statusCard, "THEATER FOVEATED RENDERING \xC2\xB7 EXPERIMENTAL",
+         "Eye-tracked Adreno 750 8x8 attachment VRS for big virtual screens");
+
+    bool fresh = flatTelem_.valid && flatTelem_.ageSec < 5.0 && flatTelem_.appid == g->appid;
+    std::string statusTxt = !g->enabled ? "Disabled (100% stock)"
+                          : !fresh ? "Waiting for game session\xE2\x80\xA6"
+                          : flatTelem_.applicationVrs ? "Passthrough \xE2\x80\x94 game owns VRS"
+                          : flatTelem_.reason == "gaze_unavailable_1x1" ? "Full-rate 1x1 \xE2\x80\x94 eye tracking unavailable"
+                          : flatTelem_.mode == "observe" ? "Observing passes (no shading changes)"
+                          : flatTelem_.selectedInstances > 0 ? "Eye-tracked VRS active"
+                                                             : ("Attached \xC2\xB7 " + flatTelem_.reason);
+    Color stCol = (!g->enabled || !fresh) ? t.dim
+                : (flatTelem_.reason == "gaze_unavailable_1x1" || flatTelem_.applicationVrs) ? t.warn
+                : t.good;
+
+    std::string resTxt = (fresh && flatTelem_.swapW > 0)
+                             ? strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f fps", flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps)
+                             : std::string("\xE2\x80\x94");
+    std::string passTxt = fresh ? strfmt("%llu / %llu  (%llu sec-CB)",
+                                         static_cast<unsigned long long>(flatTelem_.selectedInstances),
+                                         static_cast<unsigned long long>(flatTelem_.renderingInstances),
+                                         static_cast<unsigned long long>(flatTelem_.secondaryInstances))
+                                : std::string("\xE2\x80\x94");
+    std::string covTxt = (fresh && flatTelem_.mapUploads > 0)
+                             ? strfmt("1x1 %.0f%%  \xC2\xB7  2x2 %.0f%%  \xC2\xB7  4x4 %.0f%%  (%.1f ms gaze)",
+                                      flatTelem_.cov1x1 * 100.0, flatTelem_.cov2x2 * 100.0, flatTelem_.cov4x4 * 100.0,
+                                      flatTelem_.gazeAgeMs)
+                             : std::string("\xE2\x80\x94");
+
+    float sx = statusCard.x + 22.0f, sy = statusCard.y + 42.0f;
+    float colW = (statusCard.w - 56.0f) * 0.5f;
+    auto statCell = [&](float cx, float cy, const char* lbl, const std::string& val, Color vc) {
+        ui.dl.textIn(ui.font, Rect{cx, cy, colW, 16}, kCaps, t.faint, lbl, Align::Left, 0.25f);
+        ui.dl.textIn(ui.font, Rect{cx, cy + 18, colW, 24}, kSmall, vc, val, Align::Left, 0.30f);
+    };
+    statCell(sx, sy, "STATUS", statusTxt, stCol);
+    statCell(sx + colW + 12.0f, sy, "GAME WINDOW & PRESENT FPS", resTxt, t.text);
+    statCell(sx, sy + 52.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
+    statCell(sx + colW + 12.0f, sy + 52.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
+
+    Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, r.h - statusCard.h - gap};
+    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Best on an 80\xC2\xB0\xE2\x80\x93" "95\xC2\xB0 cinema screen @ 1080p");
+
+    const float lw = 178.0f, x0 = 22.0f, rowH = 48.0f;
+    float cw = ctrlCard.w - x0 - lw - 22.0f;
+    float y = ctrlCard.y + 44.0f;
+
+    rowLabelInfo(ui, "flat.quality.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Quality",
+                 "Peripheral Shading Rate Tier",
+                 "Balanced (2x2): Keeps 1x1 native game shading inside your gaze and 2x2 outside (cleanest peripheral UI/edges).  "
+                 "Perf (4x4 Exp): Uses 2x2 mid-ring + 4x4 outer corners on huge cinema screens.  "
+                 "Observe: Collects DXVK pass telemetry with zero rendering changes.");
+    static const std::vector<std::string> kFlatQualOpts = {"Balanced (2x2)", "Perf (4x4 Exp)", "Observe Only"};
+    int qIdx = (flatLive_.mode == SF_FLAT_MODE_OBSERVE) ? 2 : (flatLive_.maxFragment >= 4u ? 1 : 0);
+    int nq = segmented(ui, "flat.quality", Rect{ctrlCard.x + x0 + lw, y + 2, std::min(500.0f, cw), rowH - 4},
+                       kFlatQualOpts, qIdx, true);
+    if (nq >= 0) {
+        SfFlatConfig c = flatLive_;
+        c.enabled = true;
+        if (nq == 2) {
+            c.mode = SF_FLAT_MODE_OBSERVE;
+        } else {
+            c.mode = c.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
+            c.maxFragment = (nq == 1) ? 4u : 2u;
+        }
+        setFlatConfig(c);
+    }
+
+    y += rowH + 10.0f;
+    rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal angle",
+                 "1x1 Native Foveal Half-Angle",
+                 "Angular radius (in degrees from your gaze ray) rendered at 100% native 1x1 pixel shading. "
+                 "On an 85\xC2\xB0 virtual TV, 15\xC2\xB0 covers ~12% of the screen; on smaller windows it automatically widens.");
+    double fovDeg = flatLive_.foveaDeg;
+    bool rel = false;
+    float sw = cw - 110.0f;
+    if (slider(ui, "flat.fovea", Rect{ctrlCard.x + x0 + lw, y, sw, rowH}, fovDeg, 10.0, 25.0, 1.0, true, rel) || rel) {
+        SfFlatConfig c = flatLive_;
+        c.foveaDeg = static_cast<float>(fovDeg);
+        c.midDeg = std::max(c.midDeg, c.foveaDeg + 10.0f);
+        if (rel) setFlatConfig(c);
+        else flatLive_ = c;
+    }
+    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + sw, y, 110.0f, rowH}, 22, t.text,
+                 strfmt("%.0f\xC2\xB0", static_cast<double>(flatLive_.foveaDeg)), Align::Right, 0.4f);
+
+    y += rowH + 10.0f;
+    rowLabelInfo(ui, "flat.eyetrack.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye Track",
+                 "Live Theater Gaze Intersection",
+                 "Projects your 3D eye gaze onto the SteamVR Theater screen at 100 Hz. Automatically neutralizes to "
+                 "full 1x1 native shading whenever eye tracking is unavailable or you look off-screen.");
+    bool etOn = flatLive_.eyetrack;
+    Rect etSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    if (toggle(ui, "flat.eyetrack", etSw, etOn, true)) {
+        SfFlatConfig c = flatLive_;
+        c.eyetrack = !etOn;
+        if (c.mode != SF_FLAT_MODE_OBSERVE) {
+            c.mode = c.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
+        }
+        setFlatConfig(c);
+    }
+    ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 220.0f, rowH}, kSmall, etOn ? t.good : t.warn,
+                 etOn ? "Dynamic Gaze (1x1 fallback)" : "Fixed Screen Center (Test)", Align::Left, 0.2f);
+
+    // Launch-time CPU affinity on the right side of the same row (default OFF per Astra 8.4)
+    Rect affSw{ctrlCard.right() - 22.0f - 60.0f, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    rightLabelInfo(ui, "game.affinity.info", Rect{affSw.x - 176.0f, y, 164.0f, rowH}, "CPU Affinity",
+                   g->cpuAffinity ? t.good : t.dim, "Launch CPU Affinity (Cores 2-7)",
+                   "Applies taskset -c 2-7 on next game launch to keep FEX/Proton threads off housekeeping cores 0-1.");
+    if (toggle(ui, "game.affinity", affSw, g->cpuAffinity, !enableBusy_ && !launchBusy_)) {
+        setCpuAffinity(!g->cpuAffinity);
+    }
+}
+
 void HudApp::build(Ui& ui) {
     float W = ui.dl.width(), H = ui.dl.height();
     const float M = 16, gap = 10;
@@ -2252,8 +2507,16 @@ void HudApp::build(Ui& ui) {
     Rect gh{rx, bodyY, rw, 78};
     drawGameHeader(ui, gh);
 
-    // Right column scrolls when Advanced settings are expanded.
     Rect col{rx, gh.bottom() + gap, rw, bodyBottom - (gh.bottom() + gap)};
+    const GameInfo* selGame = selectedGame();
+    if (selGame && usesFlatTheaterBroker(selGame->runtime)) {
+        drawFlatTheaterPanel(ui, col);
+        drawToast(ui);
+        drawTooltip(ui);
+        return;
+    }
+
+    // Right column scrolls when Advanced settings are expanded.
     const float presetsH = (selected_ != 0 && curatedPresetsForApp(selected_).empty()) ? 58.0f : 122.0f;
     float nextH = nextLaunchCardHeight();
     float liveH = liveCardHeight();
@@ -2366,12 +2629,22 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
         }
 
         // 3. Remove Source Engine sf_vr_boost.cfg / hooks / dxsupport_override / custom VMTs & restore config.cfg
-        if (g && (g->supportsBoostCfg || !findSourceBoostCfgDir(g->installDir).empty())) {
+        if (g && !usesFlatTheaterBroker(g->runtime) && (g->supportsBoostCfg || !findSourceBoostCfgDir(g->installDir).empty())) {
             bool hadSrcLeftovers = !verifySourceInstallDirStock(g->installDir).empty();
             applyGameBoostPreset(g->installDir, GameBoostPreset::Off, nullptr);
             if (hadSrcLeftovers) touched = true;
         }
         db.setGameBoostPreset(appid, GameBoostPreset::Off);
+
+        // 3b. Revoke any flat theater session lease & live.ini for this appid
+        if (isDir(paths.flatAppDirHost(appid))) {
+            FlatSessionManager revoker;
+            revoker.revokeApp(paths, appid);
+            SfFlatConfig offCfg{};
+            offCfg.enabled = false;
+            offCfg.mode = SF_FLAT_MODE_OFF;
+            writeFlatLiveConfig(paths, appid, offCfg, nullptr);
+        }
 
         // 4. Reset live OS CPU thread affinity if this app is currently running
         if (vr && vr->connected() && vr->activeSceneAppId() == appid) {

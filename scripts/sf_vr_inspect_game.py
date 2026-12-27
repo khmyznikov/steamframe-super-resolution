@@ -46,6 +46,7 @@ def classify_install(install_path, compat_path):
     has_source_cfg = False
     openxr_outside_ue_tp = False
     has_unity_openxr = False
+    has_game_exe = False
     for r, dirs, files in os.walk(install_path):
         dirs[:] = [
             d for d in dirs
@@ -59,6 +60,8 @@ def classify_install(install_path, compat_path):
             fl = f.lower()
             if fl.endswith(".apk"):
                 apks.append(f)
+            elif fl.endswith((".exe", ".x86_64", ".arm64")) and fl not in ("unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashreportclient.exe"):
+                has_game_exe = True
             elif fl in ("openxr_loader.dll", "openvr_api.dll", "unityopenxr.dll", "dxvk_d3d9.dll", "shaderapivk.dll", "unityplayer.dll", "d3d11.dll", "d3d12.dll"):
                 dlls.append(f)
                 if fl == "openxr_loader.dll" and "engine/binaries/thirdparty/openxr" not in rel_l:
@@ -90,6 +93,8 @@ def classify_install(install_path, compat_path):
         runtime = "openvr_legacy"
     elif has_oxr and has_ovr:
         runtime = "host_openxr" if (has_unity_openxr or openxr_outside_ue_tp) else "openvr_legacy"
+    elif has_game_exe:
+        runtime = "flat_theater"
     elif sos:
         runtime = "linux_native"
     else:

@@ -156,6 +156,8 @@ rm -rf ./build/spv
     if run_tests:
         body += """
 LD_LIBRARY_PATH=./build/hud ./build/hud/sf_vr_hud_tests
+./build/flat_core_test
+./build/flat_vrs_layer_test ./build
 SF_VR_COMPOSITOR_TEST=1 ./build/compositor_layer_test ./build/spv/fsharp_test_vert.spv /opt/steamvr/resources/shaders/vulkan/fsharp_vr_ps.spv | tail -n 4
 ./build/msrtss_layer_test ./build/libVkLayer_SF_vr_msrtss.so | tail -n 3
 printf "mode=sgsr1\\nrender_px=1728\\n" > /tmp/sf_deploy_ovr.ini
@@ -198,6 +200,7 @@ fi
 atomic_install ./build/libsf_vr_openvr_upscale.so "$SHARED/libsf_vr_openvr_upscale.so" 755
 atomic_install ./build/libVkLayer_SF_vr_msrtss.so "$SHARED/libVkLayer_SF_vr_msrtss.so" 755
 atomic_install ./build/libVkLayer_SF_vr_compositor.so "$SHARED/libVkLayer_SF_vr_compositor.so" 755
+atomic_install ./build/libVkLayer_SF_vr_flat_vrs.so "$SHARED/libVkLayer_SF_vr_flat_vrs.so" 755
 
 if [ -d "$HOME/.local/share/sf-vr-hud/layers" ]; then
   atomic_install ./build/libXrApiLayer_SF_vr_upscale.so "$HOME/.local/share/sf-vr-hud/layers/libXrApiLayer_SF_vr_upscale.so" 755
@@ -210,6 +213,8 @@ if [ -d "$HOME/.local/share/sf-vr-hud/layers" ]; then
   atomic_install ./build/VkLayer_SF_vr_msrtss.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_msrtss.json" 644
   atomic_install ./build/libVkLayer_SF_vr_compositor.so "$HOME/.local/share/sf-vr-hud/layers/libVkLayer_SF_vr_compositor.so" 755
   atomic_install ./build/VkLayer_SF_vr_compositor.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_compositor.json" 644
+  atomic_install ./build/libVkLayer_SF_vr_flat_vrs.so "$HOME/.local/share/sf-vr-hud/layers/libVkLayer_SF_vr_flat_vrs.so" 755
+  atomic_install ./build/VkLayer_SF_vr_flat_vrs.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_flat_vrs.json" 644
 fi
 
 SF_VR_HUD_ARGS="--layer-build-dir {qdir}/build" bash ./vr/hud/install_hud.sh ./build/hud

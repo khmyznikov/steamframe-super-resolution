@@ -43,6 +43,8 @@ REQ_FILES=(
   "$BUILD_DIR/VkLayer_SF_vr_msrtss.json"
   "$BUILD_DIR/libVkLayer_SF_vr_compositor.so"
   "$BUILD_DIR/VkLayer_SF_vr_compositor.json"
+  "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so"
+  "$BUILD_DIR/VkLayer_SF_vr_flat_vrs.json"
 )
 for f in "${REQ_FILES[@]}"; do
   if [ ! -f "$f" ]; then
@@ -59,7 +61,8 @@ if command -v readelf >/dev/null 2>&1; then
     "$BUILD_DIR/android/libXrApiLayer_SF_vr_upscale.so" \
     "$BUILD_DIR/libsf_vr_openvr_upscale.so" \
     "$BUILD_DIR/libVkLayer_SF_vr_msrtss.so" \
-    "$BUILD_DIR/libVkLayer_SF_vr_compositor.so"; do
+    "$BUILD_DIR/libVkLayer_SF_vr_compositor.so" \
+    "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so"; do
     if ! readelf -h "$elf" | grep -q "AArch64"; then
       echo "package_release: $elf is not an AArch64 ELF binary!" >&2
       exit 1
@@ -69,7 +72,8 @@ if command -v readelf >/dev/null 2>&1; then
     "$BUILD_DIR/android/libXrApiLayer_SF_vr_upscale.so" \
     "$BUILD_DIR/libsf_vr_openvr_upscale.so" \
     "$BUILD_DIR/libVkLayer_SF_vr_msrtss.so" \
-    "$BUILD_DIR/libVkLayer_SF_vr_compositor.so"; do
+    "$BUILD_DIR/libVkLayer_SF_vr_compositor.so" \
+    "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so"; do
     if readelf -d "$freestand" | grep -q "libstdc++"; then
       echo "package_release: freestanding ABI violation: $freestand links libstdc++!" >&2
       exit 1
@@ -108,6 +112,8 @@ install -m 0755 "$BUILD_DIR/libVkLayer_SF_vr_msrtss.so" "$PKG_DIR/layers/libVkLa
 install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_msrtss.json" "$PKG_DIR/layers/VkLayer_SF_vr_msrtss.json"
 install -m 0755 "$BUILD_DIR/libVkLayer_SF_vr_compositor.so" "$PKG_DIR/layers/libVkLayer_SF_vr_compositor.so"
 install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_compositor.json" "$PKG_DIR/layers/VkLayer_SF_vr_compositor.json"
+install -m 0755 "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so" "$PKG_DIR/layers/libVkLayer_SF_vr_flat_vrs.so"
+install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_flat_vrs.json" "$PKG_DIR/layers/VkLayer_SF_vr_flat_vrs.json"
 
 # Strip debug symbol tables if llvm-strip / aarch64 strip is available (keeps dynamic .dynsym intact)
 STRIP_TOOL=""
@@ -127,7 +133,8 @@ if [ -n "$STRIP_TOOL" ]; then
     "$PKG_DIR/layers/android/libXrApiLayer_SF_vr_upscale.so" \
     "$PKG_DIR/layers/libsf_vr_openvr_upscale.so" \
     "$PKG_DIR/layers/libVkLayer_SF_vr_msrtss.so" \
-    "$PKG_DIR/layers/libVkLayer_SF_vr_compositor.so" || true
+    "$PKG_DIR/layers/libVkLayer_SF_vr_compositor.so" \
+    "$PKG_DIR/layers/libVkLayer_SF_vr_flat_vrs.so" || true
 fi
 
 # ---- Write clean user-space uninstaller ----
@@ -171,6 +178,7 @@ rm -f \
   "$HOME/.config/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale_host.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_msrtss.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_compositor.json" \
+  "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_flat_vrs.json" \
   "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
   "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
   "$APP_DIR/uninstall-srl.desktop"
@@ -331,11 +339,14 @@ atomic_install "\$SRC_ROOT/layers/libVkLayer_SF_vr_msrtss.so" "\$PREFIX/layers/l
 atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_msrtss.json" "\$PREFIX/layers/VkLayer_SF_vr_msrtss.json" 0644
 atomic_install "\$SRC_ROOT/layers/libVkLayer_SF_vr_compositor.so" "\$PREFIX/layers/libVkLayer_SF_vr_compositor.so" 0755
 atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_compositor.json" "\$PREFIX/layers/VkLayer_SF_vr_compositor.json" 0644
+atomic_install "\$SRC_ROOT/layers/libVkLayer_SF_vr_flat_vrs.so" "\$PREFIX/layers/libVkLayer_SF_vr_flat_vrs.so" 0755
+atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_flat_vrs.json" "\$PREFIX/layers/VkLayer_SF_vr_flat_vrs.json" 0644
 
 # Pre-stage shared runtime copies immediately
 atomic_install "\$PREFIX/layers/libsf_vr_openvr_upscale.so" "\$SHARED_DIR/libsf_vr_openvr_upscale.so" 0755
 atomic_install "\$PREFIX/layers/libVkLayer_SF_vr_msrtss.so" "\$SHARED_DIR/libVkLayer_SF_vr_msrtss.so" 0755
 atomic_install "\$PREFIX/layers/libVkLayer_SF_vr_compositor.so" "\$SHARED_DIR/libVkLayer_SF_vr_compositor.so" 0755
+atomic_install "\$PREFIX/layers/libVkLayer_SF_vr_flat_vrs.so" "\$SHARED_DIR/libVkLayer_SF_vr_flat_vrs.so" 0755
 if [ -d "\$STEAM_ROOT/androidarm64" ]; then
   atomic_install "\$PREFIX/layers/android/libXrApiLayer_SF_vr_upscale.so" "\$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" 0755
 fi

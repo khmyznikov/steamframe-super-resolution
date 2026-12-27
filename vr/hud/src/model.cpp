@@ -179,6 +179,11 @@ std::string HudPaths::sockContainer() const {
 std::string HudPaths::openvrShimHost() const { return joinPath(sharedHost(), kOpenVrShimSoName); }
 std::string HudPaths::vkMsrtssSoHost() const { return joinPath(sharedHost(), kVkMsrtssSoName); }
 std::string HudPaths::vkCompositorSoHost() const { return joinPath(sharedHost(), kVkCompositorSoName); }
+std::string HudPaths::vkFlatVrsSoHost() const { return joinPath(sharedHost(), kVkFlatVrsSoName); }
+std::string HudPaths::flatAppDirHost(uint32_t appid) const {
+    return joinPath(joinPath(sharedHost(), "flat"), strfmt("%u", appid));
+}
+std::string HudPaths::flatLiveHost(uint32_t appid) const { return joinPath(flatAppDirHost(appid), "live.ini"); }
 std::string HudPaths::hostImplicitManifest() const {
     std::string dir = hostOpenxrDir.empty() ? joinPath(homeDir(), ".local/share/openxr/1/api_layers/implicit.d")
                                             : hostOpenxrDir;
@@ -195,6 +200,12 @@ std::string HudPaths::hostVulkanCompositorManifest() const {
                     : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
                                               : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
     return joinPath(dir, "VkLayer_SF_vr_compositor.json");
+}
+std::string HudPaths::hostVulkanFlatManifest() const {
+    std::string dir = !hostVulkanDir.empty() ? hostVulkanDir
+                    : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
+                                              : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
+    return joinPath(dir, "VkLayer_SF_vr_flat_vrs.json");
 }
 std::vector<std::string> HudPaths::steamvrSettingsCandidates() const {
     std::vector<std::string> out;
@@ -316,6 +327,7 @@ const char* runtimeLabel(GameRuntime r) {
         case GameRuntime::LeptonAndroid: return "Android \xC2\xB7 Lepton";
         case GameRuntime::HostProton: return "Proton / Host";
         case GameRuntime::OpenVrLegacy: return "OpenVR \xC2\xB7 Proton";
+        case GameRuntime::FlatTheater: return "Flat \xC2\xB7 Theater";
     }
     return "?";
 }
@@ -426,6 +438,7 @@ GameRuntime detectRuntime(const std::string& installPath, bool* outDualXrAndOvr)
     //     to OpenVrLegacy and let Steam CEF GetLaunchOptionsForApp upgrade OpenXR titles (e.g. Hubris).
     bool hasOpenXr = false, hasOpenVr = false;
     bool hasUnityOpenXr = false, openxrOutsideUeThirdParty = false;
+    bool hasGameBinary = false;
     std::vector<std::pair<std::string, int>> queue{{installPath, 0}};
     size_t visited = 0;
     for (size_t qi = 0; qi < queue.size() && visited < 60000; ++qi) {
@@ -448,7 +461,12 @@ GameRuntime detectRuntime(const std::string& installPath, bool* outDualXrAndOvr)
                 continue;
             }
             std::string lname = toLower(e->d_name);
-            if (endsWith(lname, ".dll") || endsWith(lname, ".so") || lname.find(".so.") != std::string::npos) {
+            if (endsWith(lname, ".exe") || endsWith(lname, ".x86_64") || endsWith(lname, ".arm64")) {
+                if (lname != "unitycrashhandler64.exe" && lname != "unitycrashhandler32.exe" &&
+                    lname != "crashreportclient.exe") {
+                    hasGameBinary = true;
+                }
+            } else if (endsWith(lname, ".dll") || endsWith(lname, ".so") || lname.find(".so.") != std::string::npos) {
                 if (lname == "openxr_loader.dll" || startsWith(lname, "libopenxr_loader")) {
                     hasOpenXr = true;
                     std::string lfull = toLower(full);
@@ -471,6 +489,7 @@ GameRuntime detectRuntime(const std::string& installPath, bool* outDualXrAndOvr)
         if (hasUnityOpenXr || openxrOutsideUeThirdParty) return GameRuntime::HostProton;
         return GameRuntime::OpenVrLegacy;
     }
+    if (visited < 60000 && hasGameBinary) return GameRuntime::FlatTheater;
     return GameRuntime::HostProton;
 }
 
@@ -963,8 +982,13 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             g.runtime = detectRuntime(idir, &g.dualXrAndOvr);
             g.engineProfile = detectEngineProfile(acf.appid, idir);
             g.launchOptions = db.lastKnownLaunchOptions(acf.appid);
+            if (g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos) {
+                g.runtime = GameRuntime::FlatTheater;
+            }
             g.enabled = launchOptionsEnabled(g.launchOptions);
-            g.cpuAffinity = db.cpuAffinity(acf.appid, g.runtime != GameRuntime::LeptonAndroid);
+            g.cpuAffinity = db.cpuAffinity(acf.appid,
+                                           g.runtime != GameRuntime::LeptonAndroid &&
+                                               g.runtime != GameRuntime::FlatTheater);
             g.fdm = db.fdm(acf.appid, false);
             g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
             if (g.supportsBoostCfg) {
@@ -999,6 +1023,12 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
             "LEPTON_ENV_SF_VR_LIVE_FILE=%s LEPTON_ENV_SF_VR_TELEMETRY_FILE=%s %s",
             fdmPrefix, paths.sockContainer().c_str(), paths.liveContainer(appid).c_str(),
             paths.telemetryContainer(appid).c_str(), cmdSuffix);
+    }
+    if (runtime == GameRuntime::FlatTheater) {
+        const char* tasksetFlat = cpuAffinity ? "taskset -c 2-7 " : "";
+        return strfmt(
+            "SF_VR_ENABLE_FLAT_VRS=1 SF_VR_FLAT_APPID=%u SF_VR_FLAT_DIR=%s %s%%command%%",
+            appid, paths.flatAppDirHost(appid).c_str(), tasksetFlat);
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
@@ -1038,6 +1068,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
 bool launchOptionsEnabled(const std::string& opts) {
     return opts.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
            opts.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos ||
+           opts.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos ||
            opts.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
            opts.find("ENABLE_SF_VR_UPSCALE=1") != std::string::npos;
 }
@@ -1048,6 +1079,8 @@ bool hasAnySrlLaunchMarker(const std::string& opts) {
            opts.find("sf_vr_boost.cfg") != std::string::npos ||
            opts.find("SF_VR_LIVE_FILE=") != std::string::npos ||
            opts.find("SF_VR_TELEMETRY_FILE=") != std::string::npos ||
+           opts.find("SF_VR_FLAT_APPID=") != std::string::npos ||
+           opts.find("SF_VR_FLAT_DIR=") != std::string::npos ||
            opts.find("SF_VR_ENGINE_PROFILE=") != std::string::npos ||
            opts.find("LEPTON_ENV_SF_VR_") != std::string::npos ||
            opts.find("LEPTON_ENV_FDM_DEBUG=") != std::string::npos ||
@@ -1266,6 +1299,28 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
         }
     }
 
+    // Check flat theater session lease/gaze packet is not active for this appid
+    std::string flatDir = paths.flatAppDirHost(appid);
+    if (isDir(flatDir)) {
+        for (const std::string& f : listDir(flatDir)) {
+            if (startsWith(f, "gaze_") && endsWith(f, ".bin")) {
+                std::string gbytes;
+                if (readFile(joinPath(flatDir, f), gbytes, 512) && gbytes.size() >= 64) {
+                    uint32_t magic = 0u, flags = 0u;
+                    uint64_t sampleNs = 0ULL;
+                    std::memcpy(&magic, gbytes.data() + 0, 4);
+                    std::memcpy(&sampleNs, gbytes.data() + 24, 8);
+                    std::memcpy(&flags, gbytes.data() + 36, 4);
+                    uint64_t nowNs = hudMonoNs();
+                    if (magic == 0x53465447u && (flags & 1u) != 0u &&
+                        sampleNs <= nowNs + 250000000ULL && (nowNs < sampleNs || (nowNs - sampleNs) < 2500000000ULL)) {
+                        issues.push_back("active flat theater VRS gaze lease in " + f);
+                    }
+                }
+            }
+        }
+    }
+
     // Check game directory for Source boost files
     for (const GameInfo& g : discoverGames(paths, db)) {
         if (g.appid != appid) continue;
@@ -1434,6 +1489,44 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         r.compositorLayer = true;
     } else if (isFile(paths.vkCompositorSoHost())) {
         r.compositorLayer = true;
+    }
+
+    std::string vkFlatSrc = joinPath(paths.layerBuildDir, kVkFlatVrsSoName);
+    if (isFile(vkFlatSrc)) {
+        std::string err;
+        if (!copyFileAtomic(vkFlatSrc, paths.vkFlatVrsSoHost(), 0755, &err)) {
+            r.error = err;
+            return r;
+        }
+        Json funcs = Json::object();
+        funcs.set("vkGetInstanceProcAddr", Json::string("sf_flat_GetInstanceProcAddr"));
+        funcs.set("vkGetDeviceProcAddr", Json::string("sf_flat_GetDeviceProcAddr"));
+        Json disEnv = Json::object();
+        disEnv.set("SF_VR_DISABLE_FLAT_VRS", Json::string("1"));
+        disEnv.set("SF_VR_ENABLE_OPENXR", Json::string("1"));
+        disEnv.set("SF_VR_ENABLE_OPENVR", Json::string("1"));
+        Json enEnv = Json::object();
+        enEnv.set("SF_VR_ENABLE_FLAT_VRS", Json::string("1"));
+        Json vkLayer = Json::object();
+        vkLayer.set("name", Json::string("VK_LAYER_SF_vr_flat_vrs"));
+        vkLayer.set("type", Json::string("GLOBAL"));
+        vkLayer.set("library_path", Json::string(paths.vkFlatVrsSoHost()));
+        vkLayer.set("api_version", Json::string("1.3.268"));
+        vkLayer.set("implementation_version", Json::string("1"));
+        vkLayer.set("description", Json::string("Steam Frame Theater Eye-Tracked Foveated Rendering Layer"));
+        vkLayer.set("enable_environment", enEnv);
+        vkLayer.set("disable_environment", disEnv);
+        vkLayer.set("functions", funcs);
+        Json vkManifest = Json::object();
+        vkManifest.set("file_format_version", Json::string("1.0.0"));
+        vkManifest.set("layer", vkLayer);
+        if (!writeFileAtomic(paths.hostVulkanFlatManifest(), vkManifest.dump(2) + "\n", 0644, &err)) {
+            r.error = err;
+            return r;
+        }
+        r.flatVrsLayer = true;
+    } else if (isFile(paths.vkFlatVrsSoHost())) {
+        r.flatVrsLayer = true;
     }
     return r;
 }

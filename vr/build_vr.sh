@@ -58,9 +58,10 @@ if ! echo 'int main(){return 0;}' | "$CC" -x c - -lvulkan -o /dev/null 2>/dev/nu
   cat > "$OUT_DIR/.vk_stub/vk_stub.c" <<'EOF'
 #define S(n) void n(void) {}
 S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
-S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
+S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRendering) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
 S(vkCmdBindPipeline) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
-S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRenderPass) S(vkCmdPipelineBarrier)
+S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRendering) S(vkCmdEndRenderPass)
+S(vkCmdExecuteCommands) S(vkCmdPipelineBarrier) S(vkCmdPipelineBarrier2)
 S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor) S(vkCmdSetViewport) S(vkCmdWriteTimestamp)
 S(vkCreateBuffer) S(vkCreateCommandPool) S(vkCreateDescriptorPool) S(vkCreateDescriptorSetLayout)
 S(vkCreateDevice) S(vkCreateFence) S(vkCreateFramebuffer) S(vkCreateGraphicsPipelines)
@@ -70,11 +71,12 @@ S(vkDestroyBuffer) S(vkDestroyCommandPool) S(vkDestroyDescriptorPool) S(vkDestro
 S(vkDestroyDevice) S(vkDestroyFence) S(vkDestroyFramebuffer) S(vkDestroyImage) S(vkDestroyImageView)
 S(vkDestroyInstance) S(vkDestroyPipeline) S(vkDestroyPipelineLayout) S(vkDestroyQueryPool)
 S(vkDestroyRenderPass) S(vkDestroySampler) S(vkDestroySemaphore) S(vkDestroyShaderModule)
-S(vkDeviceWaitIdle) S(vkEndCommandBuffer) S(vkEnumeratePhysicalDevices) S(vkFreeMemory)
+S(vkDeviceWaitIdle) S(vkEndCommandBuffer) S(vkEnumeratePhysicalDevices) S(vkFreeCommandBuffers) S(vkFreeMemory)
 S(vkGetBufferMemoryRequirements) S(vkGetDeviceProcAddr) S(vkGetDeviceQueue) S(vkGetImageMemoryRequirements)
-S(vkGetInstanceProcAddr) S(vkGetPhysicalDeviceFormatProperties) S(vkGetPhysicalDeviceMemoryProperties)
-S(vkGetPhysicalDeviceProperties) S(vkGetQueryPoolResults) S(vkMapMemory) S(vkQueueSubmit)
-S(vkQueueWaitIdle) S(vkResetCommandBuffer) S(vkResetFences) S(vkUnmapMemory) S(vkUpdateDescriptorSets)
+S(vkGetInstanceProcAddr) S(vkGetPhysicalDeviceFeatures2) S(vkGetPhysicalDeviceFormatProperties)
+S(vkGetPhysicalDeviceMemoryProperties) S(vkGetPhysicalDeviceProperties) S(vkGetPhysicalDeviceProperties2)
+S(vkGetQueryPoolResults) S(vkMapMemory) S(vkQueueSubmit) S(vkQueueSubmit2)
+S(vkQueueWaitIdle) S(vkResetCommandBuffer) S(vkResetCommandPool) S(vkResetFences) S(vkUnmapMemory) S(vkUpdateDescriptorSets)
 S(vkWaitForFences)
 EOF
   "$CC" -shared -fPIC -Wl,-soname,libvulkan.so.1 "$OUT_DIR/.vk_stub/vk_stub.c" -o "$OUT_DIR/.vk_stub/libvulkan.so.1"
@@ -158,6 +160,13 @@ cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_v
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_compositor_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
+
+# 3e. Compile freestanding SteamVR Theater Eye-Tracked Attachment VRS Vulkan layer for flat games
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+  "$REPO_ROOT/vr/vulkan_layer/sf_vr_flat_vrs_layer.cpp" \
+  -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_flat_vrs.so"
+cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_flat_vrs.json" "$OUT_DIR/VkLayer_SF_vr_flat_vrs.json"
 
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer (against Lepton rootfs on-device,
 #    or exact Bionic ELF64 versioned stubs when building release bundles in CI)
@@ -272,6 +281,16 @@ fi
   "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/compositor_layer_test.cpp" \
   "${VK_LIB_FLAGS[@]}" -ldl -lpthread -o "$OUT_DIR/compositor_layer_test"
+
+"$CXX" -std=c++17 -O2 \
+  -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+  "$REPO_ROOT/vr/tests/flat_core_test.cpp" \
+  -lm -o "$OUT_DIR/flat_core_test"
+
+"$CXX" -std=c++17 -O2 \
+  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+  "$REPO_ROOT/vr/tests/flat_vrs_layer_test.cpp" \
+  "${VK_LIB_FLAGS[@]}" -lpthread -lm -o "$OUT_DIR/flat_vrs_layer_test"
 
 # 6. Native SteamVR dashboard flyout (sf_vr_hud; C++17 + OpenVR overlay + Vulkan) -> $OUT_DIR/hud
 if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then

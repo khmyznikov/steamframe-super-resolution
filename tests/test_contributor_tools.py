@@ -49,10 +49,16 @@ class ContributorToolsTests(unittest.TestCase):
             self.assertNotIn("SF_VR_VERSION=", local_script)
 
             tag_script = dep_mod.make_build_and_test_script(
-                "/home/steamos/sf-vr-upscale", run_tests=False, build_version="v0.1.0"
+                "/home/steamos/sf-vr-upscale", run_tests=True, build_version="v0.1.0"
             )
             self.assertIn("SF_VR_VERSION=v0.1.0", tag_script)
             self.assertIn("SF_VR_RELEASE_BUILD=1", tag_script)
+            self.assertIn("./build/flat_core_test", tag_script)
+            self.assertIn("./build/flat_vrs_layer_test ./build", tag_script)
+
+        deploy_script = dep_mod.make_deploy_script("/home/steamos/sf-vr-upscale", restart_steamvr=False)
+        self.assertIn("libVkLayer_SF_vr_flat_vrs.so", deploy_script)
+        self.assertIn("VkLayer_SF_vr_flat_vrs.json", deploy_script)
 
     def test_capture_compare_generates_pr_markdown_with_stock_deltas(self):
         stock = {

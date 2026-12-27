@@ -27,7 +27,7 @@ inline constexpr const char* kModes[] = {"sgsr1", "crisp", "sgsr2", "fgpu", "pas
                                          "sgsr1_split", "crisp_split", "sgsr2_split", "fgpu_split",
                                          "gpu", "bilinear", "nearest", "npu", "split"};
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
-inline constexpr int kRenderPxOptions[] = {1440, 1536, 1600, 1728, 1920, 2016, 2160};
+inline constexpr int kRenderPxOptions[] = {1440, 1536, 1600, 1728, 1920, 2160, 2496, 2880};
 inline constexpr int kTargetPxOptions[] = {2160, 2496, 2880, 3024, 3408};
 inline constexpr int kHzOptions[] = {72, 80, 90, 120};
 inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 1070560, 1391110, 1628350, 3029110, 4185400, 4427310, 4628740};

@@ -930,9 +930,11 @@ static void testHudApp() {
     d.frame();
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).roi, 1536);
 
-    // Next-launch controls (kRenderPxOptions = {1440, 1536, 1600, 1728, 1920, 2016, 2160})
+    // Next-launch controls (kRenderPxOptions = {1440, 1536, 1600, 1728, 1920, 2160, 2496, 2880})
     CHECK(d.click("next.render.2"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1600);
+    CHECK(d.click("next.render.7"));  // 2880 unlocked!
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 2880);
     CHECK(d.click("next.render.3"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).renderPx, 1728);
     CHECK(d.click("next.target.1"));

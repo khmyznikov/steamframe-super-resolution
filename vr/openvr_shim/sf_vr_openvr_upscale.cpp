@@ -706,11 +706,11 @@ static void loadInitialPathsAndTarget() {
     }
     if (const char* es = getenv("SF_VR_RENDER_SCALE"); es && es[0]) {
         float v = parseFloatSimple(es);
-        if (v >= 0.35f && v <= 0.90f) gSt.renderScale = normalizeRenderScale(v);
+        if (v >= 0.35f && v <= 1.00f) gSt.renderScale = normalizeRenderScale(v);
     }
     if (const char* ep = getenv("SF_VR_RENDER_PX"); ep && ep[0]) {
         int px = atoi(ep);
-        if (px >= 256 && px <= 2560) gSt.renderPx = static_cast<uint32_t>((px / 4) * 4);
+        if (px >= 256 && px <= 3024) gSt.renderPx = static_cast<uint32_t>((px / 4) * 4);
     }
     if (const char* ea = getenv("SF_VR_AFFINITY"); ea && ea[0]) {
         gSt.affinityOn = (atoi(ea) != 0);
@@ -731,10 +731,10 @@ static void loadInitialPathsAndTarget() {
                     while (*end && *end != '\n' && *end != '\r') end++;
                     if (strncmp(p, "scale=", 6) == 0) {
                         float v = parseFloatSimple(p + 6);
-                        if (v >= 0.35f && v <= 0.90f) gSt.renderScale = normalizeRenderScale(v);
+                        if (v >= 0.35f && v <= 1.00f) gSt.renderScale = normalizeRenderScale(v);
                     } else if (strncmp(p, "render_px=", 10) == 0) {
                         int px = atoi(p + 10);
-                        gSt.renderPx = (px >= 256 && px <= 2560) ? static_cast<uint32_t>((px / 4) * 4) : 0u;
+                        gSt.renderPx = (px >= 256 && px <= 3024) ? static_cast<uint32_t>((px / 4) * 4) : 0u;
                     } else if (strncmp(p, "mode=", 5) == 0) {
                         parseMode(p + 5);
                     } else if (strncmp(p, "compare=", 8) == 0) {
@@ -2811,7 +2811,7 @@ static int hook_CompositorSubmit(
             outW = gSt.origRecW;
             outH = gSt.origRecH;
         } else {
-            float s = (gSt.renderScale >= 0.35f && gSt.renderScale <= 0.90f) ? gSt.renderScale : (5.0f / 7.0f);
+            float s = (gSt.renderScale >= 0.35f && gSt.renderScale <= 1.00f) ? gSt.renderScale : (5.0f / 7.0f);
             outW = ((static_cast<uint32_t>(static_cast<float>(eyeInW) / s + 0.5f) + 1u) / 2u) * 2u;
             outH = ((static_cast<uint32_t>(static_cast<float>(eyeInH) / s + 0.5f) + 1u) / 2u) * 2u;
         }

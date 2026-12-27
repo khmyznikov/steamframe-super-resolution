@@ -178,7 +178,7 @@ static inline float sfParseFloat(const char* s) {
 
 static inline float sfNormalizeRenderScale(float s) {
     if (s < 0.35f) s = 0.35f;
-    if (s > 0.90f) s = 0.90f;
+    if (s > 1.00f) s = 1.00f;
     const float k5over7 = 5.0f / 7.0f;
     float d50 = __builtin_fabsf(s - 0.50f);
     float d67 = __builtin_fabsf(s - 0.67f);
@@ -309,13 +309,13 @@ static inline void sfParseLiveIniBuffer(
         if (*p != '#' && *p != ';' && *p != '[') {
             if (sfStrStartsWith(p, "scale=")) {
                 float v = sfParseFloat(p + 6);
-                if (v >= 0.35f && v <= 0.90f) {
+                if (v >= 0.35f && v <= 1.00f) {
                     cfg.renderScale = sfNormalizeRenderScale(v);
                     cfg.seenMask |= SF_SEEN_SCALE;
                 }
             } else if (sfStrStartsWith(p, "render_px=")) {
                 int32_t px = sfParseInt(p + 10);
-                cfg.renderPx = (px >= 256 && px <= 2880) ? static_cast<uint32_t>((px / 4) * 4) : 0u;
+                cfg.renderPx = (px >= 256 && px <= 3024) ? static_cast<uint32_t>((px / 4) * 4) : 0u;
                 cfg.seenMask |= SF_SEEN_RENDER_PX;
             } else if (sfStrStartsWith(p, "mode=")) {
                 sfParseDispMode(p + 5, allowOpenXrNpu, allowTemporalSgsr2, cfg.dispMode, cfg.fullEyeMode);

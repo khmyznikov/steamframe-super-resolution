@@ -621,12 +621,12 @@ static void readConfiguredRenderTarget(float& outScale, uint32_t& outRenderPx) {
     const char* envScale = getenv("SF_VR_RENDER_SCALE");
     if (envScale && envScale[0]) {
         float v = sfParseFloat(envScale);
-        if (v >= 0.35f && v <= 0.90f) outScale = sfNormalizeRenderScale(v);
+        if (v >= 0.35f && v <= 1.00f) outScale = sfNormalizeRenderScale(v);
     }
     const char* envPx = getenv("SF_VR_RENDER_PX");
     if (envPx && envPx[0]) {
         int px = sfParseInt(envPx);
-        if (px >= 256 && px <= 2880) outRenderPx = static_cast<uint32_t>((px / 4) * 4);
+        if (px >= 256 && px <= 3024) outRenderPx = static_cast<uint32_t>((px / 4) * 4);
     }
     const char* liveEnv = getenv("SF_VR_LIVE_FILE");
     char livePath[256] = {};
@@ -3070,7 +3070,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
         compCi.width = 2u * id.origRecW;
         compCi.height = id.origRecH;
     } else {
-        float s = (!sd.fullEyeMode && id.renderScale >= 0.35f && id.renderScale <= 0.90f)
+        float s = (!sd.fullEyeMode && id.renderScale >= 0.35f && id.renderScale <= 1.00f)
                       ? id.renderScale
                       : 0.50f;
         compCi.width  = ((static_cast<uint32_t>(static_cast<float>(createInfo->width)  / s + 0.5f) + 1u) / 2u) * 2u;

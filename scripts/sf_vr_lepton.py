@@ -298,8 +298,8 @@ def write_live_config(
         except ValueError:
             scale = 5.0 / 7.0
     eff_scale = float(scale)
-    if not (0.35 <= eff_scale <= 0.90):
-        raise ValueError("scale must be in 0.35..0.90 (e.g. 0.50=Perf, 0.67=Quality, 0.7143=Factory2160->3024)")
+    if not (0.35 <= eff_scale <= 1.00):
+        raise ValueError("scale must be in 0.35..1.00 (e.g. 0.50=Perf, 0.67=Quality, 0.9524=2880->3024)")
 
     if render_px is None:
         if explicit_scale:
@@ -311,8 +311,8 @@ def write_live_config(
                 eff_px = 0
     else:
         eff_px = int(render_px)
-    if eff_px != 0 and (eff_px < 256 or eff_px > 2880 or (eff_px % 4) != 0):
-        raise ValueError("render_px must be 0 or a multiple of 4 in 256..2880")
+    if eff_px != 0 and (eff_px < 256 or eff_px > 3024 or (eff_px % 4) != 0):
+        raise ValueError("render_px must be 0 or a multiple of 4 in 256..3024")
 
     if sharpness is None:
         default_sh = 0.60 if mode in ("crisp", "crisp_split") else (0.45 if mode in ("fgpu", "fgpu_split", "sgsr1", "sgsr1_split") else 0.0)

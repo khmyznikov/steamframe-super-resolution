@@ -445,7 +445,8 @@ void HudApp::setHybridFlatMode(bool wantFlat) {
                 captureStockVideoIfNeeded(db, appid);
                 if (live.renderPx <= 0) live.renderPx = 1728;
                 if (targetPx > 0) {
-                    live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                    double raw = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                    live.scale = std::min(1.0, std::max(0.35, raw));
                 }
                 std::string vrOpts = buildAppLaunchOpts(paths, appid, vrRt, engProf, cpuAff, gameBoost, fdm, live);
                 if (writeLiveConfigs(paths, appid, live, nullptr) && lo->set(appid, vrOpts, verified, err)) {
@@ -605,7 +606,8 @@ void HudApp::setTargetPx(int px) {
     }
     if (live_.renderPx > 0 && px > 0) {
         LiveConfig c = live_;
-        c.scale = std::round((static_cast<double>(c.renderPx) / static_cast<double>(px)) * 10000.0) / 10000.0;
+        double raw = std::round((static_cast<double>(c.renderPx) / static_cast<double>(px)) * 10000.0) / 10000.0;
+        c.scale = std::min(1.0, std::max(0.35, raw));
         writeLiveConfigs(paths_, selected_, c, nullptr);
         live_ = c;
     }
@@ -799,7 +801,8 @@ void HudApp::setEnabled(bool enable) {
                 captureStockVideoIfNeeded(db, appid);
                 if (live.renderPx <= 0) live.renderPx = 1728;
                 if (targetPx > 0) {
-                    live.scale = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                    double raw = std::round((static_cast<double>(live.renderPx) / static_cast<double>(targetPx)) * 10000.0) / 10000.0;
+                    live.scale = std::min(1.0, std::max(0.35, raw));
                 }
                 StageResult st = ensureLayersStaged(paths);
                 std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, effFdm, live);
@@ -2578,7 +2581,8 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         LiveConfig c = live_;
         c.renderPx = kRenderPxOptions[ri];
         if (targetPx_ > 0) {
-            c.scale = std::round((static_cast<double>(c.renderPx) / static_cast<double>(targetPx_)) * 10000.0) / 10000.0;
+            double raw = std::round((static_cast<double>(c.renderPx) / static_cast<double>(targetPx_)) * 10000.0) / 10000.0;
+            c.scale = std::min(1.0, std::max(0.35, raw));
         }
         setLive(c, true);
     }

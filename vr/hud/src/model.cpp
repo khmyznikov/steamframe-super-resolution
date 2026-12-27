@@ -45,9 +45,9 @@ bool validateLiveConfig(const LiveConfig& c, std::string* err) {
         return bad("mode must be one of sgsr1/crisp/sgsr2/fgpu/passthru/off/sgsr1_split/crisp_split/sgsr2_split/fgpu_split/gpu/bilinear/nearest/npu/split");
     if (!isValidCompare(c.compare)) return bad("compare must be one of fgpu/bilinear/catmull/nearest");
     if (c.roi < 128 || c.roi > 1536 || (c.roi % 4) != 0) return bad("roi must be a multiple of 4 in 128..1536");
-    if (!(c.scale >= 0.35 && c.scale <= 0.90)) return bad("scale must be in 0.35..0.90");
-    if (c.renderPx != 0 && (c.renderPx < 256 || c.renderPx > 2560 || (c.renderPx % 4) != 0))
-        return bad("render_px must be 0 or a multiple of 4 in 256..2560");
+    if (!(c.scale >= 0.35 && c.scale <= 1.00)) return bad("scale must be in 0.35..1.00");
+    if (c.renderPx != 0 && (c.renderPx < 256 || c.renderPx > 3024 || (c.renderPx % 4) != 0))
+        return bad("render_px must be 0 or a multiple of 4 in 256..3024");
     if (!(c.sharpness >= 0.0 && c.sharpness <= 1.5)) return bad("sharpness must be in 0.0..1.5");
     return true;
 }
@@ -124,7 +124,8 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     c.hud = p.hud;
     c.renderPx = p.renderPx;
     if (p.renderPx > 0 && p.targetPx > 0) {
-        c.scale = std::round((static_cast<double>(p.renderPx) / static_cast<double>(p.targetPx)) * 10000.0) / 10000.0;
+        double raw = std::round((static_cast<double>(p.renderPx) / static_cast<double>(p.targetPx)) * 10000.0) / 10000.0;
+        c.scale = std::min(1.0, std::max(0.35, raw));
     }
     if (p.eyetrack >= 0)  c.setExtra("eyetrack",  p.eyetrack  ? "1" : "0");
     if (p.fxaa >= 0)      c.setExtra("fxaa",      p.fxaa      ? "1" : "0");

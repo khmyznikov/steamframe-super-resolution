@@ -839,9 +839,32 @@ bool HudApp::tickPerfOverlay(double nowMs, bool force) {
     lastPerfTickMs_ = nowMs;
 
     hw_ = readHwTelemetry(paths_.sysfsRoot);
-    uint32_t active = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : selected_;
+    uint32_t active = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : 0u;
     activeAppId_ = active;
     layerTelem_ = readLayerTelemetry(paths_, active ? active : selected_);
+
+    // Refresh active flat-game telemetry whenever no 3D VR Scene app is running
+    if (active == 0u) {
+        uint32_t flatId = flatSessions_.activeFlatAppId();
+        FlatLayerTelemetry ft = flatId ? readFlatLayerTelemetry(paths_, flatId)
+                                       : readNewestFlatLayerTelemetry(paths_, 3.5);
+        if (ft.valid) flatTelem_ = ft;
+        if (ft.valid && ft.ageSec < 3.5 && ft.swapW > 0u) {
+            if (vr_ && vr_->connected()) {
+                float hz = vr_->displayHz();
+                if (hz > 1.0f) displayHz_ = hz;
+            }
+            PerfSample ps;
+            ps.fps = static_cast<float>(ft.presentFps);
+            ps.gpuMs = static_cast<float>(std::max(0.0, ft.gpuMs));
+            ps.reprojPct = 0.0f;
+            ps.dropped = false;
+            perfHistory_.push_back(ps);
+            while (perfHistory_.size() > 96) perfHistory_.pop_front();
+            return true;
+        }
+    }
+
     if (vr_ && vr_->connected()) {
         float hz = vr_->displayHz();
         if (hz > 1.0f) displayHz_ = hz;
@@ -1566,25 +1589,33 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
     const float s = height / 128.0f;  // Scales cleanly from 680x128 base -> 816x154 (+20%)
     Rect pill{4.0f * s, 4.0f * s, width - 8.0f * s, height - 8.0f * s};
 
+    const bool flatActive = (activeAppId_ == 0u) && flatTelem_.valid && flatTelem_.ageSec < 3.5 && flatTelem_.swapW > 0u;
     double hzRef = displayHz_ > 1.0f ? static_cast<double>(displayHz_) : 90.0;
+    if (flatActive && flatTelem_.presentFps > 1.0) {
+        // Snap flat frame-time graph reference to nearest standard game cap (60 / 90 / 120 Hz)
+        hzRef = (flatTelem_.presentFps < 70.0) ? 60.0 : (flatTelem_.presentFps < 102.0 ? 90.0 : 120.0);
+    }
     double budgetMs = 1000.0 / hzRef;
     const CompositorRates& rt = perfRates_.valid ? perfRates_ : rates_;
-    double appFps = rt.valid ? rt.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN);
+    double appFps = flatActive ? flatTelem_.presentFps
+                               : (rt.valid ? rt.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN));
     double reprojPct = NAN;
-    if (rt.valid) {
+    if (!flatActive && rt.valid) {
         double denom = (rt.presentFps > 0.5) ? rt.presentFps : std::max(rt.appFps + rt.reprojFps, 1.0);
         reprojPct = std::min(100.0, std::max(0.0, 100.0 * rt.reprojFps / denom));
     }
-    double gpuMs = rt.valid && rt.gpuMs > 0.0 ? rt.gpuMs : NAN;
-    bool hasDrops = rt.valid && rt.droppedPerSec > 0.05;
-    bool hasReproj = std::isfinite(reprojPct) && reprojPct >= 1.0;
+    double gpuMs = flatActive ? (flatTelem_.gpuMs > 0.01 ? flatTelem_.gpuMs : NAN)
+                              : (rt.valid && rt.gpuMs > 0.0 ? rt.gpuMs : NAN);
+    bool hasDrops = !flatActive && rt.valid && rt.droppedPerSec > 0.05;
+    bool hasReproj = !flatActive && std::isfinite(reprojPct) && reprojPct >= 1.0;
+    bool flatNoEye = flatActive && flatTelem_.reason == "gaze_unavailable_1x1";
 
-    Color statusCol = hasDrops ? t.bad : (hasReproj ? t.warn : (std::isfinite(appFps) ? t.good : t.accentHi));
+    Color statusCol = hasDrops ? t.bad : ((hasReproj || flatNoEye) ? t.warn : (std::isfinite(appFps) ? t.good : t.accentHi));
 
     dl.rrect(pill, 22.0f * s, rgb(0x0B1118, 0.90f), rgb(0x060A0F, 0.92f));
     dl.stroke(pill, 22.0f * s, 1.5f * s, withAlpha(statusCol, 0.65f));
 
-    // Left panel: Fovea mini-mark + Big FPS + Reproj % + GPU ms + Power/Temp summary
+    // Left panel: Fovea mini-mark + Big FPS + Reproj % / VRS coverage + GPU ms + Power/Temp summary
     Rect markBox{pill.x + 16.0f * s, pill.y + 16.0f * s, 22.0f * s, 22.0f * s};
     drawSrlFoveaMark(dl, markBox);
 
@@ -1594,19 +1625,44 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
     float fpsW = std::min(84.0f * s, font.measure(fpsVal, 34.0f * s));
     dl.textIn(font, Rect{pill.x + 48.0f * s + fpsW, pill.y + 20.0f * s, 44.0f * s, 24.0f * s}, 15.0f * s, t.dim, "FPS", Align::Left, 0.3f);
 
-    std::string repStr = std::isfinite(reprojPct) ? strfmt("%.1f%% rep", reprojPct) : std::string("\xE2\x80\x94 rep");
-    Color repCol = hasDrops ? t.bad : (hasReproj ? t.warn : t.good);
+    std::string repStr;
+    Color repCol = t.dim;
+    if (flatActive) {
+        if (flatTelem_.mode == "observe") {
+            repStr = "OBSERVE";
+            repCol = t.accentHi;
+        } else if (flatNoEye) {
+            repStr = "1x1 NO EYE";
+            repCol = t.warn;
+        } else if (flatTelem_.selectedInstances > 0) {
+            repStr = strfmt("%.0f%% 1x1", flatTelem_.cov1x1 * 100.0);
+            repCol = t.good;
+        } else {
+            repStr = "THEATER";
+            repCol = t.dim;
+        }
+    } else {
+        repStr = std::isfinite(reprojPct) ? strfmt("%.1f%% rep", reprojPct) : std::string("\xE2\x80\x94 rep");
+        repCol = std::isfinite(reprojPct) ? (hasDrops ? t.bad : (hasReproj ? t.warn : t.good)) : t.dim;
+    }
     dl.textIn(font, Rect{pill.x + 154.0f * s, pill.y + 14.0f * s, 104.0f * s, 30.0f * s}, 19.0f * s,
-              std::isfinite(reprojPct) ? repCol : t.dim, repStr, Align::Left, 0.35f);
+              repCol, repStr, Align::Left, 0.35f);
 
     std::string gpuStr = std::isfinite(gpuMs) ? strfmt("%.1f ms", gpuMs) : std::string("\xE2\x80\x94 ms");
     Color gpuCol = (std::isfinite(gpuMs) && gpuMs > budgetMs * 0.92) ? t.warn : t.accentHi;
     dl.textIn(font, Rect{pill.x + 260.0f * s, pill.y + 14.0f * s, 92.0f * s, 30.0f * s}, 19.0f * s,
               std::isfinite(gpuMs) ? gpuCol : t.dim, gpuStr, Align::Left, 0.35f);
 
-    // Bottom-left detail line: SRL eye res + wattage + GPU temp + drops
+    // Bottom-left detail line: SRL eye res / Flat VRS window + wattage + GPU temp + drops
     std::string subLine;
-    if (layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW > 0) {
+    if (flatActive) {
+        const char* tierLbl = flatTelem_.mode == "observe" ? "Obs"
+                            : flatTelem_.cov4x4 > 0.01 ? "VRS 4x4"
+                            : flatTelem_.cov2x2 > 0.01 ? "VRS 2x2"
+                                                       : "VRS 1x1";
+        subLine = strfmt("%ux%u %s", flatTelem_.swapW, flatTelem_.swapH, tierLbl);
+        if (std::isfinite(hw_.gpuW)) subLine += strfmt("  \xC2\xB7  GPU %.2fW", hw_.gpuW);
+    } else if (layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW > 0) {
         if (layerTelem_.mode == "passthru") {
             subLine = strfmt("%u\xC2\xB2 1-Pass", layerTelem_.appW);
         } else {
@@ -1683,12 +1739,21 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     }
 
     // Status pills (right aligned): running game + display refresh
+    uint32_t runFlatId = (!activeAppId_) ? flatSessions_.activeFlatAppId() : 0u;
+    if (!activeAppId_ && !runFlatId && flatTelem_.valid && flatTelem_.ageSec < 3.5 && flatTelem_.swapW > 0u) {
+        runFlatId = flatTelem_.appid;
+    }
     std::string running = "No VR game running";
     if (activeAppId_) {
         const GameInfo* g = nullptr;
         for (const GameInfo& gi : games_)
             if (gi.appid == activeAppId_) g = &gi;
         running = g ? g->name : strfmt("steam.app.%u", activeAppId_);
+    } else if (runFlatId) {
+        const GameInfo* g = nullptr;
+        for (const GameInfo& gi : games_)
+            if (gi.appid == runFlatId) g = &gi;
+        running = (g ? g->name : strfmt("App %u", runFlatId)) + " \xC2\xB7 Theater";
     }
     std::string hzText = displayHz_ > 1.0f ? strfmt("%.0f Hz", static_cast<double>(displayHz_)) : std::string("\xE2\x80\x94 Hz");
     struct Pill {
@@ -1696,7 +1761,7 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
         Color dot;
         float maxW;
     };
-    Pill pills[] = {{running, activeAppId_ ? t.good : t.faint, 380}, {hzText, t.good, 120}};
+    Pill pills[] = {{running, (activeAppId_ || runFlatId) ? t.good : t.faint, 380}, {hzText, t.good, 120}};
     float x = r.right() - 18;
     for (int i = 1; i >= 0; --i) {
         const Pill& p = pills[i];
@@ -1711,21 +1776,33 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     }
 
     // Telemetry tiles: every metric, grouped into five large tiles.
-    std::string backend = backendLabel(layerTelem_);
-    Color bc = backend == "Hexagon NPU" ? t.npu
+    bool showFlatHeader = (runFlatId != 0u && flatTelem_.valid && flatTelem_.ageSec < 3.5 && flatTelem_.swapW > 0u);
+    std::string backend = showFlatHeader ? std::string("Theater VRS") : backendLabel(layerTelem_);
+    Color bc = showFlatHeader ? t.accentHi
+             : backend == "Hexagon NPU" ? t.npu
              : backend == "Direct GLES 3.2" ? t.gles
              : backend == "Direct Vulkan" ? t.accentHi
              : backend == "Layer GPU" ? t.warn
                                       : t.faint;
-    std::string eyes = layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW
-                           ? strfmt("%u\xC2\xB2 \xE2\x86\x92 %u\xC2\xB2", layerTelem_.appW, layerTelem_.outW)
-                           : std::string("layer inactive");
+    std::string eyes = showFlatHeader
+                           ? strfmt("%ux%u \xC2\xB7 %.0f%% 1x1", flatTelem_.swapW, flatTelem_.swapH, flatTelem_.cov1x1 * 100.0)
+                           : (layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW
+                                  ? strfmt("%u\xC2\xB2 \xE2\x86\x92 %u\xC2\xB2", layerTelem_.appW, layerTelem_.outW)
+                                  : std::string("layer inactive"));
     double budgetMs = displayHz_ > 1.0f ? 1000.0 / displayHz_ : 1000.0 / 90.0;
     double hzRef = displayHz_ > 1.0f ? displayHz_ : 90.0;
-    double appFps = rates_.valid ? rates_.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN);
+    double appFps = showFlatHeader ? flatTelem_.presentFps
+                                   : (rates_.valid ? rates_.appFps : (layerTelem_.valid && layerTelem_.ageSec < 5.0 ? layerTelem_.fps : NAN));
     double reproj = rates_.valid ? rates_.reprojFps : NAN;
     double dropped = rates_.valid ? rates_.droppedPerSec : NAN;
-    double gpuMs = (vr_ && vr_->connected() && rates_.gpuMs > 0.0) ? rates_.gpuMs : NAN;
+    double gpuMs = showFlatHeader ? (flatTelem_.gpuMs > 0.01 ? flatTelem_.gpuMs : NAN)
+                                  : ((vr_ && vr_->connected() && rates_.gpuMs > 0.0) ? rates_.gpuMs : NAN);
+    std::string fpsSub = showFlatHeader
+                             ? strfmt("passes %llu/%llu \xC2\xB7 gaze %.0fms",
+                                      static_cast<unsigned long long>(flatTelem_.selectedInstances),
+                                      static_cast<unsigned long long>(flatTelem_.renderingInstances),
+                                      flatTelem_.gazeAgeMs)
+                             : ("reproj " + fmtNum(reproj, "%.0f") + " \xC2\xB7 drop " + fmtNum(dropped, "%.0f") + "/s");
     struct Tile {
         const char* label;
         std::string value;
@@ -1736,8 +1813,8 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     Tile tiles[] = {
         {"UPSCALER", backend, bc, eyes, 1.15f},
         {"FRAME RATE", std::isfinite(appFps) ? strfmt("%.0f fps", appFps) : std::string("\xE2\x80\x94"),
-         std::isfinite(appFps) ? (appFps >= hzRef * 0.95 ? t.good : t.warn) : t.faint,
-         "reproj " + fmtNum(reproj, "%.0f") + " \xC2\xB7 drop " + fmtNum(dropped, "%.0f") + "/s", 1.0f},
+         std::isfinite(appFps) ? (showFlatHeader || appFps >= hzRef * 0.95 ? t.good : t.warn) : t.faint,
+         fpsSub, 1.0f},
         {"GPU", std::isfinite(gpuMs) ? strfmt("%.1f ms", gpuMs) : std::string("\xE2\x80\x94"),
          std::isfinite(gpuMs) ? (gpuMs > budgetMs ? t.warn : t.text) : t.faint,
          fmtNum(hw_.gpuMhz, "%.0f") + " MHz \xC2\xB7 " + fmtNum(hw_.gpuTempC, "%.0f") + "\xC2\xB0" + "C", 1.0f},
@@ -2490,6 +2567,22 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     if (toggle(ui, "game.affinity", affSw, g->cpuAffinity, !enableBusy_ && !launchBusy_)) {
         setCpuAffinity(!g->cpuAffinity);
     }
+
+    y += rowH + 10.0f;
+    rowLabelInfo(ui, "flat.debug.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal HUD",
+                 "Live Eye-Sight Debug Circle",
+                 "Draws a crisp anti-aliased cyan boundary circle + pupil reticle directly on the Theater game screen "
+                 "showing your exact 1x1 foveal zone in real time (turns dashed amber if eye tracking is unavailable). "
+                 "Visible both in-headset and in sf_vr_record captures.");
+    bool dbgOn = flatLive_.debug;
+    Rect dbgSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    if (toggle(ui, "flat.debug", dbgSw, dbgOn, true)) {
+        SfFlatConfig c = flatLive_;
+        c.debug = !dbgOn;
+        setFlatConfig(c);
+    }
+    ui.dl.textIn(ui.font, Rect{dbgSw.right() + 12.0f, y, 360.0f, rowH}, kSmall, dbgOn ? t.accentHi : t.dim,
+                 dbgOn ? "Eye-Sight Ring ON (Cyan = Gaze, Amber = Fallback)" : "Hidden", Align::Left, 0.2f);
 }
 
 void HudApp::build(Ui& ui) {

@@ -109,6 +109,7 @@ FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid)
     out.mode = j.get("mode").asString("off");
     out.reason = j.get("reason").asString("");
     out.enabled = j.get("enabled").asBool(false);
+    out.debug = j.get("debug").asBool(false);
     out.vrsCapable = j.get("vrs_capable").asBool(false);
     out.applicationVrs = j.get("application_vrs").asBool(false);
     out.gpl = j.get("gpl").asBool(false);
@@ -123,17 +124,34 @@ FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid)
         out.rateH = static_cast<uint32_t>(ri.at(1).asNumber(0));
     }
     out.presentFps = j.get("present_fps").asNumber(0.0);
+    out.gpuMs = j.get("gpu_ms").asNumber(0.0);
     out.gazeAgeMs = j.get("gaze_age_ms").asNumber(0.0);
     out.cpuMapUs = j.get("cpu_map_us").asNumber(0.0);
     out.renderingInstances = static_cast<uint64_t>(j.get("rendering_instances").asNumber(0));
     out.selectedInstances = static_cast<uint64_t>(j.get("selected_instances").asNumber(0));
     out.secondaryInstances = static_cast<uint64_t>(j.get("secondary_instances").asNumber(0));
     out.mapUploads = static_cast<uint64_t>(j.get("map_uploads").asNumber(0));
+    out.debugRingDraws = static_cast<uint64_t>(j.get("debug_ring_draws").asNumber(0));
     out.neutralFallbacks = static_cast<uint64_t>(j.get("neutral_fallbacks").asNumber(0));
     out.cov1x1 = j.get("coverage_1x1").asNumber(1.0);
     out.cov2x2 = j.get("coverage_2x2").asNumber(0.0);
     out.cov4x4 = j.get("coverage_4x4").asNumber(0.0);
     return out;
+}
+
+FlatLayerTelemetry readNewestFlatLayerTelemetry(const HudPaths& paths, double maxAgeSec) {
+    FlatLayerTelemetry best{};
+    std::string flatRoot = joinPath(paths.sharedHost(), "flat");
+    if (!isDir(flatRoot)) return best;
+    for (const std::string& appEntry : listDir(flatRoot)) {
+        long id = 0;
+        if (!parseInt(appEntry, id) || id <= 0) continue;
+        FlatLayerTelemetry cand = readFlatLayerTelemetry(paths, static_cast<uint32_t>(id));
+        if (cand.valid && cand.ageSec <= maxAgeSec && (!best.valid || cand.ageSec < best.ageSec)) {
+            best = cand;
+        }
+    }
+    return best;
 }
 
 FlatSessionManager::~FlatSessionManager() { closeAll(); }

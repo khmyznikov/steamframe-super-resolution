@@ -39,18 +39,21 @@ struct FlatLayerTelemetry {
     std::string mode;
     std::string reason;
     bool enabled = false;
+    bool debug = false;
     bool vrsCapable = false;
     bool applicationVrs = false;
     bool gpl = false;
     uint32_t swapW = 0u, swapH = 0u;
     uint32_t rateW = 0u, rateH = 0u;
     double presentFps = 0.0;
+    double gpuMs = 0.0;
     double gazeAgeMs = 0.0;
     double cpuMapUs = 0.0;
     uint64_t renderingInstances = 0ULL;
     uint64_t selectedInstances = 0ULL;
     uint64_t secondaryInstances = 0ULL;
     uint64_t mapUploads = 0ULL;
+    uint64_t debugRingDraws = 0ULL;
     uint64_t neutralFallbacks = 0ULL;
     double cov1x1 = 1.0;
     double cov2x2 = 0.0;
@@ -61,6 +64,7 @@ SfFlatConfig readFlatLiveConfig(const HudPaths& paths, uint32_t appid);
 bool writeFlatLiveConfig(const HudPaths& paths, uint32_t appid, const SfFlatConfig& cfg, std::string* err = nullptr);
 std::string formatFlatLiveIni(const SfFlatConfig& cfg);
 FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid);
+FlatLayerTelemetry readNewestFlatLayerTelemetry(const HudPaths& paths, double maxAgeSec = 4.0);
 
 class FlatSessionManager {
 public:

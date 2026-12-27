@@ -79,6 +79,7 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     SLOT(overlay, kIVROverlayMethods, SetOverlayMouseScale);
     SLOT(overlay, kIVROverlayMethods, GetOverlayMouseScale);
     SLOT(overlay, kIVROverlayMethods, SetOverlayFlag);
+    SLOT(overlay, kIVROverlayMethods, SetOverlaySortOrder);
     SLOT(overlay, kIVROverlayMethods, SetOverlayWidthInMeters);
     SLOT(overlay, kIVROverlayMethods, GetOverlayWidthInMeters);
     SLOT(overlay, kIVROverlayMethods, GetOverlayTexelAspect);

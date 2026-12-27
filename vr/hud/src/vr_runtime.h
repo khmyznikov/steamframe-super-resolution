@@ -60,6 +60,7 @@ public:
         ovr::fn::SetOverlayMouseScale SetOverlayMouseScale = nullptr;
         ovr::fn::GetOverlayMouseScale GetOverlayMouseScale = nullptr;
         ovr::fn::SetOverlayFlag SetOverlayFlag = nullptr;
+        ovr::fn::SetOverlaySortOrder SetOverlaySortOrder = nullptr;
         ovr::fn::SetOverlayWidthInMeters SetOverlayWidthInMeters = nullptr;
         ovr::fn::GetOverlayWidthInMeters GetOverlayWidthInMeters = nullptr;
         ovr::fn::GetOverlayTexelAspect GetOverlayTexelAspect = nullptr;

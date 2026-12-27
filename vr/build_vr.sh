@@ -105,6 +105,7 @@ glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"     
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"           -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"          -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/flat_debug_ring.frag"          -o "$OUT_DIR/spv/flat_debug_ring.spv"
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"              -o "$OUT_DIR/spv/fsharp_test_vert.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
@@ -118,8 +119,9 @@ items = [
     ("sgsr2_convert.spv",   "sgsr2_convert_frag_spv.h",       "kSgsr2ConvertSpv"),
     ("sgsr2_upscale.spv",   "sgsr2_upscale_frag_spv.h",       "kSgsr2UpscaleSpv"),
     ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
-    ("fsharp_vr_calm.spv",  "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
-    ("fsharp_vr_crisp.spv", "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
+    ("fsharp_vr_calm.spv",   "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
+    ("fsharp_vr_crisp.spv",  "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
+    ("flat_debug_ring.spv",  "flat_debug_ring_frag_spv.h",     "kFlatDebugRingFragSpv"),
 ]
 if (spv_dir / "pack.spv").is_file() and (spv_dir / "unpack.spv").is_file():
     items += [
@@ -163,7 +165,7 @@ cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_
 
 # 3e. Compile freestanding SteamVR Theater Eye-Tracked Attachment VRS Vulkan layer for flat games
 "$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
+  "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_flat_vrs_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_flat_vrs.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_flat_vrs.json" "$OUT_DIR/VkLayer_SF_vr_flat_vrs.json"

@@ -560,6 +560,26 @@ void main() {
         vkQueueWaitIdle(queue);
     }
 
+    // 6. Foveal HUD eye-sight debug circle (`debug=1`) pixel verification on swapchain image!
+    writeLiveIni(testDir, "version=1\nenabled=1\nmode=theater_vrs\neyetrack=1\nfovea_deg=15\nmid_deg=28\nmax_fragment=4\ndebug=1\n");
+    usleep(250000);  // exceed 200ms live.ini poll throttle
+    recordSceneOrUi(0, false);  // swapchain presenter/UI pass triggers layer_CmdEndRendering debug ring!
+    publishGazeAt(0.50f, 0.50f, monoNs());
+    {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &primCbs[0]};
+        CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS, "submit debug=1 ring pass");
+        vkQueueWaitIdle(queue);
+    }
+    readbackTarget(0);
+    // Scan horizontal midline y=540 for bright cyan eye-sight ring + center reticle pixels (G > 180 && B > 200)
+    int cyanPixels = 0;
+    const auto* rawPx = static_cast<const uint8_t*>(readPtr);
+    for (uint32_t x = 0; x < W; ++x) {
+        const uint8_t* p = rawPx + (size_t(540) * W + x) * 4;
+        if (p[1] > 180 && p[2] > 200) ++cyanPixels;
+    }
+    CHECK(cyanPixels >= 4, "Foveal HUD debug=1 must draw cyan eye-sight ring + reticle pixels onto swapchain");
+
     munmap(gazeShm, sizeof(SfTheaterGazePacket));
     close(gfd);
     vkDestroyDevice(dev, nullptr);

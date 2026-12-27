@@ -447,6 +447,14 @@ int runVr(const Options& o, char** argv) {
                     if (vr.fn.SetOverlayWidthInMeters) vr.fn.SetOverlayWidthInMeters(perfOv, 0.432f);
                     if (vr.fn.SetOverlayAlpha) vr.fn.SetOverlayAlpha(perfOv, 0.92f);
                     if (vr.fn.SetOverlayInputMethod) vr.fn.SetOverlayInputMethod(perfOv, ovr::VROverlayInputMethod_None);
+                    if (vr.fn.SetOverlaySortOrder) vr.fn.SetOverlaySortOrder(perfOv, 200);
+                    if (vr.fn.SetOverlayFlag) {
+                        // Keep Perf HUD visible over SteamVR Theater (`DashboardTab`) flat games too,
+                        // while never intercepting dashboard controller laser clicks!
+                        vr.fn.SetOverlayFlag(perfOv, ovr::VROverlayFlags_VisibleInDashboard, true);
+                        vr.fn.SetOverlayFlag(perfOv, ovr::VROverlayFlags_SortWithNonSceneOverlays, true);
+                        vr.fn.SetOverlayFlag(perfOv, ovr::VROverlayFlags_HideLaserIntersection, true);
+                    }
                     // Bottom-center HMD-relative placement: 1.05m forward, 0.34m below eye level (~18 deg down), tilted 18 deg up.
                     const float rad = -18.0f * 3.14159265f / 180.0f;
                     const float ca = std::cos(rad), sa = std::sin(rad);
@@ -595,8 +603,10 @@ int runVr(const Options& o, char** argv) {
         }
         renderer.destroy();
     }
-    gpu.destroy();
+    // Shut down OpenVR before destroying VkDevice: vrclient caches m_pDevice from
+    // SetOverlayTexture and destroys its internal VkQueryPool in VR_ShutdownInternal.
     vr.shutdown();
+    gpu.destroy();
     if (lockFd >= 0) close(lockFd);
     return rc;
 }

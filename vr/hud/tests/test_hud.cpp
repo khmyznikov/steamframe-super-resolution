@@ -1745,6 +1745,7 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(findWidget(ui, "flat.quality.1").w > 0);
     CHECK(findWidget(ui, "flat.fovea").w > 0);
     CHECK(findWidget(ui, "flat.eyetrack").w > 0);
+    CHECK(findWidget(ui, "flat.debug").w > 0);
     CHECK(findWidget(ui, "next.target.0").w <= 0);
     CHECK(findWidget(ui, "live.mode.0").w <= 0);
 
@@ -1802,6 +1803,38 @@ static void testFlatTheaterSessionAndUi() {
         CHECK_NEAR(pkt.gazeUV[0], 0.70f, 1e-4);
         CHECK_NEAR(pkt.gazeUV[1], 0.30f, 1e-4);
     }
+
+    // Toggle Foveal HUD (`flat.debug`) ON and verify flat/1544360/live.ini + Perf HUD flat telemetry!
+    CHECK(d.click("flat.debug"));
+    CHECK(slurp(p.flatLiveHost(1544360)).find("debug=1") != std::string::npos);
+    put(flatDir + "/status_abcdef01.json",
+        "{\n"
+        "  \"schema\": 1,\n"
+        "  \"backend\": \"flat_vrs\",\n"
+        "  \"appid\": 1544360,\n"
+        "  \"pid\": 9999,\n"
+        "  \"mode\": \"theater_vrs\",\n"
+        "  \"enabled\": true,\n"
+        "  \"debug\": true,\n"
+        "  \"swapchain\": [1920, 1080],\n"
+        "  \"present_fps\": 90.0,\n"
+        "  \"gpu_ms\": 4.35,\n"
+        "  \"gaze_age_ms\": 8.2,\n"
+        "  \"rendering_instances\": 21,\n"
+        "  \"selected_instances\": 3,\n"
+        "  \"secondary_instances\": 18,\n"
+        "  \"map_uploads\": 60,\n"
+        "  \"debug_ring_draws\": 60,\n"
+        "  \"coverage_1x1\": 0.12,\n"
+        "  \"coverage_2x2\": 0.88,\n"
+        "  \"coverage_4x4\": 0.0,\n"
+        "  \"reason\": \"active\"\n"
+        "}\n");
+    CHECK(app.tickPerfOverlay(d.now + 950.0, true));
+    DrawList perfDl;
+    perfDl.clear(816, 154);
+    app.drawPerfOverlay(perfDl, font, 816, 154);
+    CHECK(!perfDl.instances().empty());
 
     // verifyAppStockState MUST fail while active flat lease & LaunchOptions exist!
     std::string stockRep;

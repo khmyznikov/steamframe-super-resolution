@@ -62,8 +62,10 @@ enum EVROverlayInputMethod : int32_t { VROverlayInputMethod_None = 0, VROverlayI
 enum EVROverlayFlags : int32_t {
     VROverlayFlags_NoDashboardTab = 1 << 3,
     VROverlayFlags_SendVRDiscreteScrollEvents = 1 << 6,
+    VROverlayFlags_SortWithNonSceneOverlays = 1 << 14,
     VROverlayFlags_VisibleInDashboard = 1 << 15,
     VROverlayFlags_SendVRSmoothScrollEvents = 1 << 17,
+    VROverlayFlags_HideLaserIntersection = 1 << 19,
     VROverlayFlags_EnableClickStabilization = 1 << 27,
 };
 
@@ -281,6 +283,7 @@ typedef EVROverlayError (*SetOverlayFromFile)(VROverlayHandle_t, const char*);
 typedef EVROverlayError (*SetOverlayInputMethod)(VROverlayHandle_t, EVROverlayInputMethod);
 typedef EVROverlayError (*SetOverlayMouseScale)(VROverlayHandle_t, const HmdVector2_t*);
 typedef EVROverlayError (*SetOverlayFlag)(VROverlayHandle_t, EVROverlayFlags, bool);
+typedef EVROverlayError (*SetOverlaySortOrder)(VROverlayHandle_t, uint32_t);
 typedef EVROverlayError (*SetOverlayWidthInMeters)(VROverlayHandle_t, float);
 typedef EVROverlayError (*GetOverlayWidthInMeters)(VROverlayHandle_t, float*);
 typedef EVROverlayError (*GetOverlayTexelAspect)(VROverlayHandle_t, float*);
@@ -444,6 +447,7 @@ static_assert(methodIndex(kIVROverlayMethods, "GetOverlayKey") == 3, "IVROverlay
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayRenderingPid") == 9, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "SetOverlayAlpha") == 15, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTexelAspect") == 18, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "SetOverlaySortOrder") == 19, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayWidthInMeters") == 22, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayCurvature") == 24, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTextureBounds") == 30, "IVROverlay_027 slot");

@@ -288,7 +288,7 @@ static void publishSessionJsonUnlocked(uint32_t width, uint32_t height, uint64_t
 static constexpr uint32_t kMaxInstances     = 8u;
 static constexpr uint32_t kMaxDevices       = 8u;
 static constexpr uint32_t kMaxImages        = 1024u;
-static constexpr uint32_t kMaxImageViews    = 2048u;
+static constexpr uint32_t kMaxImageViews    = 4096u;
 static constexpr uint32_t kMaxCmdPools      = 256u;
 static constexpr uint32_t kMaxCmdBuffers    = 1024u;
 static constexpr uint32_t kMaxRateResources = 32u;
@@ -457,6 +457,14 @@ struct DeviceSlot {
     uint64_t              debugRingDraws = 0ULL;
     uint64_t              neutralFallbacks = 0ULL;
     uint64_t              poolExhaustions = 0ULL;
+    uint64_t              rejNoDepth = 0ULL;
+    uint64_t              rejExtent = 0ULL;
+    uint64_t              rejFlags = 0ULL;
+    uint64_t              rejView = 0ULL;
+    uint64_t              rejPNext = 0ULL;
+    uint32_t              lastSceneW = 0u;
+    uint32_t              lastSceneH = 0u;
+    int32_t               suspendedResIdx = -1;
     uint32_t              highWaterResources = 0u;
     float                 lastCov1x1 = 1.0f;
     float                 lastCov2x2 = 0.0f;
@@ -794,9 +802,10 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
     char path[448] = {};
     char reason[48] = {};
     SfFlatConfig cfg{};
-    uint32_t swW = 0, swH = 0, hwRes = 0;
+    uint32_t swW = 0, swH = 0, scW = 0, scH = 0, hwRes = 0;
     bool vrsCap = false, appVrs = false, sawGpl = false;
     uint64_t totPipe = 0, patPipe = 0, gplSub = 0, legRp = 0, rInst = 0, cInst = 0, sInst = 0, secInst = 0, mUp = 0, dbgDrw = 0, nFb = 0, pEx = 0;
+    uint64_t rjDep = 0, rjExt = 0, rjFlg = 0, rjVw = 0, rjPn = 0;
     float pFps = 0, gpuMs = 0, cov1 = 1, cov2 = 0, cov4 = 0, cpuUs = 0, gazeMs = 0;
     {
         LockGuard lk(gLock);
@@ -806,20 +815,22 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         memcpy(reason, d.statusReason, sizeof(reason));
         cfg = d.cfg;
         swW = d.swapchainW; swH = d.swapchainH;
+        scW = d.lastSceneW; scH = d.lastSceneH;
         vrsCap = d.vrsCapable; appVrs = d.applicationVrs; sawGpl = d.sawGpl;
         totPipe = d.totalPipelines; patPipe = d.patchedPipelines; gplSub = d.gplSubsets;
         legRp = d.legacyRenderPasses; rInst = d.renderingInstances; cInst = d.candidateInstances;
         sInst = d.selectedInstances; secInst = d.secondaryInstances; mUp = d.mapUploads;
         dbgDrw = d.debugRingDraws;
         nFb = d.neutralFallbacks; pEx = d.poolExhaustions; hwRes = d.highWaterResources;
+        rjDep = d.rejNoDepth; rjExt = d.rejExtent; rjFlg = d.rejFlags; rjVw = d.rejView; rjPn = d.rejPNext;
         pFps = d.presentFps; gpuMs = d.frameGpuMs;
         cov1 = d.lastCov1x1; cov2 = d.lastCov2x2; cov4 = d.lastCov4x4;
         cpuUs = d.lastCpuMapUs; gazeMs = d.lastGazeAgeMs;
     }
     if (!path[0]) return;
     uint32_t rw = 0, rh = 0;
-    sfFlatVrsRateExtent(swW, swH, rw, rh);
-    char buf[1664];
+    sfFlatVrsRateExtent(scW > 0u ? scW : swW, scH > 0u ? scH : swH, rw, rh);
+    char buf[2048];
     int n = snprintf(
         buf, sizeof(buf),
         "{\n"
@@ -834,6 +845,7 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         "  \"application_vrs\": %s,\n"
         "  \"gpl\": %s,\n"
         "  \"swapchain\": [%u, %u],\n"
+        "  \"scene_extent\": [%u, %u],\n"
         "  \"tile_extent\": [8, 8],\n"
         "  \"rate_image\": [%u, %u],\n"
         "  \"present_fps\": %.2f,\n"
@@ -853,6 +865,7 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         "  \"neutral_fallbacks\": %llu,\n"
         "  \"pool_exhaustions\": %llu,\n"
         "  \"resources_high_water\": %u,\n"
+        "  \"rejects\": {\"no_depth\": %llu, \"extent\": %llu, \"flags\": %llu, \"view\": %llu, \"pnext\": %llu},\n"
         "  \"coverage_1x1\": %.4f,\n"
         "  \"coverage_2x2\": %.4f,\n"
         "  \"coverage_4x4\": %.4f,\n"
@@ -864,7 +877,7 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         vrsCap ? "true" : "false",
         appVrs ? "true" : "false",
         sawGpl ? "true" : "false",
-        swW, swH, rw, rh, pFps, gpuMs, gazeMs, cpuUs,
+        swW, swH, scW, scH, rw, rh, pFps, gpuMs, gazeMs, cpuUs,
         static_cast<unsigned long long>(totPipe),
         static_cast<unsigned long long>(patPipe),
         static_cast<unsigned long long>(gplSub),
@@ -877,7 +890,13 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         static_cast<unsigned long long>(dbgDrw),
         static_cast<unsigned long long>(nFb),
         static_cast<unsigned long long>(pEx),
-        hwRes, cov1, cov2, cov4, reason);
+        hwRes,
+        static_cast<unsigned long long>(rjDep),
+        static_cast<unsigned long long>(rjExt),
+        static_cast<unsigned long long>(rjFlg),
+        static_cast<unsigned long long>(rjVw),
+        static_cast<unsigned long long>(rjPn),
+        cov1, cov2, cov4, reason);
     if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
         writeAtomicTextFile(path, buf, static_cast<size_t>(n));
     }
@@ -1783,16 +1802,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
                         d->swapchainImages[d->swapchainImgCount++] = *pImage;
                     }
                 }
-                uint32_t slot = d->imageCursor++ & (kMaxImages - 1u);
-                for (uint32_t i = 0; i < kMaxImages; ++i) {
-                    if (d->images[i].image == VK_NULL_HANDLE || d->images[i].image == *pImage) {
-                        slot = i;
-                        break;
+                // Only track render-target / depth images so thousands of D3D12 texture SRVs never evict RTV/DSV metadata!
+                if (pCreateInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+                    uint32_t slot = d->imageCursor++ & (kMaxImages - 1u);
+                    for (uint32_t i = 0; i < kMaxImages; ++i) {
+                        if (d->images[i].image == VK_NULL_HANDLE || d->images[i].image == *pImage) {
+                            slot = i;
+                            break;
+                        }
                     }
+                    d->images[slot] = {*pImage, pCreateInfo->extent.width, pCreateInfo->extent.height,
+                                       pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
+                                       pCreateInfo->samples, pCreateInfo->format};
                 }
-                d->images[slot] = {*pImage, pCreateInfo->extent.width, pCreateInfo->extent.height,
-                                   pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
-                                   pCreateInfo->samples, pCreateInfo->format};
             }
         }
         if (pubW > 0u) publishSessionJsonUnlocked(pubW, pubH, pubGen);
@@ -1836,9 +1858,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImageView(
             uint32_t w = 0u, h = 0u;
             VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
             bool isSwap = false;
+            bool isTrackedRt = false;
             for (uint32_t s = 0; s < d->swapchainImgCount; ++s) {
                 if (d->swapchainImages[s] == pCreateInfo->image) {
                     isSwap = true;
+                    isTrackedRt = true;
                     w = d->swapchainW;
                     h = d->swapchainH;
                     break;
@@ -1846,33 +1870,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImageView(
             }
             for (uint32_t i = 0; i < kMaxImages; ++i) {
                 if (d->images[i].image == pCreateInfo->image) {
+                    isTrackedRt = true;
                     w = d->images[i].width;
                     h = d->images[i].height;
                     samples = d->images[i].samples;
                     break;
                 }
             }
-            uint32_t slot = d->viewCursor++ & (kMaxImageViews - 1u);
-            for (uint32_t i = 0; i < kMaxImageViews; ++i) {
-                if (d->views[i].view == VK_NULL_HANDLE || d->views[i].view == *pView) {
-                    slot = i;
-                    break;
+            if (isTrackedRt) {
+                uint32_t slot = d->viewCursor++ & (kMaxImageViews - 1u);
+                for (uint32_t i = 0; i < kMaxImageViews; ++i) {
+                    if (d->views[i].view == VK_NULL_HANDLE || d->views[i].view == *pView) {
+                        slot = i;
+                        break;
+                    }
                 }
+                d->views[slot] = {
+                    *pView,
+                    pCreateInfo->image,
+                    pCreateInfo->viewType,
+                    pCreateInfo->format,
+                    isSwap,
+                    pCreateInfo->subresourceRange.baseMipLevel,
+                    pCreateInfo->subresourceRange.levelCount,
+                    pCreateInfo->subresourceRange.baseArrayLayer,
+                    pCreateInfo->subresourceRange.layerCount,
+                    w,
+                    h,
+                    samples,
+                };
             }
-            d->views[slot] = {
-                *pView,
-                pCreateInfo->image,
-                pCreateInfo->viewType,
-                pCreateInfo->format,
-                isSwap,
-                pCreateInfo->subresourceRange.baseMipLevel,
-                pCreateInfo->subresourceRange.levelCount,
-                pCreateInfo->subresourceRange.baseArrayLayer,
-                pCreateInfo->subresourceRange.layerCount,
-                w,
-                h,
-                samples,
-            };
         }
     }
     return r;
@@ -2586,14 +2613,13 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 }
             }
 
-            // Conservative scene pass eligibility check (supports DXVK + vkd3d-proton + 50..100% r.ScreenPercentage)
+            // Conservative scene pass eligibility check (supports DXVK + vkd3d-proton SUSPENDING/RESUMING + 50..200% render scale)
             bool pNextClean = (pRenderingInfo->pNext == nullptr);
             if (pRenderingInfo->pNext != nullptr) {
                 const auto* rn = reinterpret_cast<const VkBaseInStructure*>(pRenderingInfo->pNext);
                 if (rn->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR) {
                     const auto* rfsr = reinterpret_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(rn);
                     if (rfsr->imageView != VK_NULL_HANDLE) {
-                        // Game genuinely bound its own D3D12/Vulkan VRS attachment image!
                         d->applicationVrs = true;
                         strncpy(d->statusReason, "app_owned_vrs", sizeof(d->statusReason) - 1);
                     } else if (rn->pNext == nullptr) {
@@ -2606,18 +2632,34 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             const uint32_t extH = pRenderingInfo->renderArea.extent.height;
             bool extentMatchesScene = false;
             if (d->swapchainW >= 640u && d->swapchainH >= 360u &&
-                extW >= (d->swapchainW / 2u) && extW <= d->swapchainW &&
-                extH >= (d->swapchainH / 2u) && extH <= d->swapchainH) {
+                extW >= (d->swapchainW / 2u) && extW <= (d->swapchainW * 2u) &&
+                extH >= (d->swapchainH / 2u) && extH <= (d->swapchainH * 2u)) {
                 uint64_t lhs = static_cast<uint64_t>(extW) * static_cast<uint64_t>(d->swapchainH);
                 uint64_t rhs = static_cast<uint64_t>(extH) * static_cast<uint64_t>(d->swapchainW);
                 uint64_t diff = (lhs > rhs) ? (lhs - rhs) : (rhs - lhs);
-                extentMatchesScene = (diff * 20ULL <= lhs);  // Aspect ratio within <= 5% (rejects square shadow maps!)
+                extentMatchesScene = (diff * 16ULL <= lhs);  // Aspect ratio within <= 6.25% (rejects square shadow maps!)
             }
 
-            const VkRenderingFlags allowedFlags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+            const VkRenderingFlags allowedFlags =
+                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                VK_RENDERING_SUSPENDING_BIT |
+                VK_RENDERING_RESUMING_BIT;
+            const bool isResuming   = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0u;
+            const bool isSuspending = (pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT) != 0u;
+
+            bool hasValidDepth = (pRenderingInfo->pDepthAttachment != nullptr &&
+                                  pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+                                  pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE);
+            bool flagsClean = (pRenderingInfo->flags & ~allowedFlags) == 0u;
+
+            if (!hasValidDepth) d->rejNoDepth++;
+            else if (!extentMatchesScene || pRenderingInfo->renderArea.offset.x != 0 || pRenderingInfo->renderArea.offset.y != 0) d->rejExtent++;
+            else if (!flagsClean) d->rejFlags++;
+            else if (!pNextClean) d->rejPNext++;
+
             bool ok = d->vrsCapable && !d->applicationVrs &&
                       pNextClean &&
-                      (pRenderingInfo->flags & ~allowedFlags) == 0u &&
+                      flagsClean &&
                       pRenderingInfo->renderArea.offset.x == 0 &&
                       pRenderingInfo->renderArea.offset.y == 0 &&
                       extentMatchesScene &&
@@ -2625,24 +2667,31 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                       pRenderingInfo->viewMask == 0u &&
                       pRenderingInfo->colorAttachmentCount >= 1u &&
                       pRenderingInfo->pColorAttachments != nullptr &&
-                      pRenderingInfo->pDepthAttachment != nullptr &&
-                      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
-                      pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE;
+                      hasValidDepth;
+
+            auto isSingle2DView = [](const ViewMeta* vm) -> bool {
+                if (!vm) return false;
+                if (vm->type != VK_IMAGE_VIEW_TYPE_2D && vm->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return false;
+                if (vm->samples != VK_SAMPLE_COUNT_1_BIT || vm->baseMip != 0u) return false;
+                if (vm->layerCount != 1u && vm->layerCount != VK_REMAINING_ARRAY_LAYERS) return false;
+                return true;
+            };
 
             if (ok) {
                 const ViewMeta* dvm = findViewLocked(*d, pRenderingInfo->pDepthAttachment->imageView);
-                if (!dvm || dvm->type != VK_IMAGE_VIEW_TYPE_2D || dvm->samples != VK_SAMPLE_COUNT_1_BIT ||
-                    dvm->baseMip != 0u || dvm->layerCount != 1u) {
+                if (!isSingle2DView(dvm)) {
                     ok = false;
+                    d->rejView++;
                 }
                 for (uint32_t c = 0; ok && c < pRenderingInfo->colorAttachmentCount; ++c) {
                     const VkRenderingAttachmentInfo& ca = pRenderingInfo->pColorAttachments[c];
                     if (ca.imageView == VK_NULL_HANDLE) continue;
-                    if (ca.resolveMode != VK_RESOLVE_MODE_NONE) { ok = false; break; }
+                    if (ca.resolveMode != VK_RESOLVE_MODE_NONE) { ok = false; d->rejView++; break; }
                     const ViewMeta* cvm = findViewLocked(*d, ca.imageView);
-                    if (!cvm || cvm->type != VK_IMAGE_VIEW_TYPE_2D || cvm->samples != VK_SAMPLE_COUNT_1_BIT ||
-                        cvm->baseMip != 0u || cvm->layerCount != 1u) {
+                    if (!isSingle2DView(cvm)) {
                         ok = false;
+                        d->rejView++;
+                        break;
                     }
                 }
             }
@@ -2651,49 +2700,77 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->oneTimeSubmit) {
                     ok = false;
                 } else {
+                    d->lastSceneW = extW;
+                    d->lastSceneH = extH;
                     d->candidateInstances++;
                     bool activeInject = d->cfg.enabled &&
                                         (d->cfg.mode == SF_FLAT_MODE_NEUTRAL ||
                                          d->cfg.mode == SF_FLAT_MODE_FIXED ||
                                          d->cfg.mode == SF_FLAT_MODE_THEATER_VRS);
                     if (activeInject) {
-                        int32_t rIdx = cbm->boundResIdx;
-                        if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
-                            d->resources[rIdx].renderW == extW &&
-                            d->resources[rIdx].renderH == extH) {
-                            FlatRateResource& res = d->resources[rIdx];
-                            if (!res.needVrsMap) {
-                                res.needVrsMap = true;
-                                rateImg = res.image;
-                                stageBuf = res.stagingBuf;
-                                rateW = res.rateW;
-                                rateH = res.rateH;
-                                needUploadBarriers = true;
-                            }
-                            rateView = res.view;
-                            d->selectedInstances++;
-                            strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
-                        } else if (rIdx < 0) {
-                            rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
-                            if (rIdx >= 0) {
-                                FlatRateResource& res = d->resources[rIdx];
-                                res.needVrsMap = true;
-                                rateImg = res.image;
-                                rateView = res.view;
-                                stageBuf = res.stagingBuf;
-                                rateW = res.rateW;
-                                rateH = res.rateH;
-                                needUploadBarriers = true;
+                        if (isResuming) {
+                            // Vulkan spec VUID-VkRenderingInfo-flags-06073 & VUID-vkCmdCopyBufferToImage-suspended:
+                            // Resumed slice must bind the exact same VkImageView as the suspending slice with NO transfer barriers!
+                            int32_t sIdx = d->suspendedResIdx;
+                            if (sIdx >= 0 && static_cast<uint32_t>(sIdx) < kMaxRateResources &&
+                                d->resources[sIdx].allocated &&
+                                d->resources[sIdx].renderW == extW &&
+                                d->resources[sIdx].renderH == extH) {
+                                rateView = d->resources[sIdx].view;
+                                needUploadBarriers = false;
                                 d->selectedInstances++;
                                 strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
                             }
+                            if (!isSuspending) {
+                                d->suspendedResIdx = -1;
+                            }
+                        } else {
+                            int32_t rIdx = cbm->boundResIdx;
+                            if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
+                                d->resources[rIdx].renderW == extW &&
+                                d->resources[rIdx].renderH == extH) {
+                                FlatRateResource& res = d->resources[rIdx];
+                                if (!res.needVrsMap) {
+                                    res.needVrsMap = true;
+                                    rateImg = res.image;
+                                    stageBuf = res.stagingBuf;
+                                    rateW = res.rateW;
+                                    rateH = res.rateH;
+                                    needUploadBarriers = true;
+                                }
+                                rateView = res.view;
+                                if (isSuspending) d->suspendedResIdx = rIdx;
+                                else d->suspendedResIdx = -1;
+                                d->selectedInstances++;
+                                strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
+                            } else if (rIdx < 0) {
+                                rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
+                                if (rIdx >= 0) {
+                                    FlatRateResource& res = d->resources[rIdx];
+                                    res.needVrsMap = true;
+                                    rateImg = res.image;
+                                    rateView = res.view;
+                                    stageBuf = res.stagingBuf;
+                                    rateW = res.rateW;
+                                    rateH = res.rateH;
+                                    needUploadBarriers = true;
+                                    if (isSuspending) d->suspendedResIdx = rIdx;
+                                    else d->suspendedResIdx = -1;
+                                    d->selectedInstances++;
+                                    strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
+                                }
+                            }
                         }
                     } else if (d->cfg.enabled && d->cfg.mode == SF_FLAT_MODE_OBSERVE) {
+                        d->suspendedResIdx = -1;
                         strncpy(d->statusReason, "observing", sizeof(d->statusReason) - 1);
                     } else {
+                        d->suspendedResIdx = -1;
                         strncpy(d->statusReason, "disabled", sizeof(d->statusReason) - 1);
                     }
                 }
+            } else if (!isResuming) {
+                d->suspendedResIdx = -1;
             }
         }
     }

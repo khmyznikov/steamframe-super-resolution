@@ -370,26 +370,47 @@ std::vector<std::string> vdfTokens(const std::string& text) {
 }  // namespace
 
 bool parseAcf(const std::string& text, AcfInfo& out) {
+    out = AcfInfo{};
     std::vector<std::string> t = vdfTokens(text);
-    bool haveId = false, haveName = false, haveDir = false;
+    bool haveId = false, haveName = false, haveDir = false, haveLastPlayed = false;
     for (size_t i = 0; i + 1 < t.size(); ++i) {
         const std::string& k = t[i];
         const std::string& v = t[i + 1];
         if (v == "{" || v == "}") continue;
         long id = 0;
-        if (!haveId && toLower(k) == "appid" && parseInt(v, id) && id > 0) {
+        std::string lk = toLower(k);
+        if (!haveId && lk == "appid" && parseInt(v, id) && id > 0) {
             out.appid = static_cast<uint32_t>(id);
             haveId = true;
-        } else if (!haveName && toLower(k) == "name") {
+        } else if (!haveName && lk == "name") {
             out.name = v;
             haveName = true;
-        } else if (!haveDir && toLower(k) == "installdir") {
+        } else if (!haveDir && lk == "installdir") {
             out.installDir = v;
             haveDir = true;
+        } else if (!haveLastPlayed && lk == "lastplayed" && !v.empty()) {
+            char* end = nullptr;
+            unsigned long long lp = std::strtoull(v.c_str(), &end, 10);
+            if (end && *end == '\0') {
+                out.lastPlayed = static_cast<uint64_t>(lp);
+                haveLastPlayed = true;
+            }
         }
     }
     if (!haveName) out.name = strfmt("App %u", out.appid);
     return haveId;
+}
+
+bool libraryGameLess(const GameInfo& a, const GameInfo& b) {
+    if (a.favorite != b.favorite) return a.favorite > b.favorite;
+    if (a.lastPlayed != b.lastPlayed) return a.lastPlayed > b.lastPlayed;
+    std::string la = toLower(a.name), lb = toLower(b.name);
+    if (la != lb) return la < lb;
+    return a.appid < b.appid;
+}
+
+void sortLibraryGames(std::vector<GameInfo>& games) {
+    std::sort(games.begin(), games.end(), libraryGameLess);
 }
 
 std::vector<std::string> parseLibraryFolders(const std::string& vdfText) {
@@ -771,6 +792,24 @@ void ProfilesDb::setSupportsHybrid(uint32_t appid, bool hybrid) {
     rec(appid).set("supports_hybrid", Json::boolean(hybrid));
 }
 
+bool ProfilesDb::favorite(uint32_t appid) const {
+    return db_.get(strfmt("%u", appid)).get("favorite").asBool(false);
+}
+
+void ProfilesDb::setFavorite(uint32_t appid, bool fav) {
+    if (fav) rec(appid).set("favorite", Json::boolean(true));
+    else rec(appid).erase("favorite");
+}
+
+uint64_t ProfilesDb::lastPlayed(uint32_t appid) const {
+    double v = db_.get(strfmt("%u", appid)).get("last_played").asNumber(0.0);
+    return v > 0.0 ? static_cast<uint64_t>(v) : 0ULL;
+}
+
+void ProfilesDb::setLastPlayed(uint32_t appid, uint64_t epochSec) {
+    if (epochSec > 0ULL) rec(appid).set("last_played", Json::number(static_cast<double>(epochSec)));
+}
+
 namespace {
 
 bool parseProcStatLine(const std::string& statText, std::string& comm, int& psr, uint64_t& ticks) {
@@ -1007,6 +1046,36 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
 }
 
 std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db) {
+    // Pre-scan localconfig.vdf for per-app LastPlayed timestamps (often fresher than appmanifest_*.acf)
+    std::map<uint32_t, uint64_t> lcfgLastPlayed;
+    std::string userdataDir = joinPath(paths.steamRoot, "userdata");
+    if (isDir(userdataDir)) {
+        for (const std::string& u : listDir(userdataDir)) {
+            std::string lcfg;
+            if (!readFile(joinPath(userdataDir, u + "/config/localconfig.vdf"), lcfg, 16u << 20)) continue;
+            std::vector<std::string> toks = vdfTokens(lcfg);
+            for (size_t i = 0; i + 2 < toks.size(); ++i) {
+                long aid = 0;
+                if (toks[i + 1] == "{" && parseInt(toks[i], aid) && aid > 0) {
+                    int depth = 1;
+                    for (size_t j = i + 2; j < toks.size() && depth > 0; ++j) {
+                        if (toks[j] == "{") ++depth;
+                        else if (toks[j] == "}") --depth;
+                        else if (depth == 1 && toLower(toks[j]) == "lastplayed" && j + 1 < toks.size() &&
+                                 toks[j + 1] != "{" && toks[j + 1] != "}") {
+                            char* end = nullptr;
+                            unsigned long long lp = std::strtoull(toks[j + 1].c_str(), &end, 10);
+                            if (end && *end == '\0' && lp > 0ULL) {
+                                uint32_t uaid = static_cast<uint32_t>(aid);
+                                lcfgLastPlayed[uaid] = std::max(lcfgLastPlayed[uaid], static_cast<uint64_t>(lp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<GameInfo> games;
     for (const std::string& lib : steamLibraryRoots(paths.steamRoot)) {
         std::string steamapps = joinPath(lib, "steamapps");
@@ -1047,6 +1116,11 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
                                            g.runtime != GameRuntime::LeptonAndroid &&
                                                g.runtime != GameRuntime::FlatTheater);
             g.flatRes = db.flatRes(acf.appid, "1920x1080");
+            g.favorite = db.favorite(acf.appid);
+            uint64_t lp = std::max(acf.lastPlayed, db.lastPlayed(acf.appid));
+            auto lit = lcfgLastPlayed.find(acf.appid);
+            if (lit != lcfgLastPlayed.end()) lp = std::max(lp, lit->second);
+            g.lastPlayed = lp;
             g.fdm = db.fdm(acf.appid, false);
             g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
             if (g.supportsBoostCfg) {
@@ -1062,9 +1136,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             games.push_back(std::move(g));
         }
     }
-    std::sort(games.begin(), games.end(), [](const GameInfo& a, const GameInfo& b) {
-        return toLower(a.name) < toLower(b.name);
-    });
+    sortLibraryGames(games);
     return games;
 }
 

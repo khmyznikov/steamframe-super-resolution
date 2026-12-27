@@ -222,6 +222,8 @@ struct GameInfo {
     int hz = 90;
     bool hasResOverride = false;   // true when steam.app.<appid> explicitly sets resolutionOverride
     std::string flatRes = "1920x1080"; // Steam Gamescope PerAppId resolution ("Default" = 720p, "1920x1080", "2560x1440")
+    uint64_t lastPlayed = 0;       // Unix epoch seconds from Steam .acf / localconfig.vdf / CEF / HUD launches
+    bool favorite = false;         // Pinned to the top Favorites sublist in library
     bool cpuAffinity = true;       // dedicate Prime/A720 cores to main/render/DXVK threads
     bool fdm = false;              // Lepton OpenXR: keep Valve eye-tracked FDM injection layer active
     bool supportsBoostCfg = false; // Source VR mod cfg directory present (e.g. hlvr/cfg)
@@ -234,8 +236,11 @@ struct AcfInfo {
     uint32_t appid = 0;
     std::string name;
     std::string installDir;
+    uint64_t lastPlayed = 0;
 };
 bool parseAcf(const std::string& text, AcfInfo& out);
+bool libraryGameLess(const GameInfo& a, const GameInfo& b);
+void sortLibraryGames(std::vector<GameInfo>& games);
 bool isSteamRuntimeToolName(const std::string& name);
 std::vector<std::string> parseLibraryFolders(const std::string& vdfText);
 std::vector<std::string> steamLibraryRoots(const std::string& steamRoot);
@@ -295,6 +300,10 @@ public:
     void setPreferredTargetMode(uint32_t appid, const std::string& mode);
     bool supportsHybrid(uint32_t appid) const;
     void setSupportsHybrid(uint32_t appid, bool hybrid);
+    bool favorite(uint32_t appid) const;
+    void setFavorite(uint32_t appid, bool fav);
+    uint64_t lastPlayed(uint32_t appid) const;
+    void setLastPlayed(uint32_t appid, uint64_t epochSec);
     const Json& json() const { return db_; }
 
 private:

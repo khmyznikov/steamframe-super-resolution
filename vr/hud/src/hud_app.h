@@ -109,6 +109,8 @@ public:
     void setFlatConfig(const SfFlatConfig& c);
     void setFlatResolution(const std::string& res);
     void setHybridFlatMode(bool wantFlat);
+    void setFavorite(uint32_t appid, bool fav);
+    void toggleFavorite(uint32_t appid);
     void launchSelected();
     void onSceneChanged(double nowMs);
     void pollBackgroundAffinity(double nowMs);
@@ -149,6 +151,7 @@ private:
     void captureStockVideoIfNeeded(ProfilesDb& db, uint32_t appid);
     void restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid);
     void syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const LiveConfig& live);
+    void noteAppLaunched(uint32_t appid, uint64_t epochSec = 0ULL);
 
     // Panel sections
     void drawBackground(Ui& ui);
@@ -192,6 +195,7 @@ private:
     uint32_t selected_ = 0;
     uint32_t activeAppId_ = 0;
     uint32_t lastAutoSelected_ = 0;
+    uint32_t lastNotedFlatAppId_ = 0;
     LiveConfig live_;
     bool liveFromAppFile_ = false;
     int targetPx_ = 3024;

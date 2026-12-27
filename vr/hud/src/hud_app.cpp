@@ -2,11 +2,56 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <sys/stat.h>
 
 #include "util.h"
 
 namespace sfhud {
+
+namespace {
+
+std::string formatRelativeLastPlayed(uint64_t lastPlayedEpoch, uint64_t nowEpoch) {
+    if (lastPlayedEpoch == 0ULL || nowEpoch == 0ULL) return "";
+    if (lastPlayedEpoch >= nowEpoch || (nowEpoch - lastPlayedEpoch) < 90ULL) return "just now";
+    uint64_t diff = nowEpoch - lastPlayedEpoch;
+    if (diff < 3600ULL) return strfmt("%llum ago", static_cast<unsigned long long>(diff / 60ULL));
+    if (diff < 86400ULL) return strfmt("%lluh ago", static_cast<unsigned long long>(diff / 3600ULL));
+    uint64_t days = diff / 86400ULL;
+    if (days == 1ULL) return "yesterday";
+    if (days < 30ULL) return strfmt("%llud ago", static_cast<unsigned long long>(days));
+    if (days < 365ULL) return strfmt("%llumo ago", static_cast<unsigned long long>(days / 30ULL));
+    return strfmt("%lluy ago", static_cast<unsigned long long>(days / 365ULL));
+}
+
+void drawFavoriteStar(DrawList& dl, float cx, float cy, float outerR, bool filled, Color col) {
+    const float innerR = outerR * 0.43f;
+    float vx[10], vy[10];
+    for (int k = 0; k < 10; ++k) {
+        float ang = -1.57079633f + static_cast<float>(k) * 0.62831853f;
+        float rad = (k & 1) ? innerR : outerR;
+        vx[k] = cx + rad * std::cos(ang);
+        vy[k] = cy + rad * std::sin(ang);
+    }
+    if (filled) {
+        dl.circle(cx, cy, outerR * 1.42f, withAlpha(col, 0.16f));
+        dl.circle(cx, cy, innerR * 0.92f, col);
+        for (int p = 0; p < 5; ++p) {
+            dl.line(cx, cy, vx[p * 2], vy[p * 2], outerR * 0.34f, col);
+        }
+        for (int k = 0; k < 10; ++k) {
+            int nk = (k + 1) % 10;
+            dl.line(vx[k], vy[k], vx[nk], vy[nk], 1.7f, col);
+        }
+    } else {
+        for (int k = 0; k < 10; ++k) {
+            int nk = (k + 1) % 10;
+            dl.line(vx[k], vy[k], vx[nk], vy[nk], 1.55f, col);
+        }
+    }
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------
 // JobRunner
@@ -248,6 +293,17 @@ void HudApp::refreshGames() {
                     if (dbDirty) persistDb.save(nullptr);
                 }
             }
+            std::map<uint32_t, uint64_t> cefLastPlayed;
+            std::string lpErr;
+            if (lo->getLastPlayedBatch(ids, cefLastPlayed, lpErr)) {
+                for (GameInfo& g : found) {
+                    auto lpit = cefLastPlayed.find(g.appid);
+                    if (lpit != cefLastPlayed.end() && lpit->second > g.lastPlayed) {
+                        g.lastPlayed = lpit->second;
+                    }
+                }
+            }
+            sortLibraryGames(found);
         }
         postResult([this, found, cefErr] {
             games_ = found;
@@ -492,6 +548,41 @@ void HudApp::setHybridFlatMode(bool wantFlat) {
                                : "Switched to 3D VR Super-Resolution \xC2\xB7 Click Launch for SteamVR");
         });
     });
+}
+
+void HudApp::setFavorite(uint32_t appid, bool fav) {
+    if (!appid) return;
+    GameInfo* g = findGame(appid);
+    if (!g || g->favorite == fav) return;
+    std::string name = g->name;
+    g->favorite = fav;
+    db_.setFavorite(appid, fav);
+    db_.save(nullptr);
+    sortLibraryGames(games_);
+    setStatus(StatusLine::Ok, fav ? ("Pinned " + name + " to Favorites") : ("Unpinned " + name + " from Favorites"));
+}
+
+void HudApp::toggleFavorite(uint32_t appid) {
+    if (const GameInfo* g = findGame(appid)) {
+        setFavorite(appid, !g->favorite);
+    }
+}
+
+void HudApp::noteAppLaunched(uint32_t appid, uint64_t epochSec) {
+    if (!appid) return;
+    if (epochSec == 0ULL) {
+        std::time_t nowT = std::time(nullptr);
+        if (nowT > 0) epochSec = static_cast<uint64_t>(nowT);
+    }
+    if (epochSec == 0ULL) return;
+    db_.setLastPlayed(appid, epochSec);
+    db_.save(nullptr);
+    if (GameInfo* g = findGame(appid)) {
+        if (epochSec > g->lastPlayed) {
+            g->lastPlayed = epochSec;
+            sortLibraryGames(games_);
+        }
+    }
 }
 
 void HudApp::writeLiveNow() {
@@ -1355,6 +1446,7 @@ void HudApp::launchSelected() {
                 setStatus(StatusLine::Error, "Launch failed: " + (err.empty() ? std::string("SteamVR/Steam unavailable") : err));
                 return;
             }
+            noteAppLaunched(appid);
             if (layerEnabled && runtime != GameRuntime::LeptonAndroid) {
                 affinityTrackAppId_ = appid;
                 affinityTrackStartMs_ = nowMs_;
@@ -1499,6 +1591,7 @@ void HudApp::onSceneChanged(double nowMs) {
         affinityTrackAppId_ = 0;
         return;
     }
+    noteAppLaunched(active);
     const GameInfo* g = findGame(active);
     // CRITICAL ISOLATION: NEVER modify OS thread CPU affinity for disabled, unconfigured, or flat games!
     if (g && g->enabled && g->runtime != GameRuntime::LeptonAndroid && !usesFlatTheaterBroker(g->runtime)) {
@@ -1514,6 +1607,11 @@ void HudApp::pollBackgroundAffinity(double nowMs) {
     refreshCompositorLease(nowMs, false);
     refreshGazeBroker(nowMs);
     flatSessions_.tick(nowMs, paths_, db_, vr_);
+    uint32_t curFlat = flatSessions_.activeFlatAppId();
+    if (curFlat != lastNotedFlatAppId_) {
+        lastNotedFlatAppId_ = curFlat;
+        if (curFlat != 0u) noteAppLaunched(curFlat);
+    }
     if (!affinityTrackAppId_ || !vr_ || !vr_->connected()) return;
     if (nowMs - affinityTrackStartMs_ > 22000.0) {
         affinityTrackAppId_ = 0;
@@ -2098,9 +2196,16 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
 
 void HudApp::drawLibrary(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
-    card(ui, r, "VR LIBRARY", "");
-    ui.dl.textIn(ui.font, Rect{r.x + 150, r.y + 14, r.w - 216, 22}, kCaps, t.faint,
-                 discovering_ ? "scanning\xE2\x80\xA6" : strfmt("%zu titles", games_.size()), Align::Right);
+    const Color favGold = rgb(0xFFC845);
+    size_t favCount = 0;
+    for (const GameInfo& gi : games_) {
+        if (gi.favorite) ++favCount;
+    }
+    card(ui, r, "LIBRARY", "");
+    std::string libCount = discovering_ ? std::string("scanning\xE2\x80\xA6")
+                         : favCount > 0 ? strfmt("%zu fav \xC2\xB7 %zu titles", favCount, games_.size())
+                                        : strfmt("%zu titles", games_.size());
+    ui.dl.textIn(ui.font, Rect{r.x + 120, r.y + 14, r.w - 186, 22}, kCaps, t.faint, libCount, Align::Right);
     Rect refresh{r.right() - 58, r.y + 8, 40, 34};
     Ui::Hit rh = ui.interact("library.refresh", refresh, !discovering_);
     if (rh.hovered) ui.dl.rrect(refresh, 10, rgb(0xFFFFFF, 0.08f));
@@ -2127,46 +2232,89 @@ void HudApp::drawLibrary(Ui& ui, const Rect& r) {
     listScroll_ = ui.dragScrolling("library.scroll") ? ui.animSnap("library.scrollAnim", static_cast<float>(listScrollTarget_))
                                                      : ui.anim("library.scrollAnim", static_cast<float>(listScrollTarget_), 18.0f);
 
+    std::time_t nowT = std::time(nullptr);
+    uint64_t nowEpoch = nowT > 0 ? static_cast<uint64_t>(nowT) : 0ULL;
+    uint32_t toggledFavAppId = 0;
+
     ui.pushClip(content);
     for (size_t i = 0; i < ids.size(); ++i) {
         uint32_t id = ids[i];
         Rect row{content.x, content.y + static_cast<float>(i) * (rowH + gap) - static_cast<float>(listScroll_), content.w, rowH};
         if (row.bottom() < content.y || row.y > content.bottom()) continue;
-        Ui::Hit h = ui.interact(strfmt("game.%u", id), row);
-        bool sel = id == selected_;
-        float hv = ui.anim(strfmt("game.%u#hover", id), h.hovered ? 1.0f : 0.0f);
-        if (sel) {
-            ui.dl.rrect(row, 14, withAlpha(t.accent, 0.22f), withAlpha(t.accent, 0.10f));
-            ui.dl.stroke(row, 14, 1, withAlpha(t.accentHi, 0.6f));
-            ui.dl.rrect(Rect{row.x + 6, row.y + 16, 5, rowH - 32}, 2.5f, t.accentHi);
-        } else if (hv > 0.01f) {
-            ui.dl.rrect(row, 14, rgb(0xFFFFFF, 0.06f * hv));
-        }
+
         const GameInfo* g = nullptr;
         for (const GameInfo& gi : games_)
             if (gi.appid == id) g = &gi;
+
+        // Non-overlapping row-select rect + right-side Favorite star button (`game.fav.<id>`)
+        Rect selectRect = g ? Rect{row.x, row.y, row.w - 42.0f, row.h} : row;
+        Ui::Hit h = ui.interact(strfmt("game.%u", id), selectRect);
+        Rect favBtn{row.right() - 40.0f, row.cy() - 18.0f, 36.0f, 36.0f};
+        Ui::Hit fh = g ? ui.interact(strfmt("game.fav.%u", id), favBtn) : Ui::Hit{};
+
+        bool sel = id == selected_;
+        bool isFav = g && g->favorite;
+        float hv = ui.anim(strfmt("game.%u#hover", id), (h.hovered || fh.hovered) ? 1.0f : 0.0f);
+        if (sel) {
+            ui.dl.rrect(row, 14, withAlpha(t.accent, 0.22f), withAlpha(t.accent, 0.10f));
+            ui.dl.stroke(row, 14, 1, withAlpha(isFav ? favGold : t.accentHi, 0.65f));
+            ui.dl.rrect(Rect{row.x + 6, row.y + 16, 5, rowH - 32}, 2.5f, isFav ? favGold : t.accentHi);
+        } else {
+            if (isFav) {
+                ui.dl.rrect(row, 14, withAlpha(favGold, 0.05f + 0.05f * hv));
+                ui.dl.stroke(row, 14, 1, withAlpha(favGold, 0.22f));
+            } else if (hv > 0.01f) {
+                ui.dl.rrect(row, 14, rgb(0xFFFFFF, 0.06f * hv));
+            }
+        }
+
         std::string name = g ? g->name : std::string("All games");
         std::string sub = g ? std::string(runtimeLabel(g->runtime)) : std::string("global default \xC2\xB7 live.ini");
-        bool running = id && id == activeAppId_;
-        float rightW = running ? 110.0f : 36.0f;
-        ui.dl.textIn(ui.font, Rect{row.x + 22, row.y + 8, row.w - 30 - rightW, 30}, 21, g && !g->supported() ? t.dim : t.text,
+        if (g && g->lastPlayed > 0ULL) {
+            std::string ago = formatRelativeLastPlayed(g->lastPlayed, nowEpoch);
+            if (!ago.empty()) sub += " \xC2\xB7 " + ago;
+        }
+        bool running = id && (id == activeAppId_ ||
+                              (g && usesFlatTheaterBroker(g->runtime) && id == flatSessions_.activeFlatAppId()));
+        float rightW = !g ? 24.0f : (running ? 132.0f : 68.0f);
+        ui.dl.textIn(ui.font, Rect{row.x + 22, row.y + 8, row.w - 26 - rightW, 30}, 21, g && !g->supported() ? t.dim : t.text,
                      name, Align::Left, sel ? 0.35f : 0.15f);
-        ui.dl.textIn(ui.font, Rect{row.x + 22, row.y + 39, row.w - 30 - rightW, 20}, kSmall, t.dim, sub, Align::Left);
+        ui.dl.textIn(ui.font, Rect{row.x + 22, row.y + 39, row.w - 26 - rightW, 20}, kSmall, t.dim, sub, Align::Left);
+
         if (running) {
-            Rect pill{row.right() - 104, row.cy() - 14, 90, 28};
-            ui.dl.rrect(pill, 14, withAlpha(t.good, 0.18f));
-            ui.dl.stroke(pill, 14, 1, withAlpha(t.good, 0.6f));
-            ui.dl.textIn(ui.font, pill, 13, t.good, "RUNNING", Align::Center, 0.4f);
+            Rect pill{favBtn.x - 84.0f, row.cy() - 13.0f, 78.0f, 26.0f};
+            ui.dl.rrect(pill, 13, withAlpha(t.good, 0.18f));
+            ui.dl.stroke(pill, 13, 1, withAlpha(t.good, 0.6f));
+            ui.dl.textIn(ui.font, pill, 12, t.good, "RUNNING", Align::Center, 0.4f);
         } else if (g) {
             Color dot = !g->supported() ? t.faint : g->enabled ? t.good : t.strokeHi;
-            ui.dl.circle(row.right() - 22, row.cy(), 6.5f, dot);
-            if (g->enabled) ui.dl.circle(row.right() - 22, row.cy(), 11, withAlpha(t.good, 0.18f));
+            float dotX = favBtn.x - 12.0f;
+            ui.dl.circle(dotX, row.cy(), 5.8f, dot);
+            if (g->enabled) ui.dl.circle(dotX, row.cy(), 10.0f, withAlpha(t.good, 0.18f));
         }
+
+        if (g) {
+            if (fh.hovered) ui.dl.rrect(favBtn, 10, rgb(0xFFFFFF, 0.09f));
+            Color starCol = isFav ? favGold : (fh.hovered ? t.text : withAlpha(t.dim, sel || hv > 0.05f ? 0.65f : 0.32f));
+            drawFavoriteStar(ui.dl, favBtn.cx(), favBtn.cy(), 8.4f, isFav, starCol);
+            if (fh.clicked) toggledFavAppId = id;
+        }
+
+        // Subtle gold separator line at the bottom of the Favorites sublist
+        if (isFav && i + 1 < ids.size()) {
+            const GameInfo* nextG = nullptr;
+            for (const GameInfo& gi : games_)
+                if (gi.appid == ids[i + 1]) nextG = &gi;
+            if (nextG && !nextG->favorite) {
+                ui.dl.rrect(Rect{row.x + 14.0f, row.bottom() + 3.5f, row.w - 28.0f, 1.0f}, 0.5f, withAlpha(favGold, 0.32f));
+            }
+        }
+
         if (h.clicked && id != selected_) selectApp(id);
     }
     if (games_.empty()) {
         Rect msg{content.x, content.y + rowH + gap + 24, content.w, 28};
-        ui.dl.textIn(ui.font, msg, 18, t.faint, discovering_ ? "Scanning Steam library\xE2\x80\xA6" : "No installed VR titles found",
+        ui.dl.textIn(ui.font, msg, 18, t.faint, discovering_ ? "Scanning Steam library\xE2\x80\xA6" : "No installed titles found",
                      Align::Center);
     }
     ui.popClip();
@@ -2175,6 +2323,7 @@ void HudApp::drawLibrary(Ui& ui, const Rect& r) {
         float by = content.y + (content.h - barH) * static_cast<float>(listScroll_ / maxScroll);
         ui.dl.rrect(Rect{r.right() - 7, by, 4, barH}, 2, withAlpha(t.strokeHi, 0.9f));
     }
+    if (toggledFavAppId) toggleFavorite(toggledFavAppId);
 }
 
 void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
@@ -2189,7 +2338,7 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
                                   : strfmt("%s%s \xC2\xB7 AppID %u",
                                            isHybrid ? "Hybrid \xC2\xB7 " : "", runtimeLabel(g->runtime), g->appid))
                         : std::string("Default for games without their own profile");
-    float rightW = !g ? 270.0f : (isHybrid ? 548.0f : 404.0f);
+    float rightW = !g ? 270.0f : (isHybrid ? 596.0f : 454.0f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 8, r.w - rightW - 30, 34}, kName, t.text, name, Align::Left, 0.45f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 44, r.w - rightW - 30, 22}, kSmall, isFlat ? t.warn : t.dim, sub, Align::Left);
 
@@ -2217,6 +2366,7 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
         launchSelected();
     }
 
+    float leftAnchorX = launchBtn.x;
     if (isHybrid) {
         static const std::vector<std::string> kHybridModes = {"VR", "Flat"};
         Rect modeSeg{launchBtn.x - 10.0f - 132.0f, r.cy() - 20.0f, 132.0f, 40.0f};
@@ -2224,7 +2374,17 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
         if (hm >= 0) {
             setHybridFlatMode(hm == 1);
         }
+        leftAnchorX = modeSeg.x;
     }
+
+    // Header Favorite pin button (`game.fav`) right next to Launch / VR-Flat pill
+    Rect favHdr{leftAnchorX - 8.0f - 40.0f, r.cy() - 20.0f, 40.0f, 40.0f};
+    Ui::Hit fh = ui.interact("game.fav", favHdr);
+    const Color favGold = rgb(0xFFC845);
+    ui.dl.rrect(favHdr, 12.0f, g->favorite ? withAlpha(favGold, 0.16f) : (fh.hovered ? rgb(0xFFFFFF, 0.10f) : t.well));
+    ui.dl.stroke(favHdr, 12.0f, 1.0f, g->favorite ? withAlpha(favGold, 0.65f) : withAlpha(t.strokeHi, 0.7f));
+    drawFavoriteStar(ui.dl, favHdr.cx(), favHdr.cy(), 9.2f, g->favorite, g->favorite ? favGold : (fh.hovered ? t.text : t.dim));
+    if (fh.clicked) toggleFavorite(g->appid);
 }
 
 void HudApp::drawPresets(Ui& ui, const Rect& r) {

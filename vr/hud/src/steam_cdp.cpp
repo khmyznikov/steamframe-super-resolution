@@ -431,6 +431,32 @@ bool SteamCdpClient::setResolutionOverride(uint32_t appid, const std::string& re
     return true;
 }
 
+bool SteamCdpClient::getLastPlayedBatch(const std::vector<uint32_t>& appids, std::map<uint32_t, uint64_t>& out, std::string& err) {
+    if (appids.empty()) return true;
+    std::string ids;
+    for (uint32_t id : appids) ids += (ids.empty() ? "" : ",") + std::to_string(id);
+    std::string expr =
+        "(async () => { const ids = [" + ids +
+        "]; const out = {};"
+        " await Promise.all(ids.map((id) => new Promise((resolve) => {"
+        " let done = false; const finish = (v) => { if (!done) { done = true; out[id] = v; resolve(); } };"
+        " const timer = setTimeout(() => finish(0), 3000);"
+        " try { const reg = SteamClient.Apps.RegisterForAppDetails(id, (d) => { clearTimeout(timer);"
+        " setTimeout(() => { try { reg.unregister(); } catch (e) {} }, 0);"
+        " finish((d && Number(d.rtLastTimePlayed || 0)) || 0); }); } catch (e) { finish(0); } })));"
+        " return out; })()";
+    Json v;
+    if (!evaluate(expr, v, err)) return false;
+    for (const auto& kv : v.items()) {
+        long id = 0;
+        if (parseInt(kv.first, id) && id > 0 && kv.second.isNumber()) {
+            double ts = kv.second.asNumber(0.0);
+            if (ts > 0.0) out[static_cast<uint32_t>(id)] = static_cast<uint64_t>(ts);
+        }
+    }
+    return true;
+}
+
 bool SteamCdpClient::launchGame(uint32_t appid, std::string& err) {
     Json v;
     std::string expr = strfmt(

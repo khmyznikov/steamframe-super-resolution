@@ -1823,6 +1823,14 @@ static void testFlatTheaterSessionAndUi() {
     app.waitJobs();
     std::string ragStockRep;
     CHECK(verifyAppStockState(p, 1345820, ragStockRep));
+    // Launching 1345820 promoted it to the top of the library by LastPlayed recency!
+    CHECK_EQ(app.games()[0].appid, 1345820u);
+    lego = nullptr;
+    for (const GameInfo& g : app.games()) {
+        if (g.appid == 1544360u) lego = &g;
+    }
+    CHECK(lego != nullptr);
+    if (!lego) return;
     CHECK(!lego->cpuAffinity);  // default OFF per Astra 8.4
     CHECK(!lego->enabled);
 
@@ -1960,6 +1968,112 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(cleanAfterDisable);
 }
 
+static void testLibraryRecencyAndFavorites() {
+    std::string root = makeTempDir();
+    HudPaths p;
+    p.steamRoot = root + "/Steam";
+    p.layerBuildDir = root + "/build";
+    p.hostOpenxrDir = root + "/openxr/implicit.d";
+    p.hostVulkanDir = root + "/vulkan/implicit.d";
+    std::string sa = p.steamRoot + "/steamapps";
+
+    auto acfLp = [](uint32_t id, const std::string& name, const std::string& dir, uint64_t lp) {
+        return strfmt("\"AppState\"\n{\n\t\"appid\"\t\t\"%u\"\n\t\"name\"\t\t\"%s\"\n"
+                      "\t\"installdir\"\t\t\"%s\"\n\t\"LastPlayed\"\t\t\"%llu\"\n}\n",
+                      id, name.c_str(), dir.c_str(), static_cast<unsigned long long>(lp));
+    };
+
+    // 4 games:
+    //  - 1001 "Zeta Drift": LastPlayed = 2000 (launched more recently than Alpha, older than Beta)
+    //  - 1002 "Beta Rush":  LastPlayed = 5000 (most recently launched overall)
+    //  - 1003 "Delta Zero": LastPlayed = 0    (never launched -> alphabetical fallback)
+    //  - 1004 "Alpha Core": LastPlayed = 0 in .acf, 1500 in localconfig.vdf, 0 favorite
+    //  - 1005 "Charlie VR": LastPlayed = 0    (never launched -> alphabetical before Delta Zero)
+    put(sa + "/appmanifest_1001.acf", acfLp(1001, "Zeta Drift", "Zeta", 2000));
+    put(sa + "/common/Zeta/zeta.apk", "apk");
+    put(sa + "/appmanifest_1002.acf", acfLp(1002, "Beta Rush", "Beta", 5000));
+    put(sa + "/common/Beta/beta.apk", "apk");
+    put(sa + "/appmanifest_1003.acf", acfLp(1003, "Delta Zero", "Delta", 0));
+    put(sa + "/common/Delta/delta.apk", "apk");
+    put(sa + "/appmanifest_1004.acf", acfLp(1004, "Alpha Core", "Alpha", 0));
+    put(sa + "/common/Alpha/alpha.apk", "apk");
+    put(sa + "/appmanifest_1005.acf", acfLp(1005, "Charlie VR", "Charlie", 0));
+    put(sa + "/common/Charlie/charlie.apk", "apk");
+
+    put(p.steamRoot + "/userdata/42/config/localconfig.vdf",
+        "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
+        "\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1004\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LastPlayed\"\t\t\"1500\"\n"
+        "\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n");
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, &vr, &lo, false);
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+
+    // Expected initial order (no favorites):
+    //   1. Beta Rush  (5000)
+    //   2. Zeta Drift (2000)
+    //   3. Alpha Core (1500 from localconfig.vdf)
+    //   4. Charlie VR (0 -> 'c' < 'd')
+    //   5. Delta Zero (0)
+    CHECK_EQ(app.games().size(), size_t(5));
+    if (app.games().size() == 5) {
+        CHECK_EQ(app.games()[0].appid, 1002u);
+        CHECK_EQ(app.games()[1].appid, 1001u);
+        CHECK_EQ(app.games()[2].appid, 1004u);
+        CHECK_EQ(app.games()[3].appid, 1005u);
+        CHECK_EQ(app.games()[4].appid, 1003u);
+    }
+
+    // Pin Delta Zero (0) and Alpha Core (1500) + Zeta Drift (2000) to Favorites via row star & header star!
+    CHECK(d.click("game.fav.1003"));  // Delta Zero (lp=0) -> Favorite
+    CHECK(d.click("game.fav.1004"));  // Alpha Core (lp=1500) -> Favorite
+    app.selectApp(1001);              // Zeta Drift (lp=2000)
+    d.frame();
+    CHECK(d.click("game.fav"));       // Header star -> Favorite!
+
+    // Favorites sublist must be at top sorted by LastPlayed desc (Zeta 2000, Alpha 1500, Delta 0),
+    // followed by non-favorites sorted by LastPlayed desc then A-Z (Beta 5000, Charlie 0)!
+    if (app.games().size() == 5) {
+        CHECK_EQ(app.games()[0].appid, 1001u);
+        CHECK(app.games()[0].favorite);
+        CHECK_EQ(app.games()[1].appid, 1004u);
+        CHECK(app.games()[1].favorite);
+        CHECK_EQ(app.games()[2].appid, 1003u);
+        CHECK(app.games()[2].favorite);
+        CHECK_EQ(app.games()[3].appid, 1002u);
+        CHECK(!app.games()[3].favorite);
+        CHECK_EQ(app.games()[4].appid, 1005u);
+        CHECK(!app.games()[4].favorite);
+    }
+
+    // Verify persistence across HudApp reload + unpinning Zeta Drift drops it back behind Beta Rush (5000 > 2000)!
+    {
+        HudApp app2(p, &vr, &lo, false);
+        app2.refreshGames();
+        app2.waitJobs();
+        if (app2.games().size() == 5) {
+            CHECK_EQ(app2.games()[0].appid, 1001u);
+            CHECK_EQ(app2.games()[1].appid, 1004u);
+            CHECK_EQ(app2.games()[2].appid, 1003u);
+        }
+        app2.setFavorite(1001, false);
+        if (app2.games().size() == 5) {
+            CHECK_EQ(app2.games()[0].appid, 1004u);  // Fav (1500)
+            CHECK_EQ(app2.games()[1].appid, 1003u);  // Fav (0)
+            CHECK_EQ(app2.games()[2].appid, 1002u);  // Non-fav Beta (5000)
+            CHECK_EQ(app2.games()[3].appid, 1001u);  // Non-fav Zeta (2000)
+            CHECK_EQ(app2.games()[4].appid, 1005u);  // Non-fav Charlie (0)
+        }
+    }
+}
+
 int main() {
     struct {
         const char* name;
@@ -1980,6 +2094,7 @@ int main() {
         {"openvr_min", testOpenVrMin},
         {"isolation_lease_verify_stock", testIsolationLeaseAndVerifyStock},
         {"flat_theater_vrs", testFlatTheaterSessionAndUi},
+        {"library_recency_favorites", testLibraryRecencyAndFavorites},
     };
     for (auto& t : tests) {
         int before = gFailures;

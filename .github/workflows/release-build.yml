@@ -92,9 +92,11 @@ jobs:
         run: |
           EXPECTED_VER="v${INPUT_VERSION#v}"
           if [ "$(uname -m)" = "aarch64" ]; then
+            ./build/flat_core_test
             LD_LIBRARY_PATH="$(pwd)/build/hud" ./build/hud/sf_vr_hud_tests
             ACTUAL_VER="$(LD_LIBRARY_PATH="$(pwd)/build/hud" ./build/hud/sf_vr_hud --version)"
           else
+            qemu-aarch64-static -L /usr/aarch64-linux-gnu ./build/flat_core_test
             qemu-aarch64-static -L /usr/aarch64-linux-gnu \
               -E LD_LIBRARY_PATH="$(pwd)/build/hud" \
               ./build/hud/sf_vr_hud_tests

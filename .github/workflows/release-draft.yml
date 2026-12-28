@@ -153,7 +153,7 @@ jobs:
           cat > RELEASE_NOTES.md <<EOF
           ## SteamFrame Super Resolution Layer (${VERSION})
 
-          Prebuilt \`linux-arm64\` bundle for **Valve Steam Frame** (\`Snapdragon 8 Gen 3\` / \`Adreno 750\`) — includes Host \`glibc\` OpenXR, Lepton Android \`Bionic\` OpenXR, Proton/Host OpenVR, \`vrcompositor\` \`1-Pass Fuse\`, Source \`MSRTSS\`/\`AlphaSS\` Vulkan layers, the native **Upscaler** SteamVR dashboard overlay (\`sf_vr_hud\`), and the \`60 FPS\` hardware video recorder (\`sf_vr_record\`).
+          Prebuilt \`linux-arm64\` bundle for **Valve Steam Frame** (\`Snapdragon 8 Gen 3\` / \`Adreno 750\`) — includes Host \`glibc\` OpenXR, Lepton Android \`Bionic\` OpenXR, Proton/Host OpenVR, \`vrcompositor\` \`1-Pass Fuse\`, SteamVR Theater Flat-Game Eye-Tracked VRS (\`VK_LAYER_SF_vr_flat_vrs\`), Source \`MSRTSS\`/\`AlphaSS\` Vulkan layers, the native **Upscaler** SteamVR dashboard overlay (\`sf_vr_hud\`), and the \`60 FPS\` hardware video recorder (\`sf_vr_record\`).
 
           ### Install Directly on Steam Frame (No Developer Mode or \`sudo\` Needed)
 

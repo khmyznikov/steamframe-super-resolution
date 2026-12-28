@@ -299,7 +299,10 @@ static void writeStatusJsonOffLock() {
         tier,
         static_cast<unsigned long long>(origB),
         static_cast<unsigned long long>(fusedB));
-    if (n > 0) (void)write(fd, buf, static_cast<size_t>(n));
+    if (n > 0) {
+        ssize_t wr = write(fd, buf, static_cast<size_t>(n));
+        (void)wr;
+    }
     close(fd);
     (void)rename(tmpPath, statusPath);
 }

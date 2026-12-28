@@ -60,7 +60,8 @@ static void logMsg(const char* fmt, ...) {
     va_end(ap);
     if (n > 0) {
         buf[n++] = '\n';
-        (void)write(fd, buf, static_cast<size_t>(n));
+        ssize_t wr = write(fd, buf, static_cast<size_t>(n));
+        (void)wr;
     }
     close(fd);
 }

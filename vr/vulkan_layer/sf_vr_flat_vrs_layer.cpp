@@ -676,6 +676,23 @@ struct DeviceSlot {
 static InstanceSlot gInstances[kMaxInstances];
 static DeviceSlot   gDevices[kMaxDevices];
 
+// Resets a DeviceSlot in-place without materializing a ~1.1 MB temporary `DeviceSlot{}` rvalue on the stack
+// (which triggers a GCC 13 `gimple_add_tmp_var` ICE at `gimplify.cc:774` and bloats Wine/Proton stack frames).
+static void resetDeviceSlot(DeviceSlot& d) {
+    memset(&d, 0, sizeof(d));
+    d.nonCoherentAtomSize = 64u;
+    d.graphicsQueueMask   = 0xFFFFFFFFFFFFFFFFULL;
+    d.gfxQueueFamily      = UINT32_MAX;
+    d.timerQueueFamily    = UINT32_MAX;
+    d.cfg                 = SfFlatConfig{};
+    d.lastCov1x1          = 1.0f;
+    memcpy(d.statusReason, "init", 5);
+    for (uint32_t i = 0; i < kNumUploadSlots; ++i)   d.uploadSlots[i] = UploadRingSlot{};
+    for (uint32_t i = 0; i < kMaxCmdPools; ++i)      d.pools[i]       = CmdPoolMeta{};
+    for (uint32_t i = 0; i < kMaxCmdBuffers; ++i)    d.cbs[i]         = CmdBufMeta{};
+    for (uint32_t i = 0; i < kMaxRateResources; ++i) d.resources[i]   = FlatRateResource{};
+}
+
 static InstanceSlot* findInstanceLocked(const void* handle) {
     void* k = dispatchKey(handle);
     if (!k) return nullptr;
@@ -1675,7 +1692,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     for (uint32_t i = 0; i < kMaxDevices; ++i) {
         if (gDevices[i].key == nullptr || gDevices[i].key == k) {
             DeviceSlot& d = gDevices[i];
-            d = DeviceSlot{};
+            resetDeviceSlot(d);
             d.key = k;
             d.device = *pDevice;
             d.physDev = physicalDevice;
@@ -1975,7 +1992,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
             if (d->allowedProcess && gGate.sessPath[0]) {
                 memcpy(unlinkSess, gGate.sessPath, sizeof(unlinkSess));
             }
-            *d = DeviceSlot{};
+            resetDeviceSlot(*d);
         }
     }
     if (unlinkSess[0]) unlink(unlinkSess);

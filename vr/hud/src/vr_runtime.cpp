@@ -938,6 +938,19 @@ bool OpenVrRuntime::launchApp(uint32_t appid, std::string& err) {
     return true;
 }
 
+bool OpenVrRuntime::setAutoLaunch(bool enable, std::string& err) {
+    if (!initialized_ || !fn.SetApplicationAutoLaunch) {
+        err = "SteamVR not connected";
+        return false;
+    }
+    ovr::EVRApplicationError ae = fn.SetApplicationAutoLaunch(kAppKey, enable);
+    if (ae != ovr::VRApplicationError_None) {
+        err = strfmt("IVRApplications::SetApplicationAutoLaunch error=%d", static_cast<int>(ae));
+        return false;
+    }
+    return true;
+}
+
 void OpenVrRuntime::hideDashboardOverlay() {
     if (initialized_ && mainOverlay_ && fn.HideOverlay) {
         fn.HideOverlay(mainOverlay_);

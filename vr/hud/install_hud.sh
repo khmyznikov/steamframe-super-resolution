@@ -75,7 +75,7 @@ Description=Steam Frame OpenXR upscaler - native SteamVR dashboard flyout (sf_vr
 [Service]
 Type=simple
 ExecStart=$BIN --service --manifest $PREFIX/sf_vr_hud.vrmanifest --icon $PREFIX/icon.png ${SF_VR_HUD_ARGS:-}
-Restart=always
+Restart=on-failure
 RestartSec=3
 Nice=5
 
@@ -86,9 +86,16 @@ mv -f "$UNIT.tmp" "$UNIT"
 
 if have_systemd; then
   host_systemctl daemon-reload
-  host_systemctl enable sf-vr-hud.service
+  STEAM_ROOT="${SF_VR_STEAM_ROOT:-$HOME/.local/share/Steam}"
+  PROFILES_JSON="$STEAM_ROOT/logs/sf-vr-openxr/toolkit_profiles.json"
+  if [ -f "$PROFILES_JSON" ] && grep -q '"auto_start"[[:space:]]*:[[:space:]]*false' "$PROFILES_JSON" 2>/dev/null; then
+    host_systemctl disable sf-vr-hud.service 2>/dev/null || true
+    echo "sf-vr-hud.service installed (auto-start kept disabled per user setting)"
+  else
+    host_systemctl enable sf-vr-hud.service
+    echo "sf-vr-hud.service enabled (journalctl --user -u sf-vr-hud -f)"
+  fi
   host_systemctl restart sf-vr-hud.service
-  echo "sf-vr-hud.service enabled (journalctl --user -u sf-vr-hud -f)"
 fi
 echo "Installed $BIN"
 echo "Open the SteamVR dashboard in the headset and pick the \"Upscaler\" icon in the bottom bar."

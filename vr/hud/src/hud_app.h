@@ -15,6 +15,7 @@
 #include "steam_cdp.h"
 #include "theater_session.h"
 #include "ui.h"
+#include "updater.h"
 
 namespace sfhud {
 
@@ -62,6 +63,11 @@ public:
         err = "SteamVR not connected";
         return false;
     }
+    virtual bool setAutoLaunch(bool enable, std::string& err) {
+        (void)enable;
+        err.clear();
+        return true;
+    }
     virtual void hideDashboardOverlay() {}
     virtual bool sampleCompositor(CompositorSample& out) = 0;
     virtual float displayHz() = 0;
@@ -91,9 +97,13 @@ struct StatusLine {
     double atMs = -1e9;
 };
 
+enum class UpdateState { Idle, Checking, UpToDate, Available, Installing, InstalledRestarting, Error };
+
 class HudApp {
 public:
-    HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs = true);
+    HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs = true,
+           ServiceControlClient* svc = nullptr, ReleaseUpdateClient* updater = nullptr,
+           std::string versionOverride = "");
     ~HudApp();
 
     void refreshGames();
@@ -125,6 +135,22 @@ public:
     void setHybridFlatMode(bool wantFlat);
     void setFavorite(uint32_t appid, bool fav);
     void toggleFavorite(uint32_t appid);
+    void setSettingsOpen(bool open);
+    bool settingsOpen() const { return settingsOpen_; }
+    void setAutoStart(bool enable);
+    bool autoStartEnabled() const { return autoStart_; }
+    void setAutoUpdate(bool enable);
+    bool autoUpdateEnabled() const { return autoUpdate_; }
+    void unloadApp();
+    bool shouldUnload() const { return unloadRequested_; }
+    void checkForUpdates(bool startupAuto = false);
+    void installAvailableUpdate();
+    UpdateState updateState() const { return updateState_; }
+    const GithubReleaseInfo& latestRelease() const { return latestRelease_; }
+    bool shouldRestartIntoUpdate() const { return restartIntoUpdate_; }
+    const std::string& updatedBinaryPath() const { return updatedBinaryPath_; }
+    bool isGithubReleaseInstall() const;
+    std::string effectiveInstalledTag() const;
     void launchSelected();
     void onSceneChanged(double nowMs);
     void onTheaterReset();
@@ -179,6 +205,7 @@ private:
     void drawLive(Ui& ui, const Rect& r);
     void drawNextLaunch(Ui& ui, const Rect& r);
     void drawFlatTheaterPanel(Ui& ui, const Rect& r);
+    void drawSettingsPage(Ui& ui, const Rect& r);
     void drawToast(Ui& ui);
     void drawTooltip(Ui& ui);
 
@@ -199,10 +226,24 @@ private:
     HudPaths paths_;
     SteamVrBridge* vr_;
     LaunchOptionsClient* lo_;
+    ServiceControlClient* svc_ = nullptr;
+    ReleaseUpdateClient* updater_ = nullptr;
     ProfilesDb db_;
     JobRunner jobs_;
     std::mutex resultsMu_;
     std::vector<std::function<void()>> results_;
+
+    bool settingsOpen_ = false;
+    bool autoStart_ = true;
+    bool autoStartBusy_ = false;
+    bool autoUpdate_ = false;
+    bool unloadRequested_ = false;
+    bool restartIntoUpdate_ = false;
+    std::string updatedBinaryPath_;
+    std::string githubRepo_ = kDefaultGithubRepo;
+    UpdateState updateState_ = UpdateState::Idle;
+    GithubReleaseInfo latestRelease_{};
+    std::string updateError_;
 
     std::vector<GameInfo> games_;
     bool discovering_ = false;

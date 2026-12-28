@@ -61,10 +61,14 @@ private:
     bool allocImageMemory(VkImage image, VkMemoryPropertyFlags props, VkDeviceMemory& mem, std::string& err);
     int memoryType(uint32_t bits, VkMemoryPropertyFlags props) const;
     bool uploadFont(const FontAtlas& font, std::string& err);
+    bool uploadFontPixels(const FontAtlas& font, bool initialUndefined, std::string& err);
     bool createPipeline(std::string& err);
     bool submitAndWait(std::string& err);
 
     GpuContext* gpu_ = nullptr;
+    const FontAtlas* font_ = nullptr;
+    uint32_t fontW_ = 0, fontH_ = 0;
+    uint64_t uploadedFontRev_ = 0;
     uint32_t width_ = 0, height_ = 0;
     Target targets_[2];
     int current_ = 0;

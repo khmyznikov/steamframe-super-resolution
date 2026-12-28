@@ -43,6 +43,7 @@ public:
     uint32_t activeSceneAppId() override;
     uint32_t activeScenePid() override;
     bool launchApp(uint32_t appid, std::string& err) override;
+    bool setAutoLaunch(bool enable, std::string& err) override;
     void hideDashboardOverlay() override;
     bool sampleCompositor(CompositorSample& out) override;
     float displayHz() override;

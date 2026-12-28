@@ -200,21 +200,7 @@ bool UiRenderer::submitAndWait(std::string& err) {
     return true;
 }
 
-bool UiRenderer::uploadFont(const FontAtlas& font, std::string& err) {
-    VkDevice dev = gpu_->device;
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8_UNORM;
-    ici.extent = {static_cast<uint32_t>(font.width()), static_cast<uint32_t>(font.height()), 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VK_CHECK(vk.vkCreateImage(dev, &ici, nullptr, &fontImage_), "vkCreateImage(font)");
-    if (!allocImageMemory(fontImage_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, fontMemory_, err)) return false;
-
+bool UiRenderer::uploadFontPixels(const FontAtlas& font, bool initialUndefined, std::string& err) {
     Buffer staging;
     if (!createBuffer(font.pixels().size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging, err)) return false;
     std::memcpy(staging.mapped, font.pixels().data(), font.pixels().size());
@@ -227,14 +213,16 @@ bool UiRenderer::uploadFont(const FontAtlas& font, std::string& err) {
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = fontImage_;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.oldLayout = initialUndefined ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = initialUndefined ? 0 : VK_ACCESS_SHADER_READ_BIT;
     b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                            nullptr, 1, &b);
+    vk.vkCmdPipelineBarrier(cmd_,
+                            initialUndefined ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = ici.extent;
+    copy.imageExtent = {static_cast<uint32_t>(font.width()), static_cast<uint32_t>(font.height()), 1};
     vk.vkCmdCopyBufferToImage(cmd_, staging.buffer, fontImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -245,7 +233,28 @@ bool UiRenderer::uploadFont(const FontAtlas& font, std::string& err) {
     vk.vkEndCommandBuffer(cmd_);
     bool ok = submitAndWait(err);
     destroyBuffer(staging);
-    if (!ok) return false;
+    if (ok) uploadedFontRev_ = font.revision();
+    return ok;
+}
+
+bool UiRenderer::uploadFont(const FontAtlas& font, std::string& err) {
+    VkDevice dev = gpu_->device;
+    font_ = &font;
+    fontW_ = static_cast<uint32_t>(font.width());
+    fontH_ = static_cast<uint32_t>(font.height());
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8_UNORM;
+    ici.extent = {fontW_, fontH_, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vk.vkCreateImage(dev, &ici, nullptr, &fontImage_), "vkCreateImage(font)");
+    if (!allocImageMemory(fontImage_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, fontMemory_, err)) return false;
+    if (!uploadFontPixels(font, /*initialUndefined=*/true, err)) return false;
 
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = fontImage_;
@@ -467,6 +476,11 @@ bool UiRenderer::init(GpuContext& gpu, uint32_t width, uint32_t height, const Fo
 }
 
 bool UiRenderer::render(const DrawList& dl, Color clear, std::string& err) {
+    if (font_ && font_->revision() != uploadedFontRev_ &&
+        fontW_ == static_cast<uint32_t>(font_->width()) && fontH_ == static_cast<uint32_t>(font_->height())) {
+        if (!uploadFontPixels(*font_, /*initialUndefined=*/false, err)) return false;
+    }
+
     const auto& inst = dl.instances();
     VkDeviceSize need = sizeof(DrawInstance) * std::max<size_t>(inst.size(), 1);
     if (need > instances_.size) {

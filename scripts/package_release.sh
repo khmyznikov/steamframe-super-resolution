@@ -181,6 +181,7 @@ rm -f \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_flat_vrs.json" \
   "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
   "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
+  "$APP_DIR/start-srl.desktop" \
   "$APP_DIR/uninstall-srl.desktop"
 
 rm -rf "$STEAM_ROOT/logs/sf-vr-openxr" "$PREFIX"
@@ -356,8 +357,20 @@ fi
 "\$PREFIX/bin/sf_vr_hud" --write-manifest "\$PREFIX/sf_vr_hud.vrmanifest" \
   --binary "\$PREFIX/bin/sf_vr_hud" --icon "\$PREFIX/icon.png" >/dev/null
 
-# Add Desktop Mode Application Launcher entry for 1-click Uninstall
+# Add Desktop Mode Application Launcher entries for 1-click Start & Uninstall
 mkdir -p "\$APP_DIR"
+cat > "\$APP_DIR/start-srl.desktop.tmp" <<DESK_START
+[Desktop Entry]
+Type=Application
+Name=Start SRL (SteamFrame Super Resolution)
+Comment=Start the SteamFrame Super Resolution dashboard overlay & daemon
+Exec=bash -c 'REAL_XDG="/run/user/\$(id -u)"; if [ -S "\$REAL_XDG/bus" ]; then XDG_RUNTIME_DIR="\$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=\$REAL_XDG/bus" systemctl --user start sf-vr-hud.service; else systemctl --user start sf-vr-hud.service; fi'
+Icon=\$PREFIX/icon.png
+Terminal=false
+Categories=Utility;
+DESK_START
+mv -f "\$APP_DIR/start-srl.desktop.tmp" "\$APP_DIR/start-srl.desktop"
+
 cat > "\$APP_DIR/uninstall-srl.desktop.tmp" <<DESK
 [Desktop Entry]
 Type=Application
@@ -377,7 +390,7 @@ Description=SteamFrame Super Resolution Layer - SteamVR Dashboard Overlay (sf_vr
 [Service]
 Type=simple
 ExecStart=\$PREFIX/bin/sf_vr_hud --service --manifest \$PREFIX/sf_vr_hud.vrmanifest --icon \$PREFIX/icon.png --layer-build-dir \$PREFIX/layers \${SF_VR_HUD_ARGS:-}
-Restart=always
+Restart=on-failure
 RestartSec=3
 Nice=5
 
@@ -388,7 +401,12 @@ mv -f "\$UNIT.tmp" "\$UNIT"
 
 if [ "\${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
   host_systemctl daemon-reload
-  host_systemctl enable sf-vr-hud.service
+  PROFILES_JSON="\$SHARED_DIR/toolkit_profiles.json"
+  if [ -f "\$PROFILES_JSON" ] && grep -q '"auto_start"[[:space:]]*:[[:space:]]*false' "\$PROFILES_JSON" 2>/dev/null; then
+    host_systemctl disable sf-vr-hud.service 2>/dev/null || true
+  else
+    host_systemctl enable sf-vr-hud.service
+  fi
   host_systemctl restart sf-vr-hud.service
 fi
 

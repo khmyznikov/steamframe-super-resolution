@@ -85,6 +85,7 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 1. Put on your headset and open the **SteamVR Dashboard**.
 2. Select the **Upscaler** icon in the bottom bar.
 3. Pick an installed standalone game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
+4. Click **Settings** in the top bar to toggle **Start on boot**, **Unload App** (stops the background daemon without reverting game profiles), or check/install **GitHub Release Updates** (with optional **Auto-update** on startup).
 
 ### Clean Uninstall
 Click **Uninstall SRL** in the Desktop Application Launcher, or run:

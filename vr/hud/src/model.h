@@ -156,7 +156,9 @@ struct HudPaths {
     std::string hostOpenxrDir;     // default ~/.local/share/openxr/1/api_layers/implicit.d
     std::string hostVulkanDir;     // default ~/.local/share/vulkan/implicit_layer.d
     std::string sharedHostOverride;  // default <steamRoot>/logs/sf-vr-openxr
+    std::string installPrefix;       // default ~/.local/share/sf-vr-hud
 
+    std::string installPrefixHost() const;
     std::string sharedHost() const;
     std::string liveHost(uint32_t appid) const;     // live_<appid>.ini, or live.ini when appid == 0
     std::string liveContainer(uint32_t appid) const;
@@ -301,6 +303,11 @@ public:
     void setFdm(uint32_t appid, bool on);
     bool perfOverlay(bool defaultVal = false) const;
     void setPerfOverlay(bool on);
+    bool hasAutoStart() const;
+    bool autoStart(bool defaultVal = true) const;
+    void setAutoStart(bool on);
+    bool autoUpdate(bool defaultVal = false) const;
+    void setAutoUpdate(bool on);
     bool hasGameBoost(uint32_t appid) const;
     bool gameBoost(uint32_t appid, bool defaultVal = false) const;
     void setGameBoost(uint32_t appid, bool on);

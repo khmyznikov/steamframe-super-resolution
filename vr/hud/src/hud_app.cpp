@@ -147,11 +147,32 @@ std::string effectiveAlgoForLive(const LiveConfig& live, bool isOpenVr) {
 
 }  // namespace
 
-HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs)
-    : paths_(std::move(paths)), vr_(vr), lo_(launchOptions), db_(paths_.profilesJson()), jobs_(asyncJobs) {
+HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOptions, bool asyncJobs,
+               ServiceControlClient* svc, ReleaseUpdateClient* updater, std::string versionOverride)
+    : paths_(std::move(paths)), vr_(vr), lo_(launchOptions), svc_(svc), updater_(updater),
+      db_(paths_.profilesJson()), jobs_(asyncJobs) {
+    if (!versionOverride.empty()) {
+        appVersion = std::move(versionOverride);
+    } else if (const char* envV = std::getenv("SF_VR_RELEASE_VERSION_OVERRIDE"); envV && envV[0]) {
+        appVersion = envV;
+    }
+    if (const char* envR = std::getenv("SF_VR_GITHUB_REPO"); envR && envR[0]) {
+        githubRepo_ = envR;
+    }
     db_.load();
     perfOverlay_ = db_.perfOverlay(false);
+    if (db_.hasAutoStart()) {
+        autoStart_ = db_.autoStart(true);
+    } else if (svc_) {
+        autoStart_ = svc_->queryServiceEnabled(true);
+    } else {
+        autoStart_ = true;
+    }
+    autoUpdate_ = db_.autoUpdate(false);
     live_ = readLiveConfig(paths_, 0, nullptr);
+    if (updater_ && isGithubReleaseInstall()) {
+        checkForUpdates(/*startupAuto=*/true);
+    }
 }
 
 HudApp::~HudApp() {
@@ -171,12 +192,15 @@ void HudApp::postResult(std::function<void()> apply) {
 }
 
 void HudApp::drainResults() {
-    std::vector<std::function<void()>> pending;
-    {
-        std::lock_guard<std::mutex> lk(resultsMu_);
-        pending.swap(results_);
+    for (int pass = 0; pass < 4; ++pass) {
+        std::vector<std::function<void()>> pending;
+        {
+            std::lock_guard<std::mutex> lk(resultsMu_);
+            if (results_.empty()) break;
+            pending.swap(results_);
+        }
+        for (auto& fn : pending) fn();
     }
-    for (auto& fn : pending) fn();
 }
 
 void HudApp::setStatus(StatusLine::Kind k, const std::string& text) {
@@ -566,6 +590,172 @@ void HudApp::toggleFavorite(uint32_t appid) {
     if (const GameInfo* g = findGame(appid)) {
         setFavorite(appid, !g->favorite);
     }
+}
+
+bool HudApp::isGithubReleaseInstall() const {
+    if (!parseSemverTag(appVersion).valid) return false;
+    if (isReleaseBuild()) return true;
+    if (const char* envV = std::getenv("SF_VR_RELEASE_VERSION_OVERRIDE"); envV && envV[0]) return true;
+    return appVersion != buildVersion();
+}
+
+std::string HudApp::effectiveInstalledTag() const {
+    Semver sv = parseSemverTag(appVersion);
+    if (!sv.valid) return appVersion;
+    std::string tag = strfmt("v%d.%d.%d", sv.major, sv.minor, sv.patch);
+    if (!sv.prerelease.empty()) tag += "-" + sv.prerelease;
+    return tag;
+}
+
+void HudApp::setSettingsOpen(bool open) {
+    settingsOpen_ = open;
+}
+
+void HudApp::setAutoStart(bool enable) {
+    if (autoStartBusy_) return;
+    autoStart_ = enable;
+    db_.setAutoStart(enable);
+    db_.save(nullptr);
+
+    std::string vrErr;
+    if (vr_ && vr_->connected()) {
+        vr_->setAutoLaunch(enable, vrErr);
+    }
+    if (!svc_) {
+        setStatus(StatusLine::Ok, enable ? "Auto-start on boot enabled" : "Auto-start on boot disabled");
+        return;
+    }
+
+    autoStartBusy_ = true;
+    ServiceControlClient* svc = svc_;
+    post([this, svc, enable] {
+        std::string err;
+        bool ok = svc->setServiceAutoStart(enable, err);
+        postResult([this, enable, ok, err] {
+            autoStartBusy_ = false;
+            if (!ok) {
+                setStatus(StatusLine::Error, "Auto-start update failed: " + err);
+            } else {
+                setStatus(StatusLine::Ok, enable ? "Auto-start on system boot enabled"
+                                                 : "Auto-start on system boot disabled");
+            }
+        });
+    });
+}
+
+void HudApp::setAutoUpdate(bool enable) {
+    autoUpdate_ = enable;
+    db_.setAutoUpdate(enable);
+    db_.save(nullptr);
+    setStatus(StatusLine::Ok, enable ? "Auto-update on startup enabled" : "Auto-update on startup disabled");
+}
+
+void HudApp::unloadApp() {
+    flushLive();
+    // Stop ephemeral runtime heartbeats cleanly while preserving 100% of game settings, LaunchOptions,
+    // live_*.ini, flat/*/live.ini, steamvr.vrsettings, and Source boost configs!
+    if (leasePublishedActive_) {
+        revokeCompositorLease(paths_);
+        leasePublishedActive_ = false;
+    }
+    flatSessions_.closeAll();
+    if (vr_) vr_->hideDashboardOverlay();
+    if (svc_) {
+        std::string ignored;
+        svc_->requestStopService(ignored);
+    }
+    unloadRequested_ = true;
+    setStatus(StatusLine::Info, "Unloading SRL daemon (game settings preserved)\xE2\x80\xA6");
+}
+
+void HudApp::checkForUpdates(bool startupAuto) {
+    if (!updater_) {
+        updateState_ = UpdateState::Error;
+        updateError_ = "Update client unavailable";
+        if (!startupAuto) setStatus(StatusLine::Error, updateError_);
+        return;
+    }
+    if (updateState_ == UpdateState::Checking || updateState_ == UpdateState::Installing ||
+        updateState_ == UpdateState::InstalledRestarting) {
+        return;
+    }
+    updateState_ = UpdateState::Checking;
+    updateError_.clear();
+    ReleaseUpdateClient* updater = updater_;
+    std::string repo = githubRepo_;
+    post([this, updater, repo, startupAuto] {
+        GithubReleaseInfo rel = updater->fetchLatestRelease(repo);
+        postResult([this, rel, startupAuto] {
+            if (!rel.ok) {
+                updateState_ = UpdateState::Error;
+                updateError_ = rel.error.empty() ? std::string("Failed to query GitHub Releases") : rel.error;
+                if (!startupAuto) setStatus(StatusLine::Error, updateError_);
+                return;
+            }
+            latestRelease_ = rel;
+            if (rel.draft || rel.prerelease) {
+                updateState_ = UpdateState::UpToDate;
+                if (!startupAuto) setStatus(StatusLine::Ok, "No newer stable GitHub release found");
+                return;
+            }
+            const bool installedSemver = parseSemverTag(appVersion).valid;
+            const bool newer = installedSemver && isNewerReleaseTag(appVersion, rel.tagName);
+            if (newer) {
+                updateState_ = UpdateState::Available;
+                const bool anyGameRunning = (activeAppId_ != 0u) ||
+                                            (vr_ && vr_->connected() && vr_->activeSceneAppId() != 0u) ||
+                                            hasActiveFlatVrs();
+                if (startupAuto && autoUpdate_ && !anyGameRunning) {
+                    installAvailableUpdate();
+                } else {
+                    setStatus(StatusLine::Info,
+                              "Update " + rel.tagName + " available on GitHub \xE2\x80\x94 open Settings to install");
+                }
+            } else {
+                updateState_ = UpdateState::UpToDate;
+                if (!startupAuto) {
+                    setStatus(StatusLine::Ok, installedSemver
+                                                  ? ("Up to date (" + effectiveInstalledTag() + ")")
+                                                  : ("Latest GitHub release is " + rel.tagName + " (running local build)"));
+                }
+            }
+        });
+    });
+}
+
+void HudApp::installAvailableUpdate() {
+    if (!updater_ || updateState_ != UpdateState::Available || !latestRelease_.ok) return;
+    updateState_ = UpdateState::Installing;
+    updateError_.clear();
+    setStatus(StatusLine::Info, "Downloading & verifying " + latestRelease_.tagName + "\xE2\x80\xA6");
+
+    ReleaseUpdateClient* updater = updater_;
+    ServiceControlClient* svc = svc_;
+    GithubReleaseInfo rel = latestRelease_;
+    std::string prefix = paths_.installPrefixHost();
+    std::string steamRoot = paths_.steamRoot;
+    bool keepAutoStart = autoStart_;
+
+    post([this, updater, svc, rel, prefix, steamRoot, keepAutoStart] {
+        std::string err;
+        bool ok = updater->downloadAndInstallRelease(rel, prefix, steamRoot, err);
+        if (ok && svc) {
+            std::string svcErr;
+            svc->requestRestartAfterUpdate(keepAutoStart, svcErr);
+        }
+        postResult([this, ok, err, rel, prefix] {
+            if (!ok) {
+                updateState_ = UpdateState::Error;
+                updateError_ = err;
+                setStatus(StatusLine::Error, "Update failed: " + err);
+                return;
+            }
+            updatedBinaryPath_ = joinPath(prefix, "bin/sf_vr_hud");
+            updateState_ = UpdateState::InstalledRestarting;
+            restartIntoUpdate_ = true;
+            setStatus(StatusLine::Ok, "Updated to " + rel.tagName + " \xE2\x80\x94 restarting\xE2\x80\xA6");
+        });
+    });
 }
 
 void HudApp::noteAppLaunched(uint32_t appid, uint64_t epochSec) {
@@ -1612,6 +1802,8 @@ void HudApp::onSceneChanged(double nowMs) {
 }
 
 void HudApp::pollBackgroundAffinity(double nowMs) {
+    nowMs_ = nowMs;
+    drainResults();
     refreshCompositorLease(nowMs, false);
     refreshGazeBroker(nowMs);
     flatSessions_.tick(nowMs, paths_, db_, vr_);
@@ -2085,23 +2277,37 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     ui.dl.stroke(badge, 12, 1.2f, withAlpha(t.strokeHi, 0.8f));
     drawSrlFoveaMark(ui.dl, badge.inset(10.0f));
     if (appVersion.empty()) {
-        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 280, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 14, 256, 48}, kTitle, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
     } else {
-        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 10, 280, 32}, kName, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
+        ui.dl.textIn(ui.font, Rect{r.x + 80, r.y + 10, 256, 32}, kName, t.text, "SRL \xC2\xB7 Upscaler", Align::Left, 0.45f);
         bool isTag = (appVersion[0] == 'v' || (appVersion[0] >= '0' && appVersion[0] <= '9'));
-        ui.dl.textIn(ui.font, Rect{r.x + 81, r.y + 41, 280, 20}, 15.0f, isTag ? t.accentHi : t.dim, appVersion,
+        std::string verLine = appVersion;
+        Color verCol = isTag ? t.accentHi : t.dim;
+        if (updateState_ == UpdateState::Available && !latestRelease_.tagName.empty()) {
+            verLine += " \xC2\xB7 " + latestRelease_.tagName + " ready";
+            verCol = t.good;
+        }
+        ui.dl.textIn(ui.font, Rect{r.x + 81, r.y + 41, 260, 20}, 15.0f, verCol, verLine,
                      Align::Left, isTag ? 0.30f : 0.15f);
     }
 
-    // In-game Perf HUD toggle + (i) tooltip right in the header bar
-    float pfX = r.x + 368.0f;
-    rowLabelInfo(ui, "header.perfhud.info", Rect{pfX, r.y + 14, 124, 48}, "Perf HUD",
+    // In-game Perf HUD toggle + (i) tooltip + App Settings button right in the header bar
+    float pfX = r.x + 344.0f;
+    rowLabelInfo(ui, "header.perfhud.info", Rect{pfX, r.y + 14, 122, 48}, "Perf HUD",
                  "In-Game Performance & Graph Overlay",
                  "Displays a compact translucent strip low in your peripheral view during gameplay with live FPS, "
                  "reprojection %, GPU ms, wattage, and a color-coded 24-second GPU frame-time graph.");
-    Rect pfSw{pfX + 128.0f, r.y + 22.0f, 60.0f, 32.0f};
+    Rect pfSw{pfX + 124.0f, r.y + 22.0f, 60.0f, 32.0f};
     if (toggle(ui, "header.perfhud", pfSw, perfOverlay_)) {
         setPerfOverlay(!perfOverlay_);
+    }
+
+    Rect setBtn{pfSw.right() + 14.0f, r.y + 17.0f, 118.0f, 42.0f};
+    if (button(ui, "header.settings", setBtn, "Settings", settingsOpen_)) {
+        setSettingsOpen(!settingsOpen_);
+    }
+    if (updateState_ == UpdateState::Available) {
+        ui.dl.circle(setBtn.right() - 10.0f, setBtn.y + 10.0f, 5.0f, t.good);
     }
 
     // Status pills (right aligned): running game + display refresh
@@ -2127,7 +2333,7 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
         Color dot;
         float maxW;
     };
-    Pill pills[] = {{running, (activeAppId_ || runFlatId) ? t.good : t.faint, 380}, {hzText, t.good, 120}};
+    Pill pills[] = {{running, (activeAppId_ || runFlatId) ? t.good : t.faint, 290}, {hzText, t.good, 110}};
     float x = r.right() - 18;
     for (int i = 1; i >= 0; --i) {
         const Pill& p = pills[i];
@@ -2266,7 +2472,7 @@ void HudApp::drawLibrary(Ui& ui, const Rect& r) {
         Rect favBtn{row.right() - 40.0f, row.cy() - 18.0f, 36.0f, 36.0f};
         Ui::Hit fh = g ? ui.interact(strfmt("game.fav.%u", id), favBtn) : Ui::Hit{};
 
-        bool sel = id == selected_;
+        bool sel = !settingsOpen_ && id == selected_;
         bool isFav = g && g->favorite;
         float hv = ui.anim(strfmt("game.%u#hover", id), (h.hovered || fh.hovered) ? 1.0f : 0.0f);
         if (sel) {
@@ -2324,7 +2530,10 @@ void HudApp::drawLibrary(Ui& ui, const Rect& r) {
             }
         }
 
-        if (h.clicked && id != selected_) selectApp(id);
+        if (h.clicked && (id != selected_ || settingsOpen_)) {
+            settingsOpen_ = false;
+            selectApp(id);
+        }
     }
     if (games_.empty()) {
         Rect msg{content.x, content.y + rowH + gap + 24, content.w, 28};
@@ -3041,6 +3250,144 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
                  dbgOn ? "Eye-Sight Ring ON (Cyan = Gaze, Amber = Fallback)" : "Hidden", Align::Left, 0.2f);
 }
 
+void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
+    const Theme& t = ui.theme;
+    const float gap = 10.0f;
+
+    // 1. Top title card
+    Rect topCard{r.x, r.y, r.w, 78.0f};
+    card(ui, topCard, "", "");
+    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 10.0f, topCard.w - 210.0f, 34.0f},
+                 kTitle, t.text, "App Settings", Align::Left, 0.45f);
+    std::string buildSub = isGithubReleaseInstall()
+                               ? ("GitHub Release (" + effectiveInstalledTag() + ")")
+                               : ("Local Developer Build (" + appVersion + ")");
+    if (!footerInfo.empty()) buildSub += "  \xC2\xB7  " + footerInfo;
+    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 44.0f, topCard.w - 210.0f, 20.0f},
+                 kSmall, t.dim, buildSub, Align::Left);
+    Rect backBtn{topCard.right() - 178.0f, topCard.y + 16.0f, 158.0f, 46.0f};
+    if (button(ui, "settings.close", backBtn, "Back to Games", false)) {
+        settingsOpen_ = false;
+    }
+
+    // 2. Daemon & Startup Lifecycle card
+    Rect daemonCard{r.x, topCard.bottom() + gap, r.w, 212.0f};
+    card(ui, daemonCard, "DAEMON & STARTUP", "System boot & background service control");
+    const float lw = 186.0f, x0 = 22.0f, rowH = 46.0f;
+    float y = daemonCard.y + 44.0f;
+
+    rowLabelInfo(ui, "settings.autostart.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Start on boot",
+                 "Start Automatically on System Boot",
+                 "Controls whether SRL's dashboard overlay & background broker start automatically when SteamOS "
+                 "and SteamVR boot (updates both sf-vr-hud.service and SteamVR's auto-launch setting).");
+    Rect autoSw{daemonCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    if (toggle(ui, "settings.autostart", autoSw, autoStart_, !autoStartBusy_)) {
+        setAutoStart(!autoStart_);
+    }
+    ui.dl.textIn(ui.font, Rect{autoSw.right() + 14.0f, y, daemonCard.w - x0 - lw - 96.0f, rowH}, kSmall,
+                 autoStart_ ? t.good : t.dim,
+                 autoStart_ ? "Enabled (launches automatically with SteamOS / SteamVR)"
+                            : "Disabled (stays off on boot until started manually)",
+                 Align::Left, 0.2f);
+
+    y += rowH + 14.0f;
+    ui.dl.rrect(Rect{daemonCard.x + x0, y, daemonCard.w - 2.0f * x0, 1.0f}, 0.5f, withAlpha(t.strokeHi, 0.7f));
+    y += 14.0f;
+
+    rowLabelInfo(ui, "settings.unload.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Unload app",
+                 "Stop & Unload SRL Daemon",
+                 "Closes the Upscaler dashboard overlay and stops the background sf_vr_hud daemon immediately. "
+                 "All per-game profiles, Launch Options, and SteamVR settings remain untouched.");
+    ui.dl.textIn(ui.font, Rect{daemonCard.x + x0 + lw, y + 2.0f, daemonCard.w - x0 - lw - 210.0f, 44.0f}, kSmall, t.dim,
+                 "Stops background activity now without reverting any game settings.", Align::Left);
+    Rect unloadBtn{daemonCard.right() - 190.0f, y + 2.0f, 168.0f, 44.0f};
+    if (button(ui, "settings.unload", unloadBtn, "Unload App", false, !unloadRequested_)) {
+        unloadApp();
+    }
+
+    // 3. GitHub Releases & Auto-Update card
+    Rect updCard{r.x, daemonCard.bottom() + gap, r.w, r.bottom() - (daemonCard.bottom() + gap)};
+    card(ui, updCard, "GITHUB UPDATES", githubRepo_);
+    float uy = updCard.y + 44.0f;
+
+    std::string statusHeadline;
+    Color statusCol = t.text;
+    switch (updateState_) {
+        case UpdateState::Checking:
+            statusHeadline = "Checking GitHub Releases for updates\xE2\x80\xA6";
+            statusCol = t.accentHi;
+            ui.requestFrame();
+            break;
+        case UpdateState::Available:
+            statusHeadline = "New version available: " + latestRelease_.tagName +
+                             "  (installed: " + effectiveInstalledTag() + ")";
+            statusCol = t.good;
+            break;
+        case UpdateState::UpToDate:
+            statusHeadline = isGithubReleaseInstall()
+                                 ? ("Up to date \xC2\xB7 " + effectiveInstalledTag() + " is the latest release")
+                                 : ("Latest GitHub release: " + latestRelease_.tagName + "  (running local dev build)");
+            statusCol = t.good;
+            break;
+        case UpdateState::Installing:
+            statusHeadline = "Downloading & verifying SHA-256 for " + latestRelease_.tagName + "\xE2\x80\xA6";
+            statusCol = t.accentHi;
+            ui.requestFrame();
+            break;
+        case UpdateState::InstalledRestarting:
+            statusHeadline = "Installed " + latestRelease_.tagName + " \xE2\x80\x94 restarting HUD\xE2\x80\xA6";
+            statusCol = t.good;
+            break;
+        case UpdateState::Error:
+            statusHeadline = "Update error: " + updateError_;
+            statusCol = t.warn;
+            break;
+        case UpdateState::Idle:
+        default:
+            statusHeadline = isGithubReleaseInstall()
+                                 ? ("Installed GitHub release: " + effectiveInstalledTag())
+                                 : "Local developer build (automatic startup update check runs on GitHub releases)";
+            statusCol = t.dim;
+            break;
+    }
+    ui.dl.textIn(ui.font, Rect{updCard.x + x0, uy, updCard.w - 2.0f * x0, 28.0f}, kBody, statusCol,
+                 statusHeadline, Align::Left, 0.25f);
+
+    uy += 40.0f;
+    rowLabelInfo(ui, "settings.autoupdate.info", Rect{updCard.x + x0, uy, lw, rowH}, "Auto-update",
+                 "Automatic Startup Updates (GitHub Releases)",
+                 "When installed from a GitHub Release, SRL checks GitHub on startup. Turning this ON automatically "
+                 "downloads, verifies SHA-256 checksums, stages new binaries, and restarts when idle.");
+    Rect auSw{updCard.x + x0 + lw, uy + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    if (toggle(ui, "settings.autoupdate", auSw, autoUpdate_)) {
+        setAutoUpdate(!autoUpdate_);
+    }
+    ui.dl.textIn(ui.font, Rect{auSw.right() + 14.0f, uy, updCard.w - x0 - lw - 96.0f, rowH}, kSmall,
+                 autoUpdate_ ? t.good : t.dim,
+                 autoUpdate_ ? "Automatically install verified GitHub releases on startup"
+                             : "Check on startup and notify before installing",
+                 Align::Left, 0.2f);
+
+    uy += rowH + 18.0f;
+    bool busyUpd = (updateState_ == UpdateState::Checking || updateState_ == UpdateState::Installing ||
+                    updateState_ == UpdateState::InstalledRestarting);
+    Rect checkBtn{updCard.x + x0, uy, 210.0f, 46.0f};
+    if (button(ui, "settings.check_update", checkBtn,
+               updateState_ == UpdateState::Checking ? "Checking\xE2\x80\xA6" : "Check for Updates",
+               false, updater_ != nullptr && !busyUpd)) {
+        checkForUpdates(/*startupAuto=*/false);
+    }
+
+    bool canInstall = (updater_ != nullptr && updateState_ == UpdateState::Available && !busyUpd);
+    std::string installLbl = (updateState_ == UpdateState::Installing)
+                                 ? "Installing\xE2\x80\xA6"
+                                 : (canInstall ? ("Update to " + latestRelease_.tagName) : std::string("Up to Date"));
+    Rect installBtn{checkBtn.right() + 14.0f, uy, 240.0f, 46.0f};
+    if (button(ui, "settings.install_update", installBtn, installLbl, canInstall, canInstall)) {
+        installAvailableUpdate();
+    }
+}
+
 void HudApp::build(Ui& ui) {
     float W = ui.dl.width(), H = ui.dl.height();
     const float M = 16, gap = 10;
@@ -3053,6 +3400,13 @@ void HudApp::build(Ui& ui) {
     Rect lib{M, bodyY, 372, bodyBottom - bodyY};
     drawLibrary(ui, lib);
     float rx = lib.right() + 14, rw = W - M - rx;
+    if (settingsOpen_) {
+        drawSettingsPage(ui, Rect{rx, bodyY, rw, bodyBottom - bodyY});
+        drawToast(ui);
+        drawTooltip(ui);
+        return;
+    }
+
     Rect gh{rx, bodyY, rw, 78};
     drawGameHeader(ui, gh);
 

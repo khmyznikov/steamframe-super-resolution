@@ -668,6 +668,13 @@ struct FakeBridge : SteamVrBridge {
         launchedAppId = appid;
         return true;
     }
+    bool autoLaunchVal = true;
+    int autoLaunchCalls = 0;
+    bool setAutoLaunch(bool enable, std::string&) override {
+        autoLaunchVal = enable;
+        ++autoLaunchCalls;
+        return true;
+    }
     void hideDashboardOverlay() override { overlayHidden = true; }
     bool sampleCompositor(CompositorSample& s) override {
         s.valid = true;
@@ -1503,9 +1510,37 @@ static void testFontAndDraw() {
     for (const char* cand : {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"}) {
         if (!isFile(cand)) continue;
         CHECK(ttf.loadTtf(cand, err));
+        CHECK_EQ(ttf.width(), 2048);
+        CHECK_EQ(ttf.height(), 2048);
         CHECK(ttf.glyph(0x2192) != nullptr);
+        // Dynamic on-demand Cyrillic & Greek SDF rasterization bumps atlas revision cleanly
+        uint64_t rev0 = ttf.revision();
+        CHECK(ttf.glyph(0x0416) != nullptr && ttf.glyph(0x0416)->hasBitmap);  // 'Ж'
+        CHECK(ttf.revision() > rev0);
+        uint64_t rev1 = ttf.revision();
+        CHECK(ttf.glyph(0x0416) != nullptr);  // Cached hit must NOT bump revision again!
+        CHECK_EQ(ttf.revision(), rev1);
         CHECK(ttf.capHeight(44) > 20 && ttf.capHeight(44) < 44);
         break;
+    }
+    // Issue #1: Verify multi-font fallback renders Japanese Hiragana, Katakana, Kanji & Hangul without '?'
+    if (isFile("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc")) {
+        FontAtlas cjk;
+        loadBestFont(cjk, "", "/home/steamos/.local/share/Steam");
+        uint64_t revBefore = cjk.revision();
+        CHECK(cjk.glyph(0x3042) != nullptr && cjk.glyph(0x3042)->hasBitmap);  // Hiragana 'あ'
+        CHECK(cjk.glyph(0x30C6) != nullptr && cjk.glyph(0x30C6)->hasBitmap);  // Katakana 'テ'
+        CHECK(cjk.glyph(0x6771) != nullptr && cjk.glyph(0x6771)->hasBitmap);  // Kanji '東'
+        CHECK(cjk.glyph(0x521D) != nullptr && cjk.glyph(0x521D)->hasBitmap);  // Kanji '初'
+        CHECK(cjk.glyph(0xAC00) != nullptr && cjk.glyph(0xAC00)->hasBitmap);  // Hangul '가'
+        CHECK(cjk.glyph(0x3000) != nullptr && cjk.glyph(0x3000)->advance > 10.0f);  // Fullwidth space
+        CHECK(cjk.revision() > revBefore);
+        DrawList jpDl;
+        jpDl.clear(600, 80);
+        jpDl.textIn(cjk, Rect{0, 0, 580, 40}, 22, rgb(0xFFFFFF),
+                    "\xE6\x9D\xB1\xE6\x96\xB9Project \xC2\xB7 \xE5\x88\x9D\xE9\x9F\xB3\xE3\x83\x9F\xE3\x82\xAF",
+                    Align::Left);
+        CHECK(jpDl.instances().size() >= 12u);
     }
     CHECK(!ttf.loadTtf("/nonexistent.ttf", err));
 }
@@ -2190,6 +2225,202 @@ static void testTheaterGeometryAndReset() {
     }
 }
 
+static void testSettingsAutoStartUnloadAndUpdater() {
+    // 1. Semver & GitHub Release JSON / SHA256SUMS parsing checks
+    CHECK(parseSemverTag("v0.0.3").valid);
+    CHECK(parseSemverTag("v0.0.3 (bf162df8a123)").valid);
+    CHECK(!parseSemverTag("local \xC2\xB7 Dec 27, 2026 21:05").valid);
+    CHECK(isNewerReleaseTag("v0.0.3", "v0.0.4"));
+    CHECK(isNewerReleaseTag("v0.0.9 (11223344)", "v0.1.0"));
+    CHECK(isNewerReleaseTag("v0.1.0-rc.1", "v0.1.0"));
+    CHECK(!isNewerReleaseTag("v0.1.0", "v0.1.0-rc.1"));
+    CHECK(!isNewerReleaseTag("v0.1.0", "v0.1.0"));
+    CHECK(!isNewerReleaseTag("local \xC2\xB7 Dec 27, 2026 21:05", "v9.9.9"));
+
+    const std::string ghJson =
+        "{\n"
+        "  \"tag_name\": \"v0.0.4\",\n"
+        "  \"name\": \"SteamFrame Super Resolution Layer v0.0.4\",\n"
+        "  \"draft\": false,\n"
+        "  \"prerelease\": false,\n"
+        "  \"published_at\": \"2026-12-28T04:00:00Z\",\n"
+        "  \"html_url\": \"https://github.com/khmyznikov/steamframe-super-resolution/releases/tag/v0.0.4\",\n"
+        "  \"assets\": [\n"
+        "    {\"name\": \"SHA256SUMS\", \"size\": 283, "
+        "\"browser_download_url\": \"https://github.com/khmyznikov/steamframe-super-resolution/releases/download/v0.0.4/SHA256SUMS\"},\n"
+        "    {\"name\": \"steamframe-super-resolution-v0.0.4-linux-arm64.tar.gz\", \"size\": 812345, "
+        "\"browser_download_url\": \"https://github.com/khmyznikov/steamframe-super-resolution/releases/download/v0.0.4/steamframe-super-resolution-v0.0.4-linux-arm64.tar.gz\"}\n"
+        "  ]\n"
+        "}\n";
+    GithubReleaseInfo parsedRel = parseGithubReleaseJson(ghJson);
+    CHECK(parsedRel.ok);
+    CHECK_EQ(parsedRel.tagName, std::string("v0.0.4"));
+    CHECK_EQ(parsedRel.tarballName, std::string("steamframe-super-resolution-v0.0.4-linux-arm64.tar.gz"));
+    CHECK(!parsedRel.sha256Url.empty());
+
+    const std::string sumsTxt =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  install.sh\n"
+        "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210 *steamframe-super-resolution-v0.0.4-linux-arm64.tar.gz\n";
+    CHECK_EQ(findExpectedSha256(sumsTxt, "steamframe-super-resolution-v0.0.4-linux-arm64.tar.gz"),
+             std::string("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"));
+
+    // Untrusted non-GitHub asset URLs must be rejected!
+    GithubReleaseInfo badUrlRel = parseGithubReleaseJson(
+        "{\"tag_name\": \"v0.0.5\", \"assets\": [{\"name\": \"steamframe-super-resolution-v0.0.5-linux-arm64.tar.gz\", "
+        "\"browser_download_url\": \"https://evil.example.com/steamframe-super-resolution-v0.0.5-linux-arm64.tar.gz\"}]}");
+    CHECK(!badUrlRel.ok);
+
+    // 2. Fake ServiceControlClient + Fake ReleaseUpdateClient end-to-end UI & lifecycle checks
+    struct FakeServiceControl : ServiceControlClient {
+        bool enabled = true;
+        int setCalls = 0;
+        int stopCalls = 0;
+        int restartCalls = 0;
+        bool lastRestartKeepAutoStart = true;
+        bool queryServiceEnabled(bool) const override { return enabled; }
+        bool setServiceAutoStart(bool en, std::string&) override {
+            enabled = en;
+            ++setCalls;
+            return true;
+        }
+        bool requestStopService(std::string&) override {
+            ++stopCalls;
+            return true;
+        }
+        bool requestRestartAfterUpdate(bool keepAutoStart, std::string&) override {
+            lastRestartKeepAutoStart = keepAutoStart;
+            ++restartCalls;
+            return true;
+        }
+    } fakeSvc;
+
+    struct FakeUpdater : ReleaseUpdateClient {
+        GithubReleaseInfo nextRel{};
+        int fetchCalls = 0;
+        int installCalls = 0;
+        bool failInstall = false;
+        GithubReleaseInfo fetchLatestRelease(const std::string&) override {
+            ++fetchCalls;
+            return nextRel;
+        }
+        bool downloadAndInstallRelease(const GithubReleaseInfo&, const std::string& prefix,
+                                       const std::string&, std::string& err) override {
+            ++installCalls;
+            if (failInstall) {
+                err = "SHA-256 mismatch on downloaded release bundle";
+                return false;
+            }
+            mkdirs(prefix + "/bin");
+            put(prefix + "/bin/sf_vr_hud", "ELF_NEW_V004");
+            return true;
+        }
+    } fakeUpd;
+    fakeUpd.nextRel = parsedRel;
+
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    p.installPrefix = root + "/sf-vr-hud";
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    mkdirs(p.steamRoot + "/androidarm64");
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    lo.opts[885000] = "%command%";
+
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+
+    // Constructing HudApp with a GitHub release version ("v0.0.3") automatically checks GitHub on startup!
+    HudApp app(p, &vr, &lo, /*asyncJobs=*/false, &fakeSvc, &fakeUpd, "v0.0.3");
+    app.waitJobs();
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+
+    CHECK(app.isGithubReleaseInstall());
+    CHECK_EQ(fakeUpd.fetchCalls, 1);
+    CHECK(app.updateState() == UpdateState::Available);
+    CHECK_EQ(app.latestRelease().tagName, std::string("v0.0.4"));
+
+    // Enable game 885000 first so we can verify Unload App NEVER reverts game settings!
+    app.selectApp(885000);
+    app.setEnabled(true);
+    app.waitJobs();
+    std::string enabledOptsBeforeUnload = lo.opts[885000];
+    CHECK(enabledOptsBeforeUnload.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos);
+
+    // Open App Settings via header button & verify every widget stays inside [0..1280, 0..800]
+    CHECK(d.click("header.settings"));
+    CHECK(app.settingsOpen());
+    d.frame();
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+    CHECK(findWidget(ui, "settings.autostart").w > 0);
+    CHECK(findWidget(ui, "settings.unload").w > 0);
+    CHECK(findWidget(ui, "settings.autoupdate").w > 0);
+    CHECK(findWidget(ui, "settings.check_update").w > 0);
+    CHECK(findWidget(ui, "settings.install_update").w > 0);
+
+    // Toggle Start on Boot OFF -> updates ProfilesDb, systemd unit, and OpenVR SetApplicationAutoLaunch!
+    CHECK(app.autoStartEnabled());
+    CHECK(d.click("settings.autostart"));
+    app.waitJobs();
+    CHECK(!app.autoStartEnabled());
+    CHECK(!fakeSvc.enabled);
+    CHECK(!vr.autoLaunchVal);
+    {
+        ProfilesDb reloaded(p.profilesJson());
+        reloaded.load();
+        CHECK(reloaded.hasAutoStart());
+        CHECK(!reloaded.autoStart(true));
+    }
+
+    // Toggle Auto-Update ON -> persisted in ProfilesDb
+    CHECK(!app.autoUpdateEnabled());
+    CHECK(d.click("settings.autoupdate"));
+    CHECK(app.autoUpdateEnabled());
+
+    // Click Unload App -> stops daemon WITHOUT reverting enabled game LaunchOptions / live_885000.ini!
+    CHECK(!app.shouldUnload());
+    CHECK(d.click("settings.unload"));
+    CHECK(app.shouldUnload());
+    CHECK_EQ(fakeSvc.stopCalls, 1);
+    CHECK(vr.overlayHidden);
+    CHECK_EQ(lo.opts[885000], enabledOptsBeforeUnload);
+    CHECK(fileExists(p.liveHost(885000)));
+
+    // 3. Startup Auto-Update behavior when `auto_update = true` in ProfilesDb:
+    //    (a) If a VR game is actively running (`vr.active = 885000`), startup check finds v0.0.4
+    //        but defers installation so gameplay is NEVER interrupted!
+    vr.active = 885000;
+    {
+        HudApp busyGameApp(p, &vr, &lo, /*asyncJobs=*/false, &fakeSvc, &fakeUpd, "v0.0.3");
+        busyGameApp.pollBackgroundAffinity(2000.0);
+        CHECK_EQ(fakeUpd.fetchCalls, 2);
+        CHECK_EQ(fakeUpd.installCalls, 0);
+        CHECK(busyGameApp.updateState() == UpdateState::Available);
+        CHECK(!busyGameApp.shouldRestartIntoUpdate());
+    }
+
+    //    (b) When idle (`vr.active = 0`), startup check with `auto_update = true` automatically
+    //        downloads, installs, preserves `auto_start = false`, and triggers clean restart!
+    vr.active = 0;
+    {
+        HudApp autoUpdApp(p, &vr, &lo, /*asyncJobs=*/false, &fakeSvc, &fakeUpd, "v0.0.3");
+        autoUpdApp.pollBackgroundAffinity(3000.0);
+        CHECK_EQ(fakeUpd.fetchCalls, 3);
+        CHECK_EQ(fakeUpd.installCalls, 1);
+        CHECK_EQ(fakeSvc.restartCalls, 1);
+        CHECK(!fakeSvc.lastRestartKeepAutoStart);  // preserved user's auto_start=false!
+        CHECK(autoUpdApp.shouldRestartIntoUpdate());
+        CHECK_EQ(autoUpdApp.updatedBinaryPath(), p.installPrefixHost() + "/bin/sf_vr_hud");
+    }
+}
+
 int main() {
     struct {
         const char* name;
@@ -2212,6 +2443,7 @@ int main() {
         {"flat_theater_vrs", testFlatTheaterSessionAndUi},
         {"library_recency_favorites", testLibraryRecencyAndFavorites},
         {"theater_geometry_reset", testTheaterGeometryAndReset},
+        {"settings_autostart_updater", testSettingsAutoStartUnloadAndUpdater},
     };
     for (auto& t : tests) {
         int before = gFailures;

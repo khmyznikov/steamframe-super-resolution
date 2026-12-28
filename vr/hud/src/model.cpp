@@ -152,6 +152,12 @@ std::string HudPaths::liveContainer(uint32_t appid) const {
     const std::string base = sharedContainer.empty() ? sharedHost() : sharedContainer;
     return joinPath(base, appid ? strfmt("live_%u.ini", appid) : std::string("live.ini"));
 }
+std::string HudPaths::installPrefixHost() const {
+    if (!installPrefix.empty()) return installPrefix;
+    if (const char* envP = getenv("SF_VR_HUD_PREFIX"); envP && envP[0]) return envP;
+    return joinPath(homeDir(), ".local/share/sf-vr-hud");
+}
+
 std::string HudPaths::telemetryHost(uint32_t appid) const {
     return joinPath(sharedHost(), appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
 }
@@ -733,6 +739,34 @@ void ProfilesDb::setPerfOverlay(bool on) {
     if (!db_.isObject()) db_ = Json::object();
     Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
     sub.set("perf_overlay", Json::boolean(on));
+    db_.set("_hud", std::move(sub));
+}
+
+bool ProfilesDb::hasAutoStart() const {
+    return db_.get("_hud").has("auto_start");
+}
+
+bool ProfilesDb::autoStart(bool defaultVal) const {
+    const Json& r = db_.get("_hud");
+    return r.has("auto_start") ? r.get("auto_start").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setAutoStart(bool on) {
+    if (!db_.isObject()) db_ = Json::object();
+    Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
+    sub.set("auto_start", Json::boolean(on));
+    db_.set("_hud", std::move(sub));
+}
+
+bool ProfilesDb::autoUpdate(bool defaultVal) const {
+    const Json& r = db_.get("_hud");
+    return r.has("auto_update") ? r.get("auto_update").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setAutoUpdate(bool on) {
+    if (!db_.isObject()) db_ = Json::object();
+    Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
+    sub.set("auto_update", Json::boolean(on));
     db_.set("_hud", std::move(sub));
 }
 

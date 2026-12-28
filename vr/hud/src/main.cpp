@@ -349,10 +349,13 @@ int runVr(const Options& o, char** argv) {
     std::string dataDir = defaultDataDir();
     std::string manifest = o.manifest.empty() ? joinPath(dataDir, "sf_vr_hud.vrmanifest") : o.manifest;
     std::string iconPath = o.iconPath.empty() ? joinPath(dataDir, "icon.png") : o.iconPath;
+    ProfilesDb bootDb(o.paths.profilesJson());
+    bootDb.load();
+    const bool wantAutoStart = bootDb.hasAutoStart() ? bootDb.autoStart(o.autoLaunch) : o.autoLaunch;
     if (isFile(manifest) && vr.fn.AddApplicationManifest) {
         ovr::EVRApplicationError ae = vr.fn.AddApplicationManifest(realPath(manifest).c_str(), false);
         if (ae != ovr::VRApplicationError_None) std::fprintf(stderr, "sf_vr_hud: AddApplicationManifest error %d\n", ae);
-        if (o.autoLaunch && vr.fn.SetApplicationAutoLaunch) vr.fn.SetApplicationAutoLaunch(kAppKey, true);
+        if (vr.fn.SetApplicationAutoLaunch) vr.fn.SetApplicationAutoLaunch(kAppKey, wantAutoStart);
         if (vr.fn.IdentifyApplication) vr.fn.IdentifyApplication(static_cast<uint32_t>(getpid()), kAppKey);
     }
 
@@ -365,9 +368,17 @@ int runVr(const Options& o, char** argv) {
     FontAtlas font;
     loadBestFont(font, o.font, o.paths.steamRoot);
     SteamCdpClient cdp(o.cdpUrl);
+    const char* noSysdEnv = std::getenv("SF_VR_HUD_NO_SYSTEMD");
+    const bool allowHostIntegration = !o.noWait && (!noSysdEnv || std::strcmp(noSysdEnv, "1") != 0);
+    HostServiceControlClient hostSvc;
+    CurlReleaseUpdateClient curlUpdater;
     int rc = 0;
+    bool wantRestartIntoUpdate = false;
+    std::string updatedBinaryPath;
     {
-        HudApp app(o.paths, &vr, o.noCdp ? nullptr : &cdp, true);
+        HudApp app(o.paths, &vr, o.noCdp ? nullptr : &cdp, true,
+                   allowHostIntegration ? &hostSvc : nullptr,
+                   allowHostIntegration ? &curlUpdater : nullptr);
         app.footerInfo = strfmt("%s \xC2\xB7 Vulkan \xC2\xB7 %s \xC2\xB7 %s", buildVersion(),
                                 gpu.deviceName.c_str(), fontLabel(font).c_str());
         if (!renderIconPng(gpu, font, app, 256, iconPath, err))
@@ -484,7 +495,7 @@ int runVr(const Options& o, char** argv) {
             submit(monoMs());  // seed the panel so the first dashboard open is never blank
 
             bool running = true;
-            while (running && !gStop) {
+            while (running && !gStop && !app.shouldUnload() && !app.shouldRestartIntoUpdate()) {
                 double now = monoMs();
                 if (o.exitAfterMs > 0 && now - start > o.exitAfterMs) break;
                 ovr::VREvent_t ev{};
@@ -618,6 +629,8 @@ int runVr(const Options& o, char** argv) {
                 }
                 usleep(ui.animating() || in.down ? 11000 : 16000);
             }
+            wantRestartIntoUpdate = app.shouldRestartIntoUpdate();
+            updatedBinaryPath = app.updatedBinaryPath();
             app.flushLive();
             if (perfOv && vr.fn.DestroyOverlay) vr.fn.DestroyOverlay(perfOv);
             if (perfRendererReady) perfRenderer.destroy();
@@ -632,6 +645,11 @@ int runVr(const Options& o, char** argv) {
     vr.shutdown();
     gpu.destroy();
     if (lockFd >= 0) close(lockFd);
+    if (wantRestartIntoUpdate && !updatedBinaryPath.empty() && isFile(updatedBinaryPath)) {
+        std::fprintf(stderr, "sf_vr_hud: restarting into updated binary %s\n", updatedBinaryPath.c_str());
+        execv(updatedBinaryPath.c_str(), argv);
+        std::fprintf(stderr, "sf_vr_hud: execv(%s) failed: %s\n", updatedBinaryPath.c_str(), std::strerror(errno));
+    }
     return rc;
 }
 

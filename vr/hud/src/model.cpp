@@ -325,11 +325,9 @@ bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const Tru
     pkt.magic   = kSfGazeBrokerMagic;
     pkt.version = kSfGazeBrokerVersion;
     pkt.seq     = (seq & ~1ULL) + 2ULL;
-    // Preserve true sensor exposure timestamp when fresh (< 80 ms); otherwise stamp current broker time
-    pkt.sampleMonoNs = (obs.sampleMonoNs != 0ULL && obs.sampleMonoNs <= nowNs + 20000000ULL &&
-                        (nowNs <= obs.sampleMonoNs || (nowNs - obs.sampleMonoNs) <= 80000000ULL))
-                           ? obs.sampleMonoNs
-                           : nowNs;
+    // Stamp broker liveness with current publish time (`nowNs`) so 15 Hz camera cadence (~83 ms between
+    // exposures) never trips the consumer's 100 ms broker heartbeat check (`kSfGazeBrokerMaxStaleNs`).
+    pkt.sampleMonoNs = nowNs;
     pkt.leftNdc[0]  = obs.leftNdc[0];  pkt.leftNdc[1]  = obs.leftNdc[1];
     pkt.rightNdc[0] = obs.rightNdc[0]; pkt.rightNdc[1] = obs.rightNdc[1];
     pkt.hwValid     = obs.valid ? 1u : 0u;

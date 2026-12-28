@@ -392,6 +392,14 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         const bool leftOk  = (raw.validWeight[0] >= 0.55f);
         const bool rightOk = (raw.validWeight[1] >= 0.55f);
         if (!leftOk && !rightOk) {
+            // Natural human blink hold (~160 ms) ONLY while `/dev/shm/eye-server.mmap` is actively streaming (`snapOk`):
+            // keeps foveal ring steady across brief blinks without lingering when HMD comes off!
+            if (lastValidTrustedObs_.valid && lastValidBlinkHoldNs_ != 0ULL &&
+                nowNs >= lastValidBlinkHoldNs_ && (nowNs - lastValidBlinkHoldNs_) <= 160000000ULL) {
+                out = lastValidTrustedObs_;
+                out.calibEpoch = passiveEyeCalib_.calibEpoch;
+                return true;
+            }
             out.valid = false;
             out.forceNeutral = true;
             out.confidencePct = 0u;
@@ -469,6 +477,8 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         out.protectionMarginDeg = passiveEyeCalib_.protectionMarginDeg() + ((leftOk && rightOk) ? 0.0f : 1.5f);
         out.confidencePct = passiveEyeCalib_.confidencePercent();
         out.valid = true;
+        lastValidTrustedObs_ = out;
+        lastValidBlinkHoldNs_ = nowNs;
         return true;
     }
 

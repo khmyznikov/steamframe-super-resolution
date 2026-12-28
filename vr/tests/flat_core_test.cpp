@@ -221,8 +221,9 @@ int main() {
         writeSyntheticEyeMmap(mmapBuf, /*lock=*/0, /*seq=*/0u, 100.0, rawL, rawR, calCleanL, calCleanR);
         CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100005000000ULL, rawOut));
         writeSyntheticEyeMmap(mmapBuf, /*lock=*/0, /*seq=*/10u, 100.0, rawL, rawR, calCleanL, calCleanR);
-        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100006000000ULL, rawOut)); // 6 ms age -> fresh!
-        CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100080000000ULL, rawOut)); // 80 ms age -> stale!
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100006000000ULL, rawOut));  // 6 ms age -> fresh!
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100083000000ULL, rawOut));  // 83 ms 15 Hz Theater peak age -> fresh!
+        CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100220000000ULL, rawOut)); // 220 ms HMD-off age -> stale!
 
         // 8b. Exact Usercal-poisoning invariance (`d(q_SRL) / d(theta_Valve) == 0`):
         // Corrupt Valve's `cal_L_dir` / `cal_R_dir` by +10 deg vertical pitch + -6 deg yaw (simulating controller clicks)

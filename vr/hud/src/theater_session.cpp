@@ -374,7 +374,7 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
         if (newSensorSample) {
             if (active_.hasPrevGaze && obsNs > active_.prevGazeNs) {
                 double dt = static_cast<double>(obsNs - active_.prevGazeNs) * 1e-9;
-                if (dt >= 0.0012 && dt <= 0.060) {
+                if (dt >= 0.0012 && dt <= 0.120) {
                     float invDt = static_cast<float>(1.0 / dt);
                     active_.velVec[0] = 0.45f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.55f * active_.velVec[0];
                     active_.velVec[1] = 0.45f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.55f * active_.velVec[1];

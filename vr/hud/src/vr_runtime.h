@@ -131,6 +131,8 @@ private:
     uint64_t eyeServerIno_ = 0;
     uint64_t lastEyeMmapProbeNs_ = 0;
     uint64_t lastFreshEyeSampleNs_ = 0;
+    uint64_t lastValidBlinkHoldNs_ = 0;
+    TrustedGazeObservation lastValidTrustedObs_{};
     float lastTheaterDistM_ = 0.0f;
     uint64_t lastTheaterDistNs_ = 0;
     SfPoseHistoryRing poseRing_{};

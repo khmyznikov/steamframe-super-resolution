@@ -18,7 +18,9 @@ static constexpr size_t   kSfEyeServerOffS2CMutexLock = 0x008u; // glibc pthread
 static constexpr size_t   kSfEyeServerOffS2CSeq       = 0x038u; // uint32_t sequence incremented inside S2C mutex
 static constexpr size_t   kSfEyeServerOffS2CPayload   = 0x157u; // unaligned start of 0xebc-byte S2C gaze payload
 static constexpr size_t   kSfEyeServerReadSliceBytes  = 168u;   // covers +0..+160 (version, tsMono, cal, raw, valid, sigmas)
-static constexpr uint64_t kSfEyeServerMaxStaleNs      = 65000000ULL; // 65 ms freshness cutoff (stops immediately on HMD-off)
+// SteamVR throttles `/dev/shm/eye-server.mmap` to 15.0 Hz (66.67 ms period, ~83 ms peak age) in 2D Theater mode;
+// 180 ms (~2.5 frames at 15 Hz) prevents 15 Hz strobing while still cutting off cleanly within <0.18s of HMD-off!
+static constexpr uint64_t kSfEyeServerMaxStaleNs      = 180000000ULL;
 
 // Freestanding math helpers (zero libm PLT dependencies).
 static constexpr float kSfPi     = 3.14159265358979323846f;

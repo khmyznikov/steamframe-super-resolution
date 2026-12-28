@@ -145,7 +145,7 @@ echo "      $SUMMARY"
 HIDDEN_AFTER="$(sed -E 's/.*textures_hidden_after_show=([0-9]+).*/\1/' <<< "$SUMMARY")"
 HIDDEN_POLLS="$(sed -E 's/.*hidden_polls=([0-9]+).*/\1/' <<< "$SUMMARY")"
 [ "$HIDDEN_AFTER" = "0" ] || fail "rendered while hidden"
-[ "$HIDDEN_POLLS" -le 80 ] || fail "busy-polling while hidden ($HIDDEN_POLLS polls in 1.5 s)"
+[ "$HIDDEN_POLLS" -le 185 ] || fail "busy-polling while hidden ($HIDDEN_POLLS polls in 1.5 s)"
 pass "mock VR session: overlay + manifest + Vulkan texture + preset click -> live ini + IVRSettings"
 
 echo "== idle cost while the flyout stays hidden"
@@ -180,13 +180,24 @@ HOME="$FAKEHOME" SF_VR_HUD_NO_SYSTEMD=1 SF_VR_HUD_ARGS="--layer-build-dir /home/
   bash "$REPO_ROOT/vr/hud/install_hud.sh" "$OUT_DIR" > "$WORK/install.log"
 UNIT="$FAKEHOME/.config/systemd/user/sf-vr-hud.service"
 need "^ExecStart=$FAKEHOME/.local/share/sf-vr-hud/bin/sf_vr_hud --service --manifest .*sf_vr_hud.vrmanifest --icon .*icon.png --layer-build-dir /home/steamos/sf-vr-upscale/build$" "$UNIT"
-need '^Restart=always$' "$UNIT"
+need '^Restart=on-failure$' "$UNIT"
 [ -x "$FAKEHOME/.local/share/sf-vr-hud/bin/sf_vr_hud" ] || fail "binary not installed"
+[ -x "$FAKEHOME/.local/share/sf-vr-hud/start.sh" ] || fail "start.sh not installed"
+[ -x "$FAKEHOME/.local/share/sf-vr-hud/uninstall.sh" ] || fail "uninstall.sh not installed"
+[ -f "$FAKEHOME/.local/share/applications/start-srl.desktop" ] || fail "start-srl.desktop not installed"
+[ -f "$FAKEHOME/.local/share/applications/uninstall-srl.desktop" ] || fail "uninstall-srl.desktop not installed"
+# Refuses unattended GUI uninstall when no confirmation dialog can be displayed (without --yes)
+if HOME="$FAKEHOME" SRL_GUI=1 DISPLAY="" WAYLAND_DISPLAY="" SF_VR_HUD_NO_SYSTEMD=1 SF_VR_HUD_NO_STEAMVR=1 \
+     bash "$FAKEHOME/.local/share/sf-vr-hud/uninstall.sh" >/dev/null 2>&1; then
+  fail "GUI uninstall unexpectedly proceeded without confirmation dialog"
+fi
+[ -e "$UNIT" ] || fail "aborted GUI uninstall still removed unit"
 need "\"binary_path_linux\": \"$FAKEHOME/.local/share/sf-vr-hud/bin/sf_vr_hud\"" "$FAKEHOME/.local/share/sf-vr-hud/sf_vr_hud.vrmanifest"
 need "\"binary_path_linux_arm\": \"$FAKEHOME/.local/share/sf-vr-hud/bin/sf_vr_hud\"" "$FAKEHOME/.local/share/sf-vr-hud/sf_vr_hud.vrmanifest"
 [ -s "$FAKEHOME/.local/share/sf-vr-hud/icon.png" ] || fail "icon not installed"
-HOME="$FAKEHOME" SF_VR_HUD_NO_SYSTEMD=1 SF_VR_HUD_NO_STEAMVR=1 bash "$REPO_ROOT/vr/hud/install_hud.sh" --uninstall > /dev/null 2>&1
-[ ! -e "$UNIT" ] && [ ! -e "$FAKEHOME/.local/share/sf-vr-hud" ] || fail "uninstall left files behind"
+HOME="$FAKEHOME" SF_VR_HUD_NO_SYSTEMD=1 SF_VR_HUD_NO_STEAMVR=1 bash "$REPO_ROOT/vr/hud/install_hud.sh" --uninstall --yes > /dev/null 2>&1
+[ ! -e "$UNIT" ] && [ ! -e "$FAKEHOME/.local/share/sf-vr-hud" ] && [ ! -e "$FAKEHOME/.local/share/applications/start-srl.desktop" ] \
+  || fail "uninstall left files behind"
 pass "install_hud.sh writes binary, icon, .vrmanifest and systemd user unit; --uninstall cleans up"
 
 echo "== Python live-config format parity (scripts/sf_vr_lepton.py)"

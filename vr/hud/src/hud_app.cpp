@@ -3296,10 +3296,11 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
 
     rowLabelInfo(ui, "settings.unload.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Unload app",
                  "Stop & Unload SRL Daemon",
-                 "Closes the Upscaler dashboard overlay and stops the background sf_vr_hud daemon immediately. "
-                 "All per-game profiles, Launch Options, and SteamVR settings remain untouched.");
+                 "Closes the Upscaler dashboard overlay and stops the background sf_vr_hud daemon immediately "
+                 "without reverting any per-game settings. Launch 'SteamFrame Super Resolution (SRL)' from the "
+                 "Desktop Application Launcher anytime to start it again.");
     ui.dl.textIn(ui.font, Rect{daemonCard.x + x0 + lw, y + 2.0f, daemonCard.w - x0 - lw - 210.0f, 44.0f}, kSmall, t.dim,
-                 "Stops background activity now without reverting any game settings.", Align::Left);
+                 "Stops daemon now (settings kept). Start again via 'SRL' in Apps.", Align::Left);
     Rect unloadBtn{daemonCard.right() - 190.0f, y + 2.0f, 168.0f, 44.0f};
     if (button(ui, "settings.unload", unloadBtn, "Unload App", false, !unloadRequested_)) {
         unloadApp();

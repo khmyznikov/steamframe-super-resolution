@@ -137,11 +137,51 @@ if [ -n "$STRIP_TOOL" ]; then
     "$PKG_DIR/layers/libVkLayer_SF_vr_flat_vrs.so" || true
 fi
 
-# ---- Write clean user-space uninstaller ----
+# ---- Write clean user-space uninstaller (with mandatory GUI / TTY confirmation unless --yes) ----
 cat > "$PKG_DIR/uninstall.sh" <<'UNINSTALL_EOF'
 #!/usr/bin/env bash
 # Uninstall SteamFrame Super Resolution Layer (SRL) from user space (zero sudo required).
 set -euo pipefail
+
+ASSUME_YES="${SRL_ASSUME_YES:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes) ASSUME_YES=1 ;;
+  esac
+done
+
+if [ "$ASSUME_YES" != "1" ]; then
+  if [ "${SRL_GUI:-0}" = "1" ]; then
+    PROMPT_MSG="Are you sure you want to uninstall SteamFrame Super Resolution Layer (SRL)?
+
+• Stops and removes the SRL background daemon & VR Dashboard icon
+• Restores all VR and Flat games back to 100% stock Steam / SteamVR settings
+• Removes installed SRL layers and saved profiles"
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+      if ! kdialog --title "Uninstall SteamFrame Super Resolution?" \
+           --warningyesno "$PROMPT_MSG" --yes-label "Uninstall SRL" --no-label "Cancel" 2>/dev/null; then
+        echo "Uninstall cancelled."
+        exit 0
+      fi
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+      if ! zenity --question --title="Uninstall SteamFrame Super Resolution?" \
+           --ok-label="Uninstall SRL" --cancel-label="Cancel" --text="$PROMPT_MSG" 2>/dev/null; then
+        echo "Uninstall cancelled."
+        exit 0
+      fi
+    else
+      echo "Refusing unattended GUI uninstall without confirmation dialog (pass --yes to force)." >&2
+      exit 1
+    fi
+  elif [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && [ -t 0 ]; then
+    printf "Are you sure you want to uninstall SteamFrame Super Resolution (SRL) and restore all games to stock? [y/N]: "
+    read -r reply || reply=""
+    case "$reply" in
+      [yY]|[yY][eE][sS]) ;;
+      *) echo "Uninstall cancelled."; exit 0 ;;
+    esac
+  fi
+fi
 
 REAL_XDG="/run/user/$(id -u)"
 host_systemctl() {
@@ -187,9 +227,11 @@ rm -f \
 rm -rf "$STEAM_ROOT/logs/sf-vr-openxr" "$PREFIX"
 if [ "${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
   host_systemctl daemon-reload 2>/dev/null || true
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+  command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
 
-msg="SteamFrame Super Resolution Layer (SRL) has been uninstalled."
+msg="SteamFrame Super Resolution Layer (SRL) has been uninstalled and all games were restored to stock."
 echo "$msg"
 if [ "${SRL_GUI:-0}" = "1" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
   kdialog --title "SRL Uninstalled" --msgbox "$msg" 2>/dev/null || true
@@ -357,31 +399,64 @@ fi
 "\$PREFIX/bin/sf_vr_hud" --write-manifest "\$PREFIX/sf_vr_hud.vrmanifest" \
   --binary "\$PREFIX/bin/sf_vr_hud" --icon "\$PREFIX/icon.png" >/dev/null
 
-# Add Desktop Mode Application Launcher entries for 1-click Start & Uninstall
+# Add Desktop Mode Application Launcher entries for 1-click Start & Confirmed Uninstall
+cat > "\$PREFIX/start.sh.tmp" <<'START_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+PREFIX="\${SF_VR_HUD_PREFIX:-\$HOME/.local/share/sf-vr-hud}"
+REAL_XDG="/run/user/\$(id -u)"
+host_systemctl() {
+  if [ -S "\$REAL_XDG/bus" ]; then
+    XDG_RUNTIME_DIR="\$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=\$REAL_XDG/bus" systemctl --user "\$@"
+  else
+    systemctl --user "\$@"
+  fi
+}
+if command -v systemctl >/dev/null 2>&1 && [ -f "\$HOME/.config/systemd/user/sf-vr-hud.service" ]; then
+  host_systemctl start sf-vr-hud.service
+else
+  nohup "\$PREFIX/bin/sf_vr_hud" --service --manifest "\$PREFIX/sf_vr_hud.vrmanifest" --icon "\$PREFIX/icon.png" --layer-build-dir "\$PREFIX/layers" >/dev/null 2>&1 &
+fi
+if [ "\${SRL_GUI:-0}" = "1" ] && [ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+  kdialog --title "SRL Active" --passivepopup "SteamFrame Super Resolution (SRL) is running — open the SteamVR Dashboard in VR and select 'Upscaler'." 5 2>/dev/null || true
+fi
+START_EOF
+chmod 0755 "\$PREFIX/start.sh.tmp"
+mv -f "\$PREFIX/start.sh.tmp" "\$PREFIX/start.sh"
+
 mkdir -p "\$APP_DIR"
 cat > "\$APP_DIR/start-srl.desktop.tmp" <<DESK_START
 [Desktop Entry]
 Type=Application
-Name=Start SRL (SteamFrame Super Resolution)
-Comment=Start the SteamFrame Super Resolution dashboard overlay & daemon
-Exec=bash -c 'REAL_XDG="/run/user/\$(id -u)"; if [ -S "\$REAL_XDG/bus" ]; then XDG_RUNTIME_DIR="\$REAL_XDG" DBUS_SESSION_BUS_ADDRESS="unix:path=\$REAL_XDG/bus" systemctl --user start sf-vr-hud.service; else systemctl --user start sf-vr-hud.service; fi'
+Name=SteamFrame Super Resolution (SRL)
+GenericName=Start SRL VR Upscaler
+Comment=Start the SteamFrame Super Resolution VR Dashboard overlay & daemon
+Exec=env SRL_GUI=1 "\$PREFIX/start.sh"
 Icon=\$PREFIX/icon.png
 Terminal=false
-Categories=Utility;
+Categories=Utility;Game;
+Keywords=SRL;Upscaler;VR;Super Resolution;SteamVR;
 DESK_START
+chmod 0755 "\$APP_DIR/start-srl.desktop.tmp"
 mv -f "\$APP_DIR/start-srl.desktop.tmp" "\$APP_DIR/start-srl.desktop"
 
 cat > "\$APP_DIR/uninstall-srl.desktop.tmp" <<DESK
 [Desktop Entry]
 Type=Application
-Name=Uninstall SRL (SteamFrame Super Resolution)
+Name=Uninstall SRL
 Comment=Restore stock VR settings and remove SteamFrame Super Resolution Layer
 Exec=env SRL_GUI=1 "\$PREFIX/uninstall.sh"
 Icon=\$PREFIX/icon.png
 Terminal=false
 Categories=Utility;
+Keywords=SRL;Uninstall;Upscaler;VR;
 DESK
+chmod 0755 "\$APP_DIR/uninstall-srl.desktop.tmp"
 mv -f "\$APP_DIR/uninstall-srl.desktop.tmp" "\$APP_DIR/uninstall-srl.desktop"
+if [ "\${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ]; then
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "\$APP_DIR" >/dev/null 2>&1 || true
+  command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+fi
 
 cat > "\$UNIT.tmp" <<UNIT_EOF
 [Unit]

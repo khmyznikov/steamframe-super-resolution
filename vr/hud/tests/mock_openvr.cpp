@@ -375,7 +375,12 @@ __attribute__((visibility("default"))) void VR_ShutdownInternal() {
     gLog = nullptr;
 }
 
-__attribute__((visibility("default"))) bool VR_IsInterfaceVersionValid(const char*) { return true; }
+__attribute__((visibility("default"))) bool VR_IsInterfaceVersionValid(const char* v) {
+    if (!v) return false;
+    std::string s(v);
+    return s == kIVROverlayVersion || s == kIVRApplicationsVersion || s == kIVRSettingsVersion ||
+           s == kIVRCompositorVersion || s == kIVRSystemVersion;
+}
 
 __attribute__((visibility("default"))) void* VR_GetGenericInterface(const char* name, EVRInitError* err) {
     std::string n = name;

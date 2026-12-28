@@ -291,7 +291,8 @@ static constexpr uint32_t kMaxImages        = 1024u;
 static constexpr uint32_t kMaxImageViews    = 4096u;
 static constexpr uint32_t kMaxCmdPools      = 256u;
 static constexpr uint32_t kMaxCmdBuffers    = 1024u;
-static constexpr uint32_t kMaxRateResources = 32u;
+static constexpr uint32_t kMaxRateResources = 64u;
+static constexpr uint32_t kMaxCbExtents     = 4u;
 static constexpr uint32_t kMaxSwapImages    = 16u;
 static constexpr uint32_t kNumTsPairs       = 32u;
 static constexpr VkDeviceSize kDebugUboStride = 256u;
@@ -362,7 +363,7 @@ struct CmdBufMeta {
     bool            oneTimeSubmit = false;
     bool            drewDebugRing = false;
     uint64_t        recordingGen = 0ULL;
-    int32_t         boundResIdx = -1;
+    int32_t         boundResIdx[kMaxCbExtents] = {-1, -1, -1, -1};
     int32_t         tsPairSlot = -1;
     VkImageView     activeSwapView = VK_NULL_HANDLE;
     VkImage         activeSwapImage = VK_NULL_HANDLE;
@@ -591,19 +592,22 @@ static uint32_t findMemoryType(const VkPhysicalDeviceMemoryProperties& mp, uint3
 }
 
 static void releaseCmdBufResourceLocked(DeviceSlot& d, CmdBufMeta& cbm) {
-    if (cbm.boundResIdx >= 0 && static_cast<uint32_t>(cbm.boundResIdx) < kMaxRateResources) {
-        FlatRateResource& r = d.resources[cbm.boundResIdx];
-        if (r.ownerCb == cbm.cb && r.ownerGen == cbm.recordingGen) {
-            r.inUse = false;
-            r.submitted = false;
-            r.needVrsMap = false;
-            r.needDebugUbo = false;
-            r.ownerCb = VK_NULL_HANDLE;
-            r.ownerPool = VK_NULL_HANDLE;
-            r.ownerGen = 0ULL;
+    for (uint32_t s = 0; s < kMaxCbExtents; ++s) {
+        int32_t idx = cbm.boundResIdx[s];
+        if (idx >= 0 && static_cast<uint32_t>(idx) < kMaxRateResources) {
+            FlatRateResource& r = d.resources[idx];
+            if (r.ownerCb == cbm.cb && r.ownerGen == cbm.recordingGen) {
+                r.inUse = false;
+                r.submitted = false;
+                r.needVrsMap = false;
+                r.needDebugUbo = false;
+                r.ownerCb = VK_NULL_HANDLE;
+                r.ownerPool = VK_NULL_HANDLE;
+                r.ownerGen = 0ULL;
+            }
         }
+        cbm.boundResIdx[s] = -1;
     }
-    cbm.boundResIdx = -1;
     cbm.drewDebugRing = false;
     cbm.activeSwapView = VK_NULL_HANDLE;
     cbm.activeSwapImage = VK_NULL_HANDLE;
@@ -623,6 +627,18 @@ static void destroyRateResourceLocked(DeviceSlot& d, FlatRateResource& r) {
 static int32_t acquireRateResourceLocked(
     DeviceSlot& d, CmdBufMeta& cbm, uint32_t renderW, uint32_t renderH
 ) {
+    // Check if this command buffer already owns a resource for (renderW, renderH)
+    int32_t freeCbSlot = -1;
+    for (uint32_t s = 0; s < kMaxCbExtents; ++s) {
+        int32_t bi = cbm.boundResIdx[s];
+        if (bi >= 0 && static_cast<uint32_t>(bi) < kMaxRateResources &&
+            d.resources[bi].allocated && d.resources[bi].renderW == renderW && d.resources[bi].renderH == renderH) {
+            return bi;
+        }
+        if (bi < 0 && freeCbSlot < 0) freeCbSlot = static_cast<int32_t>(s);
+    }
+    if (freeCbSlot < 0) return -1;
+
     uint32_t rateW = 0u, rateH = 0u;
     sfFlatVrsRateExtent(renderW, renderH, rateW, rateH);
     if (rateW == 0u || rateH == 0u) return -1;
@@ -641,7 +657,7 @@ static int32_t acquireRateResourceLocked(
             r.ownerCb = cbm.cb;
             r.ownerPool = cbm.pool;
             r.ownerGen = cbm.recordingGen;
-            cbm.boundResIdx = static_cast<int32_t>(i);
+            cbm.boundResIdx[freeCbSlot] = static_cast<int32_t>(i);
             return static_cast<int32_t>(i);
         }
         if (!r.allocated && freeSlot < 0) freeSlot = static_cast<int32_t>(i);
@@ -763,7 +779,7 @@ static int32_t acquireRateResourceLocked(
     nr.ownerPool = cbm.pool;
     nr.ownerGen = cbm.recordingGen;
     d.resources[idx] = nr;
-    cbm.boundResIdx = idx;
+    cbm.boundResIdx[freeCbSlot] = idx;
 
     uint32_t usedCnt = 0u;
     for (uint32_t i = 0; i < kMaxRateResources; ++i) {
@@ -2416,10 +2432,7 @@ static void maybeDrawDebugRingOnTransferredSwapchain(
         }
         if (sIdx < 0 || !ensureDebugRingPipelineLocked(*d, d->swapchainFormat)) return;
 
-        int32_t rIdx = cbm->boundResIdx;
-        if (rIdx < 0) {
-            rIdx = acquireRateResourceLocked(*d, *cbm, d->swapchainW, d->swapchainH);
-        }
+        int32_t rIdx = acquireRateResourceLocked(*d, *cbm, d->swapchainW, d->swapchainH);
         if (rIdx < 0 || static_cast<uint32_t>(rIdx) >= kMaxRateResources ||
             !ensureResourceDebugDescriptorSetLocked(*d, d->resources[rIdx])) {
             return;
@@ -2647,12 +2660,48 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             const bool isResuming   = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0u;
             const bool isSuspending = (pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT) != 0u;
 
+            auto isSingle2DView = [](const ViewMeta* vm) -> bool {
+                if (!vm) return false;
+                if (vm->type != VK_IMAGE_VIEW_TYPE_2D && vm->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return false;
+                if (vm->samples != VK_SAMPLE_COUNT_1_BIT || vm->baseMip != 0u) return false;
+                if (vm->layerCount != 1u && vm->layerCount != VK_REMAINING_ARRAY_LAYERS) return false;
+                return true;
+            };
+            auto isHdrSceneFloatFormat = [](VkFormat fmt) -> bool {
+                switch (fmt) {
+                    case VK_FORMAT_R16_SFLOAT:
+                    case VK_FORMAT_R16G16_SFLOAT:
+                    case VK_FORMAT_R16G16B16_SFLOAT:
+                    case VK_FORMAT_R16G16B16A16_SFLOAT:
+                    case VK_FORMAT_R32_SFLOAT:
+                    case VK_FORMAT_R32G32_SFLOAT:
+                    case VK_FORMAT_R32G32B32A32_SFLOAT:
+                    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+                    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+
             bool hasValidDepth = (pRenderingInfo->pDepthAttachment != nullptr &&
                                   pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
                                   pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE);
+            // Also include offscreen floating-point HDR scene passes (UE4/UE5 Deferred Lighting, SSR, SSAO,
+            // Volumetric Clouds/Fog, Sky Atmosphere) while keeping 8-bit/10-bit UNORM/SRGB & swapchain UI at 1x1!
+            bool isHdrOffscreenScene = false;
+            if (!hasValidDepth && pRenderingInfo->pStencilAttachment == nullptr &&
+                pRenderingInfo->colorAttachmentCount >= 1u && pRenderingInfo->pColorAttachments != nullptr &&
+                pRenderingInfo->pColorAttachments[0].imageView != VK_NULL_HANDLE &&
+                pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE) {
+                const ViewMeta* cvm0 = findViewLocked(*d, pRenderingInfo->pColorAttachments[0].imageView);
+                if (cvm0 && !cvm0->isSwapchain && isSingle2DView(cvm0) && isHdrSceneFloatFormat(cvm0->format)) {
+                    isHdrOffscreenScene = true;
+                }
+            }
             bool flagsClean = (pRenderingInfo->flags & ~allowedFlags) == 0u;
 
-            if (!hasValidDepth) d->rejNoDepth++;
+            if (!hasValidDepth && !isHdrOffscreenScene) d->rejNoDepth++;
             else if (!extentMatchesScene || pRenderingInfo->renderArea.offset.x != 0 || pRenderingInfo->renderArea.offset.y != 0) d->rejExtent++;
             else if (!flagsClean) d->rejFlags++;
             else if (!pNextClean) d->rejPNext++;
@@ -2667,21 +2716,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                       pRenderingInfo->viewMask == 0u &&
                       pRenderingInfo->colorAttachmentCount >= 1u &&
                       pRenderingInfo->pColorAttachments != nullptr &&
-                      hasValidDepth;
-
-            auto isSingle2DView = [](const ViewMeta* vm) -> bool {
-                if (!vm) return false;
-                if (vm->type != VK_IMAGE_VIEW_TYPE_2D && vm->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return false;
-                if (vm->samples != VK_SAMPLE_COUNT_1_BIT || vm->baseMip != 0u) return false;
-                if (vm->layerCount != 1u && vm->layerCount != VK_REMAINING_ARRAY_LAYERS) return false;
-                return true;
-            };
+                      (hasValidDepth || isHdrOffscreenScene);
 
             if (ok) {
-                const ViewMeta* dvm = findViewLocked(*d, pRenderingInfo->pDepthAttachment->imageView);
-                if (!isSingle2DView(dvm)) {
-                    ok = false;
-                    d->rejView++;
+                if (hasValidDepth) {
+                    const ViewMeta* dvm = findViewLocked(*d, pRenderingInfo->pDepthAttachment->imageView);
+                    if (!isSingle2DView(dvm)) {
+                        ok = false;
+                        d->rejView++;
+                    }
                 }
                 for (uint32_t c = 0; ok && c < pRenderingInfo->colorAttachmentCount; ++c) {
                     const VkRenderingAttachmentInfo& ca = pRenderingInfo->pColorAttachments[c];
@@ -2709,8 +2752,6 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                                          d->cfg.mode == SF_FLAT_MODE_THEATER_VRS);
                     if (activeInject) {
                         if (isResuming) {
-                            // Vulkan spec VUID-VkRenderingInfo-flags-06073 & VUID-vkCmdCopyBufferToImage-suspended:
-                            // Resumed slice must bind the exact same VkImageView as the suspending slice with NO transfer barriers!
                             int32_t sIdx = d->suspendedResIdx;
                             if (sIdx >= 0 && static_cast<uint32_t>(sIdx) < kMaxRateResources &&
                                 d->resources[sIdx].allocated &&
@@ -2725,10 +2766,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                                 d->suspendedResIdx = -1;
                             }
                         } else {
-                            int32_t rIdx = cbm->boundResIdx;
-                            if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
-                                d->resources[rIdx].renderW == extW &&
-                                d->resources[rIdx].renderH == extH) {
+                            int32_t rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
+                            if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources) {
                                 FlatRateResource& res = d->resources[rIdx];
                                 if (!res.needVrsMap) {
                                     res.needVrsMap = true;
@@ -2743,22 +2782,6 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                                 else d->suspendedResIdx = -1;
                                 d->selectedInstances++;
                                 strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
-                            } else if (rIdx < 0) {
-                                rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
-                                if (rIdx >= 0) {
-                                    FlatRateResource& res = d->resources[rIdx];
-                                    res.needVrsMap = true;
-                                    rateImg = res.image;
-                                    rateView = res.view;
-                                    stageBuf = res.stagingBuf;
-                                    rateW = res.rateW;
-                                    rateH = res.rateH;
-                                    needUploadBarriers = true;
-                                    if (isSuspending) d->suspendedResIdx = rIdx;
-                                    else d->suspendedResIdx = -1;
-                                    d->selectedInstances++;
-                                    strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
-                                }
                             }
                         }
                     } else if (d->cfg.enabled && d->cfg.mode == SF_FLAT_MODE_OBSERVE) {
@@ -2871,10 +2894,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
 
                 if (d->cfg.enabled && d->cfg.debug && !cbm->drewDebugRing &&
                     ensureDebugRingPipelineLocked(*d, sf)) {
-                    int32_t rIdx = cbm->boundResIdx;
-                    if (rIdx < 0) {
-                        rIdx = acquireRateResourceLocked(*d, *cbm, sw, sh);
-                    }
+                    int32_t rIdx = acquireRateResourceLocked(*d, *cbm, sw, sh);
                     if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
                         ensureResourceDebugDescriptorSetLocked(*d, d->resources[rIdx])) {
                         FlatRateResource& res = d->resources[rIdx];
@@ -2946,7 +2966,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
     }
 }
 
-static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, uint64_t submitMonoNs) {
+static void populateOneRateResource(
+    DeviceSlot& d, int32_t resIdx, VkCommandBuffer cb, uint64_t submitMonoNs
+) {
     uint8_t* mapped = nullptr;
     VkDeviceMemory stageMem = VK_NULL_HANDLE;
     VkDeviceSize allocBytes = 0u;
@@ -2963,12 +2985,8 @@ static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, ui
 
     {
         LockGuard lk(gLock);
-        CmdBufMeta* cbm = findCmdBufLocked(d, cb);
-        if (cbm && cbm->tsPairSlot >= 0 && static_cast<uint32_t>(cbm->tsPairSlot) < kNumTsPairs) {
-            d.tsSubmitted[cbm->tsPairSlot] = true;
-        }
-        if (!cbm || cbm->boundResIdx < 0 || static_cast<uint32_t>(cbm->boundResIdx) >= kMaxRateResources) return;
-        FlatRateResource& r = d.resources[cbm->boundResIdx];
+        if (resIdx < 0 || static_cast<uint32_t>(resIdx) >= kMaxRateResources) return;
+        FlatRateResource& r = d.resources[resIdx];
         if (!r.allocated || !r.inUse || r.submitted || r.ownerCb != cb) return;
         r.submitted = true;
         mapped = r.mapped;
@@ -3087,6 +3105,22 @@ static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, ui
         if (usedFallBack && cfg.mode == SF_FLAT_MODE_THEATER_VRS) {
             strncpy(d.statusReason, "gaze_unavailable_1x1", sizeof(d.statusReason) - 1);
         }
+    }
+}
+
+static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, uint64_t submitMonoNs) {
+    int32_t idxs[kMaxCbExtents] = {-1, -1, -1, -1};
+    {
+        LockGuard lk(gLock);
+        CmdBufMeta* cbm = findCmdBufLocked(d, cb);
+        if (!cbm) return;
+        if (cbm->tsPairSlot >= 0 && static_cast<uint32_t>(cbm->tsPairSlot) < kNumTsPairs) {
+            d.tsSubmitted[cbm->tsPairSlot] = true;
+        }
+        for (uint32_t s = 0; s < kMaxCbExtents; ++s) idxs[s] = cbm->boundResIdx[s];
+    }
+    for (uint32_t s = 0; s < kMaxCbExtents; ++s) {
+        if (idxs[s] >= 0) populateOneRateResource(d, idxs[s], cb, submitMonoNs);
     }
 }
 

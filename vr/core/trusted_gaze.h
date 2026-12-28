@@ -461,8 +461,8 @@ struct SfPassiveEyeCalibrator {
             for (int c = 0; c < 4; ++c) cov[r][c] = 0.0;
         const double sa = sigmaAlphaDeg * static_cast<double>(kSfDeg2Rad);
         const double sb = sigmaBetaDeg  * static_cast<double>(kSfDeg2Rad);
-        const double sg = 0.025; // ~2.5% log-gain prior std
-        const double sr = 1.5 * static_cast<double>(kSfDeg2Rad);
+        const double sg = 0.020; // ~2.0% log-gain prior std
+        const double sr = 1.2 * static_cast<double>(kSfDeg2Rad);
         cov[0][0] = sa * sa;
         cov[1][1] = sb * sb;
         cov[2][2] = sg * sg;
@@ -470,16 +470,16 @@ struct SfPassiveEyeCalibrator {
     }
 
     void resetAll() {
-        diffInitialized = false;
+        diffInitialized = true;
         calibEpoch++;
         lastSeq = 0u;
         lastSampleNs = 0ULL;
         alphaDiff = 0.0f;
         betaDiff = 0.0f;
-        varAlphaDiff = 0.04f;
-        varBetaDiff = 0.04f;
+        varAlphaDiff = 0.0004f; // ~1.1 deg factory-calibrated differential prior
+        varBetaDiff = 0.0004f;
         x[0] = x[1] = x[2] = x[3] = 0.0f;
-        initPriorCovariance(1.8, 2.0);
+        initPriorCovariance(1.1, 1.2);
         hasRefOrig = false;
         origShiftStreak = 0u;
         epiResidualStreak = 0u;
@@ -492,9 +492,9 @@ struct SfPassiveEyeCalibrator {
     // Preserves anatomical differential kappa prior while inflating common-mode uncertainty & bumping epoch.
     void onFitChanged() {
         calibEpoch++;
-        initPriorCovariance(1.8, 2.2);
-        varAlphaDiff = (varAlphaDiff < 0.0004f) ? 0.0004f : varAlphaDiff;
-        varBetaDiff  = (varBetaDiff  < 0.0004f) ? 0.0004f : varBetaDiff;
+        initPriorCovariance(1.2, 1.4);
+        varAlphaDiff = (varAlphaDiff < 0.0003f) ? 0.0003f : varAlphaDiff;
+        varBetaDiff  = (varBetaDiff  < 0.0003f) ? 0.0003f : varBetaDiff;
         fixCount = 0u;
         origShiftStreak = 0u;
         epiResidualStreak = 0u;
@@ -956,7 +956,10 @@ struct SfPassiveEyeCalibrator {
             }
         }
 
-        // 2. Differential binocular calibration (betaDiff via exact stereo epipolar; alphaDiff via vergence depth)
+        // 2. Differential binocular refinement on top of CDSP factory calibration:
+        //    `rawDir` in `/dev/shm/eye-server.mmap` already carries factory calibration + live vergence (B / Z).
+        //    Only update differential offsets on mid/far fixations (`dRotX < 0.085 rad`, Z > ~0.75 m) so glancing
+        //    at a close controller (~0.35-0.50 m) is never mistaken for horizontal kappa drift!
         const float zLx = sample.rawDir[0][0] / (-sample.rawDir[0][2]);
         const float zLy = sample.rawDir[0][1] / (-sample.rawDir[0][2]);
         const float zRx = sample.rawDir[1][0] / (-sample.rawDir[1][2]);
@@ -973,34 +976,30 @@ struct SfPassiveEyeCalibrator {
         const float targetDispX = B / refD; // Left eye nasal (+X) minus Right eye nasal (-X)
         const float measBetaDiff  = -0.5f * dRotY;
         const float measAlphaDiff =  0.5f * (targetDispX - dRotX);
+        const float kMaxDiffRad   =  3.0f * kSfDeg2Rad;
 
-        if (__builtin_fabsf(measBetaDiff) < 0.35f && __builtin_fabsf(measAlphaDiff) < 0.35f) {
-            if (!diffInitialized) {
-                betaDiff  = measBetaDiff;
-                alphaDiff = measAlphaDiff;
-                varBetaDiff  = 0.0004f;
-                varAlphaDiff = (knownDepthM >= 0.45f) ? 0.0004f : 0.0012f;
-                diffInitialized = true;
+        // Gate differential updates on plausible mid/far vergence (`dRotX` in [-0.02 .. +0.085] rad -> Z >= ~0.75 m)
+        if (dRotX > -0.025f && dRotX < 0.085f && __builtin_fabsf(measBetaDiff) < 0.08f) {
+            const float errB = measBetaDiff - betaDiff;
+            if (__builtin_fabsf(errB) > 0.065f) {
+                if (++epiResidualStreak >= 16u) onFitChanged();
             } else {
-                const float errB = measBetaDiff - betaDiff;
-                if (__builtin_fabsf(errB) > 0.065f) {
-                    if (++epiResidualStreak >= 12u) onFitChanged();
-                } else {
-                    epiResidualStreak = 0u;
-                }
-                const float rVarB = (sample.sigmaRad[0] * sample.sigmaRad[0] + sample.sigmaRad[1] * sample.sigmaRad[1]) + 0.0002f;
-                const float wHuberB = 1.0f / (1.0f + (errB * errB) / (0.025f * 0.025f));
-                const float kB = sfClampf((varBetaDiff / (varBetaDiff + rVarB)) * wHuberB, 0.004f, 0.25f);
-                betaDiff += kB * errB;
-                varBetaDiff = (1.0f - kB) * varBetaDiff + 1e-6f;
+                epiResidualStreak = 0u;
+            }
+            const float rVarB = (sample.sigmaRad[0] * sample.sigmaRad[0] + sample.sigmaRad[1] * sample.sigmaRad[1]) + 0.0004f;
+            const float wHuberB = 1.0f / (1.0f + (errB * errB) / (0.020f * 0.020f));
+            const float kB = sfClampf((varBetaDiff / (varBetaDiff + rVarB)) * wHuberB, 0.002f, 0.04f);
+            betaDiff = sfClampf(betaDiff + kB * errB, -kMaxDiffRad, +kMaxDiffRad);
+            varBetaDiff = (1.0f - kB) * varBetaDiff + 1e-6f;
 
+            // Only refine horizontal differential kappa when screen depth is explicitly known (Theater intersection)
+            // and vergence is consistent with fixating the screen (not looking at a hand in front of the screen!)
+            if (knownDepthM >= 0.65f && knownDepthM <= 15.0f && __builtin_fabsf(measAlphaDiff) < 0.045f) {
                 const float errA = measAlphaDiff - alphaDiff;
-                const float depthPriorVar = (knownDepthM >= 0.45f) ? 0.0002f : 0.0025f;
-                const float rVarA = rVarB + depthPriorVar;
-                const float wHuberA = 1.0f / (1.0f + (errA * errA) / (0.035f * 0.035f));
-                const float kA = sfClampf((varAlphaDiff / (varAlphaDiff + rVarA)) * wHuberA,
-                                          (knownDepthM >= 0.45f) ? 0.004f : 0.0015f, 0.20f);
-                alphaDiff += kA * errA;
+                const float rVarA = rVarB + 0.0004f;
+                const float wHuberA = 1.0f / (1.0f + (errA * errA) / (0.020f * 0.020f));
+                const float kA = sfClampf((varAlphaDiff / (varAlphaDiff + rVarA)) * wHuberA, 0.002f, 0.03f);
+                alphaDiff = sfClampf(alphaDiff + kA * errA, -kMaxDiffRad, +kMaxDiffRad);
                 varAlphaDiff = (1.0f - kA) * varAlphaDiff + 1e-6f;
             }
         }

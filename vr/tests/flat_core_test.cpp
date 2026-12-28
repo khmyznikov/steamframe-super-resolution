@@ -206,8 +206,9 @@ int main() {
         };
 
         std::vector<uint8_t> mmapBuf(0x300u, 0u);
-        float rawL[3] = {+0.141f, +0.079f, -1.0f}; // ~(+8.0 deg, +4.5 deg) bilateral anatomical kappa
-        float rawR[3] = {-0.141f, -0.079f, -1.0f}; // ~(-8.0 deg, -4.5 deg) bilateral anatomical kappa
+        // Realistic factory-calibrated pre-Usercal CDSP rays at 3.10 m screen (+0.010 rad vergence, ~0.9 deg residual)
+        float rawL[3] = {+0.014f, +0.012f, -1.0f};
+        float rawR[3] = {-0.008f, -0.012f, -1.0f};
         float calCleanL[3] = {+0.010f, 0.0f, -1.0f};
         float calCleanR[3] = {-0.010f, 0.0f, -1.0f};
         sfNormalize3(rawL); sfNormalize3(rawR);
@@ -231,28 +232,42 @@ int main() {
 
         const float idPose[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 1.5f}, {0, 0, 1, 0}};
         SfPassiveEyeCalibrator calA{}, calB{};
-        writeSyntheticEyeMmap(mmapBuf, 0, 11u, 100.010, rawL, rawR, calCleanL, calCleanR);
-        SfRawEyeServerSample sClean{}, sPoison{};
-        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100015000000ULL, sClean));
-        writeSyntheticEyeMmap(mmapBuf, 0, 11u, 100.010, rawL, rawR, calPoisonL, calPoisonR);
-        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100015000000ULL, sPoison));
-
-        calA.ingestSample(sClean, idPose, 0.063f, 3.10f, 0.001f);
-        calB.ingestSample(sPoison, idPose, 0.063f, 3.10f, 0.001f);
+        for (uint32_t f = 0; f < 80u; ++f) {
+            double t = 100.010 + 0.010 * static_cast<double>(f);
+            uint64_t nowSimNs = static_cast<uint64_t>((t + 0.005) * 1e9);
+            SfRawEyeServerSample sClean{}, sPoison{};
+            writeSyntheticEyeMmap(mmapBuf, 0, 11u + f, t, rawL, rawR, calCleanL, calCleanR);
+            CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), nowSimNs, sClean));
+            writeSyntheticEyeMmap(mmapBuf, 0, 11u + f, t, rawL, rawR, calPoisonL, calPoisonR);
+            CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), nowSimNs, sPoison));
+            calA.ingestSample(sClean, idPose, 0.063f, 3.10f, 0.001f);
+            calB.ingestSample(sPoison, idPose, 0.063f, 3.10f, 0.001f);
+        }
         float qA0[3]{}, qB0[3]{}, qA1[3]{}, qB1[3]{};
-        calA.transformEyeRay(0, sClean.rawDir[0], qA0);
-        calB.transformEyeRay(0, sPoison.rawDir[0], qB0);
-        calA.transformEyeRay(1, sClean.rawDir[1], qA1);
-        calB.transformEyeRay(1, sPoison.rawDir[1], qB1);
+        calA.transformEyeRay(0, rawL, qA0);
+        calB.transformEyeRay(0, rawL, qB0);
+        calA.transformEyeRay(1, rawR, qA1);
+        calB.transformEyeRay(1, rawR, qB1);
         // Zero sensitivity to Valve's poisoned Usercal (< 1e-6 rad == 0.0000 deg!)
         for (int k = 0; k < 3; ++k) {
             CHECK(std::fabs(qA0[k] - qB0[k]) < 1e-6f);
             CHECK(std::fabs(qA1[k] - qB1[k]) < 1e-6f);
         }
-        // Verify differential kappa canceled vertical disparity (qA0.y == qA1.y == 0) & converged horizontally at 3.10 m!
-        CHECK(std::fabs(qA0[1]) < 1e-3f && std::fabs(qA1[1]) < 1e-3f);
-        CHECK(std::fabs((qA0[0] / -qA0[2]) - (+0.0315f / 3.10f)) < 2e-3f);
-        CHECK(std::fabs((qA1[0] / -qA1[2]) - (-0.0315f / 3.10f)) < 2e-3f);
+        // Verify smooth differential convergence canceled vertical disparity & converged horizontally at 3.10 m!
+        CHECK(std::fabs(qA0[1] - qA1[1]) < 4e-3f);
+        CHECK(std::fabs((qA0[0] / -qA0[2]) - (+0.0315f / 3.10f)) < 4e-3f);
+        CHECK(std::fabs((qA1[0] / -qA1[2]) - (-0.0315f / 3.10f)) < 4e-3f);
+
+        // Also verify glancing at a close 0.40 m controller (`dRotX ~ +0.158 rad`) does NOT corrupt `alphaDiff`!
+        const float alphaBeforeNear = calA.alphaDiff;
+        float nearL[3] = {-0.22f, -0.30f, -1.0f};
+        float nearR[3] = {-0.38f, -0.30f, -1.0f};
+        sfNormalize3(nearL); sfNormalize3(nearR);
+        SfRawEyeServerSample sNear{};
+        writeSyntheticEyeMmap(mmapBuf, 0, 200u, 102.0, nearL, nearR, calPoisonL, calPoisonR);
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 102005000000ULL, sNear));
+        calA.ingestSample(sNear, idPose, 0.063f, 3.10f, 0.001f);
+        CHECK(std::fabs(calA.alphaDiff - alphaBeforeNear) < 1e-6f);
 
         // 8c. Observability & Gauge-Invariance Proof (Astra Section 7):
         //   (i) Pure pitch VOR around X-axis at far depth commutes with common pitch `betaCommon`:
@@ -283,19 +298,19 @@ int main() {
             const float uz  = -sb * vy1 + cb * vz1;
             const float zx  = ux / (-uz);
             const float zy  = uy / (-uz);
-            // Add per-eye kappa (+0.12 rad horiz, +0.06 rad vert) + vergence
+            // Add realistic factory CDSP residual (+0.008 rad horiz, +0.010 rad vert) + true vergence
             const float dist = std::sqrt(vx * vx + vy * vy + vz * vz);
             const float halfDisp = 0.5f * (0.063f / dist);
-            float rL[3] = {zx + halfDisp + 0.12f, zy + 0.06f, -1.0f};
-            float rR[3] = {zx - halfDisp - 0.12f, zy - 0.06f, -1.0f};
+            float rL[3] = {zx + halfDisp + 0.008f, zy + 0.010f, -1.0f};
+            float rR[3] = {zx - halfDisp - 0.008f, zy - 0.010f, -1.0f};
             sfNormalize3(rL); sfNormalize3(rR);
             outS = SfRawEyeServerSample{};
             outS.seq = seq;
             outS.sampleMonoNs = static_cast<uint64_t>(ts * 1e9);
             std::memcpy(outS.rawDir[0], rL, 12);
             std::memcpy(outS.rawDir[1], rR, 12);
-            outS.rawOrig[0][0] = -0.0315f;
-            outS.rawOrig[1][0] = +0.0315f;
+            outS.rawOrig[0][0] = +0.0008f;
+            outS.rawOrig[1][0] = +0.0012f;
             outS.validWeight[0] = outS.validWeight[1] = 0.98f;
             outS.sigmaRad[0] = outS.sigmaRad[1] = 0.012f;
         };

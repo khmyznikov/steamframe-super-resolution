@@ -23,6 +23,17 @@ uint64_t rtMonoNs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+uint64_t rtMonoRawNs() {
+    struct timespec ts = {};
+#ifdef CLOCK_MONOTONIC_RAW
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 const char* eyeServerMmapPath() {
     const char* env = std::getenv("SF_VR_EYE_SERVER_MMAP");
     return (env && env[0] != '\0') ? env : "/dev/shm/eye-server.mmap";
@@ -307,7 +318,8 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         return false;
     }
 
-    const uint64_t nowNs = rtMonoNs();
+    const uint64_t nowNs    = rtMonoNs();
+    const uint64_t nowRawNs = rtMonoRawNs();
 
     // Sample latest HMD standing pose into SLERP ring so exposure-timestamp alignment stays <1 ms accurate
     ovr::TrackedDevicePose_t curHmdPose{};
@@ -329,13 +341,26 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         }
     }
 
-    // Primary Trusted Authority path: pre-Usercal CDSP optical rays from `/dev/shm/eye-server.mmap`
+    // Primary Trusted Authority path: pre-Usercal CDSP rays from `/dev/shm/eye-server.mmap`.
+    // CRITICAL: `eyetracking` stamps `base + 5` using `CLOCK_MONOTONIC_RAW` (which drifts +0.5s+ from
+    // NTP-slewed `CLOCK_MONOTONIC` over hours of uptime!). Validate freshness in `CLOCK_MONOTONIC_RAW`
+    // (with fallback to `CLOCK_MONOTONIC` for synthetic test files), then translate the sensor exposure
+    // age onto `CLOCK_MONOTONIC` so `poseRing_`, `gaze_broker.bin`, and `FlatSessionManager` share one clock!
     if (haveTransforms && ensureEyeServerMmap(nowNs)) {
         out.independentRaw = true;
         out.calibEpoch = passiveEyeCalib_.calibEpoch;
 
         SfRawEyeServerSample raw{};
-        if (!sfReadEyeServerMmapSnapshot(eyeServerPtr_, eyeServerLen_, nowNs, raw)) {
+        uint64_t sensorAgeNs = 0ULL;
+        bool snapOk = false;
+        if (sfReadEyeServerMmapSnapshot(eyeServerPtr_, eyeServerLen_, nowRawNs, raw)) {
+            sensorAgeNs = (nowRawNs > raw.sampleMonoNs) ? (nowRawNs - raw.sampleMonoNs) : 0ULL;
+            snapOk = true;
+        } else if (sfReadEyeServerMmapSnapshot(eyeServerPtr_, eyeServerLen_, nowNs, raw)) {
+            sensorAgeNs = (nowNs > raw.sampleMonoNs) ? (nowNs - raw.sampleMonoNs) : 0ULL;
+            snapOk = true;
+        }
+        if (!snapOk) {
             // Eye server mapped on Steam Frame, but tracking is inactive / HMD off / torn frame:
             // FAIL-CLOSED to neutral full-quality rendering — NEVER fall back to poisoned Valve runtime gaze!
             out.valid = false;
@@ -344,6 +369,7 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
             out.protectionMarginDeg = 12.0f;
             return false;
         }
+        raw.sampleMonoNs = (nowNs > sensorAgeNs) ? (nowNs - sensorAgeNs) : nowNs;
         lastFreshEyeSampleNs_ = nowNs;
 
         float poseAtExp[3][4]{};
@@ -395,10 +421,12 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
             return false;
         }
 
+        // `rawOrig[e]` in `/dev/shm/eye-server.mmap` (+97/+109) is a ~1-2 mm eyeball-center slip offset
+        // relative to nominal eye center — ADD it onto `eyeToHead_[e].m[:, 3]` (+/-IPD/2), never overwrite!
         for (int e = 0; e < 2; ++e) {
-            if (raw.rawOrig[e][0] != 0.0f || raw.rawOrig[e][1] != 0.0f || raw.rawOrig[e][2] != 0.0f) {
-                std::memcpy(out.headOrig[e], raw.rawOrig[e], sizeof(out.headOrig[e]));
-            }
+            out.headOrig[e][0] = eyeToHead_[e].m[0][3] + raw.rawOrig[e][0];
+            out.headOrig[e][1] = eyeToHead_[e].m[1][3] + raw.rawOrig[e][1];
+            out.headOrig[e][2] = eyeToHead_[e].m[2][3] + raw.rawOrig[e][2];
         }
 
         float ndc[2][2]{};

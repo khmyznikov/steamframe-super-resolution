@@ -306,7 +306,7 @@ static constexpr uint32_t kMaxSwapImages    = 16u;
 static constexpr uint32_t kMaxRetiredViews  = 64u;
 static constexpr uint32_t kMaxRetiredPipes  = 16u;
 static constexpr uint32_t kMaxTimerQueues   = 8u;
-static constexpr uint32_t kNumFrameTimers   = 8u;
+static constexpr uint32_t kNumFrameTimers   = 32u;
 static constexpr uint32_t kMaxSharedExtents = 8u;
 static constexpr uint32_t kNumUploadSlots   = 16u;
 static constexpr uint32_t kCpuCacheMaxTiles = 65536u; // Covers up to 2560x1632 at 8x8 tiles (64 KB)
@@ -530,10 +530,10 @@ struct DeviceSlot {
     VkCommandBuffer       timerCbs[kNumFrameTimers * 2u]{};
     VkFence               timerFences[kNumFrameTimers]{};
     bool                  timerInFlight[kNumFrameTimers]{};
-    bool                  frameTimerOpen = false;
-    uint32_t              activeTimerSlot = 0u;
-    VkQueue               activeTimerQueue = VK_NULL_HANDLE;
+    bool                  timerReserved[kNumFrameTimers]{};
     uint32_t              nextTimerSlot = 0u;
+    double                accumGpuMs = 0.0;
+    uint32_t              presentsSinceGpuHarvest = 0u;
     float                 frameGpuMs = 0.0f;
 
     VkCommandPool         uploadPool = VK_NULL_HANDLE;
@@ -1060,8 +1060,15 @@ static bool ensureUploadSlotCapacityLocked(DeviceSlot& d, UploadRingSlot& us, Vk
     VkMemoryRequirements bmr{};
     d.GetBufferMemoryRequirements(d.device, us.buf, &bmr);
     bool coherent = true;
+    // Prefer HOST_CACHED coherent LPDDR5X memory on ARM64 so CPU tile writes run at full L1 speed!
     uint32_t bmt = findMemoryType(d.memProps, bmr.memoryTypeBits,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (bmt == UINT32_MAX) {
+        bmt = findMemoryType(d.memProps, bmr.memoryTypeBits,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (bmt == UINT32_MAX) {
         coherent = false;
         bmt = findMemoryType(d.memProps, bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
@@ -2409,16 +2416,17 @@ static void harvestCompletedFrameTimersLocked(DeviceSlot& d) {
             d.device, d.tsPool, s * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         d.ResetFences(d.device, 1u, &d.timerFences[s]);
         d.timerInFlight[s] = false;
+        d.timerReserved[s] = false;
         if (qr == VK_SUCCESS && ts[1] > ts[0]) {
-            float ms = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(d.timestampPeriodNs) * 1e-6);
-            if (ms > 0.01f && ms < 250.0f) {
-                d.frameGpuMs = (d.frameGpuMs <= 0.01f) ? ms : (0.25f * ms + 0.75f * d.frameGpuMs);
+            double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(d.timestampPeriodNs) * 1e-6;
+            if (ms >= 0.0 && ms < 250.0) {
+                d.accumGpuMs += ms;
             }
         }
     }
 }
 
-static void maybeSubmitFrameTimerStart(DeviceSlot& d, VkQueue queue) {
+static int32_t maybeSubmitBatchTimerStart(DeviceSlot& d, VkQueue queue) {
     VkCommandBuffer startCb = VK_NULL_HANDLE;
     VkQueryPool qpool = VK_NULL_HANDLE;
     uint32_t slot = 0u;
@@ -2429,18 +2437,18 @@ static void maybeSubmitFrameTimerStart(DeviceSlot& d, VkQueue queue) {
     PFN_vkQueueSubmit pfnSubmit = nullptr;
     {
         LockGuard lk(gLock);
-        if (!d.allowedProcess || d.frameTimerOpen || !isTimerQueueLocked(d, queue)) return;
+        if (!d.allowedProcess || !isTimerQueueLocked(d, queue)) return -1;
         harvestCompletedFrameTimersLocked(d);
         int32_t freeSlot = -1;
         for (uint32_t i = 0; i < kNumFrameTimers; ++i) {
             uint32_t cand = (d.nextTimerSlot + i) & (kNumFrameTimers - 1u);
-            if (!d.timerInFlight[cand]) {
+            if (!d.timerInFlight[cand] && !d.timerReserved[cand]) {
                 freeSlot = static_cast<int32_t>(cand);
                 d.nextTimerSlot = cand + 1u;
                 break;
             }
         }
-        if (freeSlot < 0) return;
+        if (freeSlot < 0) return -1;
         slot = static_cast<uint32_t>(freeSlot);
         startCb = d.timerCbs[slot * 2u];
         qpool = d.tsPool;
@@ -2449,10 +2457,8 @@ static void maybeSubmitFrameTimerStart(DeviceSlot& d, VkQueue queue) {
         pfnResetQ = d.CmdResetQueryPool;
         pfnWriteTs = d.CmdWriteTimestamp;
         pfnSubmit = d.QueueSubmit;
-        if (!startCb || !qpool || !pfnBegin || !pfnEnd || !pfnResetQ || !pfnWriteTs || !pfnSubmit) return;
-        d.frameTimerOpen = true;
-        d.activeTimerSlot = slot;
-        d.activeTimerQueue = queue;
+        if (!startCb || !qpool || !pfnBegin || !pfnEnd || !pfnResetQ || !pfnWriteTs || !pfnSubmit) return -1;
+        d.timerReserved[slot] = true;
     }
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -2463,55 +2469,52 @@ static void maybeSubmitFrameTimerStart(DeviceSlot& d, VkQueue queue) {
         if (pfnEnd(startCb) == VK_SUCCESS) {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &startCb, 0u, nullptr};
             if (pfnSubmit(queue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
-                return;
+                return static_cast<int32_t>(slot);
             }
         }
     }
     LockGuard lk(gLock);
-    if (d.frameTimerOpen && d.activeTimerSlot == slot) {
-        d.frameTimerOpen = false;
-        d.activeTimerQueue = VK_NULL_HANDLE;
-    }
+    d.timerReserved[slot] = false;
+    return -1;
 }
 
-static void maybeSubmitFrameTimerEnd(DeviceSlot& d, VkQueue queue) {
+static void maybeSubmitBatchTimerEnd(DeviceSlot& d, VkQueue queue, int32_t slot) {
+    if (slot < 0 || static_cast<uint32_t>(slot) >= kNumFrameTimers) return;
+    const uint32_t uslot = static_cast<uint32_t>(slot);
     VkCommandBuffer endCb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool qpool = VK_NULL_HANDLE;
-    uint32_t slot = 0u;
     PFN_vkBeginCommandBuffer pfnBegin = nullptr;
     PFN_vkEndCommandBuffer pfnEnd = nullptr;
     PFN_vkCmdWriteTimestamp pfnWriteTs = nullptr;
     PFN_vkQueueSubmit pfnSubmit = nullptr;
     {
         LockGuard lk(gLock);
-        harvestCompletedFrameTimersLocked(d);
-        if (!d.frameTimerOpen || d.activeTimerQueue != queue) return;
-        slot = d.activeTimerSlot;
-        d.frameTimerOpen = false;
-        d.activeTimerQueue = VK_NULL_HANDLE;
-        endCb = d.timerCbs[slot * 2u + 1u];
-        fence = d.timerFences[slot];
+        endCb = d.timerCbs[uslot * 2u + 1u];
+        fence = d.timerFences[uslot];
         qpool = d.tsPool;
         pfnBegin = d.BeginCommandBuffer;
         pfnEnd = d.EndCommandBuffer;
         pfnWriteTs = d.CmdWriteTimestamp;
         pfnSubmit = d.QueueSubmit;
     }
-    if (!endCb || !fence || !qpool || !pfnBegin || !pfnEnd || !pfnWriteTs || !pfnSubmit) return;
-
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    if (pfnBegin(endCb, &bi) == VK_SUCCESS) {
-        pfnWriteTs(endCb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, slot * 2u + 1u);
-        if (pfnEnd(endCb) == VK_SUCCESS) {
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &endCb, 0u, nullptr};
-            if (pfnSubmit(queue, 1u, &si, fence) == VK_SUCCESS) {
-                LockGuard lk(gLock);
-                d.timerInFlight[slot] = true;
+    if (endCb && fence && qpool && pfnBegin && pfnEnd && pfnWriteTs && pfnSubmit) {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        if (pfnBegin(endCb, &bi) == VK_SUCCESS) {
+            pfnWriteTs(endCb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, uslot * 2u + 1u);
+            if (pfnEnd(endCb) == VK_SUCCESS) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &endCb, 0u, nullptr};
+                if (pfnSubmit(queue, 1u, &si, fence) == VK_SUCCESS) {
+                    LockGuard lk(gLock);
+                    d.timerInFlight[uslot] = true;
+                    return;
+                }
             }
         }
     }
+    LockGuard lk(gLock);
+    d.timerReserved[uslot] = false;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
@@ -2526,6 +2529,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
                 devPtr = &gDevices[i];
                 pfn = devPtr->QueuePresentKHR;
                 devPtr->drewDebugThisPresent = false;
+                harvestCompletedFrameTimersLocked(*devPtr);
+                devPtr->presentsSinceGpuHarvest++;
+                if (devPtr->accumGpuMs > 0.0 && devPtr->presentsSinceGpuHarvest > 0u) {
+                    float perFrame = static_cast<float>(devPtr->accumGpuMs / static_cast<double>(devPtr->presentsSinceGpuHarvest));
+                    devPtr->frameGpuMs = (devPtr->frameGpuMs <= 0.01f) ? perFrame : (0.25f * perFrame + 0.75f * devPtr->frameGpuMs);
+                    devPtr->accumGpuMs = 0.0;
+                    devPtr->presentsSinceGpuHarvest = 0u;
+                }
                 devPtr->presentsInWindow++;
                 if (devPtr->lastPresentWindowNs == 0ULL) {
                     devPtr->lastPresentWindowNs = nowNs;
@@ -2541,7 +2552,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     if (devPtr) {
-        maybeSubmitFrameTimerEnd(*devPtr, queue);
         pollLiveConfigIfNeeded(*devPtr, nowNs);
         maybePublishStatusUnlocked(*devPtr, nowNs);
     }
@@ -4075,26 +4085,43 @@ static void maybeUploadSharedExtents(
             }
         }
         if (!hit) {
-            if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
-                sfFlatVrsFillNeutral(dst, totalTiles, &st);
-            } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
-                sfFlatVrsGenerateFixedCenterMap(dst, de.renderW, de.renderH, 0.24f, 0.45f,
-                                                cfg.maxFragment, hwHas4x4, &st);
-            } else if (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt) {
-                sfFlatVrsGenerateAngularMap(
-                    dst, de.renderW, de.renderH,
-                    pkt.eyeOrigin, pkt.gazeDirection,
-                    pkt.screenOrigin, pkt.screenAxisU, pkt.screenAxisV,
-                    pkt.cosFovea, pkt.cosMid, pkt.contentRect,
-                    effMaxFrag, hwHas4x4, &st);
-            } else {
-                sfFlatVrsFillNeutral(dst, totalTiles, &st);
-            }
+            // Generate directly into L1-cached `d.cpuTileCache` when <= 64 KB (0 stack pressure, 0 WC readbacks!)
             if (totalTiles <= kCpuCacheMaxTiles) {
                 LockGuard lk(gLock);
-                memcpy(d.cpuTileCache, dst, totalTiles);
+                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+                    sfFlatVrsFillNeutral(d.cpuTileCache, totalTiles, &st);
+                } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
+                    sfFlatVrsGenerateFixedCenterMap(d.cpuTileCache, de.renderW, de.renderH, 0.24f, 0.45f,
+                                                    cfg.maxFragment, hwHas4x4, &st);
+                } else if (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt) {
+                    sfFlatVrsGenerateAngularMap(
+                        d.cpuTileCache, de.renderW, de.renderH,
+                        pkt.eyeOrigin, pkt.gazeDirection,
+                        pkt.screenOrigin, pkt.screenAxisU, pkt.screenAxisV,
+                        pkt.cosFovea, pkt.cosMid, pkt.contentRect,
+                        effMaxFrag, hwHas4x4, &st);
+                } else {
+                    sfFlatVrsFillNeutral(d.cpuTileCache, totalTiles, &st);
+                }
                 d.cpuCacheStats = st;
                 d.cpuCacheKey = de.key;
+                memcpy(dst, d.cpuTileCache, totalTiles);
+            } else {
+                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+                    sfFlatVrsFillNeutral(dst, totalTiles, &st);
+                } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
+                    sfFlatVrsGenerateFixedCenterMap(dst, de.renderW, de.renderH, 0.24f, 0.45f,
+                                                    cfg.maxFragment, hwHas4x4, &st);
+                } else if (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt) {
+                    sfFlatVrsGenerateAngularMap(
+                        dst, de.renderW, de.renderH,
+                        pkt.eyeOrigin, pkt.gazeDirection,
+                        pkt.screenOrigin, pkt.screenAxisU, pkt.screenAxisV,
+                        pkt.cosFovea, pkt.cosMid, pkt.contentRect,
+                        effMaxFrag, hwHas4x4, &st);
+                } else {
+                    sfFlatVrsFillNeutral(dst, totalTiles, &st);
+                }
             }
         }
         lastStats = st;
@@ -4209,18 +4236,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
+    int32_t tSlot = -1;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
-        maybeSubmitFrameTimerStart(*dPtr, queue);
         uint64_t nowNs = nowMonoNs();
         uint8_t usedExtMask = 0u;
+        uint32_t totalCbs = 0u;
         for (uint32_t s = 0; s < submitCount; ++s) {
+            totalCbs += pSubmits[s].commandBufferCount;
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
                 usedExtMask |= inspectAndPopulateSubmittedCb(*dPtr, pSubmits[s].pCommandBuffers[c], nowNs, subSerial);
             }
         }
         if (usedExtMask != 0u) maybeUploadSharedExtents(*dPtr, queue, usedExtMask, nowNs);
+        if (totalCbs > 0u) tSlot = maybeSubmitBatchTimerStart(*dPtr, queue);
     }
-    return pfn(queue, submitCount, pSubmits, fence);
+    VkResult res = pfn(queue, submitCount, pSubmits, fence);
+    if (tSlot >= 0) maybeSubmitBatchTimerEnd(*dPtr, queue, tSlot);
+    return res;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
@@ -4239,18 +4271,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
+    int32_t tSlot = -1;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
-        maybeSubmitFrameTimerStart(*dPtr, queue);
         uint64_t nowNs = nowMonoNs();
         uint8_t usedExtMask = 0u;
+        uint32_t totalCbs = 0u;
         for (uint32_t s = 0; s < submitCount; ++s) {
+            totalCbs += pSubmits[s].commandBufferInfoCount;
             for (uint32_t c = 0; c < pSubmits[s].commandBufferInfoCount; ++c) {
                 usedExtMask |= inspectAndPopulateSubmittedCb(*dPtr, pSubmits[s].pCommandBufferInfos[c].commandBuffer, nowNs, subSerial);
             }
         }
         if (usedExtMask != 0u) maybeUploadSharedExtents(*dPtr, queue, usedExtMask, nowNs);
+        if (totalCbs > 0u) tSlot = maybeSubmitBatchTimerStart(*dPtr, queue);
     }
-    return pfn(queue, submitCount, pSubmits, fence);
+    VkResult res = pfn(queue, submitCount, pSubmits, fence);
+    if (tSlot >= 0) maybeSubmitBatchTimerEnd(*dPtr, queue, tSlot);
+    return res;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_EnumerateInstanceLayerProperties(

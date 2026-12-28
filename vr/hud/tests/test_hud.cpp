@@ -635,7 +635,9 @@ struct FakeBridge : SteamVrBridge {
         return true;
     }
     bool theaterVisible = false;
+    int theaterInvalidations = 0;
     float theaterUV[2] = {0.5f, 0.5f};
+    void invalidateTheaterCalibration() override { ++theaterInvalidations; }
     uint32_t activeSceneAppId() override { return active; }
     bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override {
         out = TheaterOverlaySample{};
@@ -2074,6 +2076,66 @@ static void testLibraryRecencyAndFavorites() {
     }
 }
 
+static void testTheaterGeometryAndReset() {
+    // 1. Exact 2x2 Gram-matrix solver (`sfSolveScreenPlaneUV`) on a yawed + slightly non-orthogonal (~84 deg) basis
+    const float eye[3] = {0.15f, 1.55f, 0.05f};
+    const float scrO[3] = {-1.80f, 2.40f, -3.20f};
+    const float axU[3] = {3.40f, 0.12f, -0.85f};
+    const float axV[3] = {0.18f, -1.95f, -0.10f};  // non-zero dot(axU, axV) != 0!
+    const float targetU = 0.73f, targetV = 0.28f;
+    float pt[3] = {
+        scrO[0] + targetU * axU[0] + targetV * axV[0],
+        scrO[1] + targetU * axU[1] + targetV * axV[1],
+        scrO[2] + targetU * axU[2] + targetV * axV[2],
+    };
+    float dir[3] = {pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]};
+    CHECK(sfNormalize3(dir));
+    float solvedU = 0.0f, solvedV = 0.0f;
+    CHECK(sfSolveScreenPlaneUV(eye, dir, scrO, axU, axV, solvedU, solvedV));
+    CHECK_NEAR(solvedU, targetU, 1e-5);
+    CHECK_NEAR(solvedV, targetV, 1e-5);
+
+    // 2. Canonical sub-rectangle basis mapping (`sfMapSubrectScreenBasis`)
+    float gu = 0.50f, gv = 0.35f;
+    float oSub[3] = {-2.0f, 2.5f, -4.0f};
+    float uSub[3] = {4.0f, 0.0f, 0.0f};
+    float vSub[3] = {0.0f, -2.0f, 0.0f};
+    // Panel point at (0.50, 0.35) before subrect canonicalization
+    const float origPtX = oSub[0] + gu * uSub[0];
+    const float origPtY = oSub[1] + gv * vSub[1];
+    CHECK(sfMapSubrectScreenBasis(0.20f, 0.10f, 0.80f, 0.90f, gu, gv, oSub, uSub, vSub));
+    CHECK_NEAR(gu, 0.50f, 1e-5);
+    CHECK_NEAR(gv, 0.3125f, 1e-5);
+    // Canonicalized P_game(gu, gv) must equal exact same 3D world point!
+    CHECK_NEAR(oSub[0] + gu * uSub[0], origPtX, 1e-5);
+    CHECK_NEAR(oSub[1] + gv * vSub[1], origPtY, 1e-5);
+    // Out-of-subrect gaze hit must reject cleanly (-> neutral 1x1 fallback, never clamped offset!)
+    float badU = 0.05f, badV = 0.50f;
+    CHECK(!sfMapSubrectScreenBasis(0.20f, 0.10f, 0.80f, 0.90f, badU, badV, oSub, uSub, vSub));
+
+    // 3. Tightened Jacobian orthogonality (`0.03f` rejects 68-deg skewed axes while accepting true 90-deg panels)
+    float jO[3]{}, jU[3]{}, jV[3]{};
+    const float h0[3] = {0.0f, 1.5f, -3.0f};
+    const float hSkew1[3] = {1.0f, 1.5f, -3.0f};
+    const float hSkew2[3] = {0.45f, 0.5f, -3.0f};  // ~66 deg skew -> must reject!
+    CHECK(!sfBuildJacobianScreenBasis(h0, 0.5f, 0.5f, hSkew1, 0.8f, 0.5f, hSkew2, 0.5f, 0.8f, jO, jU, jV));
+    const float hOrth2[3] = {0.0f, 0.5f, -3.0f};
+    CHECK(sfBuildJacobianScreenBasis(h0, 0.5f, 0.5f, hSkew1, 0.8f, 0.5f, hOrth2, 0.5f, 0.8f, jO, jU, jV));
+
+    // 4. Opening HUD (`onShown`) and `onTheaterReset` invalidate calibration & bump mappingGeneration!
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    HudApp app(p, &vr, &lo, false);
+    int inv0 = vr.theaterInvalidations;
+    app.onShown(1000.0);
+    CHECK(vr.theaterInvalidations > inv0);
+    int inv1 = vr.theaterInvalidations;
+    app.onTheaterReset();
+    CHECK_EQ(vr.theaterInvalidations, inv1 + 1);
+}
+
 int main() {
     struct {
         const char* name;
@@ -2095,6 +2157,7 @@ int main() {
         {"isolation_lease_verify_stock", testIsolationLeaseAndVerifyStock},
         {"flat_theater_vrs", testFlatTheaterSessionAndUi},
         {"library_recency_favorites", testLibraryRecencyAndFavorites},
+        {"theater_geometry_reset", testTheaterGeometryAndReset},
     };
     for (auto& t : tests) {
         int before = gFailures;

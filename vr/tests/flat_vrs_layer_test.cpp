@@ -864,6 +864,40 @@ void main() {
         }
         CHECK(cyan7 >= 4, "vkd3d vkCmdCopyImage -> swapchain must inject cyan Foveal HUD ring");
 
+        // Regression (Astra P0): Re-submit the EXACT SAME flags=0 reusable CB WITHOUT re-recording
+        // while moving gaze to top-left corner (32/1920, 32/1080), then expiring gaze!
+        {
+            const float uTL = 32.0f / float(W), vTL = 32.0f / float(H);
+            const float hitTL[3] = {scrO[0] + uTL * axU[0] + vTL * axV[0],
+                                    scrO[1] + uTL * axU[1] + vTL * axV[1],
+                                    scrO[2] + uTL * axU[2] + vTL * axV[2]};
+            float dirTL[3] = {hitTL[0] - eye0[0], hitTL[1] - eye0[1], hitTL[2] - eye0[2]};
+            sfNormalize3(dirTL);
+            pkt7.gazeUV[0] = uTL; pkt7.gazeUV[1] = vTL;
+            std::memcpy(pkt7.gazeDirection, dirTL, 12);
+            pkt7.sampleMonoNs = monoNs();
+            sfWriteTheaterGazePacket(shm7, pkt7);
+
+            VkSubmitInfo si7{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb7};
+            CHECK(vkQueueSubmit(q7, 1, &si7, VK_NULL_HANDLE) == VK_SUCCESS, "reusable CB submit #2 (moved gaze)");
+            vkQueueWaitIdle(q7);
+
+            const uint8_t* dotTL = px7 + (size_t(32) * W + 32) * 4;
+            uint8_t cornerFoveaR = px7[(size_t(52) * W + 32) * 4 + 0];  // 20px below (32,32) reticle dot, inside 15-deg fovea
+            uint8_t centerMovedR = px7[(size_t(560) * W + 960) * 4 + 0];
+            CHECK(dotTL[1] > 200 && dotTL[2] > 220, "reusable CB submit #2: cyan reticle dot must move to (32,32) without rerecord");
+            CHECK(cornerFoveaR == 0, "reusable CB submit #2: new gaze corner (32,52) must update to 1x1 without rerecord");
+            CHECK(centerMovedR > 0, "reusable CB submit #2: old center (960,560) must update to coarse VRS without rerecord");
+
+            // Submit #3 without re-recording after gaze packet becomes invalid -> must fall back to 1x1 everywhere!
+            pkt7.flags = 0u;
+            sfWriteTheaterGazePacket(shm7, pkt7);
+            CHECK(vkQueueSubmit(q7, 1, &si7, VK_NULL_HANDLE) == VK_SUCCESS, "reusable CB submit #3 (gaze lost)");
+            vkQueueWaitIdle(q7);
+            CHECK(px7[(size_t(52) * W + 32) * 4 + 0] == 0 && px7[(size_t(560) * W + 960) * 4 + 0] == 0,
+                  "reusable CB submit #3: lost gaze must neutralize entire map to 1x1 without rerecord");
+        }
+
         munmap(shm7, sizeof(SfTheaterGazePacket));
         close(gfd7);
         vkDestroyCommandPool(dev7, cp7, nullptr);

@@ -41,7 +41,15 @@ namespace {
 
 struct SpinLock {
     volatile char flag = 0;
-    void lock()   { while (__atomic_test_and_set(&flag, __ATOMIC_ACQUIRE)) {} }
+    void lock() {
+        while (__atomic_test_and_set(&flag, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
     void unlock() { __atomic_clear(&flag, __ATOMIC_RELEASE); }
 };
 
@@ -287,15 +295,33 @@ static void publishSessionJsonUnlocked(uint32_t width, uint32_t height, uint64_t
 
 static constexpr uint32_t kMaxInstances     = 8u;
 static constexpr uint32_t kMaxDevices       = 8u;
-static constexpr uint32_t kMaxImages        = 1024u;
-static constexpr uint32_t kMaxImageViews    = 4096u;
+static constexpr uint32_t kMaxImages        = 2048u;  // Power of 2 for O(1) open-addressed hash table
+static constexpr uint32_t kMaxImageViews    = 8192u;  // Power of 2 for O(1) open-addressed hash table
+static constexpr uint32_t kMaxPipelines     = 8192u;  // Power of 2 for O(1) open-addressed hash table
 static constexpr uint32_t kMaxCmdPools      = 256u;
-static constexpr uint32_t kMaxCmdBuffers    = 1024u;
+static constexpr uint32_t kMaxCmdBuffers    = 2048u;  // Power of 2 for O(1) open-addressed hash table
 static constexpr uint32_t kMaxRateResources = 64u;
 static constexpr uint32_t kMaxCbExtents     = 4u;
 static constexpr uint32_t kMaxSwapImages    = 16u;
-static constexpr uint32_t kNumTsPairs       = 32u;
+static constexpr uint32_t kMaxRetiredViews  = 64u;
+static constexpr uint32_t kMaxRetiredPipes  = 16u;
+static constexpr uint32_t kMaxTimerQueues   = 8u;
+static constexpr uint32_t kNumFrameTimers   = 8u;
+static constexpr uint32_t kCpuCacheMaxTiles = 65536u; // Covers up to 2560x1632 at 8x8 tiles (64 KB)
 static constexpr VkDeviceSize kDebugUboStride = 256u;
+static constexpr uint64_t kTombstoneU64     = ~uint64_t(0);
+
+static inline uint32_t hashHandle64(uint64_t x, uint32_t mask) {
+    x ^= x >> 33u;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33u;
+    return static_cast<uint32_t>(x) & mask;
+}
+
+static inline uint64_t handleKey64(VkImage h)         { return reinterpret_cast<uint64_t>(h); }
+static inline uint64_t handleKey64(VkImageView h)     { return reinterpret_cast<uint64_t>(h); }
+static inline uint64_t handleKey64(VkPipeline h)      { return reinterpret_cast<uint64_t>(h); }
+static inline uint64_t handleKeyPtr(const void* p)    { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
 
 struct alignas(16) SfFlatDebugRingUniforms {
     float uResAndCos[4];     // invW, invH, cosFovea, cosMid
@@ -325,6 +351,7 @@ struct InstanceSlot {
 };
 
 struct ImageMeta {
+    uint64_t          hkey = 0ULL;  // 0 = empty, kTombstoneU64 = tombstone
     VkImage           image = VK_NULL_HANDLE;
     uint32_t          width = 0u;
     uint32_t          height = 0u;
@@ -335,6 +362,7 @@ struct ImageMeta {
 };
 
 struct ViewMeta {
+    uint64_t          hkey = 0ULL;  // 0 = empty, kTombstoneU64 = tombstone
     VkImageView       view = VK_NULL_HANDLE;
     VkImage           image = VK_NULL_HANDLE;
     VkImageViewType   type = VK_IMAGE_VIEW_TYPE_2D;
@@ -349,22 +377,34 @@ struct ViewMeta {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 };
 
+struct PipeMeta {
+    uint64_t          hkey = 0ULL;  // 0 = empty, kTombstoneU64 = tombstone
+    VkPipeline        pipe = VK_NULL_HANDLE;
+    bool              patched = false;
+    bool              hasDynamicFsr = false;
+};
+
 struct CmdPoolMeta {
     VkCommandPool pool = VK_NULL_HANDLE;
     bool          graphicsCapable = true;
 };
 
 struct CmdBufMeta {
+    uint64_t        hkey = 0ULL;    // 0 = empty, kTombstoneU64 = tombstone
     void*           key = nullptr;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkCommandPool   pool = VK_NULL_HANDLE;
     bool            isPrimary = false;
     bool            recording = false;
     bool            oneTimeSubmit = false;
+    bool            eligibleSubmit = false;
     bool            drewDebugRing = false;
+    bool            inSuspendedChain = false;
+    bool            hasBoundGraphicsPipe = false;
+    bool            boundPipePatched = true;
+    bool            boundHasDynamicFsr = false;
     uint64_t        recordingGen = 0ULL;
     int32_t         boundResIdx[kMaxCbExtents] = {-1, -1, -1, -1};
-    int32_t         tsPairSlot = -1;
     VkImageView     activeSwapView = VK_NULL_HANDLE;
     VkImage         activeSwapImage = VK_NULL_HANDLE;
     VkFormat        activeSwapFormat = VK_FORMAT_UNDEFINED;
@@ -376,10 +416,10 @@ struct CmdBufMeta {
 struct FlatRateResource {
     bool            allocated = false;
     bool            inUse = false;
-    bool            submitted = false;
     bool            hostCoherent = true;
     bool            needVrsMap = false;
     bool            needDebugUbo = false;
+    uint64_t        lastSubmitSerial = 0ULL;
     VkImage         image = VK_NULL_HANDLE;
     VkImageView     view = VK_NULL_HANDLE;
     VkDeviceMemory  imageMem = VK_NULL_HANDLE;
@@ -397,6 +437,19 @@ struct FlatRateResource {
     uint64_t        ownerGen = 0ULL;
 };
 
+struct CpuMapCacheKey {
+    bool     valid = false;
+    uint64_t gazeSeq = 0ULL;
+    uint8_t  mode = 0u;
+    uint8_t  maxFrag = 0u;
+    uint8_t  allow4x4 = 0u;
+    uint8_t  enabled = 0u;
+    uint32_t renderW = 0u;
+    uint32_t renderH = 0u;
+    uint32_t cosFovBits = 0u;
+    uint32_t cosMidBits = 0u;
+};
+
 struct DeviceSlot {
     void*                 key = nullptr;
     VkDevice              device = VK_NULL_HANDLE;
@@ -410,6 +463,7 @@ struct DeviceSlot {
     VkDeviceSize          nonCoherentAtomSize = 64u;
     VkPhysicalDeviceMemoryProperties memProps{};
     uint64_t              graphicsQueueMask = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t              submitSerial = 0ULL;
 
     uint32_t              swapchainW = 0u;
     uint32_t              swapchainH = 0u;
@@ -419,14 +473,26 @@ struct DeviceSlot {
     uint32_t              swapchainImgCount = 0u;
     VkImage               swapchainImages[kMaxSwapImages]{};
     VkImageView           swapchainDebugViews[kMaxSwapImages]{};
+    bool                  drewDebugThisPresent = false;
+    uint32_t              retiredViewCursor = 0u;
+    VkImageView           retiredViews[kMaxRetiredViews]{};
+    uint32_t              retiredPipeCursor = 0u;
+    VkPipeline            retiredPipes[kMaxRetiredPipes]{};
 
-    // Non-blocking GPU timestamp query pool (32 CB pairs = 64 queries)
+    // Fence-guarded whole-frame GPU timestamp ring (layer-owned CBs outside app render passes)
     float                 timestampPeriodNs = 0.0f;
+    uint32_t              timerQueueFamily = UINT32_MAX;
+    uint32_t              timerQueueCount = 0u;
+    VkQueue               timerQueues[kMaxTimerQueues]{};
     VkQueryPool           tsPool = VK_NULL_HANDLE;
-    uint32_t              nextTsPair = 0u;
-    bool                  tsSubmitted[kNumTsPairs]{};
-    double                accumGpuMs = 0.0;
-    uint32_t              presentsSinceGpuHarvest = 0u;
+    VkCommandPool         timerPool = VK_NULL_HANDLE;
+    VkCommandBuffer       timerCbs[kNumFrameTimers * 2u]{};
+    VkFence               timerFences[kNumFrameTimers]{};
+    bool                  timerInFlight[kNumFrameTimers]{};
+    bool                  frameTimerOpen = false;
+    uint32_t              activeTimerSlot = 0u;
+    VkQueue               activeTimerQueue = VK_NULL_HANDLE;
+    uint32_t              nextTimerSlot = 0u;
     float                 frameGpuMs = 0.0f;
 
     // Lazy Foveal HUD debug ring pipeline (built only when debug=1)
@@ -465,7 +531,6 @@ struct DeviceSlot {
     uint64_t              rejPNext = 0ULL;
     uint32_t              lastSceneW = 0u;
     uint32_t              lastSceneH = 0u;
-    int32_t               suspendedResIdx = -1;
     uint32_t              highWaterResources = 0u;
     float                 lastCov1x1 = 1.0f;
     float                 lastCov2x2 = 0.0f;
@@ -474,16 +539,29 @@ struct DeviceSlot {
     float                 lastGazeAgeMs = 0.0f;
     char                  statusReason[48] = "init";
 
+    // Intra-frame CPU VRS tile map cache (eliminates redundant map rebuilds across D3D12 multi-CB frames)
+    CpuMapCacheKey        cpuCacheKey{};
+    SfFlatVrsMapStats     cpuCacheStats{};
+    uint8_t               cpuTileCache[kCpuCacheMaxTiles]{};
+
     ImageMeta             images[kMaxImages]{};
-    uint32_t              imageCursor = 0u;
+    uint32_t              imageLiveCount = 0u;
     ViewMeta              views[kMaxImageViews]{};
-    uint32_t              viewCursor = 0u;
+    uint32_t              viewLiveCount = 0u;
+    PipeMeta              pipes[kMaxPipelines]{};
+    uint32_t              pipeLiveCount = 0u;
     CmdPoolMeta           pools[kMaxCmdPools]{};
     CmdBufMeta            cbs[kMaxCmdBuffers]{};
+    uint32_t              cbLiveCount = 0u;
     FlatRateResource      resources[kMaxRateResources]{};
 
     PFN_vkGetDeviceProcAddr         gdpa = nullptr;
     PFN_vkDestroyDevice             DestroyDevice = nullptr;
+    PFN_vkGetDeviceQueue            GetDeviceQueue = nullptr;
+    PFN_vkCreateFence               CreateFence = nullptr;
+    PFN_vkDestroyFence              DestroyFence = nullptr;
+    PFN_vkGetFenceStatus            GetFenceStatus = nullptr;
+    PFN_vkResetFences               ResetFences = nullptr;
     PFN_vkCreateGraphicsPipelines   CreateGraphicsPipelines = nullptr;
     PFN_vkCreateSwapchainKHR        CreateSwapchainKHR = nullptr;
     PFN_vkDestroySwapchainKHR       DestroySwapchainKHR = nullptr;
@@ -569,19 +647,224 @@ static DeviceSlot* findDeviceLocked(const void* handle) {
     return nullptr;
 }
 
-static CmdBufMeta* findCmdBufLocked(DeviceSlot& d, VkCommandBuffer cb) {
-    for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-        if (d.cbs[i].cb == cb) return &d.cbs[i];
+static void retireDebugViewLocked(DeviceSlot& d, VkImageView v) {
+    if (v == VK_NULL_HANDLE) return;
+    uint32_t slot = d.retiredViewCursor++ & (kMaxRetiredViews - 1u);
+    if (d.retiredViews[slot] != VK_NULL_HANDLE && d.DestroyImageView) {
+        d.DestroyImageView(d.device, d.retiredViews[slot], nullptr);
+    }
+    d.retiredViews[slot] = v;
+}
+
+static void retireDebugPipeLocked(DeviceSlot& d, VkPipeline p) {
+    if (p == VK_NULL_HANDLE) return;
+    uint32_t slot = d.retiredPipeCursor++ & (kMaxRetiredPipes - 1u);
+    if (d.retiredPipes[slot] != VK_NULL_HANDLE && d.DestroyPipeline) {
+        d.DestroyPipeline(d.device, d.retiredPipes[slot], nullptr);
+    }
+    d.retiredPipes[slot] = p;
+}
+
+// O(1) open-addressed power-of-2 hash table helpers (zero heap, zero libstdc++)
+static const ImageMeta* findImageLocked(const DeviceSlot& d, VkImage img) {
+    uint64_t hk = handleKey64(img);
+    if (hk == 0ULL || hk == kTombstoneU64) return nullptr;
+    const uint32_t mask = kMaxImages - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxImages; ++step) {
+        const ImageMeta& e = d.images[idx];
+        if (e.hkey == hk) return &e;
+        if (e.hkey == 0ULL) return nullptr;
+        idx = (idx + 1u) & mask;
     }
     return nullptr;
 }
 
+static void upsertImageLocked(DeviceSlot& d, const ImageMeta& val) {
+    if (val.hkey == 0ULL || val.hkey == kTombstoneU64) return;
+    if (d.imageLiveCount * 4u >= kMaxImages * 3u) {
+        memset(d.images, 0, sizeof(d.images));
+        d.imageLiveCount = 0u;
+    }
+    const uint32_t mask = kMaxImages - 1u;
+    uint32_t idx = hashHandle64(val.hkey, mask);
+    int32_t firstTomb = -1;
+    for (uint32_t step = 0u; step < kMaxImages; ++step) {
+        ImageMeta& e = d.images[idx];
+        if (e.hkey == val.hkey) { e = val; return; }
+        if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
+        if (e.hkey == 0ULL) {
+            uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
+            if (firstTomb < 0) d.imageLiveCount++;
+            d.images[dst] = val;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (firstTomb >= 0) d.images[firstTomb] = val;
+}
+
+static void eraseImageLocked(DeviceSlot& d, VkImage img) {
+    uint64_t hk = handleKey64(img);
+    if (hk == 0ULL || hk == kTombstoneU64) return;
+    const uint32_t mask = kMaxImages - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxImages; ++step) {
+        ImageMeta& e = d.images[idx];
+        if (e.hkey == hk) {
+            e = ImageMeta{};
+            e.hkey = kTombstoneU64;
+            return;
+        }
+        if (e.hkey == 0ULL) return;
+        idx = (idx + 1u) & mask;
+    }
+}
+
 static const ViewMeta* findViewLocked(const DeviceSlot& d, VkImageView v) {
-    if (v == VK_NULL_HANDLE) return nullptr;
-    for (uint32_t i = 0; i < kMaxImageViews; ++i) {
-        if (d.views[i].view == v) return &d.views[i];
+    uint64_t hk = handleKey64(v);
+    if (hk == 0ULL || hk == kTombstoneU64) return nullptr;
+    const uint32_t mask = kMaxImageViews - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxImageViews; ++step) {
+        const ViewMeta& e = d.views[idx];
+        if (e.hkey == hk) return &e;
+        if (e.hkey == 0ULL) return nullptr;
+        idx = (idx + 1u) & mask;
     }
     return nullptr;
+}
+
+static void upsertViewLocked(DeviceSlot& d, const ViewMeta& val) {
+    if (val.hkey == 0ULL || val.hkey == kTombstoneU64) return;
+    if (d.viewLiveCount * 4u >= kMaxImageViews * 3u) {
+        memset(d.views, 0, sizeof(d.views));
+        d.viewLiveCount = 0u;
+    }
+    const uint32_t mask = kMaxImageViews - 1u;
+    uint32_t idx = hashHandle64(val.hkey, mask);
+    int32_t firstTomb = -1;
+    for (uint32_t step = 0u; step < kMaxImageViews; ++step) {
+        ViewMeta& e = d.views[idx];
+        if (e.hkey == val.hkey) { e = val; return; }
+        if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
+        if (e.hkey == 0ULL) {
+            uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
+            if (firstTomb < 0) d.viewLiveCount++;
+            d.views[dst] = val;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (firstTomb >= 0) d.views[firstTomb] = val;
+}
+
+static void eraseViewLocked(DeviceSlot& d, VkImageView v) {
+    uint64_t hk = handleKey64(v);
+    if (hk == 0ULL || hk == kTombstoneU64) return;
+    const uint32_t mask = kMaxImageViews - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxImageViews; ++step) {
+        ViewMeta& e = d.views[idx];
+        if (e.hkey == hk) {
+            e = ViewMeta{};
+            e.hkey = kTombstoneU64;
+            return;
+        }
+        if (e.hkey == 0ULL) return;
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static const PipeMeta* findPipeLocked(const DeviceSlot& d, VkPipeline p) {
+    uint64_t hk = handleKey64(p);
+    if (hk == 0ULL || hk == kTombstoneU64) return nullptr;
+    const uint32_t mask = kMaxPipelines - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxPipelines; ++step) {
+        const PipeMeta& e = d.pipes[idx];
+        if (e.hkey == hk) return &e;
+        if (e.hkey == 0ULL) return nullptr;
+        idx = (idx + 1u) & mask;
+    }
+    return nullptr;
+}
+
+static void upsertPipeLocked(DeviceSlot& d, VkPipeline p, bool patched, bool hasDynamicFsr) {
+    uint64_t hk = handleKey64(p);
+    if (hk == 0ULL || hk == kTombstoneU64) return;
+    if (d.pipeLiveCount * 4u >= kMaxPipelines * 3u) {
+        memset(d.pipes, 0, sizeof(d.pipes));
+        d.pipeLiveCount = 0u;
+    }
+    const uint32_t mask = kMaxPipelines - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    int32_t firstTomb = -1;
+    PipeMeta val{hk, p, patched, hasDynamicFsr};
+    for (uint32_t step = 0u; step < kMaxPipelines; ++step) {
+        PipeMeta& e = d.pipes[idx];
+        if (e.hkey == hk) { e = val; return; }
+        if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
+        if (e.hkey == 0ULL) {
+            uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
+            if (firstTomb < 0) d.pipeLiveCount++;
+            d.pipes[dst] = val;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (firstTomb >= 0) d.pipes[firstTomb] = val;
+}
+
+static void erasePipeLocked(DeviceSlot& d, VkPipeline p) {
+    uint64_t hk = handleKey64(p);
+    if (hk == 0ULL || hk == kTombstoneU64) return;
+    const uint32_t mask = kMaxPipelines - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxPipelines; ++step) {
+        PipeMeta& e = d.pipes[idx];
+        if (e.hkey == hk) {
+            e = PipeMeta{};
+            e.hkey = kTombstoneU64;
+            return;
+        }
+        if (e.hkey == 0ULL) return;
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static CmdBufMeta* findCmdBufLocked(DeviceSlot& d, VkCommandBuffer cb) {
+    uint64_t hk = handleKeyPtr(cb);
+    if (hk == 0ULL || hk == kTombstoneU64) return nullptr;
+    const uint32_t mask = kMaxCmdBuffers - 1u;
+    uint32_t idx = hashHandle64(hk, mask);
+    for (uint32_t step = 0u; step < kMaxCmdBuffers; ++step) {
+        CmdBufMeta& e = d.cbs[idx];
+        if (e.hkey == hk) return &e;
+        if (e.hkey == 0ULL) return nullptr;
+        idx = (idx + 1u) & mask;
+    }
+    return nullptr;
+}
+
+static void upsertCmdBufLocked(DeviceSlot& d, const CmdBufMeta& val) {
+    if (val.hkey == 0ULL || val.hkey == kTombstoneU64) return;
+    const uint32_t mask = kMaxCmdBuffers - 1u;
+    uint32_t idx = hashHandle64(val.hkey, mask);
+    int32_t firstTomb = -1;
+    for (uint32_t step = 0u; step < kMaxCmdBuffers; ++step) {
+        CmdBufMeta& e = d.cbs[idx];
+        if (e.hkey == val.hkey) { e = val; return; }
+        if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
+        if (e.hkey == 0ULL) {
+            uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
+            if (firstTomb < 0) d.cbLiveCount++;
+            d.cbs[dst] = val;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (firstTomb >= 0) d.cbs[firstTomb] = val;
 }
 
 static uint32_t findMemoryType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t typeBits, VkMemoryPropertyFlags req) {
@@ -598,7 +881,7 @@ static void releaseCmdBufResourceLocked(DeviceSlot& d, CmdBufMeta& cbm) {
             FlatRateResource& r = d.resources[idx];
             if (r.ownerCb == cbm.cb && r.ownerGen == cbm.recordingGen) {
                 r.inUse = false;
-                r.submitted = false;
+                r.lastSubmitSerial = 0ULL;
                 r.needVrsMap = false;
                 r.needDebugUbo = false;
                 r.ownerCb = VK_NULL_HANDLE;
@@ -609,6 +892,10 @@ static void releaseCmdBufResourceLocked(DeviceSlot& d, CmdBufMeta& cbm) {
         cbm.boundResIdx[s] = -1;
     }
     cbm.drewDebugRing = false;
+    cbm.inSuspendedChain = false;
+    cbm.hasBoundGraphicsPipe = false;
+    cbm.boundPipePatched = true;
+    cbm.boundHasDynamicFsr = false;
     cbm.activeSwapView = VK_NULL_HANDLE;
     cbm.activeSwapImage = VK_NULL_HANDLE;
 }
@@ -649,7 +936,7 @@ static int32_t acquireRateResourceLocked(
         FlatRateResource& r = d.resources[i];
         if (r.allocated && !r.inUse && r.rateW == rateW && r.rateH == rateH) {
             r.inUse = true;
-            r.submitted = false;
+            r.lastSubmitSerial = 0ULL;
             r.needVrsMap = false;
             r.needDebugUbo = false;
             r.renderW = renderW;
@@ -767,7 +1054,7 @@ static int32_t acquireRateResourceLocked(
     memset(ptr, 0, static_cast<size_t>(bufBytes));
     nr.allocated = true;
     nr.inUse = true;
-    nr.submitted = false;
+    nr.lastSubmitSerial = 0ULL;
     nr.hostCoherent = coherent;
     nr.mapped = static_cast<uint8_t*>(ptr);
     nr.allocBytes = bufBytes;
@@ -791,8 +1078,11 @@ static int32_t acquireRateResourceLocked(
 
 static void pollLiveConfigIfNeeded(DeviceSlot& d, uint64_t nowNs) {
     if (!d.allowedProcess) return;
-    if (d.lastCfgPollNs != 0ULL && (nowNs - d.lastCfgPollNs) < 200000000ULL) return;
-    d.lastCfgPollNs = nowNs;
+    uint64_t prevPoll = __atomic_load_n(&d.lastCfgPollNs, __ATOMIC_RELAXED);
+    if (prevPoll != 0ULL && (nowNs - prevPoll) < 200000000ULL) return;
+    if (!__atomic_compare_exchange_n(&d.lastCfgPollNs, &prevPoll, nowNs, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return;
+    }
 
     char path[448] = {};
     {
@@ -1223,7 +1513,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
                     for (uint32_t qf = 0; qf < qfc; ++qf) {
                         if (qfp[qf].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                             d.graphicsQueueMask |= (1ULL << qf);
-                            if (qfp[qf].timestampValidBits >= 32u) anyTsBits = true;
+                            if (qfp[qf].timestampValidBits >= 32u) {
+                                anyTsBits = true;
+                                if (d.timerQueueFamily == UINT32_MAX) d.timerQueueFamily = qf;
+                            }
                         }
                     }
                 }
@@ -1232,6 +1525,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
 
             d.gdpa = nextGdpa;
             d.DestroyDevice              = reinterpret_cast<PFN_vkDestroyDevice>(nextGdpa(*pDevice, "vkDestroyDevice"));
+            d.GetDeviceQueue             = reinterpret_cast<PFN_vkGetDeviceQueue>(nextGdpa(*pDevice, "vkGetDeviceQueue"));
+            d.CreateFence                = reinterpret_cast<PFN_vkCreateFence>(nextGdpa(*pDevice, "vkCreateFence"));
+            d.DestroyFence               = reinterpret_cast<PFN_vkDestroyFence>(nextGdpa(*pDevice, "vkDestroyFence"));
+            d.GetFenceStatus             = reinterpret_cast<PFN_vkGetFenceStatus>(nextGdpa(*pDevice, "vkGetFenceStatus"));
+            d.ResetFences                = reinterpret_cast<PFN_vkResetFences>(nextGdpa(*pDevice, "vkResetFences"));
             d.CreateGraphicsPipelines    = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(nextGdpa(*pDevice, "vkCreateGraphicsPipelines"));
             d.DestroyPipeline            = reinterpret_cast<PFN_vkDestroyPipeline>(nextGdpa(*pDevice, "vkDestroyPipeline"));
             d.CreateSwapchainKHR         = reinterpret_cast<PFN_vkCreateSwapchainKHR>(nextGdpa(*pDevice, "vkCreateSwapchainKHR"));
@@ -1313,14 +1611,69 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
                 d.QueueSubmit2           = reinterpret_cast<PFN_vkQueueSubmit2>(nextGdpa(*pDevice, "vkQueueSubmit2KHR"));
             }
 
-            if (d.allowedProcess && d.timestampPeriodNs > 0.0f &&
+            if (d.allowedProcess && d.timestampPeriodNs > 0.0f && d.timerQueueFamily != UINT32_MAX &&
+                pCreateInfo && d.GetDeviceQueue && d.CreateFence && d.DestroyFence && d.GetFenceStatus && d.ResetFences &&
+                d.CreateCommandPool && d.AllocateCommandBuffers && d.BeginCommandBuffer && d.EndCommandBuffer &&
                 d.CreateQueryPool && d.GetQueryPoolResults && d.CmdResetQueryPool && d.CmdWriteTimestamp) {
-                VkQueryPoolCreateInfo qpci{};
-                qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-                qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qpci.queryCount = kNumTsPairs * 2u;
-                if (d.CreateQueryPool(*pDevice, &qpci, nullptr, &d.tsPool) != VK_SUCCESS) {
-                    d.tsPool = VK_NULL_HANDLE;
+                for (uint32_t qi = 0; qi < pCreateInfo->queueCreateInfoCount; ++qi) {
+                    const VkDeviceQueueCreateInfo& qci = pCreateInfo->pQueueCreateInfos[qi];
+                    if (qci.queueFamilyIndex == d.timerQueueFamily && qci.flags == 0u) {
+                        uint32_t cnt = qci.queueCount < kMaxTimerQueues ? qci.queueCount : kMaxTimerQueues;
+                        for (uint32_t idx = 0; idx < cnt && d.timerQueueCount < kMaxTimerQueues; ++idx) {
+                            VkQueue qh = VK_NULL_HANDLE;
+                            d.GetDeviceQueue(*pDevice, d.timerQueueFamily, idx, &qh);
+                            if (qh != VK_NULL_HANDLE) d.timerQueues[d.timerQueueCount++] = qh;
+                        }
+                    }
+                }
+                if (d.timerQueueCount > 0u) {
+                    VkQueryPoolCreateInfo qpci{};
+                    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                    qpci.queryCount = kNumFrameTimers * 2u;
+                    VkCommandPoolCreateInfo cpci{};
+                    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+                    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+                    cpci.queueFamilyIndex = d.timerQueueFamily;
+                    bool timerOk = (d.CreateQueryPool(*pDevice, &qpci, nullptr, &d.tsPool) == VK_SUCCESS) &&
+                                   (d.CreateCommandPool(*pDevice, &cpci, nullptr, &d.timerPool) == VK_SUCCESS);
+                    if (timerOk) {
+                        VkCommandBufferAllocateInfo cbai{};
+                        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                        cbai.commandPool = d.timerPool;
+                        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                        cbai.commandBufferCount = kNumFrameTimers * 2u;
+                        timerOk = (d.AllocateCommandBuffers(*pDevice, &cbai, d.timerCbs) == VK_SUCCESS);
+                    }
+                    for (uint32_t fi = 0; timerOk && fi < kNumFrameTimers; ++fi) {
+                        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+                        if (d.CreateFence(*pDevice, &fci, nullptr, &d.timerFences[fi]) != VK_SUCCESS) {
+                            timerOk = false;
+                        }
+                    }
+                    if (!timerOk) {
+                        for (uint32_t fi = 0; fi < kNumFrameTimers; ++fi) {
+                            if (d.timerFences[fi]) { d.DestroyFence(*pDevice, d.timerFences[fi], nullptr); d.timerFences[fi] = VK_NULL_HANDLE; }
+                        }
+                        if (d.timerPool) { d.DestroyCommandPool(*pDevice, d.timerPool, nullptr); d.timerPool = VK_NULL_HANDLE; }
+                        if (d.tsPool) { d.DestroyQueryPool(*pDevice, d.tsPool, nullptr); d.tsPool = VK_NULL_HANDLE; }
+                        d.timerQueueCount = 0u;
+                    }
+                }
+            }
+
+            if (d.allowedProcess) {
+                // Load initial live.ini immediately so CreateSwapchainKHR observes accurate initial state
+                char lpath[448] = {};
+                memcpy(lpath, gGate.livePath, sizeof(lpath));
+                if (lpath[0]) {
+                    int lfd = open(lpath, O_RDONLY | O_CLOEXEC);
+                    if (lfd >= 0) {
+                        char lbuf[1024] = {};
+                        ssize_t ln = read(lfd, lbuf, sizeof(lbuf) - 1);
+                        close(lfd);
+                        if (ln > 0) sfParseFlatConfigIni(lbuf, static_cast<size_t>(ln), d.cfg);
+                    }
                 }
             }
 
@@ -1352,12 +1705,28 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
                     d->swapchainDebugViews[i] = VK_NULL_HANDLE;
                 }
             }
+            for (uint32_t i = 0; i < kMaxRetiredViews; ++i) {
+                if (d->retiredViews[i] && d->DestroyImageView) {
+                    d->DestroyImageView(device, d->retiredViews[i], nullptr);
+                    d->retiredViews[i] = VK_NULL_HANDLE;
+                }
+            }
+            for (uint32_t i = 0; i < kMaxRetiredPipes; ++i) {
+                if (d->retiredPipes[i] && d->DestroyPipeline) {
+                    d->DestroyPipeline(device, d->retiredPipes[i], nullptr);
+                    d->retiredPipes[i] = VK_NULL_HANDLE;
+                }
+            }
             if (d->debugPipe && d->DestroyPipeline) d->DestroyPipeline(device, d->debugPipe, nullptr);
             if (d->debugPipeLayout && d->DestroyPipelineLayout) d->DestroyPipelineLayout(device, d->debugPipeLayout, nullptr);
             if (d->debugVertMod && d->DestroyShaderModule) d->DestroyShaderModule(device, d->debugVertMod, nullptr);
             if (d->debugFragMod && d->DestroyShaderModule) d->DestroyShaderModule(device, d->debugFragMod, nullptr);
             if (d->debugDp && d->DestroyDescriptorPool) d->DestroyDescriptorPool(device, d->debugDp, nullptr);
             if (d->debugDsl && d->DestroyDescriptorSetLayout) d->DestroyDescriptorSetLayout(device, d->debugDsl, nullptr);
+            for (uint32_t fi = 0; fi < kNumFrameTimers; ++fi) {
+                if (d->timerFences[fi] && d->DestroyFence) d->DestroyFence(device, d->timerFences[fi], nullptr);
+            }
+            if (d->timerPool && d->DestroyCommandPool) d->DestroyCommandPool(device, d->timerPool, nullptr);
             if (d->tsPool && d->DestroyQueryPool) d->DestroyQueryPool(device, d->tsPool, nullptr);
             if (d->allowedProcess && gGate.sessPath[0]) {
                 memcpy(unlinkSess, gGate.sessPath, sizeof(unlinkSess));
@@ -1417,172 +1786,225 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
     const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines
 ) {
     PFN_vkCreateGraphicsPipelines pfn = nullptr;
+    PFN_vkDestroyPipeline pfnDestroyPipe = nullptr;
     bool transform = false;
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreateGraphicsPipelines;
+            pfnDestroyPipe = d->DestroyPipeline;
             d->totalPipelines += createInfoCount;
             transform = d->vrsCapable && !d->applicationVrs;
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!transform || createInfoCount == 0u || createInfoCount > 64u || !pCreateInfos) {
+    if (!transform || createInfoCount == 0u || !pCreateInfos || !pPipelines) {
         return pfn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     }
 
-    VkGraphicsPipelineCreateInfo modCis[64];
-    VkPipelineFragmentShadingRateStateCreateInfoKHR fsrStates[64];
-    VkPipelineCreateFlags2CreateInfoKHR flags2Nodes[64];
-    alignas(8) uint8_t prefixArena[8192];
-    size_t arenaUsed = 0u;
-    uint64_t patchedCnt = 0ULL, gplCnt = 0ULL;
+    // Process arbitrary createInfoCount in chunks of <= 64 so large shader-cache replay batches are NEVER skipped!
+    uint64_t totalPatchedCnt = 0ULL, totalGplCnt = 0ULL;
     bool sawGplAny = false;
-    bool sawAppVrsConflict = false;
+    VkResult finalRes = VK_SUCCESS;
 
-    for (uint32_t i = 0; i < createInfoCount; ++i) {
-        const VkGraphicsPipelineCreateInfo& src = pCreateInfos[i];
-        modCis[i] = src;
+    for (uint32_t base = 0u; base < createInfoCount; base += 64u) {
+        const uint32_t batchCnt = (createInfoCount - base > 64u) ? 64u : (createInfoCount - base);
+        const VkGraphicsPipelineCreateInfo* batchSrc = pCreateInfos + base;
+        VkPipeline* batchOut = pPipelines + base;
 
-        // Leave legacy VkRenderPass pipelines untouched (we only inject into dynamic rendering!)
-        if (src.renderPass != VK_NULL_HANDLE) continue;
+        VkGraphicsPipelineCreateInfo modCis[64];
+        VkPipelineFragmentShadingRateStateCreateInfoKHR fsrStates[64];
+        VkPipelineCreateFlags2CreateInfoKHR flags2Nodes[64];
+        bool itemPatched[64]{};
+        bool itemDynFsr[64]{};
+        alignas(8) uint8_t prefixArena[16384];
+        size_t arenaUsed = 0u;
+        uint64_t patchedCnt = 0ULL, gplCnt = 0ULL;
+        bool sawConflict = false;
 
-        bool hasDynFsrState = false;
-        if (src.pDynamicState) {
-            for (uint32_t ds = 0; ds < src.pDynamicState->dynamicStateCount; ++ds) {
-                if (src.pDynamicState->pDynamicStates[ds] == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) {
-                    hasDynFsrState = true;
+        for (uint32_t i = 0; i < batchCnt; ++i) {
+            const VkGraphicsPipelineCreateInfo& src = batchSrc[i];
+            modCis[i] = src;
+
+            if (src.renderPass != VK_NULL_HANDLE) continue;
+
+            bool hasDynFsrState = false;
+            if (src.pDynamicState) {
+                for (uint32_t ds = 0; ds < src.pDynamicState->dynamicStateCount; ++ds) {
+                    if (src.pDynamicState->pDynamicStates[ds] == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) {
+                        hasDynFsrState = true;
+                    }
                 }
             }
-        }
+            itemDynFsr[i] = hasDynFsrState;
 
-        bool isGplPart = false;
-        bool isGplLink = false;
-        VkGraphicsPipelineLibraryFlagsEXT gplFlags = 0u;
-        const VkPipelineCreateFlags2CreateInfoKHR* origFlags2 = nullptr;
-        const VkPipelineFragmentShadingRateStateCreateInfoKHR* origStaticFsr = nullptr;
+            bool isGplPart = false;
+            bool isGplLink = false;
+            VkGraphicsPipelineLibraryFlagsEXT gplFlags = 0u;
+            const VkPipelineCreateFlags2CreateInfoKHR* origFlags2 = nullptr;
+            const VkPipelineFragmentShadingRateStateCreateInfoKHR* origStaticFsr = nullptr;
 
-        const auto* cur = reinterpret_cast<const VkBaseInStructure*>(src.pNext);
-        while (cur) {
-            if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR) {
-                origStaticFsr = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(cur);
-            } else if (cur->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
-                isGplPart = true;
-                gplFlags = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(cur)->flags;
-            } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
-                const auto* pl = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(cur);
-                if (pl->libraryCount > 0u) isGplLink = true;
-            } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
-                origFlags2 = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(cur);
-            }
-            cur = cur->pNext;
-        }
-
-        VkPipelineCreateFlags effFlags = origFlags2 ? static_cast<VkPipelineCreateFlags>(origFlags2->flags) : src.flags;
-        bool isLib = (effFlags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u;
-
-        bool needStaticFsr = false;
-        bool needAttachBit = false;
-        if (isGplPart || isLib) {
-            sawGplAny = true;
-            ++gplCnt;
-            if (gplFlags & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
-                            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
-                needStaticFsr = true;
-            }
-            if (gplFlags & (VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
-                            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
-                needAttachBit = true;
-            }
-            if (isGplLink && !isLib) {
-                needAttachBit = true;
-            }
-        } else if (isGplLink) {
-            sawGplAny = true;
-            needAttachBit = true;
-        } else {
-            // Monolithic dynamic-rendering pipeline
-            needStaticFsr = true;
-            needAttachBit = true;
-        }
-
-        // Prepend default {1,1} + {KEEP, REPLACE} static FSR state whenever caller omitted it (Turnip uses it for GMEM VRS setup),
-        // and also upgrade dynamic vkCmdSetFragmentShadingRateKHR({1,1}, {KEEP, KEEP}) calls at record time for vkd3d-proton!
-        if (origStaticFsr != nullptr) {
-            needStaticFsr = false;
-        }
-        // Skip cloning Flags2 if vkd3d-proton already set RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR!
-        if (needAttachBit && origFlags2 &&
-            (origFlags2->flags & VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0ULL) {
-            needAttachBit = false;
-        }
-
-        if (!needStaticFsr && !needAttachBit) {
-            ++patchedCnt;
-            continue;
-        }
-
-        const void* newHead = src.pNext;
-        if (needAttachBit) {
-            if (origFlags2) {
-                flags2Nodes[i] = *origFlags2;
-                flags2Nodes[i].flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
-                const void* cloned = clonePNextPrefixToTarget(
-                    src.pNext, origFlags2, prefixArena, sizeof(prefixArena), arenaUsed, &flags2Nodes[i]);
-                if (!cloned) {
-                    // Cannot safely clone unknown prefix before Flags2 -> disable VRS injection safely!
-                    sawAppVrsConflict = true;
-                    break;
+            const auto* cur = reinterpret_cast<const VkBaseInStructure*>(src.pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR) {
+                    origStaticFsr = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(cur);
+                } else if (cur->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+                    isGplPart = true;
+                    gplFlags = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(cur)->flags;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                    const auto* pl = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(cur);
+                    if (pl->libraryCount > 0u) isGplLink = true;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                    origFlags2 = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(cur);
                 }
-                newHead = cloned;
+                cur = cur->pNext;
+            }
+
+            VkPipelineCreateFlags effFlags = origFlags2 ? static_cast<VkPipelineCreateFlags>(origFlags2->flags) : src.flags;
+            bool isLib = (effFlags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u;
+
+            bool needStaticFsr = false;
+            bool needAttachBit = false;
+            if (isGplPart || isLib) {
+                sawGplAny = true;
+                ++gplCnt;
+                if (gplFlags & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                                VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
+                    needStaticFsr = true;
+                }
+                if (gplFlags & (VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+                                VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
+                    needAttachBit = true;
+                }
+                if (isGplLink && !isLib) {
+                    needAttachBit = true;
+                }
+            } else if (isGplLink) {
+                sawGplAny = true;
+                needAttachBit = true;
             } else {
-                modCis[i].flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+                needStaticFsr = true;
+                needAttachBit = true;
+            }
+
+            if (origStaticFsr != nullptr) needStaticFsr = false;
+            if (needAttachBit && origFlags2 &&
+                (origFlags2->flags & VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0ULL) {
+                needAttachBit = false;
+            }
+
+            if (!needStaticFsr && !needAttachBit) {
+                itemPatched[i] = true;
+                ++patchedCnt;
+                continue;
+            }
+
+            const void* newHead = src.pNext;
+            if (needAttachBit) {
+                if (origFlags2) {
+                    flags2Nodes[i] = *origFlags2;
+                    flags2Nodes[i].flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+                    const void* cloned = clonePNextPrefixToTarget(
+                        src.pNext, origFlags2, prefixArena, sizeof(prefixArena), arenaUsed, &flags2Nodes[i]);
+                    if (!cloned) {
+                        sawConflict = true;
+                        break;
+                    }
+                    newHead = cloned;
+                } else {
+                    modCis[i].flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+                }
+            }
+            if (needStaticFsr) {
+                fsrStates[i] = {
+                    VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+                    const_cast<void*>(newHead),
+                    {1u, 1u},
+                    {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
+                newHead = &fsrStates[i];
+            }
+            modCis[i].pNext = newHead;
+            itemPatched[i] = true;
+            ++patchedCnt;
+        }
+
+        if (sawConflict) {
+            {
+                LockGuard lk(gLock);
+                DeviceSlot* d = findDeviceLocked(device);
+                if (d) {
+                    d->applicationVrs = true;
+                    d->vrsCapable = false;
+                    strncpy(d->statusReason, "pipeline_vrs_conflict", sizeof(d->statusReason) - 1);
+                }
+            }
+            return pfn(device, pipelineCache, createInfoCount - base, batchSrc, pAllocator, batchOut);
+        }
+
+        for (uint32_t i = 0; i < batchCnt; ++i) batchOut[i] = VK_NULL_HANDLE;
+        VkResult r = pfn(device, pipelineCache, batchCnt, modCis, pAllocator, batchOut);
+        if (r != VK_SUCCESS && r != VK_PIPELINE_COMPILE_REQUIRED) {
+            // Destroy any partially created patched pipelines before retrying unpatched caller infos
+            if (pfnDestroyPipe) {
+                for (uint32_t i = 0; i < batchCnt; ++i) {
+                    if (batchOut[i] != VK_NULL_HANDLE) {
+                        pfnDestroyPipe(device, batchOut[i], pAllocator);
+                        batchOut[i] = VK_NULL_HANDLE;
+                    }
+                }
+            }
+            {
+                LockGuard lk(gLock);
+                DeviceSlot* d = findDeviceLocked(device);
+                if (d) {
+                    d->vrsCapable = false;
+                    strncpy(d->statusReason, "pipeline_patch_fallback", sizeof(d->statusReason) - 1);
+                }
+            }
+            return pfn(device, pipelineCache, createInfoCount - base, batchSrc, pAllocator, batchOut);
+        }
+
+        if (r == VK_PIPELINE_COMPILE_REQUIRED && finalRes == VK_SUCCESS) {
+            finalRes = VK_PIPELINE_COMPILE_REQUIRED;
+        }
+        totalPatchedCnt += patchedCnt;
+        totalGplCnt += gplCnt;
+
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            for (uint32_t i = 0; i < batchCnt; ++i) {
+                if (batchOut[i] != VK_NULL_HANDLE) {
+                    upsertPipeLocked(*d, batchOut[i], itemPatched[i], itemDynFsr[i]);
+                }
             }
         }
-        if (needStaticFsr) {
-            fsrStates[i] = {
-                VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
-                const_cast<void*>(newHead),
-                {1u, 1u},
-                {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
-            newHead = &fsrStates[i];
-        }
-        modCis[i].pNext = newHead;
-        ++patchedCnt;
-    }
-
-    if (sawAppVrsConflict) {
-        LockGuard lk(gLock);
-        DeviceSlot* d = findDeviceLocked(device);
-        if (d) {
-            d->applicationVrs = true;
-            d->vrsCapable = false;
-            strncpy(d->statusReason, "pipeline_vrs_conflict", sizeof(d->statusReason) - 1);
-        }
-        return pfn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
-    }
-
-    VkResult r = pfn(device, pipelineCache, createInfoCount, modCis, pAllocator, pPipelines);
-    if (r != VK_SUCCESS) {
-        // Safe fallback to untouched caller pipelines; mark VRS disabled so no incompatible draw can occur!
-        LockGuard lk(gLock);
-        DeviceSlot* d = findDeviceLocked(device);
-        if (d) {
-            d->vrsCapable = false;
-            strncpy(d->statusReason, "pipeline_patch_fallback", sizeof(d->statusReason) - 1);
-        }
-        return pfn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     }
 
     LockGuard lk(gLock);
     DeviceSlot* d = findDeviceLocked(device);
     if (d) {
-        d->patchedPipelines += patchedCnt;
-        d->gplSubsets += gplCnt;
+        d->patchedPipelines += totalPatchedCnt;
+        d->gplSubsets += totalGplCnt;
         if (sawGplAny) d->sawGpl = true;
     }
-    return VK_SUCCESS;
+    return finalRes;
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_DestroyPipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator
+) {
+    PFN_vkDestroyPipeline pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            pfn = d->DestroyPipeline;
+            if (pipeline != VK_NULL_HANDLE) erasePipeLocked(*d, pipeline);
+        }
+    }
+    if (pfn) pfn(device, pipeline, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
@@ -1593,6 +2015,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
     VkPhysicalDevice physDev = VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR pfnSurfCaps = nullptr;
     bool allowed = false;
+    bool trimFifo = false;
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
@@ -1600,13 +2023,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
             pfn = d->CreateSwapchainKHR;
             physDev = d->physDev;
             allowed = d->allowedProcess;
+            trimFifo = d->cfg.enabled &&
+                       d->cfg.mode != SF_FLAT_MODE_OFF &&
+                       d->cfg.mode != SF_FLAT_MODE_OBSERVE;
             if (d->inst) pfnSurfCaps = d->inst->GetSurfCaps;
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
 
-    // Trim redundant extra FIFO backbuffers (e.g. DXVK's minImageCount+1 = 4) down to surface minimum
-    // and ensure COLOR_ATTACHMENT_BIT when supported so Foveal HUD ring works even on Copy/Blit presenters (vkd3d-proton).
+    // Only trim extra FIFO backbuffers when active VRS is enabled (keeping enabled=0 / observe 100% stock pacing!),
+    // and never retry with a retired `oldSwapchain` (VUID-VkSwapchainCreateInfoKHR-oldSwapchain-01933).
     VkSwapchainCreateInfoKHR trimmedSci{};
     const VkSwapchainCreateInfoKHR* useSci = pCreateInfo;
     if (allowed && pCreateInfo && pCreateInfo->surface != VK_NULL_HANDLE &&
@@ -1615,7 +2041,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
         if (pfnSurfCaps(physDev, pCreateInfo->surface, &caps) == VK_SUCCESS) {
             trimmedSci = *pCreateInfo;
             bool modified = false;
-            if (pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR && pCreateInfo->minImageCount > 2u) {
+            if (trimFifo && pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR && pCreateInfo->minImageCount > 2u) {
                 uint32_t targetCount = caps.minImageCount > 2u ? caps.minImageCount : 2u;
                 if (caps.maxImageCount > 0u && targetCount > caps.maxImageCount) {
                     targetCount = caps.maxImageCount;
@@ -1635,7 +2061,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
     }
 
     VkResult r = pfn(device, useSci, pAllocator, pSwapchain);
-    if (r != VK_SUCCESS && useSci != pCreateInfo) {
+    if (r != VK_SUCCESS && useSci != pCreateInfo && pCreateInfo->oldSwapchain == VK_NULL_HANDLE) {
         useSci = pCreateInfo;
         r = pfn(device, pCreateInfo, pAllocator, pSwapchain);
     }
@@ -1649,9 +2075,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
         if (d && d->allowedProcess && w >= 320u && h >= 240u) {
+            // Retire previous swapchain debug views into deferred ring so in-flight GPU work never hits a destroyed view!
             for (uint32_t i = 0; i < kMaxSwapImages; ++i) {
-                if (d->swapchainDebugViews[i] && d->DestroyImageView) {
-                    d->DestroyImageView(device, d->swapchainDebugViews[i], nullptr);
+                if (d->swapchainDebugViews[i]) {
+                    retireDebugViewLocked(*d, d->swapchainDebugViews[i]);
                     d->swapchainDebugViews[i] = VK_NULL_HANDLE;
                 }
             }
@@ -1659,6 +2086,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
             d->swapchainH = h;
             d->swapchainFormat = pCreateInfo->imageFormat;
             d->swapchainGen++;
+            d->cpuCacheKey.valid = false;
             d->lastSwapchain = *pSwapchain;
             d->swapchainImgCount = 0u;
             bool canColorAttach = ((useSci->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) && d->CreateImageView;
@@ -1705,18 +2133,127 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroySwapchainKHR(
     if (pfn) pfn(device, swapchain, pAllocator);
 }
 
-static void harvestSubmittedTimestampsLocked(DeviceSlot& d) {
-    if (d.tsPool == VK_NULL_HANDLE || !d.GetQueryPoolResults || d.timestampPeriodNs <= 0.0f) return;
-    for (uint32_t p = 0; p < kNumTsPairs; ++p) {
-        if (!d.tsSubmitted[p]) continue;
+static bool isTimerQueueLocked(const DeviceSlot& d, VkQueue queue) {
+    if (d.tsPool == VK_NULL_HANDLE || d.timerPool == VK_NULL_HANDLE || queue == VK_NULL_HANDLE) return false;
+    for (uint32_t i = 0; i < d.timerQueueCount; ++i) {
+        if (d.timerQueues[i] == queue) return true;
+    }
+    return false;
+}
+
+static void harvestCompletedFrameTimersLocked(DeviceSlot& d) {
+    if (d.tsPool == VK_NULL_HANDLE || !d.GetFenceStatus || !d.ResetFences ||
+        !d.GetQueryPoolResults || d.timestampPeriodNs <= 0.0f) {
+        return;
+    }
+    for (uint32_t s = 0; s < kNumFrameTimers; ++s) {
+        if (!d.timerInFlight[s] || d.timerFences[s] == VK_NULL_HANDLE) continue;
+        if (d.GetFenceStatus(d.device, d.timerFences[s]) != VK_SUCCESS) continue;
         uint64_t ts[2] = {0ULL, 0ULL};
         VkResult qr = d.GetQueryPoolResults(
-            d.device, d.tsPool, p * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-        if (qr == VK_SUCCESS) {
-            d.tsSubmitted[p] = false;
-            if (ts[1] > ts[0]) {
-                double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(d.timestampPeriodNs) * 1e-6;
-                if (ms >= 0.0 && ms < 250.0) d.accumGpuMs += ms;
+            d.device, d.tsPool, s * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        d.ResetFences(d.device, 1u, &d.timerFences[s]);
+        d.timerInFlight[s] = false;
+        if (qr == VK_SUCCESS && ts[1] > ts[0]) {
+            float ms = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(d.timestampPeriodNs) * 1e-6);
+            if (ms > 0.01f && ms < 250.0f) {
+                d.frameGpuMs = (d.frameGpuMs <= 0.01f) ? ms : (0.25f * ms + 0.75f * d.frameGpuMs);
+            }
+        }
+    }
+}
+
+static void maybeSubmitFrameTimerStart(DeviceSlot& d, VkQueue queue) {
+    VkCommandBuffer startCb = VK_NULL_HANDLE;
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    uint32_t slot = 0u;
+    PFN_vkBeginCommandBuffer pfnBegin = nullptr;
+    PFN_vkEndCommandBuffer pfnEnd = nullptr;
+    PFN_vkCmdResetQueryPool pfnResetQ = nullptr;
+    PFN_vkCmdWriteTimestamp pfnWriteTs = nullptr;
+    PFN_vkQueueSubmit pfnSubmit = nullptr;
+    {
+        LockGuard lk(gLock);
+        if (!d.allowedProcess || d.frameTimerOpen || !isTimerQueueLocked(d, queue)) return;
+        harvestCompletedFrameTimersLocked(d);
+        int32_t freeSlot = -1;
+        for (uint32_t i = 0; i < kNumFrameTimers; ++i) {
+            uint32_t cand = (d.nextTimerSlot + i) & (kNumFrameTimers - 1u);
+            if (!d.timerInFlight[cand]) {
+                freeSlot = static_cast<int32_t>(cand);
+                d.nextTimerSlot = cand + 1u;
+                break;
+            }
+        }
+        if (freeSlot < 0) return;
+        slot = static_cast<uint32_t>(freeSlot);
+        startCb = d.timerCbs[slot * 2u];
+        qpool = d.tsPool;
+        pfnBegin = d.BeginCommandBuffer;
+        pfnEnd = d.EndCommandBuffer;
+        pfnResetQ = d.CmdResetQueryPool;
+        pfnWriteTs = d.CmdWriteTimestamp;
+        pfnSubmit = d.QueueSubmit;
+        if (!startCb || !qpool || !pfnBegin || !pfnEnd || !pfnResetQ || !pfnWriteTs || !pfnSubmit) return;
+        d.frameTimerOpen = true;
+        d.activeTimerSlot = slot;
+        d.activeTimerQueue = queue;
+    }
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (pfnBegin(startCb, &bi) == VK_SUCCESS) {
+        pfnResetQ(startCb, qpool, slot * 2u, 2u);
+        pfnWriteTs(startCb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, slot * 2u);
+        if (pfnEnd(startCb) == VK_SUCCESS) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &startCb, 0u, nullptr};
+            if (pfnSubmit(queue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
+                return;
+            }
+        }
+    }
+    LockGuard lk(gLock);
+    if (d.frameTimerOpen && d.activeTimerSlot == slot) {
+        d.frameTimerOpen = false;
+        d.activeTimerQueue = VK_NULL_HANDLE;
+    }
+}
+
+static void maybeSubmitFrameTimerEnd(DeviceSlot& d, VkQueue queue) {
+    VkCommandBuffer endCb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    uint32_t slot = 0u;
+    PFN_vkBeginCommandBuffer pfnBegin = nullptr;
+    PFN_vkEndCommandBuffer pfnEnd = nullptr;
+    PFN_vkCmdWriteTimestamp pfnWriteTs = nullptr;
+    PFN_vkQueueSubmit pfnSubmit = nullptr;
+    {
+        LockGuard lk(gLock);
+        harvestCompletedFrameTimersLocked(d);
+        if (!d.frameTimerOpen || d.activeTimerQueue != queue) return;
+        slot = d.activeTimerSlot;
+        d.frameTimerOpen = false;
+        d.activeTimerQueue = VK_NULL_HANDLE;
+        endCb = d.timerCbs[slot * 2u + 1u];
+        fence = d.timerFences[slot];
+        qpool = d.tsPool;
+        pfnBegin = d.BeginCommandBuffer;
+        pfnEnd = d.EndCommandBuffer;
+        pfnWriteTs = d.CmdWriteTimestamp;
+        pfnSubmit = d.QueueSubmit;
+    }
+    if (!endCb || !fence || !qpool || !pfnBegin || !pfnEnd || !pfnWriteTs || !pfnSubmit) return;
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (pfnBegin(endCb, &bi) == VK_SUCCESS) {
+        pfnWriteTs(endCb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, slot * 2u + 1u);
+        if (pfnEnd(endCb) == VK_SUCCESS) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &endCb, 0u, nullptr};
+            if (pfnSubmit(queue, 1u, &si, fence) == VK_SUCCESS) {
+                LockGuard lk(gLock);
+                d.timerInFlight[slot] = true;
             }
         }
     }
@@ -1733,14 +2270,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
             if (gDevices[i].key == k) {
                 devPtr = &gDevices[i];
                 pfn = devPtr->QueuePresentKHR;
-                harvestSubmittedTimestampsLocked(*devPtr);
-                devPtr->presentsSinceGpuHarvest++;
-                if (devPtr->accumGpuMs > 0.0 && devPtr->presentsSinceGpuHarvest > 0u) {
-                    float perFrame = static_cast<float>(devPtr->accumGpuMs / static_cast<double>(devPtr->presentsSinceGpuHarvest));
-                    devPtr->frameGpuMs = (devPtr->frameGpuMs <= 0.01f) ? perFrame : (0.25f * perFrame + 0.75f * devPtr->frameGpuMs);
-                    devPtr->accumGpuMs = 0.0;
-                    devPtr->presentsSinceGpuHarvest = 0u;
-                }
+                devPtr->drewDebugThisPresent = false;
                 devPtr->presentsInWindow++;
                 if (devPtr->lastPresentWindowNs == 0ULL) {
                     devPtr->lastPresentWindowNs = nowNs;
@@ -1756,6 +2286,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     if (devPtr) {
+        maybeSubmitFrameTimerEnd(*devPtr, queue);
         pollLiveConfigIfNeeded(*devPtr, nowNs);
         maybePublishStatusUnlocked(*devPtr, nowNs);
     }
@@ -1820,16 +2351,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
                 }
                 // Only track render-target / depth images so thousands of D3D12 texture SRVs never evict RTV/DSV metadata!
                 if (pCreateInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-                    uint32_t slot = d->imageCursor++ & (kMaxImages - 1u);
-                    for (uint32_t i = 0; i < kMaxImages; ++i) {
-                        if (d->images[i].image == VK_NULL_HANDLE || d->images[i].image == *pImage) {
-                            slot = i;
-                            break;
-                        }
-                    }
-                    d->images[slot] = {*pImage, pCreateInfo->extent.width, pCreateInfo->extent.height,
-                                       pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
-                                       pCreateInfo->samples, pCreateInfo->format};
+                    ImageMeta im{};
+                    im.hkey = handleKey64(*pImage);
+                    im.image = *pImage;
+                    im.width = pCreateInfo->extent.width;
+                    im.height = pCreateInfo->extent.height;
+                    im.mipLevels = pCreateInfo->mipLevels;
+                    im.arrayLayers = pCreateInfo->arrayLayers;
+                    im.samples = pCreateInfo->samples;
+                    im.format = pCreateInfo->format;
+                    upsertImageLocked(*d, im);
                 }
             }
         }
@@ -1847,9 +2378,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyImage(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->DestroyImage;
-            for (uint32_t i = 0; i < kMaxImages; ++i) {
-                if (d->images[i].image == image) d->images[i] = ImageMeta{};
-            }
+            eraseImageLocked(*d, image);
         }
     }
     if (pfn) pfn(device, image, pAllocator);
@@ -1884,37 +2413,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImageView(
                     break;
                 }
             }
-            for (uint32_t i = 0; i < kMaxImages; ++i) {
-                if (d->images[i].image == pCreateInfo->image) {
-                    isTrackedRt = true;
-                    w = d->images[i].width;
-                    h = d->images[i].height;
-                    samples = d->images[i].samples;
-                    break;
-                }
+            const ImageMeta* im = findImageLocked(*d, pCreateInfo->image);
+            if (im) {
+                isTrackedRt = true;
+                w = im->width;
+                h = im->height;
+                samples = im->samples;
             }
             if (isTrackedRt) {
-                uint32_t slot = d->viewCursor++ & (kMaxImageViews - 1u);
-                for (uint32_t i = 0; i < kMaxImageViews; ++i) {
-                    if (d->views[i].view == VK_NULL_HANDLE || d->views[i].view == *pView) {
-                        slot = i;
-                        break;
-                    }
-                }
-                d->views[slot] = {
-                    *pView,
-                    pCreateInfo->image,
-                    pCreateInfo->viewType,
-                    pCreateInfo->format,
-                    isSwap,
-                    pCreateInfo->subresourceRange.baseMipLevel,
-                    pCreateInfo->subresourceRange.levelCount,
-                    pCreateInfo->subresourceRange.baseArrayLayer,
-                    pCreateInfo->subresourceRange.layerCount,
-                    w,
-                    h,
-                    samples,
-                };
+                ViewMeta vm{};
+                vm.hkey = handleKey64(*pView);
+                vm.view = *pView;
+                vm.image = pCreateInfo->image;
+                vm.type = pCreateInfo->viewType;
+                vm.format = pCreateInfo->format;
+                vm.isSwapchain = isSwap;
+                vm.baseMip = pCreateInfo->subresourceRange.baseMipLevel;
+                vm.levelCount = pCreateInfo->subresourceRange.levelCount;
+                vm.baseLayer = pCreateInfo->subresourceRange.baseArrayLayer;
+                vm.layerCount = pCreateInfo->subresourceRange.layerCount;
+                vm.width = w;
+                vm.height = h;
+                vm.samples = samples;
+                upsertViewLocked(*d, vm);
             }
         }
     }
@@ -1930,9 +2451,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyImageView(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->DestroyImageView;
-            for (uint32_t i = 0; i < kMaxImageViews; ++i) {
-                if (d->views[i].view == imageView) d->views[i] = ViewMeta{};
-            }
+            eraseViewLocked(*d, imageView);
         }
     }
     if (pfn) pfn(device, imageView, pAllocator);
@@ -1977,7 +2496,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_ResetCommandPool(
         if (d) {
             pfn = d->ResetCommandPool;
             for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-                if (d->cbs[i].pool == commandPool) {
+                if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
                     releaseCmdBufResourceLocked(*d, d->cbs[i]);
                     d->cbs[i].recording = false;
                 }
@@ -1997,9 +2516,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyCommandPool(
         if (d) {
             pfn = d->DestroyCommandPool;
             for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-                if (d->cbs[i].pool == commandPool) {
+                if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
                     releaseCmdBufResourceLocked(*d, d->cbs[i]);
                     d->cbs[i] = CmdBufMeta{};
+                    d->cbs[i].hkey = kTombstoneU64;
                 }
             }
             for (uint32_t i = 0; i < kMaxCmdPools; ++i) {
@@ -2035,17 +2555,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_AllocateCommandBuffers(
             bool isPrim = (pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) && gfx;
             for (uint32_t c = 0; c < pAllocateInfo->commandBufferCount; ++c) {
                 VkCommandBuffer cb = pCommandBuffers[c];
-                for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-                    if (d->cbs[i].cb == VK_NULL_HANDLE || d->cbs[i].cb == cb) {
-                        CmdBufMeta m{};
-                        m.key = dispatchKey(cb);
-                        m.cb = cb;
-                        m.pool = pAllocateInfo->commandPool;
-                        m.isPrimary = isPrim;
-                        d->cbs[i] = m;
-                        break;
-                    }
-                }
+                CmdBufMeta m{};
+                m.hkey = handleKeyPtr(cb);
+                m.key = dispatchKey(cb);
+                m.cb = cb;
+                m.pool = pAllocateInfo->commandPool;
+                m.isPrimary = isPrim;
+                upsertCmdBufLocked(*d, m);
             }
         }
     }
@@ -2067,6 +2583,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_FreeCommandBuffers(
                     if (cbm) {
                         releaseCmdBufResourceLocked(*d, *cbm);
                         *cbm = CmdBufMeta{};
+                        cbm->hkey = kTombstoneU64;
                     }
                 }
             }
@@ -2098,10 +2615,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(
     VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo
 ) {
     PFN_vkBeginCommandBuffer pfn = nullptr;
-    PFN_vkCmdResetQueryPool pfnResetQ = nullptr;
-    PFN_vkCmdWriteTimestamp pfnWriteTs = nullptr;
-    VkQueryPool qpool = VK_NULL_HANDLE;
-    int32_t tsSlot = -1;
     DeviceSlot* dPtr = nullptr;
     {
         LockGuard lk(gLock);
@@ -2110,44 +2623,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(
             pfn = dPtr->BeginCommandBuffer;
             CmdBufMeta* cbm = findCmdBufLocked(*dPtr, commandBuffer);
             if (cbm) {
-                // Implicit reset of prior recording on this command buffer
+                // Implicit reset of prior recording on this command buffer (zero application-CB timestamps ->
+                // 100% immune to VUID-vkCmdWriteTimestamp-suspended across vkd3d-proton suspended CBs!)
                 releaseCmdBufResourceLocked(*dPtr, *cbm);
                 cbm->recording = true;
                 cbm->recordingGen++;
-                cbm->tsPairSlot = -1;
                 VkCommandBufferUsageFlags u = pBeginInfo ? pBeginInfo->flags : 0u;
-                // Accept both ONE_TIME_SUBMIT (DXVK) and flags=0 reusable non-simultaneous CBs (vkd3d-proton D3D12)!
-                cbm->oneTimeSubmit = ((u & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u);
-                if (dPtr->allowedProcess && cbm->isPrimary && cbm->oneTimeSubmit && dPtr->tsPool != VK_NULL_HANDLE) {
-                    harvestSubmittedTimestampsLocked(*dPtr);
-                    uint32_t cand = dPtr->nextTsPair & (kNumTsPairs - 1u);
-                    if (!dPtr->tsSubmitted[cand]) {
-                        dPtr->nextTsPair++;
-                        cbm->tsPairSlot = static_cast<int32_t>(cand);
-                        tsSlot = cbm->tsPairSlot;
-                        qpool = dPtr->tsPool;
-                        pfnResetQ = dPtr->CmdResetQueryPool;
-                        pfnWriteTs = dPtr->CmdWriteTimestamp;
-                    }
-                }
+                cbm->oneTimeSubmit = ((u & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u);
+                cbm->eligibleSubmit = ((u & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u);
             }
         }
     }
     if (dPtr) pollLiveConfigIfNeeded(*dPtr, nowMonoNs());
-    if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = pfn(commandBuffer, pBeginInfo);
-    if (r == VK_SUCCESS && tsSlot >= 0 && qpool != VK_NULL_HANDLE && pfnResetQ && pfnWriteTs) {
-        pfnResetQ(commandBuffer, qpool, static_cast<uint32_t>(tsSlot) * 2u, 2u);
-        pfnWriteTs(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, static_cast<uint32_t>(tsSlot) * 2u);
-    }
-    return r;
+    return pfn ? pfn(commandBuffer, pBeginInfo) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_EndCommandBuffer(VkCommandBuffer commandBuffer) {
     PFN_vkEndCommandBuffer pfn = nullptr;
-    PFN_vkCmdWriteTimestamp pfnWriteTs = nullptr;
-    VkQueryPool qpool = VK_NULL_HANDLE;
-    int32_t tsSlot = -1;
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(commandBuffer);
@@ -2157,16 +2649,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_EndCommandBuffer(VkCommandBuffer com
             if (cbm) {
                 cbm->recording = false;
                 cbm->activeSwapView = VK_NULL_HANDLE;
-                if (cbm->tsPairSlot >= 0 && d->tsPool != VK_NULL_HANDLE) {
-                    tsSlot = cbm->tsPairSlot;
-                    qpool = d->tsPool;
-                    pfnWriteTs = d->CmdWriteTimestamp;
-                }
             }
         }
-    }
-    if (tsSlot >= 0 && qpool != VK_NULL_HANDLE && pfnWriteTs) {
-        pfnWriteTs(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, static_cast<uint32_t>(tsSlot) * 2u + 1u);
     }
     return pfn ? pfn(commandBuffer) : VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -2254,8 +2738,8 @@ static bool ensureDebugRingPipelineLocked(DeviceSlot& d, VkFormat colorFmt) {
         if (d.CreateShaderModule(d.device, &smci, nullptr, &d.debugFragMod) != VK_SUCCESS) return false;
     }
 
-    if (d.debugPipe != VK_NULL_HANDLE && d.DestroyPipeline) {
-        d.DestroyPipeline(d.device, d.debugPipe, nullptr);
+    if (d.debugPipe != VK_NULL_HANDLE) {
+        retireDebugPipeLocked(d, d.debugPipe);
         d.debugPipe = VK_NULL_HANDLE;
     }
 
@@ -2364,6 +2848,29 @@ static bool ensureResourceDebugDescriptorSetLocked(DeviceSlot& d, FlatRateResour
     d.UpdateDescriptorSets(d.device, 1u, &wds, 0u, nullptr);
     return true;
 }
+static VKAPI_ATTR void VKAPI_CALL layer_CmdBindPipeline(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline
+) {
+    PFN_vkCmdBindPipeline pfn = nullptr;
+    {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(commandBuffer);
+        if (d) {
+            pfn = d->CmdBindPipeline;
+            if (d->allowedProcess && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                CmdBufMeta* cbm = findCmdBufLocked(*d, commandBuffer);
+                if (cbm) {
+                    const PipeMeta* pm = findPipeLocked(*d, pipeline);
+                    cbm->hasBoundGraphicsPipe = true;
+                    cbm->boundPipePatched = pm ? pm->patched : true;
+                    cbm->boundHasDynamicFsr = pm ? pm->hasDynamicFsr : false;
+                }
+            }
+        }
+    }
+    if (pfn) pfn(commandBuffer, pipelineBindPoint, pipeline);
+}
+
 static VKAPI_ATTR void VKAPI_CALL layer_CmdSetFragmentShadingRateKHR(
     VkCommandBuffer commandBuffer, const VkExtent2D* pFragmentSize,
     const VkFragmentShadingRateCombinerOpKHR combinerOps[2]
@@ -2375,6 +2882,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdSetFragmentShadingRateKHR(
         DeviceSlot* d = findDeviceLocked(commandBuffer);
         if (d) {
             pfn = d->CmdSetFragmentShadingRateKHR;
+            if (d->allowedProcess) {
+                CmdBufMeta* cbm = findCmdBufLocked(*d, commandBuffer);
+                if (cbm) cbm->boundHasDynamicFsr = true;
+                if (pFragmentSize && (pFragmentSize->width > 1u || pFragmentSize->height > 1u)) {
+                    // Application explicitly drives coarse pipeline VRS -> respect app VRS without mutating!
+                    d->applicationVrs = true;
+                    strncpy(d->statusReason, "app_owned_vrs", sizeof(d->statusReason) - 1);
+                }
+            }
             upgradeCombiner = d->allowedProcess && d->vrsCapable && !d->applicationVrs && d->cfg.enabled &&
                               (d->cfg.mode == SF_FLAT_MODE_NEUTRAL ||
                                d->cfg.mode == SF_FLAT_MODE_FIXED ||
@@ -2382,17 +2898,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdSetFragmentShadingRateKHR(
         }
     }
     if (!pfn) return;
-    if (upgradeCombiner && pFragmentSize && combinerOps) {
-        VkFragmentShadingRateCombinerOpKHR modOps[2] = {combinerOps[0], combinerOps[1]};
-        if (pFragmentSize->width == 1u && pFragmentSize->height == 1u &&
-            modOps[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
-            // Upgrade vkd3d-proton's default {1,1} + {KEEP, KEEP} so our VRS attachment takes effect on scene passes
-            // (passes without a VRS attachment automatically evaluate attachment rate as {1,1} per Vulkan spec!).
-            modOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
-        } else if ((pFragmentSize->width > 1u || pFragmentSize->height > 1u) &&
-                   modOps[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
-            modOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR;
-        }
+    if (upgradeCombiner && pFragmentSize && combinerOps &&
+        pFragmentSize->width == 1u && pFragmentSize->height == 1u &&
+        combinerOps[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
+        // Upgrade vkd3d-proton's default {1,1} + {KEEP, KEEP} -> {KEEP, REPLACE} (requires only base FSR feature,
+        // never non-trivial combiner ops!). Passes without a VRS attachment evaluate attachment rate as {1,1}.
+        VkFragmentShadingRateCombinerOpKHR modOps[2] = {
+            combinerOps[0],
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+        };
         pfn(commandBuffer, pFragmentSize, modOps);
         return;
     }
@@ -2419,9 +2933,12 @@ static void maybeDrawDebugRingOnTransferredSwapchain(
     {
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(commandBuffer);
-        if (!d || !d->allowedProcess || !d->cfg.enabled || !d->cfg.debug) return;
+        if (!d || !d->allowedProcess || !d->cfg.enabled || !d->cfg.debug || d->drewDebugThisPresent) return;
         CmdBufMeta* cbm = findCmdBufLocked(*d, commandBuffer);
-        if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->oneTimeSubmit || cbm->drewDebugRing) return;
+        if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->eligibleSubmit ||
+            cbm->inSuspendedChain || cbm->drewDebugRing) {
+            return;
+        }
 
         int32_t sIdx = -1;
         for (uint32_t i = 0; i < d->swapchainImgCount; ++i) {
@@ -2440,6 +2957,7 @@ static void maybeDrawDebugRingOnTransferredSwapchain(
         FlatRateResource& res = d->resources[rIdx];
         res.needDebugUbo = true;
         cbm->drewDebugRing = true;
+        d->drewDebugThisPresent = true;
         d->debugRingDraws++;
         pfnBegin = d->CmdBeginRendering;
         pfnEnd = d->CmdEndRendering;
@@ -2584,6 +3102,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     VkBuffer stageBuf = VK_NULL_HANDLE;
     uint32_t rateW = 0u, rateH = 0u;
     bool needUploadBarriers = false;
+    bool needDynSetFsr = false;
 
     {
         LockGuard lk(gLock);
@@ -2601,10 +3120,15 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 d->secondaryInstances++;
             }
 
+            const bool isResuming   = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0u;
+            const bool isSuspending = (pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT) != 0u;
+
             CmdBufMeta* cbm = findCmdBufLocked(*d, commandBuffer);
             if (cbm) {
+                cbm->inSuspendedChain = isSuspending;
                 cbm->activeSwapView = VK_NULL_HANDLE;
-                if (cbm->isPrimary && cbm->recording && cbm->oneTimeSubmit && !cbm->drewDebugRing &&
+                if (cbm->isPrimary && cbm->recording && cbm->eligibleSubmit &&
+                    !isSuspending && !isResuming && !cbm->drewDebugRing && !d->drewDebugThisPresent &&
                     d->cfg.enabled && d->cfg.debug &&
                     pRenderingInfo->colorAttachmentCount == 1u &&
                     pRenderingInfo->pColorAttachments != nullptr &&
@@ -2626,7 +3150,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 }
             }
 
-            // Conservative scene pass eligibility check (supports DXVK + vkd3d-proton SUSPENDING/RESUMING + 50..200% render scale)
+            // Conservative scene pass eligibility check (skip SUSPENDING/RESUMING so vkd3d-proton speculative
+            // fixup CBs never encounter mismatched VRS attachments under VUID-VkSubmitInfo-pCommandBuffers-06014!)
             bool pNextClean = (pRenderingInfo->pNext == nullptr);
             if (pRenderingInfo->pNext != nullptr) {
                 const auto* rn = reinterpret_cast<const VkBaseInStructure*>(pRenderingInfo->pNext);
@@ -2653,12 +3178,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 extentMatchesScene = (diff * 16ULL <= lhs);  // Aspect ratio within <= 6.25% (rejects square shadow maps!)
             }
 
-            const VkRenderingFlags allowedFlags =
-                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
-                VK_RENDERING_SUSPENDING_BIT |
-                VK_RENDERING_RESUMING_BIT;
-            const bool isResuming   = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0u;
-            const bool isSuspending = (pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT) != 0u;
+            const VkRenderingFlags allowedFlags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
 
             auto isSingle2DView = [](const ViewMeta* vm) -> bool {
                 if (!vm) return false;
@@ -2667,14 +3187,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 if (vm->layerCount != 1u && vm->layerCount != VK_REMAINING_ARRAY_LAYERS) return false;
                 return true;
             };
-            auto isHdrSceneFloatFormat = [](VkFormat fmt) -> bool {
+            // Restrict depthless offscreen scene passes strictly to 3/4-channel HDR RGB color formats so 2-channel
+            // RG16F motion vectors and 1-channel R16F/R32F depth/history masks stay at crisp native 1x1!
+            auto isHdrSceneRgbFloatFormat = [](VkFormat fmt) -> bool {
                 switch (fmt) {
-                    case VK_FORMAT_R16_SFLOAT:
-                    case VK_FORMAT_R16G16_SFLOAT:
                     case VK_FORMAT_R16G16B16_SFLOAT:
                     case VK_FORMAT_R16G16B16A16_SFLOAT:
-                    case VK_FORMAT_R32_SFLOAT:
-                    case VK_FORMAT_R32G32_SFLOAT:
                     case VK_FORMAT_R32G32B32A32_SFLOAT:
                     case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
                     case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
@@ -2684,18 +3202,19 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                 }
             };
 
-            bool hasValidDepth = (pRenderingInfo->pDepthAttachment != nullptr &&
-                                  pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+            const bool depthNull = (pRenderingInfo->pDepthAttachment == nullptr ||
+                                    pRenderingInfo->pDepthAttachment->imageView == VK_NULL_HANDLE);
+            const bool stencilNull = (pRenderingInfo->pStencilAttachment == nullptr ||
+                                      pRenderingInfo->pStencilAttachment->imageView == VK_NULL_HANDLE);
+            bool hasValidDepth = (!depthNull &&
                                   pRenderingInfo->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_NONE);
-            // Also include offscreen floating-point HDR scene passes (UE4/UE5 Deferred Lighting, SSR, SSAO,
-            // Volumetric Clouds/Fog, Sky Atmosphere) while keeping 8-bit/10-bit UNORM/SRGB & swapchain UI at 1x1!
             bool isHdrOffscreenScene = false;
-            if (!hasValidDepth && pRenderingInfo->pStencilAttachment == nullptr &&
+            if (depthNull && stencilNull &&
                 pRenderingInfo->colorAttachmentCount >= 1u && pRenderingInfo->pColorAttachments != nullptr &&
                 pRenderingInfo->pColorAttachments[0].imageView != VK_NULL_HANDLE &&
                 pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE) {
                 const ViewMeta* cvm0 = findViewLocked(*d, pRenderingInfo->pColorAttachments[0].imageView);
-                if (cvm0 && !cvm0->isSwapchain && isSingle2DView(cvm0) && isHdrSceneFloatFormat(cvm0->format)) {
+                if (cvm0 && !cvm0->isSwapchain && isSingle2DView(cvm0) && isHdrSceneRgbFloatFormat(cvm0->format)) {
                     isHdrOffscreenScene = true;
                 }
             }
@@ -2740,7 +3259,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
             }
 
             if (ok) {
-                if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->oneTimeSubmit) {
+                if (!cbm || !cbm->isPrimary || !cbm->recording || !cbm->eligibleSubmit ||
+                    (cbm->hasBoundGraphicsPipe && !cbm->boundPipePatched)) {
                     ok = false;
                 } else {
                     d->lastSceneW = extW;
@@ -2751,49 +3271,30 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                                          d->cfg.mode == SF_FLAT_MODE_FIXED ||
                                          d->cfg.mode == SF_FLAT_MODE_THEATER_VRS);
                     if (activeInject) {
-                        if (isResuming) {
-                            int32_t sIdx = d->suspendedResIdx;
-                            if (sIdx >= 0 && static_cast<uint32_t>(sIdx) < kMaxRateResources &&
-                                d->resources[sIdx].allocated &&
-                                d->resources[sIdx].renderW == extW &&
-                                d->resources[sIdx].renderH == extH) {
-                                rateView = d->resources[sIdx].view;
-                                needUploadBarriers = false;
-                                d->selectedInstances++;
-                                strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
+                        int32_t rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
+                        if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources) {
+                            FlatRateResource& res = d->resources[rIdx];
+                            if (!res.needVrsMap) {
+                                res.needVrsMap = true;
+                                rateImg = res.image;
+                                stageBuf = res.stagingBuf;
+                                rateW = res.rateW;
+                                rateH = res.rateH;
+                                needUploadBarriers = true;
                             }
-                            if (!isSuspending) {
-                                d->suspendedResIdx = -1;
-                            }
-                        } else {
-                            int32_t rIdx = acquireRateResourceLocked(*d, *cbm, extW, extH);
-                            if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources) {
-                                FlatRateResource& res = d->resources[rIdx];
-                                if (!res.needVrsMap) {
-                                    res.needVrsMap = true;
-                                    rateImg = res.image;
-                                    stageBuf = res.stagingBuf;
-                                    rateW = res.rateW;
-                                    rateH = res.rateH;
-                                    needUploadBarriers = true;
-                                }
-                                rateView = res.view;
-                                if (isSuspending) d->suspendedResIdx = rIdx;
-                                else d->suspendedResIdx = -1;
-                                d->selectedInstances++;
-                                strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
-                            }
+                            rateView = res.view;
+                            // Only emit CmdSetFragmentShadingRateKHR when no static FSR pipeline is bound
+                            // (or the bound pipeline uses dynamic FSR state — avoids VUID-vkCmdDraw-None-08608!).
+                            needDynSetFsr = (!cbm->hasBoundGraphicsPipe || cbm->boundHasDynamicFsr);
+                            d->selectedInstances++;
+                            strncpy(d->statusReason, "active", sizeof(d->statusReason) - 1);
                         }
                     } else if (d->cfg.enabled && d->cfg.mode == SF_FLAT_MODE_OBSERVE) {
-                        d->suspendedResIdx = -1;
                         strncpy(d->statusReason, "observing", sizeof(d->statusReason) - 1);
                     } else {
-                        d->suspendedResIdx = -1;
                         strncpy(d->statusReason, "disabled", sizeof(d->statusReason) - 1);
                     }
                 }
-            } else if (!isResuming) {
-                d->suspendedResIdx = -1;
             }
         }
     }
@@ -2805,9 +3306,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     }
 
     if (needUploadBarriers && pfnBar && pfnCopy) {
+        VkMemoryBarrier hostToXfer{};
+        hostToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        hostToXfer.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        hostToXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+
         VkImageMemoryBarrier toDst{};
         toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        toDst.srcAccessMask = 0u;
+        toDst.srcAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
         toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2815,8 +3321,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toDst.image = rateImg;
         toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-        pfnBar(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-               0u, 0u, nullptr, 0u, nullptr, 1u, &toDst);
+        pfnBar(commandBuffer,
+               VK_PIPELINE_STAGE_HOST_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               0u, 1u, &hostToXfer, 0u, nullptr, 1u, &toDst);
 
         VkBufferImageCopy bic{};
         bic.bufferOffset = kDebugUboStride;
@@ -2824,10 +3334,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         bic.imageExtent = {rateW, rateH, 1u};
         pfnCopy(commandBuffer, stageBuf, rateImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
 
+        // Include VK_ACCESS_SHADER_READ_BIT + FRAGMENT_SHADER_BIT alongside FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR
+        // so Mesa Turnip on Adreno 750 emits UCHE invalidation after CCU CopyBufferToImage on reused rate images!
         VkImageMemoryBarrier toFsr{};
         toFsr.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         toFsr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toFsr.dstAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
+        toFsr.dstAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
         toFsr.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         toFsr.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
         toFsr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -2835,11 +3347,13 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
         toFsr.image = rateImg;
         toFsr.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         pfnBar(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-               VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                0u, 0u, nullptr, 0u, nullptr, 1u, &toFsr);
     }
 
-    if (pfnSetFsr) {
+    if (needDynSetFsr && pfnSetFsr) {
         const VkExtent2D kOneByOne{1u, 1u};
         const VkFragmentShadingRateCombinerOpKHR kOps[2] = {
             VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
@@ -2892,7 +3406,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
                 uint32_t sh = cbm->activeSwapH;
                 cbm->activeSwapView = VK_NULL_HANDLE;
 
-                if (d->cfg.enabled && d->cfg.debug && !cbm->drewDebugRing &&
+                if (d->cfg.enabled && d->cfg.debug && !cbm->inSuspendedChain &&
+                    !cbm->drewDebugRing && !d->drewDebugThisPresent &&
                     ensureDebugRingPipelineLocked(*d, sf)) {
                     int32_t rIdx = acquireRateResourceLocked(*d, *cbm, sw, sh);
                     if (rIdx >= 0 && static_cast<uint32_t>(rIdx) < kMaxRateResources &&
@@ -2900,6 +3415,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
                         FlatRateResource& res = d->resources[rIdx];
                         res.needDebugUbo = true;
                         cbm->drewDebugRing = true;
+                        d->drewDebugThisPresent = true;
                         d->debugRingDraws++;
                         pfnBegin = d->CmdBeginRendering;
                         pfnBar = d->CmdPipelineBarrier;
@@ -2967,7 +3483,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
 }
 
 static void populateOneRateResource(
-    DeviceSlot& d, int32_t resIdx, VkCommandBuffer cb, uint64_t submitMonoNs
+    DeviceSlot& d, int32_t resIdx, VkCommandBuffer cb, uint64_t submitMonoNs, uint64_t subSerial
 ) {
     uint8_t* mapped = nullptr;
     VkDeviceMemory stageMem = VK_NULL_HANDLE;
@@ -2987,8 +3503,9 @@ static void populateOneRateResource(
         LockGuard lk(gLock);
         if (resIdx < 0 || static_cast<uint32_t>(resIdx) >= kMaxRateResources) return;
         FlatRateResource& r = d.resources[resIdx];
-        if (!r.allocated || !r.inUse || r.submitted || r.ownerCb != cb) return;
-        r.submitted = true;
+        // Refresh staging on EVERY new submission serial (fixes stale gaze on reusable flags=0 D3D12 CBs!)
+        if (!r.allocated || !r.inUse || r.lastSubmitSerial == subSerial || r.ownerCb != cb) return;
+        r.lastSubmitSerial = subSerial;
         mapped = r.mapped;
         stageMem = r.stagingMem;
         allocBytes = r.allocBytes;
@@ -3015,6 +3532,7 @@ static void populateOneRateResource(
     bool usedFallBack = false;
     float gazeAgeMs = 0.0f;
     uint8_t* vrsDst = mapped + kDebugUboStride;
+    const uint32_t totalTiles = rateW * rateH;
 
     SfTheaterGazePacket pkt{};
     bool validGazePkt = (cfg.mode == SF_FLAT_MODE_THEATER_VRS && cfg.eyetrack && gazeShm &&
@@ -3058,17 +3576,58 @@ static void populateOneRateResource(
     }
 
     if (needVrsMap) {
-        if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
-            sfFlatVrsFillNeutral(vrsDst, rateW * rateH, &stats);
-        } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
-            sfFlatVrsGenerateFixedCenterMap(vrsDst, renderW, renderH, 0.24f, 0.45f,
-                                            cfg.maxFragment, hwHas4x4, &stats);
-        } else if (cfg.mode == SF_FLAT_MODE_THEATER_VRS) {
-            if (validGazePkt) {
-                gazeAgeMs = (submitMonoNs > pkt.sampleMonoNs)
-                                ? static_cast<float>(static_cast<double>(submitMonoNs - pkt.sampleMonoNs) * 1e-6)
-                                : 0.0f;
-                uint32_t effMaxFrag = (pkt.maxFragmentSize >= 4u && cfg.maxFragment >= 4u) ? 4u : 2u;
+        uint32_t effMaxFrag = (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt)
+                                  ? ((pkt.maxFragmentSize >= 4u && cfg.maxFragment >= 4u) ? 4u : 2u)
+                                  : (cfg.maxFragment >= 4u ? 4u : 2u);
+        uint32_t cosFovBits = 0u, cosMidBits = 0u;
+        if (validGazePkt) {
+            memcpy(&cosFovBits, &pkt.cosFovea, sizeof(cosFovBits));
+            memcpy(&cosMidBits, &pkt.cosMid, sizeof(cosMidBits));
+            gazeAgeMs = (submitMonoNs > pkt.sampleMonoNs)
+                            ? static_cast<float>(static_cast<double>(submitMonoNs - pkt.sampleMonoNs) * 1e-6)
+                            : 0.0f;
+        }
+        CpuMapCacheKey ck{};
+        ck.valid = true;
+        ck.gazeSeq = validGazePkt ? pkt.sequence : 0ULL;
+        ck.mode = (!cfg.enabled || (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt))
+                      ? static_cast<uint8_t>(SF_FLAT_MODE_NEUTRAL)
+                      : static_cast<uint8_t>(cfg.mode);
+        ck.maxFrag = static_cast<uint8_t>(effMaxFrag);
+        ck.allow4x4 = hwHas4x4 ? 1u : 0u;
+        ck.enabled = cfg.enabled ? 1u : 0u;
+        ck.renderW = renderW;
+        ck.renderH = renderH;
+        ck.cosFovBits = cosFovBits;
+        ck.cosMidBits = cosMidBits;
+        if (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt) usedFallBack = true;
+
+        bool cacheHit = false;
+        if (totalTiles <= kCpuCacheMaxTiles) {
+            LockGuard lk(gLock);
+            if (d.cpuCacheKey.valid &&
+                d.cpuCacheKey.gazeSeq == ck.gazeSeq &&
+                d.cpuCacheKey.mode == ck.mode &&
+                d.cpuCacheKey.maxFrag == ck.maxFrag &&
+                d.cpuCacheKey.allow4x4 == ck.allow4x4 &&
+                d.cpuCacheKey.enabled == ck.enabled &&
+                d.cpuCacheKey.renderW == ck.renderW &&
+                d.cpuCacheKey.renderH == ck.renderH &&
+                d.cpuCacheKey.cosFovBits == ck.cosFovBits &&
+                d.cpuCacheKey.cosMidBits == ck.cosMidBits) {
+                memcpy(vrsDst, d.cpuTileCache, totalTiles);
+                stats = d.cpuCacheStats;
+                cacheHit = true;
+            }
+        }
+
+        if (!cacheHit) {
+            if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+                sfFlatVrsFillNeutral(vrsDst, totalTiles, &stats);
+            } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
+                sfFlatVrsGenerateFixedCenterMap(vrsDst, renderW, renderH, 0.24f, 0.45f,
+                                                cfg.maxFragment, hwHas4x4, &stats);
+            } else if (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt) {
                 sfFlatVrsGenerateAngularMap(
                     vrsDst, renderW, renderH,
                     pkt.eyeOrigin, pkt.gazeDirection,
@@ -3076,11 +3635,14 @@ static void populateOneRateResource(
                     pkt.cosFovea, pkt.cosMid, pkt.contentRect,
                     effMaxFrag, hwHas4x4, &stats);
             } else {
-                sfFlatVrsFillNeutral(vrsDst, rateW * rateH, &stats);
-                usedFallBack = true;
+                sfFlatVrsFillNeutral(vrsDst, totalTiles, &stats);
             }
-        } else {
-            sfFlatVrsFillNeutral(vrsDst, rateW * rateH, &stats);
+            if (totalTiles <= kCpuCacheMaxTiles) {
+                LockGuard lk(gLock);
+                memcpy(d.cpuTileCache, vrsDst, totalTiles);
+                d.cpuCacheStats = stats;
+                d.cpuCacheKey = ck;
+            }
         }
     }
 
@@ -3108,19 +3670,18 @@ static void populateOneRateResource(
     }
 }
 
-static void populateSubmittedCmdBufRateMap(DeviceSlot& d, VkCommandBuffer cb, uint64_t submitMonoNs) {
+static void populateSubmittedCmdBufRateMap(
+    DeviceSlot& d, VkCommandBuffer cb, uint64_t submitMonoNs, uint64_t subSerial
+) {
     int32_t idxs[kMaxCbExtents] = {-1, -1, -1, -1};
     {
         LockGuard lk(gLock);
         CmdBufMeta* cbm = findCmdBufLocked(d, cb);
         if (!cbm) return;
-        if (cbm->tsPairSlot >= 0 && static_cast<uint32_t>(cbm->tsPairSlot) < kNumTsPairs) {
-            d.tsSubmitted[cbm->tsPairSlot] = true;
-        }
         for (uint32_t s = 0; s < kMaxCbExtents; ++s) idxs[s] = cbm->boundResIdx[s];
     }
     for (uint32_t s = 0; s < kMaxCbExtents; ++s) {
-        if (idxs[s] >= 0) populateOneRateResource(d, idxs[s], cb, submitMonoNs);
+        if (idxs[s] >= 0) populateOneRateResource(d, idxs[s], cb, submitMonoNs, subSerial);
     }
 }
 
@@ -3129,17 +3690,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
 ) {
     PFN_vkQueueSubmit pfn = nullptr;
     DeviceSlot* dPtr = nullptr;
+    uint64_t subSerial = 0ULL;
     {
         LockGuard lk(gLock);
         dPtr = findDeviceLocked(queue);
-        if (dPtr) pfn = dPtr->QueueSubmit;
+        if (dPtr) {
+            pfn = dPtr->QueueSubmit;
+            subSerial = ++dPtr->submitSerial;
+            if (dPtr->lastSwapchain == VK_NULL_HANDLE) dPtr->drewDebugThisPresent = false;
+        }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (dPtr && dPtr->allowedProcess && pSubmits) {
+    if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
+        maybeSubmitFrameTimerStart(*dPtr, queue);
         uint64_t nowNs = nowMonoNs();
         for (uint32_t s = 0; s < submitCount; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
-                populateSubmittedCmdBufRateMap(*dPtr, pSubmits[s].pCommandBuffers[c], nowNs);
+                populateSubmittedCmdBufRateMap(*dPtr, pSubmits[s].pCommandBuffers[c], nowNs, subSerial);
             }
         }
     }
@@ -3151,17 +3718,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
 ) {
     PFN_vkQueueSubmit2 pfn = nullptr;
     DeviceSlot* dPtr = nullptr;
+    uint64_t subSerial = 0ULL;
     {
         LockGuard lk(gLock);
         dPtr = findDeviceLocked(queue);
-        if (dPtr) pfn = dPtr->QueueSubmit2;
+        if (dPtr) {
+            pfn = dPtr->QueueSubmit2;
+            subSerial = ++dPtr->submitSerial;
+            if (dPtr->lastSwapchain == VK_NULL_HANDLE) dPtr->drewDebugThisPresent = false;
+        }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (dPtr && dPtr->allowedProcess && pSubmits) {
+    if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
+        maybeSubmitFrameTimerStart(*dPtr, queue);
         uint64_t nowNs = nowMonoNs();
         for (uint32_t s = 0; s < submitCount; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferInfoCount; ++c) {
-                populateSubmittedCmdBufRateMap(*dPtr, pSubmits[s].pCommandBufferInfos[c].commandBuffer, nowNs);
+                populateSubmittedCmdBufRateMap(*dPtr, pSubmits[s].pCommandBufferInfos[c].commandBuffer, nowNs, subSerial);
             }
         }
     }
@@ -3247,6 +3820,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetDeviceProcAddr(VkDevice devi
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(&sf_flat_GetDeviceProcAddr);
     if (strcmp(pName, "vkDestroyDevice") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyDevice);
     if (strcmp(pName, "vkCreateGraphicsPipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateGraphicsPipelines);
+    if (strcmp(pName, "vkDestroyPipeline") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyPipeline);
     if (strcmp(pName, "vkCreateSwapchainKHR") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateSwapchainKHR);
     if (strcmp(pName, "vkDestroySwapchainKHR") == 0)     return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroySwapchainKHR);
     if (strcmp(pName, "vkQueuePresentKHR") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_QueuePresentKHR);
@@ -3269,6 +3843,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetDeviceProcAddr(VkDevice devi
     if (strcmp(pName, "vkCmdBeginRenderPass") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBeginRenderPass);
     if (strcmp(pName, "vkCmdBeginRenderPass2") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2KHR") == 0)  return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBeginRenderPass2);
+    if (strcmp(pName, "vkCmdBindPipeline") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdBindPipeline);
     if (strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0)
                                                          return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdSetFragmentShadingRateKHR);
     if (strcmp(pName, "vkCmdCopyImage") == 0)            return reinterpret_cast<PFN_vkVoidFunction>(&layer_CmdCopyImage);
@@ -3305,6 +3880,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetInstanceProcAddr(VkInstance 
 
     if (strcmp(pName, "vkDestroyDevice") == 0 ||
         strcmp(pName, "vkCreateGraphicsPipelines") == 0 ||
+        strcmp(pName, "vkDestroyPipeline") == 0 ||
         strcmp(pName, "vkCreateSwapchainKHR") == 0 ||
         strcmp(pName, "vkDestroySwapchainKHR") == 0 ||
         strcmp(pName, "vkQueuePresentKHR") == 0 ||
@@ -3327,6 +3903,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetInstanceProcAddr(VkInstance 
         strcmp(pName, "vkCmdBeginRenderPass") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2") == 0 ||
         strcmp(pName, "vkCmdBeginRenderPass2KHR") == 0 ||
+        strcmp(pName, "vkCmdBindPipeline") == 0 ||
         strcmp(pName, "vkCmdSetFragmentShadingRateKHR") == 0 ||
         strcmp(pName, "vkCmdCopyImage") == 0 ||
         strcmp(pName, "vkCmdCopyImage2") == 0 ||

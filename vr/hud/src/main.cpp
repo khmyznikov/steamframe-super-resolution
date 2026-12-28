@@ -494,6 +494,14 @@ int runVr(const Options& o, char** argv) {
                         running = false;
                     } else if (ev.eventType == ovr::VREvent_SceneApplicationChanged) {
                         app.onSceneChanged(now);
+                    } else if (ev.eventType == ovr::VREvent_StandingZeroPoseReset ||
+                               ev.eventType == ovr::VREvent_SeatedZeroPoseReset ||
+                               ev.eventType == ovr::VREvent_ChaperoneUniverseHasChanged ||
+                               ev.eventType == ovr::VREvent_DashboardActivated ||
+                               ev.eventType == ovr::VREvent_DashboardDeactivated ||
+                               ev.eventType == ovr::VREvent_DashboardSectionSettingChanged ||
+                               ev.eventType == ovr::VREvent_IpdChanged) {
+                        app.onTheaterReset();
                     }
                 }
                 bool inputChanged = false;
@@ -548,6 +556,7 @@ int runVr(const Options& o, char** argv) {
                 if (!visible) {
                     if (wasVisible) {
                         app.flushLive();
+                        app.onTheaterReset();
                         app.tick(now, false);
                         in = UiInput{};
                     } else {

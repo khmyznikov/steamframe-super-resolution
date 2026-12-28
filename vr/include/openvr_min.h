@@ -83,6 +83,7 @@ enum ETrackedDeviceProperty : int32_t { Prop_DisplayFrequency_Float = 2002 };
 
 enum EVREventType : uint32_t {
     VREvent_None = 0,
+    VREvent_IpdChanged = 105,
     VREvent_MouseMove = 300,
     VREvent_MouseButtonDown = 301,
     VREvent_MouseButtonUp = 302,
@@ -98,6 +99,10 @@ enum EVREventType : uint32_t {
     VREvent_Quit = 700,
     VREvent_ProcessQuit = 701,
     VREvent_DriverRequestedQuit = 704,
+    VREvent_ChaperoneUniverseHasChanged = 801,
+    VREvent_SeatedZeroPoseReset = 804,
+    VREvent_StandingZeroPoseReset = 808,
+    VREvent_DashboardSectionSettingChanged = 864,
 };
 
 enum EVRMouseButton : uint32_t { VRMouseButton_Left = 1, VRMouseButton_Right = 2, VRMouseButton_Middle = 4 };

@@ -163,8 +163,8 @@ static inline bool sfBuildJacobianScreenBasis(
     }
 
     const float uvDot = outAxisU[0] * outAxisV[0] + outAxisU[1] * outAxisV[1] + outAxisU[2] * outAxisV[2];
-    if ((uvDot * uvDot) > 0.15f * uLen2 * vLen2) {
-        return false;  // Reject degenerate grazing/edge hits where U and V are non-orthogonal
+    if ((uvDot * uvDot) > 0.03f * uLen2 * vLen2) {
+        return false;  // Reject non-orthogonal grazing/edge hits (require axes within ~80..100 deg)
     }
 
     outScreenOrigin[0] = hit0[0] - u0 * outAxisU[0] - v0 * outAxisV[0];
@@ -173,4 +173,79 @@ static inline bool sfBuildJacobianScreenBasis(
     return __builtin_isfinite(outScreenOrigin[0]) &&
            __builtin_isfinite(outScreenOrigin[1]) &&
            __builtin_isfinite(outScreenOrigin[2]);
+}
+
+// Solves the exact 2x2 Gram-matrix ray-plane UV coordinates (outU, outV) on
+//   P(u, v) = screenOrigin + u * screenAxisU + v * screenAxisV
+// for world ray `eyeOrigin + t * rayDir`, without assuming screenAxisU and screenAxisV are strictly orthogonal.
+static inline bool sfSolveScreenPlaneUV(
+    const float eyeOrigin[3], const float rayDir[3],
+    const float screenOrigin[3], const float screenAxisU[3], const float screenAxisV[3],
+    float& outU, float& outV
+) {
+    const float* U = screenAxisU;
+    const float* V = screenAxisV;
+    const float nx = U[1] * V[2] - U[2] * V[1];
+    const float ny = U[2] * V[0] - U[0] * V[2];
+    const float nz = U[0] * V[1] - U[1] * V[0];
+    const float denom = rayDir[0] * nx + rayDir[1] * ny + rayDir[2] * nz;
+    if (!__builtin_isfinite(denom) || __builtin_fabsf(denom) <= 1e-6f) {
+        return false;
+    }
+    const float ox = screenOrigin[0] - eyeOrigin[0];
+    const float oy = screenOrigin[1] - eyeOrigin[1];
+    const float oz = screenOrigin[2] - eyeOrigin[2];
+    const float tHit = (ox * nx + oy * ny + oz * nz) / denom;
+    if (!__builtin_isfinite(tHit) || tHit <= 0.05f || tHit >= 250.0f) {
+        return false;
+    }
+
+    const float rx = eyeOrigin[0] + tHit * rayDir[0] - screenOrigin[0];
+    const float ry = eyeOrigin[1] + tHit * rayDir[1] - screenOrigin[1];
+    const float rz = eyeOrigin[2] + tHit * rayDir[2] - screenOrigin[2];
+
+    const float a = U[0] * U[0] + U[1] * U[1] + U[2] * U[2];
+    const float b = U[0] * V[0] + U[1] * V[1] + U[2] * V[2];
+    const float c = V[0] * V[0] + V[1] * V[1] + V[2] * V[2];
+    const float gramDet = a * c - b * b;
+    if (!__builtin_isfinite(gramDet) || a <= 1e-4f || c <= 1e-4f || gramDet <= 0.25f * a * c) {
+        return false;
+    }
+    const float d = rx * U[0] + ry * U[1] + rz * U[2];
+    const float e = rx * V[0] + ry * V[1] + rz * V[2];
+    const float invDet = 1.0f / gramDet;
+    outU = (c * d - b * e) * invDet;
+    outV = (a * e - b * d) * invDet;
+    return __builtin_isfinite(outU) && __builtin_isfinite(outV);
+}
+
+// Canonicalizes an overlay-space basis P_p(u_p, v_p) and gaze UV (u_p, v_p) into game swapchain space
+// when the active content occupies panel sub-rectangle [u0..u1] x [v0..v1] (top-left normalized):
+//   u_g = (u_p - u0) / (u1 - u0),  v_g = (v_p - v0) / (v1 - v0)
+//   O_g = O_p + u0 * U_p + v0 * V_p,  U_g = (u1 - u0) * U_p,  V_g = (v1 - v0) * V_p
+// Rejects hits outside the active content sub-rectangle so out-of-window hits cleanly neutralize to 1x1.
+static inline bool sfMapSubrectScreenBasis(
+    float u0, float v0, float u1, float v1,
+    float& inOutGazeU, float& inOutGazeV,
+    float inOutOrigin[3], float inOutAxisU[3], float inOutAxisV[3]
+) {
+    const float w = u1 - u0;
+    const float h = v1 - v0;
+    if (!__builtin_isfinite(w) || !__builtin_isfinite(h) || w <= 0.05f || h <= 0.05f) {
+        return false;
+    }
+    const float ug = (inOutGazeU - u0) / w;
+    const float vg = (inOutGazeV - v0) / h;
+    if (!__builtin_isfinite(ug) || !__builtin_isfinite(vg) ||
+        ug < -0.02f || ug > 1.02f || vg < -0.02f || vg > 1.02f) {
+        return false;
+    }
+    inOutOrigin[0] += u0 * inOutAxisU[0] + v0 * inOutAxisV[0];
+    inOutOrigin[1] += u0 * inOutAxisU[1] + v0 * inOutAxisV[1];
+    inOutOrigin[2] += u0 * inOutAxisU[2] + v0 * inOutAxisV[2];
+    inOutAxisU[0] *= w; inOutAxisU[1] *= w; inOutAxisU[2] *= w;
+    inOutAxisV[0] *= h; inOutAxisV[1] *= h; inOutAxisV[2] *= h;
+    inOutGazeU = ug < 0.0f ? 0.0f : (ug > 1.0f ? 1.0f : ug);
+    inOutGazeV = vg < 0.0f ? 0.0f : (vg > 1.0f ? 1.0f : vg);
+    return true;
 }

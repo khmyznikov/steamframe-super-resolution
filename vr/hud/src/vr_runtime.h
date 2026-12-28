@@ -35,6 +35,7 @@ public:
     bool removeAppKey(uint32_t appid, const char* key, std::string& err) override;
     bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) override;
     bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override;
+    void invalidateTheaterCalibration() override;
     uint32_t activeSceneAppId() override;
     uint32_t activeScenePid() override;
     bool launchApp(uint32_t appid, std::string& err) override;
@@ -117,11 +118,14 @@ private:
     ovr::HmdMatrix34_t eyeToHead_[2]{};
     ovr::VROverlayHandle_t cachedTheaterHandle_ = 0;
     std::string cachedTheaterKey_;
+    bool basisValid_ = false;
     double lastBasisSampleMs_ = -1e9;
     float cachedRightUnit_[3] = {1.0f, 0.0f, 0.0f};
     float cachedUpUnit_[3] = {0.0f, 1.0f, 0.0f};
-    float cachedWidthM_ = 2.67f;
-    float cachedHeightM_ = 1.50f;
+    float cachedNormal_[3] = {0.0f, 0.0f, 1.0f};
+    float cachedPlaneOrigin_[3] = {0.0f, 0.0f, 0.0f};
+    float cachedWidthM_ = 0.0f;
+    float cachedHeightM_ = 0.0f;
 };
 
 int findProcessByComm(const std::string& comm);

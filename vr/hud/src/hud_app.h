@@ -41,6 +41,7 @@ public:
         out = TheaterOverlaySample{};
         return false;
     }
+    virtual void invalidateTheaterCalibration() {}
     virtual uint32_t activeSceneAppId() = 0;
     virtual uint32_t activeScenePid() { return 0; }
     virtual bool launchApp(uint32_t appid, std::string& err) {
@@ -113,6 +114,7 @@ public:
     void toggleFavorite(uint32_t appid);
     void launchSelected();
     void onSceneChanged(double nowMs);
+    void onTheaterReset();
     void pollBackgroundAffinity(double nowMs);
     bool needsFastBackgroundPoll() const { return fastGazeNeeded_ || flatSessions_.needsFastPoll(); }
     bool hasActiveFlatVrs() const { return flatSessions_.needsFastPoll(); }

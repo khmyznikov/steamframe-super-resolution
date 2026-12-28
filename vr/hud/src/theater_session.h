@@ -79,6 +79,7 @@ public:
 
     // Immediately revokes any mapped gaze_<nonce>.bin for `appid` (sets flags=0 -> pending CBs go 1x1).
     void revokeApp(const HudPaths& paths, uint32_t appid);
+    void resetTrackingState();
     void closeAll();
 
     bool hasActiveSession() const { return active_.valid; }
@@ -111,7 +112,7 @@ private:
     };
 
     void closeActive();
-    void discoverActiveSession(const HudPaths& paths, const ProfilesDb& db);
+    void discoverActiveSession(const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr);
     void publishGazeTick(SteamVrBridge* vr);
 
     ActiveMapping active_{};

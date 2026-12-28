@@ -1655,9 +1655,15 @@ int HudApp::matchingPreset() const {
     return -1;
 }
 
+void HudApp::onTheaterReset() {
+    if (vr_) vr_->invalidateTheaterCalibration();
+    flatSessions_.resetTrackingState();
+}
+
 void HudApp::onShown(double nowMs) {
     nowMs_ = nowMs;
     if (!discoveredOnce_ && !discovering_) refreshGames();
+    onTheaterReset();
     lastTelemetryMs_ = -1e9;
 }
 

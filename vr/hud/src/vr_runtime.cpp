@@ -115,8 +115,7 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     SLOT(system, kIVRSystemMethods, PollNextEvent);
     SLOT(system, kIVRSystemMethods, AcknowledgeQuit_Exiting);
     triedSys026_ = false;
-    eyeCalibCached_ = false;
-    cachedTheaterHandle_ = 0;
+    invalidateTheaterCalibration();
     fn.GetEyeTrackedFoveationCenter026 = nullptr;
     if (compositor) {
         SLOT(compositor, kIVRCompositorMethods, GetFrameTiming);
@@ -209,6 +208,16 @@ bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
     return true;
 }
 
+void OpenVrRuntime::invalidateTheaterCalibration() {
+    eyeCalibCached_ = false;
+    cachedTheaterHandle_ = 0;
+    cachedTheaterKey_.clear();
+    basisValid_ = false;
+    lastBasisSampleMs_ = -1e9;
+    cachedWidthM_ = 0.0f;
+    cachedHeightM_ = 0.0f;
+}
+
 bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) {
     out = TheaterOverlaySample{};
     if (!initialized_ || !fn.FindOverlay || !fn.IsOverlayVisible || !fn.ComputeOverlayIntersection ||
@@ -216,35 +225,55 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         return false;
     }
 
-    // 1. Discover visible Gamescope desktop-game theater overlay (never Steam dashboard UI!)
+    // 1. Discover the target game's Gamescope theater overlay.
+    //    CRITICAL: When Gamescope runs with `--virtual-connector-strategy PerAppId`, `valve.steam.desktopgame.<appid>`
+    //    exists alongside an idle `valve.steam.desktopgame.0` connector. If `<appid>`'s overlay exists, NEVER fall
+    //    through to `.0` when the user switches Dashboard tabs to SRL!
     ovr::VROverlayHandle_t ov = 0;
     std::string chosenKey;
     std::string appKey = strfmt("valve.steam.desktopgame.%u", appid);
-    const char* fallbacks[] = {
-        appKey.c_str(),
-        "valve.steam.desktopgame.0",
-        "valve.steam.desktopgame.1",
-        "valve.steam.desktopgame.2",
-        "valve.steam.desktopgame.3",
-        "valve.steam.desktopgame",
-    };
-    for (const char* k : fallbacks) {
-        ovr::VROverlayHandle_t h = 0;
-        if (fn.FindOverlay(k, &h) == ovr::VROverlayError_None && h != 0 && fn.IsOverlayVisible(h)) {
-            ov = h;
-            chosenKey = k;
-            break;
+    ovr::VROverlayHandle_t appHandle = 0;
+    if (appid != 0u && fn.FindOverlay(appKey.c_str(), &appHandle) == ovr::VROverlayError_None && appHandle != 0) {
+        if (fn.IsOverlayVisible(appHandle)) {
+            ov = appHandle;
+            chosenKey = appKey;
+        }
+    } else {
+        const char* fallbacks[] = {
+            "valve.steam.desktopgame",
+            "valve.steam.desktopgame.0",
+            "valve.steam.desktopgame.1",
+            "valve.steam.desktopgame.2",
+            "valve.steam.desktopgame.3",
+        };
+        for (const char* k : fallbacks) {
+            ovr::VROverlayHandle_t h = 0;
+            if (fn.FindOverlay(k, &h) == ovr::VROverlayError_None && h != 0 && fn.IsOverlayVisible(h)) {
+                ov = h;
+                chosenKey = k;
+                break;
+            }
         }
     }
     if (ov == 0) {
-        cachedTheaterHandle_ = 0;
+        if (cachedTheaterHandle_ != 0 || basisValid_) {
+            // Overlay hidden (e.g. user opened SRL Dashboard tab or minimized window) -> force fresh
+            // eye + screen calibration as soon as the user returns to the game!
+            invalidateTheaterCalibration();
+        }
         return false;
     }
     out.overlayVisible = true;
     out.overlayAppId = appid;
     out.overlayKey = chosenKey;
 
-    // 2. Cache static eye projection & eye-to-head transforms once
+    const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
+    if (handleChanged) {
+        eyeCalibCached_ = false;
+        basisValid_ = false;
+    }
+
+    // 2. Refresh eye projection & eye-to-head transforms on first sample and after every overlay/IPD/recenter reset
     if (!eyeCalibCached_) {
         eyeProj_[0] = fn.GetProjectionMatrix(ovr::Eye_Left, 0.1f, 100.0f);
         eyeProj_[1] = fn.GetProjectionMatrix(ovr::Eye_Right, 0.1f, 100.0f);
@@ -257,9 +286,9 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         }
     }
 
-    // 3. Query HMD standing pose (+18 ms lookahead for Gamescope swapchain queue) + live eye gaze NDC
+    // 3. Query HMD standing pose at t=0.0f (matching exact timestamp of GetEyeTrackedFoveationCenter026!)
     ovr::TrackedDevicePose_t hmdPose{};
-    fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.018f, &hmdPose, 1);
+    fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.0f, &hmdPose, 1);
     if (!hmdPose.bPoseIsValid || !sfIsRigidMat34(hmdPose.mDeviceToAbsoluteTracking.m)) {
         return false;
     }
@@ -271,11 +300,14 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     }
     out.gazeValid = true;
 
-    // 4. Intersect both eye rays with the Gamescope theater overlay (vergence-accurate)
-    float hitPtSum[3] = {0.0f, 0.0f, 0.0f};
-    float eyeOrigSum[3] = {0.0f, 0.0f, 0.0f};
-    float uvSum[2] = {0.0f, 0.0f};
-    int hits = 0;
+    // 4. Intersect both eye rays with the Gamescope theater overlay (vergence-accurate, disparity-checked)
+    struct EyeHit {
+        bool valid = false;
+        float pt[3] = {};
+        float norm[3] = {};
+        float orig[3] = {};
+        float uv[2] = {};
+    } eyeHits[2];
 
     for (int eye = 0; eye < 2; ++eye) {
         float dEye[3] = {};
@@ -294,27 +326,53 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
             ovr::TrackingUniverseStanding,
         };
         ovr::VROverlayIntersectionResults_t res{};
-        if (fn.ComputeOverlayIntersection(ov, &params, &res) && res.fDistance > 0.05f && res.fDistance < 250.0f) {
-            hitPtSum[0] += res.vPoint.v[0];
-            hitPtSum[1] += res.vPoint.v[1];
-            hitPtSum[2] += res.vPoint.v[2];
-            eyeOrigSum[0] += wOrig[0];
-            eyeOrigSum[1] += wOrig[1];
-            eyeOrigSum[2] += wOrig[2];
-            uvSum[0] += res.vUVs.v[0];
-            uvSum[1] += res.vUVs.v[1];
-            ++hits;
+        if (fn.ComputeOverlayIntersection(ov, &params, &res) && res.fDistance > 0.05f && res.fDistance < 250.0f &&
+            std::isfinite(res.vUVs.v[0]) && std::isfinite(res.vUVs.v[1])) {
+            eyeHits[eye].valid = true;
+            std::memcpy(eyeHits[eye].pt, res.vPoint.v, sizeof(eyeHits[eye].pt));
+            std::memcpy(eyeHits[eye].norm, res.vNormal.v, sizeof(eyeHits[eye].norm));
+            std::memcpy(eyeHits[eye].orig, wOrig, sizeof(eyeHits[eye].orig));
+            std::memcpy(eyeHits[eye].uv, res.vUVs.v, sizeof(eyeHits[eye].uv));
         }
     }
-    if (hits == 0) {
+
+    if (eyeHits[0].valid && eyeHits[1].valid) {
+        // Reject implausible binocular tracking glitches (>25% horizontal or >15% vertical screen disparity)
+        if (std::fabs(eyeHits[0].uv[0] - eyeHits[1].uv[0]) > 0.25f ||
+            std::fabs(eyeHits[0].uv[1] - eyeHits[1].uv[1]) > 0.15f) {
+            return false;
+        }
+    } else if (!eyeHits[0].valid && !eyeHits[1].valid) {
         return false;
     }
 
-    float invHits = 1.0f / static_cast<float>(hits);
-    float hitPt[3] = {hitPtSum[0] * invHits, hitPtSum[1] * invHits, hitPtSum[2] * invHits};
-    out.eyeOrigin[0] = eyeOrigSum[0] * invHits;
-    out.eyeOrigin[1] = eyeOrigSum[1] * invHits;
-    out.eyeOrigin[2] = eyeOrigSum[2] * invHits;
+    float hitPt[3] = {0.0f, 0.0f, 0.0f};
+    float hitNorm[3] = {0.0f, 0.0f, 0.0f};
+    float uvSum[2] = {0.0f, 0.0f};
+    int hits = 0;
+    for (int eye = 0; eye < 2; ++eye) {
+        if (!eyeHits[eye].valid) continue;
+        hitPt[0] += eyeHits[eye].pt[0];
+        hitPt[1] += eyeHits[eye].pt[1];
+        hitPt[2] += eyeHits[eye].pt[2];
+        hitNorm[0] += eyeHits[eye].norm[0];
+        hitNorm[1] += eyeHits[eye].norm[1];
+        hitNorm[2] += eyeHits[eye].norm[2];
+        out.eyeOrigin[0] += eyeHits[eye].orig[0];
+        out.eyeOrigin[1] += eyeHits[eye].orig[1];
+        out.eyeOrigin[2] += eyeHits[eye].orig[2];
+        uvSum[0] += eyeHits[eye].uv[0];
+        uvSum[1] += eyeHits[eye].uv[1];
+        ++hits;
+    }
+
+    const float invHits = 1.0f / static_cast<float>(hits);
+    hitPt[0] *= invHits; hitPt[1] *= invHits; hitPt[2] *= invHits;
+    hitNorm[0] *= invHits; hitNorm[1] *= invHits; hitNorm[2] *= invHits;
+    const bool hasHitNorm = sfNormalize3(hitNorm);
+    out.eyeOrigin[0] *= invHits;
+    out.eyeOrigin[1] *= invHits;
+    out.eyeOrigin[2] *= invHits;
     out.gazeDir[0] = hitPt[0] - out.eyeOrigin[0];
     out.gazeDir[1] = hitPt[1] - out.eyeOrigin[1];
     out.gazeDir[2] = hitPt[2] - out.eyeOrigin[2];
@@ -322,66 +380,38 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         return false;
     }
 
-    float uOv = uvSum[0] * invHits;
-    float vOv = uvSum[1] * invHits;
+    const float uOv = uvSum[0] * invHits;
+    const float vOv = uvSum[1] * invHits;
     sfOverlayUvToVulkanUv(uOv, vOv, out.gazeGameUV[0], out.gazeGameUV[1]);
 
-    if (fn.GetOverlayTextureBounds) {
-        ovr::VRTextureBounds_t b{};
-        if (fn.GetOverlayTextureBounds(ov, &b) == ovr::VROverlayError_None) {
-            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
-            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
-            if (u1 - u0 > 0.05f && v1 - v0 > 0.05f) {
-                out.contentRect[0] = u0;
-                out.contentRect[1] = v0;
-                out.contentRect[2] = u1;
-                out.contentRect[3] = v1;
+    // Detect window grab/move/tilt/curvature discontinuities immediately (< 4 ms latency!)
+    if (basisValid_) {
+        if (hasHitNorm) {
+            float nDot = hitNorm[0] * cachedNormal_[0] +
+                         hitNorm[1] * cachedNormal_[1] +
+                         hitNorm[2] * cachedNormal_[2];
+            if (nDot < 0.9985f) {  // > ~3.1 deg normal change (window moved/tilted or curved region changed)
+                basisValid_ = false;
             }
+        }
+        // Also check distance of current hitPt from previous reconstructed tangent plane
+        float dpx = (cachedPlaneOrigin_[0] + out.gazeGameUV[0] * cachedRightUnit_[0] * cachedWidthM_
+                     - out.gazeGameUV[1] * cachedUpUnit_[0] * cachedHeightM_) - hitPt[0];
+        float dpy = (cachedPlaneOrigin_[1] + out.gazeGameUV[0] * cachedRightUnit_[1] * cachedWidthM_
+                     - out.gazeGameUV[1] * cachedUpUnit_[1] * cachedHeightM_) - hitPt[1];
+        float dpz = (cachedPlaneOrigin_[2] + out.gazeGameUV[0] * cachedRightUnit_[2] * cachedWidthM_
+                     - out.gazeGameUV[1] * cachedUpUnit_[2] * cachedHeightM_) - hitPt[2];
+        if ((dpx * dpx + dpy * dpy + dpz * dpz) > (0.04f * 0.04f)) {  // > 4 cm plane shift (window dragged/resized!)
+            basisValid_ = false;
         }
     }
 
-    // 5. Refresh physical screen tangent basis at ~8 Hz around the FIXED screen center (not the moving gaze ray!)
-    //    so eye movements cause 0.0% size ripple, while window resizes (DashboardScale) snap within 125 ms.
-    double now = monoMs();
-    if (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_ || (now - lastBasisSampleMs_) >= 125.0) {
-        const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
-        cachedTheaterHandle_ = ov;
-        cachedTheaterKey_ = chosenKey;
-        lastBasisSampleMs_ = now;
-
-        // Shoot symmetric central-difference rays around the screen center (or current hit on first sample)
-        float refDir[3] = {out.gazeDir[0], out.gazeDir[1], out.gazeDir[2]};
-        if (fn.GetTransformForOverlayCoordinates) {
-            ovr::HmdVector2_t ms{1.0f, 1.0f};
-            if (fn.GetOverlayMouseScale) {
-                fn.GetOverlayMouseScale(ov, &ms);
-                if (ms.v[0] <= 0.0f) ms.v[0] = 1.0f;
-                if (ms.v[1] <= 0.0f) ms.v[1] = 1.0f;
-            }
-            ovr::HmdMatrix34_t xC{};
-            if (fn.GetTransformForOverlayCoordinates(ov, ovr::TrackingUniverseStanding,
-                                                     {0.50f * ms.v[0], 0.50f * ms.v[1]}, &xC) == ovr::VROverlayError_None) {
-                float cd[3] = {
-                    xC.m[0][3] - out.eyeOrigin[0],
-                    xC.m[1][3] - out.eyeOrigin[1],
-                    xC.m[2][3] - out.eyeOrigin[2],
-                };
-                if (sfNormalize3(cd)) {
-                    ovr::VROverlayIntersectionParams_t cp{
-                        {out.eyeOrigin[0], out.eyeOrigin[1], out.eyeOrigin[2]},
-                        {cd[0], cd[1], cd[2]},
-                        ovr::TrackingUniverseStanding,
-                    };
-                    ovr::VROverlayIntersectionResults_t cr{};
-                    if (fn.ComputeOverlayIntersection(ov, &cp, &cr) && cr.fDistance > 0.05f && cr.fDistance < 250.0f) {
-                        refDir[0] = cd[0];
-                        refDir[1] = cd[1];
-                        refDir[2] = cd[2];
-                    }
-                }
-            }
-        }
-
+    // 5. Gaze-local symmetric central-difference Jacobian around `out.gazeDir` (never `GetTransformForOverlayCoordinates`,
+    //    which ignores SteamVR's DashboardScale / moved / undocked window transforms!).
+    //    Central differences `p(+s) - p(-s)` cancel 2nd-order curvature bias (0.0% size ripple during eye motion)
+    //    while measuring the exact local tangent on moved, tilted, or curved Theater panels!
+    const double now = monoMs();
+    if (!basisValid_ || (now - lastBasisSampleMs_) >= 40.0) {
         const float hmdRight[3] = {
             hmdPose.mDeviceToAbsoluteTracking.m[0][0],
             hmdPose.mDeviceToAbsoluteTracking.m[1][0],
@@ -392,11 +422,11 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
             hmdPose.mDeviceToAbsoluteTracking.m[1][1],
             hmdPose.mDeviceToAbsoluteTracking.m[2][1],
         };
-        auto probeRef = [&](float stepR, float stepU, float ptOut[3], float& uGameOut, float& vGameOut) -> bool {
+        auto probeOffset = [&](float stepR, float stepU, float ptOut[3], float& uGameOut, float& vGameOut) -> bool {
             float dir[3] = {
-                refDir[0] + stepR * hmdRight[0] + stepU * hmdUp[0],
-                refDir[1] + stepR * hmdRight[1] + stepU * hmdUp[1],
-                refDir[2] + stepR * hmdRight[2] + stepU * hmdUp[2],
+                out.gazeDir[0] + stepR * hmdRight[0] + stepU * hmdUp[0],
+                out.gazeDir[1] + stepR * hmdRight[1] + stepU * hmdUp[1],
+                out.gazeDir[2] + stepR * hmdRight[2] + stepU * hmdUp[2],
             };
             if (!sfNormalize3(dir)) return false;
             ovr::VROverlayIntersectionParams_t p{
@@ -405,7 +435,8 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
                 ovr::TrackingUniverseStanding,
             };
             ovr::VROverlayIntersectionResults_t r{};
-            if (!fn.ComputeOverlayIntersection(ov, &p, &r) || r.fDistance <= 0.05f || r.fDistance >= 250.0f) {
+            if (!fn.ComputeOverlayIntersection(ov, &p, &r) || r.fDistance <= 0.05f || r.fDistance >= 250.0f ||
+                !std::isfinite(r.vUVs.v[0]) || !std::isfinite(r.vUVs.v[1])) {
                 return false;
             }
             ptOut[0] = r.vPoint.v[0];
@@ -415,46 +446,123 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
             return true;
         };
 
-        float pC[3] = {}, uC = 0.0f, vC = 0.0f;
-        float pR[3] = {}, uR = 0.0f, vR = 0.0f;
-        float pU[3] = {}, uU = 0.0f, vU = 0.0f;
-        const float kCalibTan = 0.035f;  // ~2.0 deg baseline around fixed screen center
-        bool okC = probeRef(0.0f, 0.0f, pC, uC, vC);
-        bool sgnR = (uC > 0.5f) ? -1.0f : 1.0f;
-        bool sgnU = (vC < 0.5f) ? -1.0f : 1.0f;
-        float sr = (uC > 0.5f) ? -kCalibTan : kCalibTan;
-        float su = (vC < 0.5f) ? -kCalibTan : kCalibTan;
-        (void)sgnR; (void)sgnU;
-        bool okR = okC && (probeRef(sr, 0.0f, pR, uR, vR) || probeRef(-sr, 0.0f, pR, uR, vR));
-        bool okU = okC && (probeRef(0.0f, su, pU, uU, vU) || probeRef(0.0f, -su, pU, uU, vU));
+        const float kStepTan = 0.020f;  // ~1.15 deg symmetric offset around live gaze hit
+        float pRp[3]{}, uRp = 0.0f, vRp = 0.0f;
+        float pRm[3]{}, uRm = 0.0f, vRm = 0.0f;
+        float pUp[3]{}, uUp = 0.0f, vUp = 0.0f;
+        float pUm[3]{}, uUm = 0.0f, vUm = 0.0f;
+        const bool okRp = probeOffset(+kStepTan, 0.0f, pRp, uRp, vRp);
+        const bool okRm = probeOffset(-kStepTan, 0.0f, pRm, uRm, vRm);
+        const bool okUp = probeOffset(0.0f, +kStepTan, pUp, uUp, vUp);
+        const bool okUm = probeOffset(0.0f, -kStepTan, pUm, uUm, vUm);
+
+        // Synthesize central-difference endpoints around `hitPt` when both +/- probes hit; fall back to one-sided near edges
+        float h1[3]{}, u1 = 0.0f, v1 = 0.0f;
+        float h2[3]{}, u2 = 0.0f, v2 = 0.0f;
+        bool haveH1 = false, haveH2 = false;
+        if (okRp && okRm) {
+            for (int k = 0; k < 3; ++k) h1[k] = hitPt[k] + 0.5f * (pRp[k] - pRm[k]);
+            u1 = out.gazeGameUV[0] + 0.5f * (uRp - uRm);
+            v1 = out.gazeGameUV[1] + 0.5f * (vRp - vRm);
+            haveH1 = true;
+        } else if (okRp) {
+            std::memcpy(h1, pRp, sizeof(h1)); u1 = uRp; v1 = vRp; haveH1 = true;
+        } else if (okRm) {
+            std::memcpy(h1, pRm, sizeof(h1)); u1 = uRm; v1 = vRm; haveH1 = true;
+        }
+
+        if (okUp && okUm) {
+            for (int k = 0; k < 3; ++k) h2[k] = hitPt[k] + 0.5f * (pUp[k] - pUm[k]);
+            u2 = out.gazeGameUV[0] + 0.5f * (uUp - uUm);
+            v2 = out.gazeGameUV[1] + 0.5f * (vUp - vUm);
+            haveH2 = true;
+        } else if (okUp) {
+            std::memcpy(h2, pUp, sizeof(h2)); u2 = uUp; v2 = vUp; haveH2 = true;
+        } else if (okUm) {
+            std::memcpy(h2, pUm, sizeof(h2)); u2 = uUm; v2 = vUm; haveH2 = true;
+        }
 
         float jO[3] = {}, jU[3] = {}, jV[3] = {};
-        if (okR && okU && sfBuildJacobianScreenBasis(pC, uC, vC, pR, uR, vR, pU, uU, vU, jO, jU, jV)) {
+        if (haveH1 && haveH2 &&
+            sfBuildJacobianScreenBasis(hitPt, out.gazeGameUV[0], out.gazeGameUV[1],
+                                       h1, u1, v1, h2, u2, v2, jO, jU, jV)) {
             float wLen = std::sqrt(jU[0] * jU[0] + jU[1] * jU[1] + jU[2] * jU[2]);
             float hLen = std::sqrt(jV[0] * jV[0] + jV[1] * jV[1] + jV[2] * jV[2]);
-            if (wLen > 0.05f && hLen > 0.05f) {
+            bool normalConsistent = true;
+            if (hasHitNorm) {
+                float jnx = jU[1] * jV[2] - jU[2] * jV[1];
+                float jny = jU[2] * jV[0] - jU[0] * jV[2];
+                float jnz = jU[0] * jV[1] - jU[1] * jV[0];
+                float jn[3] = {jnx, jny, jnz};
+                if (sfNormalize3(jn)) {
+                    float align = std::fabs(jn[0] * hitNorm[0] + jn[1] * hitNorm[1] + jn[2] * hitNorm[2]);
+                    if (align < 0.88f) normalConsistent = false;
+                }
+            }
+            if (wLen > 0.05f && hLen > 0.05f && normalConsistent) {
                 cachedRightUnit_[0] = jU[0] / wLen;
                 cachedRightUnit_[1] = jU[1] / wLen;
                 cachedRightUnit_[2] = jU[2] / wLen;
                 cachedUpUnit_[0] = -jV[0] / hLen;
                 cachedUpUnit_[1] = -jV[1] / hLen;
                 cachedUpUnit_[2] = -jV[2] / hLen;
-                // Hysteresis lock: ignore <2.5% micro-noise so circle diameter stays 100% rock-steady,
-                // while snapping immediately when the user resizes the window (>2.5% change).
-                float relDiff = std::fabs(wLen - cachedWidthM_) / std::max(cachedWidthM_, 0.05f);
-                if (handleChanged || relDiff > 0.025f) {
+
+                float relW = std::fabs(wLen - cachedWidthM_) / std::max(cachedWidthM_, 0.05f);
+                float relH = std::fabs(hLen - cachedHeightM_) / std::max(cachedHeightM_, 0.05f);
+                if (!basisValid_ || std::max(relW, relH) > 0.025f) {
                     cachedWidthM_ = wLen;
                     cachedHeightM_ = hLen;
+                }
+                if (hasHitNorm) std::memcpy(cachedNormal_, hitNorm, sizeof(cachedNormal_));
+                cachedTheaterHandle_ = ov;
+                cachedTheaterKey_ = chosenKey;
+                lastBasisSampleMs_ = now;
+                basisValid_ = true;
+            }
+        }
+    }
+
+    // Never publish stale pre-move or uncalibrated default geometry!
+    if (!basisValid_ || cachedWidthM_ <= 0.05f || cachedHeightM_ <= 0.05f) {
+        out.mappingValid = false;
+        return false;
+    }
+
+    if (!sfBuildAnchoredScreenBasis(
+            hitPt, out.gazeGameUV[0], out.gazeGameUV[1],
+            cachedRightUnit_, cachedWidthM_, cachedUpUnit_, cachedHeightM_,
+            out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
+        out.mappingValid = false;
+        return false;
+    }
+    std::memcpy(cachedPlaneOrigin_, out.screenOrigin, sizeof(cachedPlaneOrigin_));
+
+    // 6. Canonicalize non-identity overlay texture bounds ONCE into game swapchain UV space [0..1],
+    //    so both CPU `sfFlatVrsGenerateAngularMap` and GPU `flat_debug_ring.frag` consume identical UVs!
+    out.contentRect[0] = 0.0f;
+    out.contentRect[1] = 0.0f;
+    out.contentRect[2] = 1.0f;
+    out.contentRect[3] = 1.0f;
+    if (fn.GetOverlayTextureBounds) {
+        ovr::VRTextureBounds_t b{};
+        if (fn.GetOverlayTextureBounds(ov, &b) == ovr::VROverlayError_None) {
+            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+            if (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                 std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f)) {
+                if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
+                                             out.gazeGameUV[0], out.gazeGameUV[1],
+                                             out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
+                    out.mappingValid = false;
+                    return false;
                 }
             }
         }
     }
 
-    out.mappingValid = sfBuildAnchoredScreenBasis(
-        hitPt, out.gazeGameUV[0], out.gazeGameUV[1],
-        cachedRightUnit_, cachedWidthM_, cachedUpUnit_, cachedHeightM_,
-        out.screenOrigin, out.screenAxisU, out.screenAxisV);
-    return out.mappingValid;
+    out.mappingValid = true;
+    return true;
 }
 
 uint32_t OpenVrRuntime::activeSceneAppId() {

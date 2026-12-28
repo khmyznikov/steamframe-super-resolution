@@ -896,6 +896,73 @@ void main() {
             vkQueueWaitIdle(q7);
             CHECK(px7[(size_t(52) * W + 32) * 4 + 0] == 0 && px7[(size_t(560) * W + 960) * 4 + 0] == 0,
                   "reusable CB submit #3: lost gaze must neutralize entire map to 1x1 without rerecord");
+
+            // 7b. vkd3d-proton multi-CB SUSPENDING + RESUMING recorded OUT OF ORDER (`cbRes` recorded BEFORE `cbSus`!):
+            //     Both halves must bind the exact same persistent SharedExtentRate VkImageView with zero barriers
+            //     between SUSPENDING and RESUMING, and execute coarse VRS across the merged pass!
+            VkCommandBuffer srCbs[2]{};
+            VkCommandBufferAllocateInfo srAi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp7,
+                                             VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
+            CHECK(vkAllocateCommandBuffers(dev7, &srAi, srCbs) == VK_SUCCESS, "alloc suspend/resume CBs");
+            VkCommandBuffer cbSus = srCbs[0], cbRes = srCbs[1];
+
+            // Record RESUMING half FIRST (out-of-order, simulating multithreaded D3D12 worker threads!)
+            vkBeginCommandBuffer(cbRes, &bi7);
+            VkRenderingAttachmentInfo caRes = ca7;
+            caRes.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            VkRenderingAttachmentInfo daRes = da7;
+            daRes.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            VkRenderingInfo riRes{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, VK_RENDERING_RESUMING_BIT,
+                                  {{0, 0}, {W, H}}, 1, 0, 1, &caRes, &daRes, nullptr};
+            vkCmdBeginRendering(cbRes, &riRes);
+            vkCmdBindPipeline(cbRes, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe7);
+            pfnSetFsr7(cbRes, &one7, keepKeep);
+            vkCmdSetViewport(cbRes, 0, 1, &vp7);
+            VkRect2D botHalf{{0, int32_t(H / 2)}, {W, H / 2}};
+            vkCmdSetScissor(cbRes, 0, 1, &botHalf);
+            for (int dr = 0; dr < 16; ++dr) vkCmdDraw(cbRes, 3, 1, 0, 0);
+            vkCmdEndRendering(cbRes);
+            vkCmdPipelineBarrier(cbRes, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &toSrc7);
+            vkCmdCopyImageToBuffer(cbRes, rtImg7, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf7, 1, &bic7);
+            vkEndCommandBuffer(cbRes);
+
+            // Now record SUSPENDING half SECOND!
+            vkBeginCommandBuffer(cbSus, &bi7);
+            vkCmdPipelineBarrier(cbSus, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, barInit);
+            VkRenderingInfo riSus{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, VK_RENDERING_SUSPENDING_BIT,
+                                  {{0, 0}, {W, H}}, 1, 0, 1, &ca7, &da7, nullptr};
+            vkCmdBeginRendering(cbSus, &riSus);
+            vkCmdBindPipeline(cbSus, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe7);
+            pfnSetFsr7(cbSus, &one7, keepKeep);
+            vkCmdSetViewport(cbSus, 0, 1, &vp7);
+            VkRect2D topHalf{{0, 0}, {W, H / 2}};
+            vkCmdSetScissor(cbSus, 0, 1, &topHalf);
+            for (int dr = 0; dr < 16; ++dr) vkCmdDraw(cbSus, 3, 1, 0, 0);
+            vkCmdEndRendering(cbSus);
+            vkEndCommandBuffer(cbSus);
+
+            // Re-enable live gaze at center (0.5, 0.5) and submit [cbSus, cbRes] as one merged D3D12 batch!
+            pkt7.flags = kSfTheaterRequiredActiveFlags;
+            pkt7.gazeUV[0] = 0.5f; pkt7.gazeUV[1] = 0.5f;
+            std::memcpy(pkt7.gazeDirection, gdir, 12);
+            VkCommandBuffer pairCbs[2] = {cbSus, cbRes};
+            VkSubmitInfo siPair{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 2, pairCbs};
+            for (int srIter = 0; srIter < 3; ++srIter) {
+                pkt7.sampleMonoNs = monoNs();
+                sfWriteTheaterGazePacket(shm7, pkt7);
+                CHECK(vkQueueSubmit(q7, 1, &siPair, VK_NULL_HANDLE) == VK_SUCCESS, "vkd3d suspend+resume pair submit");
+                vkQueueWaitIdle(q7);
+            }
+            CHECK(px7[(size_t(560) * W + 960) * 4 + 0] == 0,
+                  "out-of-order SUSPENDING+RESUMING center (960,560 in resumed half) must be 1x1");
+            CHECK(px7[(size_t(32) * W + 32) * 4 + 0] > 0,
+                  "out-of-order SUSPENDING+RESUMING top-left (32,32 in suspended half) must be coarse VRS");
+            CHECK(px7[(size_t(H - 32) * W + (W - 32)) * 4 + 0] > 0,
+                  "out-of-order SUSPENDING+RESUMING bottom-right (resumed half) must be coarse VRS");
         }
 
         munmap(shm7, sizeof(SfTheaterGazePacket));

@@ -209,6 +209,8 @@ void FlatSessionManager::revokeApp(const HudPaths& paths, uint32_t appid) {
                 }
                 close(fd);
             }
+        } else if (startsWith(f, "gaze_diag_") && endsWith(f, ".json")) {
+            unlink(joinPath(dir, f).c_str());
         }
     }
 }
@@ -305,12 +307,14 @@ void FlatSessionManager::discoverActiveSession(const HudPaths& paths, const Prof
             active_.cfg = readFlatLiveConfig(paths, appid);
             active_.cfgGen = 1u;
             active_.mapGen = 1u;
+            active_.appDir = appDir;
+            active_.lastDiagWriteMs = -1e9;
             return;
         }
     }
 }
 
-void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
+void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
     if (!active_.valid || !active_.shmPtr) return;
 
     const uint64_t sampleMonoNs = monoNowNs();
@@ -414,6 +418,44 @@ void FlatSessionManager::publishGazeTick(SteamVrBridge* vr) {
     pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + 1.0f);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
+
+    // Persist a 1 Hz on-head diagnostic snapshot ONLY while valid on-head (never overwritten during standby)
+    // so live eye NDC, world ray, and screen basis remain inspectable after taking the headset off.
+    if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid &&
+        !active_.appDir.empty() && (nowMs - active_.lastDiagWriteMs) >= 1000.0) {
+        active_.lastDiagWriteMs = nowMs;
+        std::string diagPath = joinPath(active_.appDir,
+                                        strfmt("gaze_diag_%llx.json", static_cast<unsigned long long>(active_.nonce)));
+        std::string diagJson = strfmt(
+            "{\n"
+            "  \"schema\": 1,\n"
+            "  \"appid\": %u,\n"
+            "  \"nonce\": \"%llx\",\n"
+            "  \"sample_mono_ns\": %llu,\n"
+            "  \"overlay_key\": %s,\n"
+            "  \"raw_left_ndc\": [%.5f, %.5f],\n"
+            "  \"raw_right_ndc\": [%.5f, %.5f],\n"
+            "  \"gaze_uv\": [%.5f, %.5f],\n"
+            "  \"eye_origin\": [%.4f, %.4f, %.4f],\n"
+            "  \"gaze_dir\": [%.5f, %.5f, %.5f],\n"
+            "  \"screen_origin\": [%.4f, %.4f, %.4f],\n"
+            "  \"screen_axis_u\": [%.4f, %.4f, %.4f],\n"
+            "  \"screen_axis_v\": [%.4f, %.4f, %.4f]\n"
+            "}\n",
+            active_.appid,
+            static_cast<unsigned long long>(active_.nonce),
+            static_cast<unsigned long long>(sampleMonoNs),
+            jsonEscape(samp.overlayKey).c_str(),
+            static_cast<double>(samp.rawLeftNdc[0]), static_cast<double>(samp.rawLeftNdc[1]),
+            static_cast<double>(samp.rawRightNdc[0]), static_cast<double>(samp.rawRightNdc[1]),
+            static_cast<double>(pkt.gazeUV[0]), static_cast<double>(pkt.gazeUV[1]),
+            static_cast<double>(pkt.eyeOrigin[0]), static_cast<double>(pkt.eyeOrigin[1]), static_cast<double>(pkt.eyeOrigin[2]),
+            static_cast<double>(pkt.gazeDirection[0]), static_cast<double>(pkt.gazeDirection[1]), static_cast<double>(pkt.gazeDirection[2]),
+            static_cast<double>(pkt.screenOrigin[0]), static_cast<double>(pkt.screenOrigin[1]), static_cast<double>(pkt.screenOrigin[2]),
+            static_cast<double>(pkt.screenAxisU[0]), static_cast<double>(pkt.screenAxisU[1]), static_cast<double>(pkt.screenAxisU[2]),
+            static_cast<double>(pkt.screenAxisV[0]), static_cast<double>(pkt.screenAxisV[1]), static_cast<double>(pkt.screenAxisV[2]));
+        writeFileAtomic(diagPath, diagJson, 0644);
+    }
 }
 
 void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr) {
@@ -444,7 +486,7 @@ void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const Profile
     // 250 Hz (~3.5 ms) gaze broker cadence keeps broker sampling lag under 2 ms average
     if ((nowMs - lastGazePublishMs_) >= 3.3) {
         lastGazePublishMs_ = nowMs;
-        publishGazeTick(vr);
+        publishGazeTick(nowMs, vr);
     }
 }
 

@@ -22,6 +22,8 @@ struct TheaterOverlaySample {
     bool mappingValid = false;
     uint32_t overlayAppId = 0u;
     std::string overlayKey;
+    float rawLeftNdc[2] = {0.0f, 0.0f};
+    float rawRightNdc[2] = {0.0f, 0.0f};
     float gazeGameUV[2] = {0.5f, 0.5f};
     float eyeOrigin[3] = {0.0f, 0.0f, 0.0f};
     float gazeDir[3] = {0.0f, 0.0f, -1.0f};
@@ -109,11 +111,13 @@ private:
         float velVec[3] = {0.0f, 0.0f, 0.0f};
         float smoothSpeedDegS = 0.0f;
         float saccadeBoostDeg = 0.0f;
+        std::string appDir;
+        double lastDiagWriteMs = -1e9;
     };
 
     void closeActive();
     void discoverActiveSession(const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr);
-    void publishGazeTick(SteamVrBridge* vr);
+    void publishGazeTick(double nowMs, SteamVrBridge* vr);
 
     ActiveMapping active_{};
     TheaterOverlaySample lastSample_{};

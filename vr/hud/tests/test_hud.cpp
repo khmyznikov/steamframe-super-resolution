@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <netinet/in.h>
 #include <string>
@@ -59,10 +60,14 @@ static int gChecks = 0;
         }                                                                                                       \
     } while (0)
 
+static std::vector<std::string> gTempDirs;
+
 static std::string makeTempDir() {
     char tmpl[] = "/tmp/sf_vr_hud_test.XXXXXX";
     char* d = mkdtemp(tmpl);
-    return d ? d : "/tmp";
+    if (!d) return "/tmp";
+    gTempDirs.emplace_back(d);
+    return d;
 }
 
 static void put(const std::string& path, const std::string& data) { writeFileAtomic(path, data, 0644); }
@@ -1912,6 +1917,13 @@ static void testFlatTheaterSessionAndUi() {
         CHECK_NEAR(pkt.gazeUV[0], 0.70f, 1e-4);
         CHECK_NEAR(pkt.gazeUV[1], 0.30f, 1e-4);
     }
+    // Verify on-head diagnostic snapshot is written and preserved intact across off-head standby!
+    CHECK(fileExists(flatDir + "/gaze_diag_abcdef01.json"));
+    vr.theaterVisible = false;
+    app.pollBackgroundAffinity(d.now + 320.0);
+    std::string diagAfterStandby = slurp(flatDir + "/gaze_diag_abcdef01.json");
+    CHECK(diagAfterStandby.find("0.70000") != std::string::npos);
+    vr.theaterVisible = true;
 
     // Toggle Foveal HUD (`flat.debug`) ON and verify flat/1544360/live.ini + Perf HUD flat telemetry!
     CHECK(d.click("flat.debug"));
@@ -1965,6 +1977,7 @@ static void testFlatTheaterSessionAndUi() {
     app.setEnabled(false);
     app.waitJobs();
     CHECK_EQ(lo.opts[1544360], std::string("-windowed %command% -dx11"));
+    CHECK(!fileExists(flatDir + "/gaze_diag_abcdef01.json"));
     bool cleanAfterDisable = verifyAppStockState(p, 1544360, stockRep);
     if (!cleanAfterDisable) std::fprintf(stderr, "stockRep for 1544360: %s\n", stockRep.c_str());
     CHECK(cleanAfterDisable);
@@ -2163,6 +2176,12 @@ int main() {
         int before = gFailures;
         t.fn();
         std::printf("%-26s %s\n", t.name, gFailures == before ? "ok" : "FAILED");
+    }
+    for (const std::string& td : gTempDirs) {
+        if (td.rfind("/tmp/sf_vr_hud_test.", 0) == 0) {
+            std::error_code ec;
+            std::filesystem::remove_all(td, ec);
+        }
     }
     std::printf("%d checks, %d failures\n", gChecks, gFailures);
     return gFailures ? 1 : 0;

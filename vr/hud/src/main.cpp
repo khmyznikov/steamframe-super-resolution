@@ -488,12 +488,14 @@ int runVr(const Options& o, char** argv) {
                 double now = monoMs();
                 if (o.exitAfterMs > 0 && now - start > o.exitAfterMs) break;
                 ovr::VREvent_t ev{};
+                bool pendingSceneChanged = false;
+                bool pendingTheaterReset = false;
                 while (vr.fn.PollNextEvent(&ev, sizeof(ev))) {
                     if (ev.eventType == ovr::VREvent_Quit || ev.eventType == ovr::VREvent_DriverRequestedQuit) {
                         if (vr.fn.AcknowledgeQuit_Exiting) vr.fn.AcknowledgeQuit_Exiting();
                         running = false;
                     } else if (ev.eventType == ovr::VREvent_SceneApplicationChanged) {
-                        app.onSceneChanged(now);
+                        pendingSceneChanged = true;
                     } else if (ev.eventType == ovr::VREvent_StandingZeroPoseReset ||
                                ev.eventType == ovr::VREvent_SeatedZeroPoseReset ||
                                ev.eventType == ovr::VREvent_ChaperoneUniverseHasChanged ||
@@ -501,8 +503,12 @@ int runVr(const Options& o, char** argv) {
                                ev.eventType == ovr::VREvent_DashboardDeactivated ||
                                ev.eventType == ovr::VREvent_DashboardSectionSettingChanged ||
                                ev.eventType == ovr::VREvent_IpdChanged) {
-                        app.onTheaterReset();
+                        pendingTheaterReset = true;
                     }
+                }
+                if (running) {
+                    if (pendingSceneChanged) app.onSceneChanged(now);
+                    if (pendingTheaterReset) app.onTheaterReset();
                 }
                 bool inputChanged = false;
                 while (vr.fn.PollNextOverlayEvent(main, &ev, sizeof(ev))) {

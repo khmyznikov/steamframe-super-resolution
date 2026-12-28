@@ -299,6 +299,10 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         return false;
     }
     out.gazeValid = true;
+    out.rawLeftNdc[0] = ndc[0][0];
+    out.rawLeftNdc[1] = ndc[0][1];
+    out.rawRightNdc[0] = ndc[1][0];
+    out.rawRightNdc[1] = ndc[1][1];
 
     // 4. Intersect both eye rays with the Gamescope theater overlay (vergence-accurate, disparity-checked)
     struct EyeHit {

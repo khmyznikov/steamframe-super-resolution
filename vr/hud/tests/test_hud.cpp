@@ -2147,6 +2147,47 @@ static void testTheaterGeometryAndReset() {
     int inv1 = vr.theaterInvalidations;
     app.onTheaterReset();
     CHECK_EQ(vr.theaterInvalidations, inv1 + 1);
+
+    // 5. Trusted Gaze Broker 48-byte ABI + OpenVrLegacy broker eligibility + dynamic protectionMarginDeg
+    CHECK(usesOpenXrGazeBroker(GameRuntime::OpenVrLegacy));
+    TrustedGazeObservation obs{};
+    obs.valid = true;
+    obs.independentRaw = true;
+    obs.calibEpoch = 7u;
+    obs.confidencePct = 94u;
+    obs.protectionMarginDeg = 3.25f;
+    obs.leftNdc[0] = 0.12f;  obs.leftNdc[1] = -0.08f;
+    obs.rightNdc[0] = 0.10f; obs.rightNdc[1] = -0.08f;
+    CHECK(writeTrustedGazeBrokerPacket(p, 40ULL, obs));
+    std::string rawBroker = slurp(p.gazeBrokerHost());
+    CHECK_EQ(rawBroker.size(), size_t(48));
+    if (rawBroker.size() == sizeof(SfGazeBrokerPacket)) {
+        SfGazeBrokerPacket bp{};
+        std::memcpy(&bp, rawBroker.data(), sizeof(bp));
+        CHECK_EQ(bp.magic, kSfGazeBrokerMagic);
+        CHECK_EQ(bp.version, kSfGazeBrokerVersion);
+        CHECK_EQ(bp.hwValid, uint8_t(1));
+        CHECK((bp.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u);
+        CHECK((bp.brokerFlags & SF_GAZE_BROKER_FLAG_INDEPENDENT_RAW) != 0u);
+        CHECK((bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u);
+        CHECK_EQ(bp.calibEpochLo, uint8_t(7));
+        CHECK_EQ(bp.confidencePct, uint8_t(94));
+        CHECK_NEAR(bp.protectionMarginDeg, 3.25, 1e-4);
+    }
+
+    // Verify invalid / off-head observation publishes FORCE_NEUTRAL while keeping TRUSTED_AUTHORITY set!
+    obs.valid = false;
+    obs.forceNeutral = true;
+    obs.protectionMarginDeg = 12.0f;
+    CHECK(writeTrustedGazeBrokerPacket(p, 42ULL, obs));
+    rawBroker = slurp(p.gazeBrokerHost());
+    if (rawBroker.size() == sizeof(SfGazeBrokerPacket)) {
+        SfGazeBrokerPacket bp{};
+        std::memcpy(&bp, rawBroker.data(), sizeof(bp));
+        CHECK_EQ(bp.hwValid, uint8_t(0));
+        CHECK((bp.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u);
+        CHECK((bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) != 0u);
+    }
 }
 
 int main() {

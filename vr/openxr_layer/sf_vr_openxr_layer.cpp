@@ -388,6 +388,8 @@ struct SessionData {
     float                    synthGazeY = 0.0f;
     SfEyeGeometry            eyeGeom[2] = {};
     SfStereoGazeFilter       gaze = {};
+    bool                     gazeForceNeutral = false;
+    float                    gazeProtectTanBonus = 0.0f;
     int32_t                  foveatedRoiLowPx = 768;
     float                    sharpness = 0.45f;
     char                     liveFilePath[256] = {};
@@ -1898,7 +1900,10 @@ static void upscaleOneEyeGlesDirect(
 
     int32_t roiLowW = minI32(sd.foveatedRoiLowPx, eyeInW);
     roiLowW = (roiLowW / 4) * 4;
-    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL);
+    float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
+        ? 4.0f
+        : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
+           + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
 
     int32_t baseFlags = (effDispMode & 15) |
                         (sd.hudOn ? kSfGfxFlagHud : 0) |
@@ -2049,7 +2054,10 @@ static void recordOneEyeVulkanDirect(
 
     int32_t roiLowW = minI32(sd.foveatedRoiLowPx, eyeInW);
     roiLowW = (roiLowW / 4) * 4;
-    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL);
+    float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
+        ? 4.0f
+        : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
+           + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
 
     // sc.dsGfx binds sc.gfxLowViews (appFormat): when appFormat is SRGB, hardware texture unit decodes
     // sRGB->linear on sample and hardware ROP encodes linear->sRGB on write, so pass kSfGfxFlagSrgbInSrgbOut (2048)!
@@ -2429,7 +2437,10 @@ static void upscaleOneEyeView(
 
         double t2 = nowMs();
         int32_t feather = (roiLowW < static_cast<int32_t>(sc.lowW)) ? 32 : 0;
-        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL);
+        float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
+            ? 4.0f
+            : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL)
+               + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
         PushUnpack pUnpack = {
             static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
             static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
@@ -3502,7 +3513,7 @@ static XrResult XRAPI_CALL layer_xrReleaseSwapchainImage(
     return res;
 }
 
-static bool sampleCrossProcessGazeBroker(const char* brokerPath, float outLeft[2], float outRight[2]) {
+static bool readFreshGazeBrokerPacket(const char* brokerPath, SfGazeBrokerPacket& outPkt) {
     if (!brokerPath || !brokerPath[0]) return false;
     int fd = open(brokerPath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -3510,13 +3521,73 @@ static bool sampleCrossProcessGazeBroker(const char* brokerPath, float outLeft[2
     ssize_t n = read(fd, &pkt, sizeof(pkt));
     close(fd);
     if (n != static_cast<ssize_t>(sizeof(pkt))) return false;
-    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion || pkt.hwValid == 0u) return false;
+    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
     uint64_t nowNs = nowMonoNs();
     if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
     if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > kSfGazeBrokerMaxStaleNs) return false;
-    outLeft[0]  = pkt.leftNdc[0];  outLeft[1]  = pkt.leftNdc[1];
-    outRight[0] = pkt.rightNdc[0]; outRight[1] = pkt.rightNdc[1];
+    outPkt = pkt;
     return true;
+}
+
+// Consumes Trusted Gaze Authority (`gaze_broker.bin` written by `sf_vr_hud` from pre-Usercal CDSP rays) FIRST.
+// When a fresh `SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY` packet is present, NEVER fall back to Valve's
+// Usercal-poisoned `XR_META_foveation_eye_tracked` runtime extension; only use `nextGetFoveationEyeTrackedState`
+// when no fresh trusted broker exists (e.g. standalone conformance bench without `sf_vr_hud`).
+static void updateSessionEyeGaze(const InstanceData& id, XrSession session, SessionData& sd) {
+    bool hwOk = false;
+    float rawL[2] = {0.0f, 0.0f}, rawR[2] = {0.0f, 0.0f};
+    if (sd.eyeTrackMode == 1) {
+        SfGazeBrokerPacket pkt = {};
+        const bool haveBroker = readFreshGazeBrokerPacket(sd.gazeBrokerPath, pkt);
+        if (haveBroker && (pkt.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u) {
+            sd.gaze.noteBrokerEpoch(pkt.calibEpochLo);
+            if (pkt.hwValid != 0u && (pkt.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u &&
+                __builtin_isfinite(pkt.leftNdc[0])  && __builtin_isfinite(pkt.leftNdc[1]) &&
+                __builtin_isfinite(pkt.rightNdc[0]) && __builtin_isfinite(pkt.rightNdc[1]) &&
+                __builtin_fabsf(pkt.leftNdc[0])  <= 1.5f && __builtin_fabsf(pkt.leftNdc[1])  <= 1.5f &&
+                __builtin_fabsf(pkt.rightNdc[0]) <= 1.5f && __builtin_fabsf(pkt.rightNdc[1]) <= 1.5f) {
+                rawL[0] = pkt.leftNdc[0];  rawL[1] = pkt.leftNdc[1];
+                rawR[0] = pkt.rightNdc[0]; rawR[1] = pkt.rightNdc[1];
+                hwOk = true;
+                sd.gazeForceNeutral = false;
+                float extraDeg = (pkt.protectionMarginDeg > 1.0f) ? (pkt.protectionMarginDeg - 1.0f) : 0.0f;
+                if (extraDeg > 10.0f) extraDeg = 10.0f;
+                sd.gazeProtectTanBonus = extraDeg * 0.01745329f;
+            } else {
+                sd.gazeForceNeutral = true;
+                sd.gazeProtectTanBonus = 0.0f;
+                sd.gaze.invalidateImmediate();
+                return;
+            }
+        } else {
+            sd.gazeForceNeutral = false;
+            sd.gazeProtectTanBonus = 0.0f;
+            if (id.nextGetFoveationEyeTrackedState) {
+                XrFoveationEyeTrackedStateMETA eyeState = {};
+                eyeState.type = XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META;
+                if (id.nextGetFoveationEyeTrackedState(session, &eyeState) == XR_SUCCESS &&
+                    (eyeState.flags & XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META) != 0ULL) {
+                    // SteamVR vrclient.so (CSxrSession::GetFoveationEyeTrackedStateMETA @ 0x6a4d04)
+                    // negates Y (`fneg s0, s0`, +Y down); negate back to +Y up for SfStereoGazeFilter!
+                    rawL[0] =  eyeState.foveationCenter[0].x;
+                    rawL[1] = -eyeState.foveationCenter[0].y;
+                    rawR[0] =  eyeState.foveationCenter[1].x;
+                    rawR[1] = -eyeState.foveationCenter[1].y;
+                    hwOk = true;
+                }
+            }
+            if (!hwOk && haveBroker && pkt.hwValid != 0u) {
+                rawL[0] = pkt.leftNdc[0];  rawL[1] = pkt.leftNdc[1];
+                rawR[0] = pkt.rightNdc[0]; rawR[1] = pkt.rightNdc[1];
+                hwOk = true;
+            }
+        }
+    } else {
+        sd.gazeForceNeutral = false;
+        sd.gazeProtectTanBonus = 0.0f;
+    }
+    sd.gaze.updateFrame(sd.eyeTrackMode, hwOk, rawL, rawR,
+                        sd.synthGazeX, sd.synthGazeY, sd.eyeGeom);
 }
 
 static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
@@ -3540,27 +3611,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         sdPtr->lastUsedVkDirect = false;
         sdPtr->lastGpuUpscaleMs = 0.0;
         if (sdPtr->dispMode == DISP_PASSTHRU && sdPtr->eyeTrackMode != 0) {
-            bool hwOk = false;
-            float rawL[2] = {0.0f, 0.0f}, rawR[2] = {0.0f, 0.0f};
-            if (sdPtr->eyeTrackMode == 1) {
-                if (id.nextGetFoveationEyeTrackedState) {
-                    XrFoveationEyeTrackedStateMETA eyeState = {};
-                    eyeState.type = XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META;
-                    if (id.nextGetFoveationEyeTrackedState(session, &eyeState) == XR_SUCCESS &&
-                        (eyeState.flags & XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META) != 0ULL) {
-                        rawL[0] =  eyeState.foveationCenter[0].x;
-                        rawL[1] = -eyeState.foveationCenter[0].y;
-                        rawR[0] =  eyeState.foveationCenter[1].x;
-                        rawR[1] = -eyeState.foveationCenter[1].y;
-                        hwOk = true;
-                    }
-                }
-                if (!hwOk) {
-                    hwOk = sampleCrossProcessGazeBroker(sdPtr->gazeBrokerPath, rawL, rawR);
-                }
-            }
-            sdPtr->gaze.updateFrame(sdPtr->eyeTrackMode, hwOk, rawL, rawR,
-                                    sdPtr->synthGazeX, sdPtr->synthGazeY, sdPtr->eyeGeom);
+            updateSessionEyeGaze(id, session, *sdPtr);
         }
         XrResult passthruRes = id.nextEndFrame(session, frameEndInfo);
         double tNow = nowMs();
@@ -3653,29 +3704,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
                     eg.valid = true;
                 }
 
-                bool hwOk = false;
-                float rawL[2] = {0.0f, 0.0f}, rawR[2] = {0.0f, 0.0f};
-                if (sdPtr->eyeTrackMode == 1) {
-                    if (id.nextGetFoveationEyeTrackedState) {
-                        XrFoveationEyeTrackedStateMETA eyeState = {};
-                        eyeState.type = XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META;
-                        if (id.nextGetFoveationEyeTrackedState(session, &eyeState) == XR_SUCCESS &&
-                            (eyeState.flags & XR_FOVEATION_EYE_TRACKED_STATE_VALID_BIT_META) != 0ULL) {
-                            // SteamVR vrclient.so (CSxrSession::GetFoveationEyeTrackedStateMETA @ 0x6a4d04)
-                            // negates Y (`fneg s0, s0`, +Y down); negate back to +Y up for SfStereoGazeFilter!
-                            rawL[0] =  eyeState.foveationCenter[0].x;
-                            rawL[1] = -eyeState.foveationCenter[0].y;
-                            rawR[0] =  eyeState.foveationCenter[1].x;
-                            rawR[1] = -eyeState.foveationCenter[1].y;
-                            hwOk = true;
-                        }
-                    }
-                    if (!hwOk) {
-                        hwOk = sampleCrossProcessGazeBroker(sdPtr->gazeBrokerPath, rawL, rawR);
-                    }
-                }
-                sdPtr->gaze.updateFrame(sdPtr->eyeTrackMode, hwOk, rawL, rawR,
-                                        sdPtr->synthGazeX, sdPtr->synthGazeY, sdPtr->eyeGeom);
+                updateSessionEyeGaze(id, session, *sdPtr);
             } else if (!updatedGazeThisFrame) {
                 sdPtr->gaze.resetToCenter();
             }

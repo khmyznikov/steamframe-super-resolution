@@ -185,7 +185,22 @@ struct HudPaths {
 bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c, std::string* err);
 LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFile = nullptr);
 
-// Fail-closed active-scene lease & optional cross-process gaze broker writers.
+struct TrustedGazeObservation {
+    bool     valid               = false;
+    bool     independentRaw      = false; // true when sourced from pre-Usercal /dev/shm/eye-server.mmap
+    bool     forceNeutral        = false; // true when authority invalidates gaze (do not fall back to Valve runtime)
+    uint64_t sampleMonoNs        = 0ULL;  // sensor exposure CLOCK_MONOTONIC timestamp in ns (0 = stamp at publish)
+    uint32_t calibEpoch          = 1u;
+    uint8_t  confidencePct       = 0u;
+    float    protectionMarginDeg = 1.0f;
+    float    valveDiscrepancyDeg = 0.0f;
+    float    leftNdc[2]          = {0.0f, 0.0f};
+    float    rightNdc[2]         = {0.0f, 0.0f};
+    float    headDir[2][3]       = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, -1.0f}};
+    float    headOrig[2][3]      = {{-0.0313f, 0.0f, 0.0f}, {0.0313f, 0.0f, 0.0f}};
+};
+
+// Fail-closed active-scene lease & cross-process trusted gaze broker writers.
 bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t scenePid,
                           bool compFuse, bool isPassthru, bool fxaa, bool hud, double sharpness,
                           uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs,
@@ -193,13 +208,14 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
 bool revokeCompositorLease(const HudPaths& paths);
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]);
+bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const TrustedGazeObservation& obs);
 
 enum class GameRuntime { LeptonAndroid, HostProton, OpenVrLegacy, FlatTheater };
 const char* runtimeLabel(GameRuntime r);
 
 inline constexpr bool usesFlatTheaterBroker(GameRuntime r) { return r == GameRuntime::FlatTheater; }
 inline constexpr bool usesOpenXrGazeBroker(GameRuntime r) {
-    return r == GameRuntime::LeptonAndroid || r == GameRuntime::HostProton;
+    return r == GameRuntime::LeptonAndroid || r == GameRuntime::HostProton || r == GameRuntime::OpenVrLegacy;
 }
 inline constexpr bool usesVrVideoOverrides(GameRuntime r) { return r != GameRuntime::FlatTheater; }
 inline constexpr bool usesCompositorLease(GameRuntime r) { return r != GameRuntime::FlatTheater; }

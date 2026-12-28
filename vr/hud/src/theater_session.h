@@ -20,7 +20,13 @@ struct TheaterOverlaySample {
     bool gazeValid = false;
     bool overlayVisible = false;
     bool mappingValid = false;
+    bool independentRaw = false;
     uint32_t overlayAppId = 0u;
+    uint32_t calibEpoch = 1u;
+    uint8_t confidencePct = 90u;
+    uint64_t sampleMonoNs = 0ULL;
+    float protectionMarginDeg = 1.0f;
+    float valveDiscrepancyDeg = 0.0f;
     std::string overlayKey;
     float rawLeftNdc[2] = {0.0f, 0.0f};
     float rawRightNdc[2] = {0.0f, 0.0f};
@@ -105,8 +111,10 @@ private:
         SfFlatConfig cfg{};
         uint32_t cfgGen = 1u;
         uint32_t mapGen = 1u;
+        uint32_t lastCalibEpoch = 0u;
         bool hasPrevGaze = false;
         uint64_t prevGazeNs = 0ULL;
+        uint64_t lastSampleMonoNs = 0ULL;
         float prevGazeDir[3] = {0.0f, 0.0f, -1.0f};
         float velVec[3] = {0.0f, 0.0f, 0.0f};
         float smoothSpeedDegS = 0.0f;

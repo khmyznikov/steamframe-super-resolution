@@ -13,24 +13,37 @@ static constexpr uint32_t kSfGazeBrokerVersion      = 1u;
 static constexpr uint64_t kSfGazeBrokerMaxStaleNs   = 100000000ULL; // 100 ms
 static constexpr const char* kSfEnvGazeBrokerFile   = "SF_VR_GAZE_BROKER_FILE";
 
-// Optional cross-process gaze broker packet written by sf_vr_hud --service into
+enum SfGazeBrokerFlags : uint8_t {
+    SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY = 1u << 0, // Written by SRL TrustedGazeAuthority (do not fall back to Valve runtime gaze when fresh)
+    SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL     = 1u << 1, // Confidence/source insufficient -> force full-quality neutral rendering immediately
+    SF_GAZE_BROKER_FLAG_INDEPENDENT_RAW   = 1u << 2, // Sourced from Usercal-immune CDSP optical stream + SRL passive calibration
+};
+
+// Cross-process gaze broker packet written by sf_vr_hud --service into
 // ~/.local/share/Steam/logs/sf-vr-openxr/gaze_broker.bin (/data/steamvr/logs/sf-vr-openxr/gaze_broker.bin in Lepton)
 struct SfGazeBrokerPacket {
-    uint32_t magic;            // kSfGazeBrokerMagic
-    uint32_t version;          // kSfGazeBrokerVersion
-    uint64_t seq;              // Monotonic sequence number (even when valid)
-    uint64_t sampleMonoNs;     // CLOCK_MONOTONIC timestamp in nanoseconds
-    float    leftNdc[2];       // [-1..1] clip NDC (+X right, +Y up)
-    float    rightNdc[2];      // [-1..1] clip NDC (+X right, +Y up)
-    uint8_t  hwValid;          // 1 when hardware eye tracker reported valid gaze
-    uint8_t  reserved[7];
+    uint32_t magic;               //  0: kSfGazeBrokerMagic
+    uint32_t version;             //  4: kSfGazeBrokerVersion
+    uint64_t seq;                 //  8: Monotonic sequence number (even when coherent)
+    uint64_t sampleMonoNs;        // 16: Sensor exposure (or broker) CLOCK_MONOTONIC timestamp in ns
+    float    leftNdc[2];          // 24: [-1..1] clip NDC (+X right, +Y up)
+    float    rightNdc[2];         // 32: [-1..1] clip NDC (+X right, +Y up)
+    uint8_t  hwValid;             // 40: 1 when trusted gaze is valid for foveation
+    uint8_t  brokerFlags;         // 41: SfGazeBrokerFlags bitmask
+    uint8_t  calibEpochLo;        // 42: Low 8 bits of calibration epoch (resets velocity/filter state on change)
+    uint8_t  confidencePct;       // 43: 0..100 confidence estimate
+    float    protectionMarginDeg; // 44: Extra foveal protection margin in degrees (>= 0.0f)
 };
 static_assert(sizeof(SfGazeBrokerPacket) == 48, "SfGazeBrokerPacket ABI mismatch");
+static_assert(offsetof(SfGazeBrokerPacket, hwValid) == 40, "offset hwValid");
+static_assert(offsetof(SfGazeBrokerPacket, brokerFlags) == 41, "offset brokerFlags");
+static_assert(offsetof(SfGazeBrokerPacket, protectionMarginDeg) == 44, "offset protectionMarginDeg");
 
 struct SfStereoGazeFilter {
     bool    hwValid             = false;
     bool    active              = false;
     bool    hasFiltGaze         = false;
+    uint8_t lastCalibEpoch      = 0u;
     int32_t blinkHoldFrames     = 0;
     float   gazeNdc[2][2]       = {{0.0f, 0.0f}, {0.0f, 0.0f}};
     float   curHeadTanX[2]      = {0.0f, 0.0f};
@@ -51,6 +64,28 @@ struct SfStereoGazeFilter {
             prevHeadTanX[e] = prevHeadTanY[e] = 0.0f;
         }
         filtCycHeadTanX = filtCycHeadTanY = 0.0f;
+    }
+
+    // Immediate non-blink invalidation (e.g. FORCE_NEUTRAL or discontinuous calibration epoch):
+    // bypasses the 18-frame blink hold so uncertain calibration never lingers!
+    void invalidateImmediate() {
+        hwValid = false;
+        active = false;
+        hasFiltGaze = false;
+        blinkHoldFrames = 0;
+    }
+
+    void noteBrokerEpoch(uint8_t epochLo, bool forceNeutral = false) {
+        if (forceNeutral) {
+            invalidateImmediate();
+            lastCalibEpoch = epochLo;
+            return;
+        }
+        if (epochLo != lastCalibEpoch) {
+            lastCalibEpoch = epochLo;
+            hasFiltGaze = false;
+            blinkHoldFrames = 0;
+        }
     }
 
     static inline bool isValidNdcPair(float lx, float ly, float rx, float ry) {

@@ -490,6 +490,8 @@ int runVr(const Options& o, char** argv) {
                 ovr::VREvent_t ev{};
                 bool pendingSceneChanged = false;
                 bool pendingTheaterReset = false;
+                bool pendingUniverseReset = false;
+                bool pendingIpdChanged = false;
                 while (vr.fn.PollNextEvent(&ev, sizeof(ev))) {
                     if (ev.eventType == ovr::VREvent_Quit || ev.eventType == ovr::VREvent_DriverRequestedQuit) {
                         if (vr.fn.AcknowledgeQuit_Exiting) vr.fn.AcknowledgeQuit_Exiting();
@@ -498,15 +500,21 @@ int runVr(const Options& o, char** argv) {
                         pendingSceneChanged = true;
                     } else if (ev.eventType == ovr::VREvent_StandingZeroPoseReset ||
                                ev.eventType == ovr::VREvent_SeatedZeroPoseReset ||
-                               ev.eventType == ovr::VREvent_ChaperoneUniverseHasChanged ||
-                               ev.eventType == ovr::VREvent_DashboardActivated ||
+                               ev.eventType == ovr::VREvent_ChaperoneUniverseHasChanged) {
+                        pendingUniverseReset = true;
+                        pendingTheaterReset = true;
+                    } else if (ev.eventType == ovr::VREvent_IpdChanged) {
+                        pendingIpdChanged = true;
+                        pendingTheaterReset = true;
+                    } else if (ev.eventType == ovr::VREvent_DashboardActivated ||
                                ev.eventType == ovr::VREvent_DashboardDeactivated ||
-                               ev.eventType == ovr::VREvent_DashboardSectionSettingChanged ||
-                               ev.eventType == ovr::VREvent_IpdChanged) {
+                               ev.eventType == ovr::VREvent_DashboardSectionSettingChanged) {
                         pendingTheaterReset = true;
                     }
                 }
                 if (running) {
+                    if (pendingUniverseReset) vr.onTrackingUniverseReset();
+                    if (pendingIpdChanged) vr.onIpdChanged();
                     if (pendingSceneChanged) app.onSceneChanged(now);
                     if (pendingTheaterReset) app.onTheaterReset();
                 }
@@ -589,7 +597,7 @@ int runVr(const Options& o, char** argv) {
                         vr.fn.HideOverlay(perfOv);
                         perfShown = false;
                     }
-                    double fastMs = app.hasActiveFlatVrs() ? 3.5 : 10.0;
+                    double fastMs = 3.5;
                     double bgSleepMs = app.needsFastBackgroundPoll() ? std::min(o.hiddenPollMs, fastMs) : o.hiddenPollMs;
                     usleep(static_cast<useconds_t>(bgSleepMs * 1000.0));
                     continue;

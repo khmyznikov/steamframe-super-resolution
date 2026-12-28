@@ -6,8 +6,10 @@
 
 #include "core/flat_config.h"
 #include "core/flat_vrs.h"
+#include "core/gaze_filter.h"
 #include "core/theater_geometry.h"
 #include "core/theater_session.h"
+#include "core/trusted_gaze.h"
 #include "openvr_min.h"
 
 static int gFails = 0;
@@ -175,8 +177,217 @@ int main() {
     CHECK(cfg.enabled && cfg.mode == SF_FLAT_MODE_THEATER_VRS && cfg.eyetrack && cfg.debug);
     CHECK(std::fabs(cfg.foveaDeg - 16.5f) < 1e-4f && std::fabs(cfg.midDeg - 30.0f) < 1e-4f && cfg.maxFragment == 4u);
 
+    // 8. Tear-free PROT_READ `/dev/shm/eye-server.mmap` protocol + Usercal-poisoning invariance + Observability gates
+    {
+        auto writeSyntheticEyeMmap = [](std::vector<uint8_t>& buf, int32_t lockVal, uint32_t seqVal,
+                                        double tsSec, const float rawL[3], const float rawR[3],
+                                        const float calL[3], const float calR[3],
+                                        float wL = 0.96f, float wR = 0.96f) {
+            if (buf.size() < 0x300u) buf.assign(0x300u, 0u);
+            std::memcpy(buf.data() + kSfEyeServerOffS2CMutexLock, &lockVal, 4);
+            std::memcpy(buf.data() + kSfEyeServerOffS2CSeq, &seqVal, 4);
+            uint8_t* p = buf.data() + kSfEyeServerOffS2CPayload;
+            uint32_t ver = 1u;
+            std::memcpy(p + 0u, &ver, 4);
+            p[4] = 0u; // Verify reader NEVER gates on byte +4 (which is 0 on live hardware!)
+            std::memcpy(p + 5u, &tsSec, 8);
+            std::memcpy(p + 13u, calL, 12);
+            std::memcpy(p + 25u, calR, 12);
+            std::memcpy(p + 73u, rawL, 12);
+            std::memcpy(p + 85u, rawR, 12);
+            const float origL[3] = {-0.0315f, 0.001f, -0.012f};
+            const float origR[3] = {+0.0315f, 0.001f, -0.012f};
+            std::memcpy(p + 97u, origL, 12);
+            std::memcpy(p + 109u, origR, 12);
+            std::memcpy(p + 121u, &wL, 4);
+            std::memcpy(p + 125u, &wR, 4);
+            float var = 0.0009f;
+            for (int i = 0; i < 4; ++i) std::memcpy(p + 145u + i * 4u, &var, 4);
+        };
+
+        std::vector<uint8_t> mmapBuf(0x300u, 0u);
+        float rawL[3] = {+0.141f, +0.079f, -1.0f}; // ~(+8.0 deg, +4.5 deg) bilateral anatomical kappa
+        float rawR[3] = {-0.141f, -0.079f, -1.0f}; // ~(-8.0 deg, -4.5 deg) bilateral anatomical kappa
+        float calCleanL[3] = {+0.010f, 0.0f, -1.0f};
+        float calCleanR[3] = {-0.010f, 0.0f, -1.0f};
+        sfNormalize3(rawL); sfNormalize3(rawR);
+        sfNormalize3(calCleanL); sfNormalize3(calCleanR);
+
+        // 8a. Reject locked mutex, seq==0, and stale (>65 ms) HMD-off timestamps; accept valid unlocked snapshot
+        writeSyntheticEyeMmap(mmapBuf, /*lock=*/2504, /*seq=*/10u, 100.0, rawL, rawR, calCleanL, calCleanR);
+        SfRawEyeServerSample rawOut{};
+        CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100005000000ULL, rawOut));
+        writeSyntheticEyeMmap(mmapBuf, /*lock=*/0, /*seq=*/0u, 100.0, rawL, rawR, calCleanL, calCleanR);
+        CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100005000000ULL, rawOut));
+        writeSyntheticEyeMmap(mmapBuf, /*lock=*/0, /*seq=*/10u, 100.0, rawL, rawR, calCleanL, calCleanR);
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100006000000ULL, rawOut)); // 6 ms age -> fresh!
+        CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100080000000ULL, rawOut)); // 80 ms age -> stale!
+
+        // 8b. Exact Usercal-poisoning invariance (`d(q_SRL) / d(theta_Valve) == 0`):
+        // Corrupt Valve's `cal_L_dir` / `cal_R_dir` by +10 deg vertical pitch + -6 deg yaw (simulating controller clicks)
+        float calPoisonL[3] = {-0.095f, +0.176f, -1.0f};
+        float calPoisonR[3] = {-0.115f, +0.176f, -1.0f};
+        sfNormalize3(calPoisonL); sfNormalize3(calPoisonR);
+
+        const float idPose[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 1.5f}, {0, 0, 1, 0}};
+        SfPassiveEyeCalibrator calA{}, calB{};
+        writeSyntheticEyeMmap(mmapBuf, 0, 11u, 100.010, rawL, rawR, calCleanL, calCleanR);
+        SfRawEyeServerSample sClean{}, sPoison{};
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100015000000ULL, sClean));
+        writeSyntheticEyeMmap(mmapBuf, 0, 11u, 100.010, rawL, rawR, calPoisonL, calPoisonR);
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100015000000ULL, sPoison));
+
+        calA.ingestSample(sClean, idPose, 0.063f, 3.10f, 0.001f);
+        calB.ingestSample(sPoison, idPose, 0.063f, 3.10f, 0.001f);
+        float qA0[3]{}, qB0[3]{}, qA1[3]{}, qB1[3]{};
+        calA.transformEyeRay(0, sClean.rawDir[0], qA0);
+        calB.transformEyeRay(0, sPoison.rawDir[0], qB0);
+        calA.transformEyeRay(1, sClean.rawDir[1], qA1);
+        calB.transformEyeRay(1, sPoison.rawDir[1], qB1);
+        // Zero sensitivity to Valve's poisoned Usercal (< 1e-6 rad == 0.0000 deg!)
+        for (int k = 0; k < 3; ++k) {
+            CHECK(std::fabs(qA0[k] - qB0[k]) < 1e-6f);
+            CHECK(std::fabs(qA1[k] - qB1[k]) < 1e-6f);
+        }
+        // Verify differential kappa canceled vertical disparity (qA0.y == qA1.y == 0) & converged horizontally at 3.10 m!
+        CHECK(std::fabs(qA0[1]) < 1e-3f && std::fabs(qA1[1]) < 1e-3f);
+        CHECK(std::fabs((qA0[0] / -qA0[2]) - (+0.0315f / 3.10f)) < 2e-3f);
+        CHECK(std::fabs((qA1[0] / -qA1[2]) - (-0.0315f / 3.10f)) < 2e-3f);
+
+        // 8c. Observability & Gauge-Invariance Proof (Astra Section 7):
+        //   (i) Pure pitch VOR around X-axis at far depth commutes with common pitch `betaCommon`:
+        //       Schur-complement Fisher gate MUST keep `x[1] == 0` (zero unobservable phantom drift!).
+        const float trueAlpha = +2.6f * kSfDeg2Rad;
+        const float trueBeta  = -3.4f * kSfDeg2Rad;
+        auto synthRawForHeadPose = [&](const float hmdPose[3][4], const float targetWorld[3],
+                                       uint32_t seq, double ts, SfRawEyeServerSample& outS) {
+            // Compute true head-space direction to `targetWorld`
+            const float vx = targetWorld[0] - hmdPose[0][3];
+            const float vy = targetWorld[1] - hmdPose[1][3];
+            const float vz = targetWorld[2] - hmdPose[2][3];
+            // q_true = R_hmd^T * v / |v|
+            float qTrue[3] = {
+                hmdPose[0][0] * vx + hmdPose[1][0] * vy + hmdPose[2][0] * vz,
+                hmdPose[0][1] * vx + hmdPose[1][1] * vy + hmdPose[2][1] * vz,
+                hmdPose[0][2] * vx + hmdPose[1][2] * vy + hmdPose[2][2] * vz,
+            };
+            sfNormalize3(qTrue);
+            // Invert R_y(-trueAlpha) * R_x(+trueBeta): u = R_x(-trueBeta) * R_y(+trueAlpha) * qTrue
+            const float ca = std::cos(trueAlpha), sa = std::sin(trueAlpha);
+            const float cb = std::cos(trueBeta),  sb = std::sin(trueBeta);
+            const float vx1 =  ca * qTrue[0] + sa * qTrue[2];
+            const float vy1 =  qTrue[1];
+            const float vz1 = -sa * qTrue[0] + ca * qTrue[2];
+            const float ux  =  vx1;
+            const float uy  =  cb * vy1 + sb * vz1;
+            const float uz  = -sb * vy1 + cb * vz1;
+            const float zx  = ux / (-uz);
+            const float zy  = uy / (-uz);
+            // Add per-eye kappa (+0.12 rad horiz, +0.06 rad vert) + vergence
+            const float dist = std::sqrt(vx * vx + vy * vy + vz * vz);
+            const float halfDisp = 0.5f * (0.063f / dist);
+            float rL[3] = {zx + halfDisp + 0.12f, zy + 0.06f, -1.0f};
+            float rR[3] = {zx - halfDisp - 0.12f, zy - 0.06f, -1.0f};
+            sfNormalize3(rL); sfNormalize3(rR);
+            outS = SfRawEyeServerSample{};
+            outS.seq = seq;
+            outS.sampleMonoNs = static_cast<uint64_t>(ts * 1e9);
+            std::memcpy(outS.rawDir[0], rL, 12);
+            std::memcpy(outS.rawDir[1], rR, 12);
+            outS.rawOrig[0][0] = -0.0315f;
+            outS.rawOrig[1][0] = +0.0315f;
+            outS.validWeight[0] = outS.validWeight[1] = 0.98f;
+            outS.sigmaRad[0] = outS.sigmaRad[1] = 0.012f;
+        };
+
+        SfPassiveEyeCalibrator calPitchOnly{};
+        const float farTarget[3] = {0.0f, 1.5f, -500.0f};
+        for (uint32_t i = 0; i < 20u; ++i) {
+            float pitch = (-8.0f + 0.85f * static_cast<float>(i)) * kSfDeg2Rad;
+            float cp = std::cos(pitch), sp = std::sin(pitch);
+            float pose[3][4] = {{1, 0, 0, 0}, {0, cp, -sp, 1.5f}, {0, sp, cp, 0}};
+            SfRawEyeServerSample s{};
+            synthRawForHeadPose(pose, farTarget, i + 1u, 10.0 + 0.020 * i, s);
+            calPitchOnly.ingestSample(s, pose, 0.063f, 0.0f, 0.001f);
+        }
+        // Under pure pitch around X at far distance, common pitch `x[1]` is gauge-unobservable -> strictly 0!
+        CHECK(std::fabs(calPitchOnly.x[1]) < 1e-6f);
+
+        //   (ii) Rich 3D head motion (combined yaw + roll + lateral/vertical translation on a 2.2 m target):
+        //        Both `alphaCommon` and `betaCommon` become observable and converge toward `trueAlpha`, `trueBeta`,
+        //        while `protectionMarginDeg()` shrinks as posterior covariance tightens!
+        SfPassiveEyeCalibrator cal3D{};
+        const float initialMargin = cal3D.protectionMarginDeg();
+        const float nearTarget[3] = {0.10f, 1.55f, -2.20f};
+        uint32_t seqCounter = 1u;
+        double simT = 20.0;
+        for (int win = 0; win < 6; ++win) {
+            for (int i = 0; i < 20; ++i) {
+                float ph = 0.31f * static_cast<float>(i) + 1.1f * static_cast<float>(win);
+                float yaw   = 0.22f * std::sin(ph);
+                float pitch = 0.16f * std::cos(0.8f * ph);
+                float roll  = 0.26f * std::sin(1.3f * ph);
+                float cy = std::cos(yaw),   sy = std::sin(yaw);
+                float cp = std::cos(pitch), sp = std::sin(pitch);
+                float cr = std::cos(roll),  sr = std::sin(roll);
+                // R = R_y(yaw) * R_x(pitch) * R_z(roll)
+                float pose[3][4] = {
+                    {cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp, 0.18f * std::sin(0.7f * ph)},
+                    {cp * sr,                 cp * cr,               -sp,      1.50f + 0.14f * std::cos(0.9f * ph)},
+                    {-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp, 0.10f * std::sin(0.5f * ph)},
+                };
+                SfRawEyeServerSample s{};
+                synthRawForHeadPose(pose, nearTarget, seqCounter++, simT, s);
+                cal3D.ingestSample(s, pose, 0.063f, 2.20f, 0.001f);
+                simT += 0.020;
+            }
+        }
+        CHECK(cal3D.vorWindowsSolved >= 3u);
+        CHECK(std::fabs(cal3D.x[0] - trueAlpha) < (0.85f * kSfDeg2Rad));
+        CHECK(std::fabs(cal3D.x[1] - trueBeta)  < (0.85f * kSfDeg2Rad));
+        CHECK(cal3D.protectionMarginDeg() < initialMargin);
+
+        // 8d. SLERP pose history ring exact midpoint interpolation & OpenVR NDC round-trip
+        SfPoseHistoryRing ring{};
+        const float p0[3][4] = {{1, 0, 0, 0.0f}, {0, 1, 0, 1.0f}, {0, 0, 1, 0.0f}};
+        const float a90 = 0.20f;
+        const float p1[3][4] = {{std::cos(a90), 0, std::sin(a90), 0.4f}, {0, 1, 0, 1.2f}, {-std::sin(a90), 0, std::cos(a90), -0.2f}};
+        ring.push(1000000000ULL, p0);
+        ring.push(1010000000ULL, p1);
+        float pMid[3][4]{};
+        float skew = 1.0f;
+        CHECK(ring.lookupAt(1005000000ULL, pMid, skew));
+        CHECK(skew < 0.002f);
+        CHECK(std::fabs(pMid[0][3] - 0.2f) < 1e-4f && std::fabs(pMid[1][3] - 1.1f) < 1e-4f);
+        CHECK(std::fabs(pMid[0][2] - std::sin(0.5f * a90)) < 1e-4f);
+
+        // Verify `sfProjectHeadPointToOpenVrNdc` is exact inverse of `sfUnprojectOpenVrEyeRay`
+        const float eyeToHeadL[3][4] = {{1, 0, 0, -0.0315f}, {0, 1, 0, 0.0f}, {0, 0, 1, 0.0f}};
+        const float inNdc[2] = {0.23f, -0.37f};
+        float dUnproj[3]{};
+        CHECK(sfUnprojectOpenVrEyeRay(inNdc[0], inNdc[1], 0.6962f, 0.6896f, -0.1482f, -0.1908f, dUnproj));
+        const float headPt[3] = {eyeToHeadL[0][3] + dUnproj[0], eyeToHeadL[1][3] + dUnproj[1], eyeToHeadL[2][3] + dUnproj[2]};
+        float outNdc[2]{};
+        CHECK(sfProjectHeadPointToOpenVrNdc(headPt, eyeToHeadL, 0.6962f, 0.6896f, -0.1482f, -0.1908f, outNdc));
+        CHECK(std::fabs(outNdc[0] - inNdc[0]) < 1e-5f && std::fabs(outNdc[1] - inNdc[1]) < 1e-5f);
+
+        // 8e. SfStereoGazeFilter immediate invalidation & broker epoch snap
+        SfStereoGazeFilter gf{};
+        SfEyeGeometry eg[2]{};
+        for (int e = 0; e < 2; ++e) {
+            eg[e].tanL = -1.0f; eg[e].tanR = 1.0f; eg[e].tanD = -1.0f; eg[e].tanU = 1.0f;
+            eg[e].R[0] = eg[e].R[4] = eg[e].R[8] = 1.0f;
+            eg[e].valid = true;
+        }
+        const float g0[2] = {0.20f, 0.10f};
+        gf.updateFrame(1, true, g0, g0, 0.0f, 0.0f, eg);
+        CHECK(gf.active && gf.blinkHoldFrames == 18);
+        gf.invalidateImmediate();
+        CHECK(!gf.active && !gf.hwValid && gf.blinkHoldFrames == 0);
+    }
+
     if (gFails == 0) {
-        std::printf("PASS flat_core_test (all Phase 1 core & ABI checks ok)\n");
+        std::printf("PASS flat_core_test (all Phase 1 + Trusted Gaze Authority checks ok)\n");
         return 0;
     }
     return 1;

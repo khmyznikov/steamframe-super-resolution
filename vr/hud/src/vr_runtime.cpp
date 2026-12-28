@@ -4,12 +4,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <iterator>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "json.h"
 #include "util.h"
 
 namespace sfhud {
+
+namespace {
+uint64_t rtMonoNs() {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+const char* eyeServerMmapPath() {
+    const char* env = std::getenv("SF_VR_EYE_SERVER_MMAP");
+    return (env && env[0] != '\0') ? env : "/dev/shm/eye-server.mmap";
+}
+}  // namespace
 
 OpenVrRuntime::~OpenVrRuntime() { shutdown(); }
 
@@ -129,6 +147,8 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
 }
 
 void OpenVrRuntime::shutdown() {
+    closeEyeServerMmap();
+    poseRing_.clear();
     if (initialized_ && shutdownInternal_) shutdownInternal_();
     initialized_ = false;
 }
@@ -181,7 +201,79 @@ bool OpenVrRuntime::removeAppKey(uint32_t appid, const char* key, std::string& e
     return true;
 }
 
-bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
+void OpenVrRuntime::closeEyeServerMmap() {
+    if (eyeServerPtr_ && eyeServerLen_ > 0) {
+        munmap(const_cast<void*>(eyeServerPtr_), eyeServerLen_);
+    }
+    eyeServerPtr_ = nullptr;
+    eyeServerLen_ = 0;
+    eyeServerIno_ = 0;
+}
+
+bool OpenVrRuntime::ensureEyeServerMmap(uint64_t nowMonoNs) {
+    const char* path = eyeServerMmapPath();
+    if (eyeServerPtr_) {
+        // Re-check inode every ~2 s only while eye samples are inactive so we recover if `eyetracking` restarts
+        if (lastFreshEyeSampleNs_ != 0ULL && nowMonoNs > lastFreshEyeSampleNs_ &&
+            (nowMonoNs - lastFreshEyeSampleNs_) > 2000000000ULL &&
+            (nowMonoNs - lastEyeMmapProbeNs_) > 2000000000ULL) {
+            lastEyeMmapProbeNs_ = nowMonoNs;
+            struct stat st = {};
+            if (::stat(path, &st) == 0 && static_cast<uint64_t>(st.st_ino) != eyeServerIno_) {
+                closeEyeServerMmap();
+                passiveEyeCalib_.resetAll();
+            } else if (::stat(path, &st) != 0) {
+                closeEyeServerMmap();
+            }
+        }
+        if (eyeServerPtr_) return true;
+    }
+
+    if (lastEyeMmapProbeNs_ != 0ULL && nowMonoNs >= lastEyeMmapProbeNs_ &&
+        (nowMonoNs - lastEyeMmapProbeNs_) < 500000000ULL) {
+        return false;
+    }
+    lastEyeMmapProbeNs_ = nowMonoNs;
+
+    // Strictly PROT_READ | MAP_SHARED: NEVER participate in `eyetracking`'s pthread_mutex!
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kSfEyeServerMinMmapBytes)) {
+        ::close(fd);
+        return false;
+    }
+    size_t mapLen = static_cast<size_t>(st.st_size);
+    void* mp = ::mmap(nullptr, mapLen, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mp == MAP_FAILED || !mp) return false;
+
+    eyeServerPtr_ = mp;
+    eyeServerLen_ = mapLen;
+    eyeServerIno_ = static_cast<uint64_t>(st.st_ino);
+    return true;
+}
+
+bool OpenVrRuntime::ensureEyeTransformsCached() {
+    if (eyeCalibCached_) return true;
+    if (!initialized_ || !fn.GetProjectionMatrix || !fn.GetEyeToHeadTransform) return false;
+    eyeProj_[0] = fn.GetProjectionMatrix(ovr::Eye_Left, 0.1f, 100.0f);
+    eyeProj_[1] = fn.GetProjectionMatrix(ovr::Eye_Right, 0.1f, 100.0f);
+    eyeToHead_[0] = fn.GetEyeToHeadTransform(ovr::Eye_Left);
+    eyeToHead_[1] = fn.GetEyeToHeadTransform(ovr::Eye_Right);
+    if (!sfIsRigidMat34(eyeToHead_[0].m, 0.5f) || !sfIsRigidMat34(eyeToHead_[1].m, 0.5f)) {
+        return false;
+    }
+    const float dx = eyeToHead_[1].m[0][3] - eyeToHead_[0].m[0][3];
+    const float dy = eyeToHead_[1].m[1][3] - eyeToHead_[0].m[1][3];
+    const float dz = eyeToHead_[1].m[2][3] - eyeToHead_[0].m[2][3];
+    const float ipd = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (ipd >= 0.048f && ipd <= 0.080f) cachedIpdM_ = ipd;
+    eyeCalibCached_ = true;
+    return true;
+}
+
+bool OpenVrRuntime::sampleValveEyeGazeRaw(float outLeftNdc[2], float outRightNdc[2]) {
     if (!initialized_) return false;
     if (!triedSys026_) {
         triedSys026_ = true;
@@ -208,14 +300,207 @@ bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
     return true;
 }
 
+bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
+    out = TrustedGazeObservation{};
+    if (!initialized_) {
+        out.forceNeutral = true;
+        return false;
+    }
+
+    const uint64_t nowNs = rtMonoNs();
+
+    // Sample latest HMD standing pose into SLERP ring so exposure-timestamp alignment stays <1 ms accurate
+    ovr::TrackedDevicePose_t curHmdPose{};
+    bool haveCurPose = false;
+    if (fn.GetDeviceToAbsoluteTrackingPose) {
+        fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.0f, &curHmdPose, 1);
+        if (curHmdPose.bPoseIsValid && sfIsRigidMat34(curHmdPose.mDeviceToAbsoluteTracking.m)) {
+            haveCurPose = true;
+            poseRing_.push(nowNs, curHmdPose.mDeviceToAbsoluteTracking.m);
+        }
+    }
+
+    const bool haveTransforms = ensureEyeTransformsCached();
+    if (haveTransforms) {
+        for (int e = 0; e < 2; ++e) {
+            out.headOrig[e][0] = eyeToHead_[e].m[0][3];
+            out.headOrig[e][1] = eyeToHead_[e].m[1][3];
+            out.headOrig[e][2] = eyeToHead_[e].m[2][3];
+        }
+    }
+
+    // Primary Trusted Authority path: pre-Usercal CDSP optical rays from `/dev/shm/eye-server.mmap`
+    if (haveTransforms && ensureEyeServerMmap(nowNs)) {
+        out.independentRaw = true;
+        out.calibEpoch = passiveEyeCalib_.calibEpoch;
+
+        SfRawEyeServerSample raw{};
+        if (!sfReadEyeServerMmapSnapshot(eyeServerPtr_, eyeServerLen_, nowNs, raw)) {
+            // Eye server mapped on Steam Frame, but tracking is inactive / HMD off / torn frame:
+            // FAIL-CLOSED to neutral full-quality rendering — NEVER fall back to poisoned Valve runtime gaze!
+            out.valid = false;
+            out.forceNeutral = true;
+            out.confidencePct = 0u;
+            out.protectionMarginDeg = 12.0f;
+            return false;
+        }
+        lastFreshEyeSampleNs_ = nowNs;
+
+        float poseAtExp[3][4]{};
+        float timingSkewSec = 0.050f;
+        if (!poseRing_.lookupAt(raw.sampleMonoNs, poseAtExp, timingSkewSec) && haveCurPose) {
+            std::memcpy(poseAtExp, curHmdPose.mDeviceToAbsoluteTracking.m, sizeof(poseAtExp));
+            timingSkewSec = (nowNs >= raw.sampleMonoNs)
+                ? static_cast<float>(static_cast<double>(nowNs - raw.sampleMonoNs) * 1e-9)
+                : 0.006f;
+        }
+
+        const float knownDepthM = (lastTheaterDistNs_ != 0ULL && nowNs >= lastTheaterDistNs_ &&
+                                   (nowNs - lastTheaterDistNs_) <= 250000000ULL)
+                                      ? lastTheaterDistM_
+                                      : 0.0f;
+        passiveEyeCalib_.ingestSample(raw, poseAtExp, cachedIpdM_, knownDepthM, timingSkewSec);
+        out.calibEpoch = passiveEyeCalib_.calibEpoch;
+        out.sampleMonoNs = raw.sampleMonoNs;
+
+        const bool leftOk  = (raw.validWeight[0] >= 0.55f);
+        const bool rightOk = (raw.validWeight[1] >= 0.55f);
+        if (!leftOk && !rightOk) {
+            out.valid = false;
+            out.forceNeutral = true;
+            out.confidencePct = 0u;
+            out.protectionMarginDeg = 12.0f;
+            return false;
+        }
+
+        // Evaluate calibrated per-eye rays (preserving exact per-eye vergence depth at [0.25m..inf))
+        if (leftOk && rightOk) {
+            passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
+            passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
+        } else if (leftOk && passiveEyeCalib_.diffInitialized) {
+            passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
+            std::memcpy(out.headDir[1], out.headDir[0], sizeof(out.headDir[1]));
+            out.headDir[1][0] -= (cachedIpdM_ / 2.5f);
+            (void)sfNormalize3(out.headDir[1]);
+        } else if (rightOk && passiveEyeCalib_.diffInitialized) {
+            passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
+            std::memcpy(out.headDir[0], out.headDir[1], sizeof(out.headDir[0]));
+            out.headDir[0][0] += (cachedIpdM_ / 2.5f);
+            (void)sfNormalize3(out.headDir[0]);
+        } else {
+            out.valid = false;
+            out.forceNeutral = true;
+            out.confidencePct = 0u;
+            out.protectionMarginDeg = 12.0f;
+            return false;
+        }
+
+        for (int e = 0; e < 2; ++e) {
+            if (raw.rawOrig[e][0] != 0.0f || raw.rawOrig[e][1] != 0.0f || raw.rawOrig[e][2] != 0.0f) {
+                std::memcpy(out.headOrig[e], raw.rawOrig[e], sizeof(out.headOrig[e]));
+            }
+        }
+
+        float ndc[2][2]{};
+        for (int e = 0; e < 2; ++e) {
+            const float headPt[3] = {
+                eyeToHead_[e].m[0][3] + out.headDir[e][0],
+                eyeToHead_[e].m[1][3] + out.headDir[e][1],
+                eyeToHead_[e].m[2][3] + out.headDir[e][2],
+            };
+            if (!sfProjectHeadPointToOpenVrNdc(headPt, eyeToHead_[e].m,
+                                               eyeProj_[e].m[0][0], eyeProj_[e].m[1][1],
+                                               eyeProj_[e].m[0][2], eyeProj_[e].m[1][2],
+                                               ndc[e])) {
+                out.valid = false;
+                out.forceNeutral = true;
+                out.protectionMarginDeg = 12.0f;
+                return false;
+            }
+        }
+
+        // Diagnostic comparison against Valve's Usercal-transformed gaze (never affects SRL output!)
+        float ourCyc[3] = {
+            out.headDir[0][0] + out.headDir[1][0],
+            out.headDir[0][1] + out.headDir[1][1],
+            out.headDir[0][2] + out.headDir[1][2],
+        };
+        float valveCyc[3] = {
+            raw.valveCalDir[0][0] + raw.valveCalDir[1][0],
+            raw.valveCalDir[0][1] + raw.valveCalDir[1][1],
+            raw.valveCalDir[0][2] + raw.valveCalDir[1][2],
+        };
+        if (sfNormalize3(ourCyc) && sfNormalize3(valveCyc)) {
+            float d = std::max(-1.0f, std::min(1.0f,
+                ourCyc[0] * valveCyc[0] + ourCyc[1] * valveCyc[1] + ourCyc[2] * valveCyc[2]));
+            out.valveDiscrepancyDeg = std::acos(d) * (180.0f / 3.14159265f);
+        }
+
+        out.leftNdc[0]  = ndc[0][0]; out.leftNdc[1]  = ndc[0][1];
+        out.rightNdc[0] = ndc[1][0]; out.rightNdc[1] = ndc[1][1];
+        out.protectionMarginDeg = passiveEyeCalib_.protectionMarginDeg() + ((leftOk && rightOk) ? 0.0f : 1.5f);
+        out.confidencePct = passiveEyeCalib_.confidencePercent();
+        out.valid = true;
+        return true;
+    }
+
+    // Fallback ONLY when `/dev/shm/eye-server.mmap` does not exist on this system (e.g. non-Steam-Frame host / mock test)
+    if (!sampleValveEyeGazeRaw(out.leftNdc, out.rightNdc)) {
+        out.forceNeutral = true;
+        return false;
+    }
+    if (haveTransforms) {
+        for (int e = 0; e < 2; ++e) {
+            const float* en = (e == 0) ? out.leftNdc : out.rightNdc;
+            float dEye[3]{};
+            if (sfUnprojectOpenVrEyeRay(en[0], en[1],
+                                        eyeProj_[e].m[0][0], eyeProj_[e].m[1][1],
+                                        eyeProj_[e].m[0][2], eyeProj_[e].m[1][2], dEye)) {
+                out.headDir[e][0] = eyeToHead_[e].m[0][0] * dEye[0] + eyeToHead_[e].m[0][1] * dEye[1] + eyeToHead_[e].m[0][2] * dEye[2];
+                out.headDir[e][1] = eyeToHead_[e].m[1][0] * dEye[0] + eyeToHead_[e].m[1][1] * dEye[1] + eyeToHead_[e].m[1][2] * dEye[2];
+                out.headDir[e][2] = eyeToHead_[e].m[2][0] * dEye[0] + eyeToHead_[e].m[2][1] * dEye[1] + eyeToHead_[e].m[2][2] * dEye[2];
+                (void)sfNormalize3(out.headDir[e]);
+            }
+        }
+    }
+    out.sampleMonoNs = nowNs;
+    out.valid = true;
+    out.independentRaw = false;
+    out.confidencePct = 85u;
+    out.protectionMarginDeg = 2.0f;
+    return true;
+}
+
+bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
+    TrustedGazeObservation obs{};
+    if (!sampleTrustedEyeGaze(obs)) return false;
+    outLeftNdc[0]  = obs.leftNdc[0];  outLeftNdc[1]  = obs.leftNdc[1];
+    outRightNdc[0] = obs.rightNdc[0]; outRightNdc[1] = obs.rightNdc[1];
+    return true;
+}
+
 void OpenVrRuntime::invalidateTheaterCalibration() {
-    eyeCalibCached_ = false;
+    // Lifecycle separation (Astra Section 9): overlay show/hide or window drag ONLY invalidates screen geometry,
+    // NEVER head-space eye calibration (`passiveEyeCalib_`) or HMD standing-pose history (`poseRing_`)!
     cachedTheaterHandle_ = 0;
     cachedTheaterKey_.clear();
     basisValid_ = false;
     lastBasisSampleMs_ = -1e9;
     cachedWidthM_ = 0.0f;
     cachedHeightM_ = 0.0f;
+}
+
+void OpenVrRuntime::onTrackingUniverseReset() {
+    // Standing/Seated recenter changes world frame, NOT eyeball-to-HMD optics!
+    poseRing_.clear();
+    lastTheaterDistNs_ = 0;
+    invalidateTheaterCalibration();
+}
+
+void OpenVrRuntime::onIpdChanged() {
+    eyeCalibCached_ = false;
+    passiveEyeCalib_.onFitChanged();
+    invalidateTheaterCalibration();
 }
 
 bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) {
@@ -269,44 +554,55 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
 
     const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
     if (handleChanged) {
-        eyeCalibCached_ = false;
         basisValid_ = false;
     }
 
-    // 2. Refresh eye projection & eye-to-head transforms on first sample and after every overlay/IPD/recenter reset
-    if (!eyeCalibCached_) {
-        eyeProj_[0] = fn.GetProjectionMatrix(ovr::Eye_Left, 0.1f, 100.0f);
-        eyeProj_[1] = fn.GetProjectionMatrix(ovr::Eye_Right, 0.1f, 100.0f);
-        eyeToHead_[0] = fn.GetEyeToHeadTransform(ovr::Eye_Left);
-        eyeToHead_[1] = fn.GetEyeToHeadTransform(ovr::Eye_Right);
-        if (sfIsRigidMat34(eyeToHead_[0].m, 0.5f) && sfIsRigidMat34(eyeToHead_[1].m, 0.5f)) {
-            eyeCalibCached_ = true;
-        } else {
-            return false;
-        }
+    if (!ensureEyeTransformsCached()) {
+        return false;
     }
 
-    // 3. Query HMD standing pose at t=0.0f (matching exact timestamp of GetEyeTrackedFoveationCenter026!)
+    // 2. Sample Trusted Gaze Authority (`PROT_READ` pre-Usercal `/dev/shm/eye-server.mmap` + passive calibrator),
+    //    which also records the current HMD standing pose into `poseRing_`.
+    TrustedGazeObservation obs{};
+    const bool gazeOk = sampleTrustedEyeGaze(obs);
+    out.independentRaw      = obs.independentRaw;
+    out.calibEpoch          = obs.calibEpoch;
+    out.confidencePct       = obs.confidencePct;
+    out.sampleMonoNs        = obs.sampleMonoNs;
+    out.protectionMarginDeg = obs.protectionMarginDeg;
+    out.valveDiscrepancyDeg = obs.valveDiscrepancyDeg;
+
     ovr::TrackedDevicePose_t hmdPose{};
     fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.0f, &hmdPose, 1);
     if (!hmdPose.bPoseIsValid || !sfIsRigidMat34(hmdPose.mDeviceToAbsoluteTracking.m)) {
         return false;
     }
+    const uint64_t nowNs = rtMonoNs();
+    poseRing_.push(nowNs, hmdPose.mDeviceToAbsoluteTracking.m);
     out.poseValid = true;
 
-    float ndc[2][2] = {};
-    if (!sampleEyeGaze(ndc[0], ndc[1])) {
+    if (!gazeOk) {
         return false;
     }
     out.gazeValid = true;
-    out.rawLeftNdc[0] = ndc[0][0];
-    out.rawLeftNdc[1] = ndc[0][1];
-    out.rawRightNdc[0] = ndc[1][0];
-    out.rawRightNdc[1] = ndc[1][1];
+    out.rawLeftNdc[0]  = obs.leftNdc[0];
+    out.rawLeftNdc[1]  = obs.leftNdc[1];
+    out.rawRightNdc[0] = obs.rightNdc[0];
+    out.rawRightNdc[1] = obs.rightNdc[1];
 
-    // 4. Intersect both eye rays with the Gamescope theater overlay (vergence-accurate, disparity-checked)
+    // 3. Align HMD standing pose to the exact CDSP camera exposure timestamp (`obs.sampleMonoNs`)
+    //    so ~6 ms sensor pipeline latency never causes VOR phase swim during head turns!
+    float poseM[3][4]{};
+    float poseSkewS = 0.0f;
+    if (!obs.independentRaw || obs.sampleMonoNs == 0ULL ||
+        !poseRing_.lookupAt(obs.sampleMonoNs, poseM, poseSkewS)) {
+        std::memcpy(poseM, hmdPose.mDeviceToAbsoluteTracking.m, sizeof(poseM));
+    }
+
+    // 4. Intersect both calibrated head-space eye rays with the Gamescope theater overlay
     struct EyeHit {
         bool valid = false;
+        float dist = 0.0f;
         float pt[3] = {};
         float norm[3] = {};
         float orig[3] = {};
@@ -314,16 +610,18 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     } eyeHits[2];
 
     for (int eye = 0; eye < 2; ++eye) {
-        float dEye[3] = {};
-        if (!sfUnprojectOpenVrEyeRay(ndc[eye][0], ndc[eye][1],
-                                     eyeProj_[eye].m[0][0], eyeProj_[eye].m[1][1],
-                                     eyeProj_[eye].m[0][2], eyeProj_[eye].m[1][2], dEye)) {
-            continue;
-        }
-        float wOrig[3] = {}, wDir[3] = {};
-        if (!sfTransformEyeRayToWorld(hmdPose.mDeviceToAbsoluteTracking.m, eyeToHead_[eye].m, dEye, wOrig, wDir)) {
-            continue;
-        }
+        float wOrig[3] = {
+            poseM[0][3] + poseM[0][0] * obs.headOrig[eye][0] + poseM[0][1] * obs.headOrig[eye][1] + poseM[0][2] * obs.headOrig[eye][2],
+            poseM[1][3] + poseM[1][0] * obs.headOrig[eye][0] + poseM[1][1] * obs.headOrig[eye][1] + poseM[1][2] * obs.headOrig[eye][2],
+            poseM[2][3] + poseM[2][0] * obs.headOrig[eye][0] + poseM[2][1] * obs.headOrig[eye][1] + poseM[2][2] * obs.headOrig[eye][2],
+        };
+        float wDir[3] = {
+            poseM[0][0] * obs.headDir[eye][0] + poseM[0][1] * obs.headDir[eye][1] + poseM[0][2] * obs.headDir[eye][2],
+            poseM[1][0] * obs.headDir[eye][0] + poseM[1][1] * obs.headDir[eye][1] + poseM[1][2] * obs.headDir[eye][2],
+            poseM[2][0] * obs.headDir[eye][0] + poseM[2][1] * obs.headDir[eye][1] + poseM[2][2] * obs.headDir[eye][2],
+        };
+        if (!sfNormalize3(wDir)) continue;
+
         ovr::VROverlayIntersectionParams_t params{
             {wOrig[0], wOrig[1], wOrig[2]},
             {wDir[0], wDir[1], wDir[2]},
@@ -333,6 +631,7 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         if (fn.ComputeOverlayIntersection(ov, &params, &res) && res.fDistance > 0.05f && res.fDistance < 250.0f &&
             std::isfinite(res.vUVs.v[0]) && std::isfinite(res.vUVs.v[1])) {
             eyeHits[eye].valid = true;
+            eyeHits[eye].dist = res.fDistance;
             std::memcpy(eyeHits[eye].pt, res.vPoint.v, sizeof(eyeHits[eye].pt));
             std::memcpy(eyeHits[eye].norm, res.vNormal.v, sizeof(eyeHits[eye].norm));
             std::memcpy(eyeHits[eye].orig, wOrig, sizeof(eyeHits[eye].orig));
@@ -353,6 +652,7 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     float hitPt[3] = {0.0f, 0.0f, 0.0f};
     float hitNorm[3] = {0.0f, 0.0f, 0.0f};
     float uvSum[2] = {0.0f, 0.0f};
+    float distSum = 0.0f;
     int hits = 0;
     for (int eye = 0; eye < 2; ++eye) {
         if (!eyeHits[eye].valid) continue;
@@ -367,10 +667,13 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         out.eyeOrigin[2] += eyeHits[eye].orig[2];
         uvSum[0] += eyeHits[eye].uv[0];
         uvSum[1] += eyeHits[eye].uv[1];
+        distSum += eyeHits[eye].dist;
         ++hits;
     }
 
     const float invHits = 1.0f / static_cast<float>(hits);
+    lastTheaterDistM_  = distSum * invHits;
+    lastTheaterDistNs_ = nowNs;
     hitPt[0] *= invHits; hitPt[1] *= invHits; hitPt[2] *= invHits;
     hitNorm[0] *= invHits; hitNorm[1] *= invHits; hitNorm[2] *= invHits;
     const bool hasHitNorm = sfNormalize3(hitNorm);

@@ -9,6 +9,7 @@
 #include "hud_app.h"
 #include "openvr_min.h"
 #include "vk_loader.h"
+#include "../../core/trusted_gaze.h"
 
 namespace sfhud {
 
@@ -34,8 +35,11 @@ public:
     bool getAppInt(uint32_t appid, const char* key, int& value) override;
     bool removeAppKey(uint32_t appid, const char* key, std::string& err) override;
     bool sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) override;
+    bool sampleTrustedEyeGaze(TrustedGazeObservation& out) override;
     bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override;
     void invalidateTheaterCalibration() override;
+    void onTrackingUniverseReset() override;
+    void onIpdChanged() override;
     uint32_t activeSceneAppId() override;
     uint32_t activeScenePid() override;
     bool launchApp(uint32_t appid, std::string& err) override;
@@ -104,6 +108,11 @@ public:
     } fn;
 
 private:
+    bool ensureEyeTransformsCached();
+    bool ensureEyeServerMmap(uint64_t nowMonoNs);
+    void closeEyeServerMmap();
+    bool sampleValveEyeGazeRaw(float outLeftNdc[2], float outRightNdc[2]);
+
     void* lib_ = nullptr;
     ovr::fn::VR_InitInternal2 initInternal2_ = nullptr;
     ovr::fn::VR_InitInternal initInternal_ = nullptr;
@@ -114,8 +123,18 @@ private:
     bool initialized_ = false;
     bool triedSys026_ = false;
     bool eyeCalibCached_ = false;
+    float cachedIpdM_ = 0.063f;
     ovr::HmdMatrix44_t eyeProj_[2]{};
     ovr::HmdMatrix34_t eyeToHead_[2]{};
+    const void* eyeServerPtr_ = nullptr;
+    size_t eyeServerLen_ = 0;
+    uint64_t eyeServerIno_ = 0;
+    uint64_t lastEyeMmapProbeNs_ = 0;
+    uint64_t lastFreshEyeSampleNs_ = 0;
+    float lastTheaterDistM_ = 0.0f;
+    uint64_t lastTheaterDistNs_ = 0;
+    SfPoseHistoryRing poseRing_{};
+    SfPassiveEyeCalibrator passiveEyeCalib_{};
     ovr::VROverlayHandle_t cachedTheaterHandle_ = 0;
     std::string cachedTheaterKey_;
     bool basisValid_ = false;

@@ -1552,16 +1552,17 @@ void HudApp::refreshGazeBroker(double nowMs) {
         return;
     }
     const GameInfo* g = findGame(active);
-    bool isOpenXrEnabled = false;
+    bool isVrGazeEnabled = false;
     if (g) {
-        isOpenXrEnabled = g->enabled && usesOpenXrGazeBroker(g->runtime);
+        isVrGazeEnabled = g->enabled && usesOpenXrGazeBroker(g->runtime);
     } else {
-        // Support immediate 90-100 Hz gaze broker even before the user opens the dashboard for the first time!
+        // Support immediate trusted gaze broker even before the user opens the dashboard for the first time!
         std::string lo = db_.lastKnownLaunchOptions(active);
-        isOpenXrEnabled = (lo.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
-                           lo.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos);
+        isVrGazeEnabled = (lo.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+                           lo.find("LEPTON_ENV_SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
+                           lo.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
     }
-    if (!isOpenXrEnabled) {
+    if (!isVrGazeEnabled) {
         fastGazeNeeded_ = false;
         return;
     }
@@ -1572,13 +1573,20 @@ void HudApp::refreshGazeBroker(double nowMs) {
     }
 
     fastGazeNeeded_ = true;
-    if ((nowMs - lastGazeBrokerMs_) < 9.5) return;
+    if ((nowMs - lastGazeBrokerMs_) < 3.5) return;
 
-    float lNdc[2] = {0.0f, 0.0f}, rNdc[2] = {0.0f, 0.0f};
-    bool ok = vr_->sampleEyeGaze(lNdc, rNdc);
+    TrustedGazeObservation obs{};
+    vr_->sampleTrustedEyeGaze(obs);
+    const bool newExposure = (obs.sampleMonoNs != 0ULL && obs.sampleMonoNs != lastBrokerSampleNs_);
+    const bool stateChanged = (obs.valid != lastBrokerValid_);
+    if (!newExposure && !stateChanged && (nowMs - lastGazeBrokerMs_) < 18.0) {
+        return; // Avoid redundant disk writes between sensor exposures while keeping <20 ms heartbeat
+    }
     lastGazeBrokerMs_ = nowMs;
+    lastBrokerSampleNs_ = obs.sampleMonoNs;
+    lastBrokerValid_ = obs.valid;
     gazeBrokerSeq_ += 2u;
-    writeGazeBrokerPacket(paths_, gazeBrokerSeq_, ok, lNdc, rNdc);
+    writeTrustedGazeBrokerPacket(paths_, gazeBrokerSeq_, obs);
 }
 
 void HudApp::onSceneChanged(double nowMs) {

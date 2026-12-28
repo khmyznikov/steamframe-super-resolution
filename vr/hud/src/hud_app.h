@@ -36,12 +36,25 @@ public:
         (void)outRightNdc;
         return false;
     }
+    virtual bool sampleTrustedEyeGaze(TrustedGazeObservation& out) {
+        out = TrustedGazeObservation{};
+        if (!sampleEyeGaze(out.leftNdc, out.rightNdc)) {
+            out.forceNeutral = true;
+            return false;
+        }
+        out.valid = true;
+        out.confidencePct = 90u;
+        out.protectionMarginDeg = 1.0f;
+        return true;
+    }
     virtual bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) {
         (void)appid;
         out = TheaterOverlaySample{};
         return false;
     }
     virtual void invalidateTheaterCalibration() {}
+    virtual void onTrackingUniverseReset() { invalidateTheaterCalibration(); }
+    virtual void onIpdChanged() { invalidateTheaterCalibration(); }
     virtual uint32_t activeSceneAppId() = 0;
     virtual uint32_t activeScenePid() { return 0; }
     virtual bool launchApp(uint32_t appid, std::string& err) {
@@ -215,6 +228,8 @@ private:
     uint8_t lastLeaseAlgo_ = 0;
     double lastLeaseWriteMs_ = -1e9;
     uint64_t gazeBrokerSeq_ = 0;
+    uint64_t lastBrokerSampleNs_ = 0ULL;
+    bool lastBrokerValid_ = false;
     double lastGazeBrokerMs_ = -1e9;
     bool fastGazeNeeded_ = false;
     uint32_t bgCacheAppId_ = 0;

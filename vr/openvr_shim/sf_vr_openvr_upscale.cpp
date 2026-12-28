@@ -437,6 +437,7 @@ struct OpenVrState {
     float       sharpness = 0.45f;
     char        liveFilePath[256] = {};
     char        telemetryFilePath[256] = {};
+    char        gazeBrokerPath[256] = {};
     double      lastLivePollMs = 0.0;
     double      lastTelemetryMs = 0.0;
     uint64_t    frames = 0;
@@ -451,11 +452,15 @@ struct OpenVrState {
 
     struct HmdVector2 { float v[2]; };
 
-    int32_t     eyeTrackMode = 0;       // 0 = off, 1 = live IVRSystem_026 slot 35, 2 = synthetic override
+    int32_t     eyeTrackMode = 0;       // 0 = off, 1 = live trusted broker / IVRSystem_026 slot 35, 2 = synthetic override
     float       synthGazeX = 0.0f;      // [-1..1] clip NDC override when eyetrack=2
     float       synthGazeY = 0.0f;
     bool        eyeTrackHwValid = false;
     bool        eyeTrackActive = false;
+    bool        gazeForceNeutral = false;
+    float       gazeProtectTanBonus = 0.0f;
+    uint8_t     lastBrokerEpochLo = 0u;
+    bool        hasBrokerEpoch = false;
     int32_t     eyeBlinkHoldFrames = 0;
     HmdVector2  gazeNdc[2] = {{{0.0f, 0.0f}}, {{0.0f, 0.0f}}};
     float       curGazeHeadTanX[2] = {0.0f, 0.0f};
@@ -703,6 +708,18 @@ static void loadInitialPathsAndTarget() {
     }
     if (const char* tf = getenv("SF_VR_TELEMETRY_FILE"); tf && tf[0]) {
         strncpy(gSt.telemetryFilePath, tf, sizeof(gSt.telemetryFilePath) - 1);
+    }
+    if (const char* gb = getenv("SF_VR_GAZE_BROKER_FILE"); gb && gb[0]) {
+        strncpy(gSt.gazeBrokerPath, gb, sizeof(gSt.gazeBrokerPath) - 1);
+    } else if (gSt.liveFilePath[0]) {
+        const char* slash = strrchr(gSt.liveFilePath, '/');
+        if (slash) {
+            size_t dirLen = static_cast<size_t>(slash - gSt.liveFilePath + 1);
+            if (dirLen + 16 < sizeof(gSt.gazeBrokerPath)) {
+                memcpy(gSt.gazeBrokerPath, gSt.liveFilePath, dirLen);
+                memcpy(gSt.gazeBrokerPath + dirLen, "gaze_broker.bin", 16);
+            }
+        }
     }
     if (const char* es = getenv("SF_VR_RENDER_SCALE"); es && es[0]) {
         float v = parseFloatSimple(es);
@@ -1816,10 +1833,28 @@ static void refreshEyeGeometryIfNeeded(int eye) {
     g.valid = true;
 }
 
-static void pollEyeGazeLocked() {
+static bool readFreshGazeBrokerUnlocked(const char* brokerPath, SfGazeBrokerPacket& outPkt) {
+    if (!brokerPath || !brokerPath[0]) return false;
+    int fd = open(brokerPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    SfGazeBrokerPacket pkt = {};
+    ssize_t n = read(fd, &pkt, sizeof(pkt));
+    close(fd);
+    if (n != static_cast<ssize_t>(sizeof(pkt))) return false;
+    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
+    uint64_t nowNs = nowMonoNs();
+    if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
+    if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > kSfGazeBrokerMaxStaleNs) return false;
+    outPkt = pkt;
+    return true;
+}
+
+static void pollEyeGazeLocked(bool haveBroker, const SfGazeBrokerPacket& brokerPkt) {
     if (gSt.eyeTrackMode == 0) {
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = false;
+        gSt.gazeForceNeutral = false;
+        gSt.gazeProtectTanBonus = 0.0f;
         gSt.eyeBlinkHoldFrames = 0;
         gSt.curGazeHeadTanX[0] = gSt.curGazeHeadTanX[1] = 0.0f;
         gSt.curGazeHeadTanY[0] = gSt.curGazeHeadTanY[1] = 0.0f;
@@ -1828,13 +1863,54 @@ static void pollEyeGazeLocked() {
     if (gSt.eyeTrackMode == 2) {
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = true;
+        gSt.gazeForceNeutral = false;
+        gSt.gazeProtectTanBonus = 0.0f;
         gSt.gazeNdc[0] = {{gSt.synthGazeX, gSt.synthGazeY}};
         gSt.gazeNdc[1] = {{gSt.synthGazeX, gSt.synthGazeY}};
         return;
     }
 
-    // Live hardware gaze via IVRSystem_026 slot 35:
-    // bool GetEyeTrackedFoveationCenter(void* self, HmdVector2_t* pLeftNdc, HmdVector2_t* pRightNdc)
+    // Authoritative Trusted Gaze Broker (`sf_vr_hud` pre-Usercal CDSP reader):
+    // When fresh, NEVER fall back to Valve's Usercal-poisoned `IVRSystem_026` slot 35!
+    if (haveBroker && (brokerPkt.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u) {
+        if (gSt.hasBrokerEpoch && brokerPkt.calibEpochLo != gSt.lastBrokerEpochLo) {
+            gSt.hasFiltGaze = false;
+        }
+        gSt.lastBrokerEpochLo = brokerPkt.calibEpochLo;
+        gSt.hasBrokerEpoch = true;
+
+        if (brokerPkt.hwValid != 0u && (brokerPkt.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u &&
+            isfinite(brokerPkt.leftNdc[0])  && isfinite(brokerPkt.leftNdc[1]) &&
+            isfinite(brokerPkt.rightNdc[0]) && isfinite(brokerPkt.rightNdc[1]) &&
+            fabsf(brokerPkt.leftNdc[0])  <= 1.5f && fabsf(brokerPkt.leftNdc[1])  <= 1.5f &&
+            fabsf(brokerPkt.rightNdc[0]) <= 1.5f && fabsf(brokerPkt.rightNdc[1]) <= 1.5f) {
+            gSt.gazeNdc[0] = {{brokerPkt.leftNdc[0], brokerPkt.leftNdc[1]}};
+            gSt.gazeNdc[1] = {{brokerPkt.rightNdc[0], brokerPkt.rightNdc[1]}};
+            gSt.eyeTrackHwValid = true;
+            gSt.eyeTrackActive = true;
+            gSt.gazeForceNeutral = false;
+            gSt.eyeBlinkHoldFrames = 18;
+            float extraDeg = (brokerPkt.protectionMarginDeg > 1.0f) ? (brokerPkt.protectionMarginDeg - 1.0f) : 0.0f;
+            if (extraDeg > 10.0f) extraDeg = 10.0f;
+            gSt.gazeProtectTanBonus = extraDeg * 0.01745329f;
+            return;
+        }
+
+        // Authoritative invalidation (`FORCE_NEUTRAL`): expand to full-frame upscale without falling back to Valve!
+        gSt.eyeTrackHwValid = false;
+        gSt.eyeTrackActive = false;
+        gSt.gazeForceNeutral = true;
+        gSt.gazeProtectTanBonus = 0.0f;
+        gSt.eyeBlinkHoldFrames = 0;
+        gSt.hasFiltGaze = false;
+        return;
+    }
+
+    gSt.gazeForceNeutral = false;
+    gSt.gazeProtectTanBonus = 0.0f;
+
+    // Fallback live hardware gaze via IVRSystem_026 slot 35 ONLY when no fresh trusted broker is running
+    // (e.g. standalone conformance tests where `sf_vr_hud` is absent):
     void* targetObj = nullptr;
     void* targetFn  = nullptr;
     if (gSt.sysVer >= 26 && gSt.sysObj && gSt.origSysVtbl[35]) {
@@ -1918,7 +1994,8 @@ static void publishSharedGazeLocked() {
 
     // Match SGSR 2's constant angular ROI (`roiNorm = roiLowPx / 1536.0f`) across all render_px settings
     // so Phase 2 AlphaSS periphery never intrudes inside SGSR 2's foveal ring at render_px >= 1844!
-    float radFrac = (0.5f * static_cast<float>((gSt.roiLowPx / 4) * 4) * 1.25f) / 1536.0f;
+    float radFrac = (0.5f * static_cast<float>((gSt.roiLowPx / 4) * 4) * 1.25f) / 1536.0f
+                    + ((gSt.eyeTrackMode == 1) ? (0.5f * gSt.gazeProtectTanBonus) : 0.0f);
     radFrac = fmaxf(0.12f, fminf(0.75f, radFrac));
 
     uint64_t tsNs = nowMonoNs();
@@ -2758,26 +2835,44 @@ static int hook_CompositorSubmit(
     float snapSharpness = 0.45f;
     bool snapHudOn = false;
     bool snapFxaaOn = true;
+    int32_t snapEyeTrackMode = 0;
     bool snapEyeTrackActive = false;
+    bool snapGazeForceNeutral = false;
+    float snapGazeProtectTanBonus = 0.0f;
     bool snapZeroCopyOn = false;
     float snapJitSx = 1.0f, snapJitSy = 1.0f;
     EyeGeometry eg = {};
     OpenVrState::ProjJitterSlot js = {};
     AffinitySyncPlan affPlan = {};
+    SfGazeBrokerPacket brokerPkt = {};
+    bool haveFreshBroker = false;
     if (eEye == 0) {
         char livePath[256] = {};
+        char brokerPath[256] = {};
         bool doPollLive = false;
+        bool wantBroker = false;
         {
             SpinGuard lk;
             loadInitialPathsAndTarget();
             doPollLive = claimLivePollPathLocked(tCall0, livePath);
+            if (gSt.eyeTrackMode == 1 && gSt.gazeBrokerPath[0] != '\0') {
+                memcpy(brokerPath, gSt.gazeBrokerPath, sizeof(brokerPath));
+                wantBroker = true;
+            }
         }
         if (doPollLive) {
             char liveBuf[512] = {};
             if (readLiveConfigFileUnlocked(livePath, liveBuf) > 0) {
                 SpinGuard lk;
                 applyLiveConfigBufferLocked(liveBuf);
+                if (gSt.eyeTrackMode == 1 && gSt.gazeBrokerPath[0] != '\0') {
+                    memcpy(brokerPath, gSt.gazeBrokerPath, sizeof(brokerPath));
+                    wantBroker = true;
+                }
             }
+        }
+        if (wantBroker) {
+            haveFreshBroker = readFreshGazeBrokerUnlocked(brokerPath, brokerPkt);
         }
     }
     {
@@ -2795,7 +2890,7 @@ static int hook_CompositorSubmit(
         gSt.lastEyeVFlip[eEye] = vFlipped;
         if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
             refreshEyeGeometryIfNeeded(1);
-            pollEyeGazeLocked();
+            pollEyeGazeLocked(haveFreshBroker, brokerPkt);
             filterStereoGazeAndPublishLocked();
             gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
         } else if (flipChanged) {
@@ -2862,7 +2957,10 @@ static int hook_CompositorSubmit(
         snapSharpness = gSt.sharpness;
         snapHudOn = gSt.hudOn;
         snapFxaaOn = gSt.fxaaOn;
+        snapEyeTrackMode = gSt.eyeTrackMode;
         snapEyeTrackActive = gSt.eyeTrackActive;
+        snapGazeForceNeutral = gSt.gazeForceNeutral;
+        snapGazeProtectTanBonus = gSt.gazeProtectTanBonus;
         snapZeroCopyOn = gSt.zeroCopyOn;
         snapJitSx = gSt.jitterSignX;
         snapJitSy = gSt.jitterSignY;
@@ -3040,7 +3138,9 @@ static int hook_CompositorSubmit(
     float tanY1 = vFlipped ? eg.tanU : eg.tanD;
     // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
     float roiNorm = fminf(static_cast<float>((snapRoiLowPx / 4) * 4) / 1536.0f, 1.0f);
-    float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL);
+    float roiHalfTan = (snapEyeTrackMode == 1 && snapGazeForceNeutral)
+        ? 4.0f
+        : (0.42f * roiNorm * (eg.tanR - eg.tanL) + ((snapEyeTrackMode == 1) ? snapGazeProtectTanBonus : 0.0f));
 
     float jx = 0.0f, jy = 0.0f;
     float prevGazeTanX = eyeGazeTanX, prevGazeTanY = eyeGazeTanY;

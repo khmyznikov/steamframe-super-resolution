@@ -360,62 +360,85 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
     // Feed-forward gaze velocity lead (~12 ms lookahead, 18 deg/s deadzone, <= 2.5 deg cap).
     // Uses exact 2x2 Gram-matrix plane projection (`sfSolveScreenPlaneUV`) and commits `gazeDirection`
     // and `gazeUV` atomically together ONLY when the projected UV lies cleanly inside [0, 1].
+    if (samp.calibEpoch != active_.lastCalibEpoch) {
+        active_.lastCalibEpoch = samp.calibEpoch;
+        active_.hasPrevGaze = false;
+        active_.smoothSpeedDegS = 0.0f;
+        active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
+    }
+
+    const uint64_t obsNs = (samp.sampleMonoNs != 0ULL) ? samp.sampleMonoNs : sampleMonoNs;
+    const bool newSensorSample = (samp.sampleMonoNs == 0ULL) || (obsNs != active_.lastSampleMonoNs);
+
     if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
-        if (active_.hasPrevGaze && sampleMonoNs > active_.prevGazeNs) {
-            double dt = static_cast<double>(sampleMonoNs - active_.prevGazeNs) * 1e-9;
-            if (dt >= 0.0012 && dt <= 0.060) {
-                float invDt = static_cast<float>(1.0 / dt);
-                active_.velVec[0] = 0.45f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.55f * active_.velVec[0];
-                active_.velVec[1] = 0.45f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.55f * active_.velVec[1];
-                active_.velVec[2] = 0.45f * ((samp.gazeDir[2] - active_.prevGazeDir[2]) * invDt) + 0.55f * active_.velVec[2];
+        if (newSensorSample) {
+            if (active_.hasPrevGaze && obsNs > active_.prevGazeNs) {
+                double dt = static_cast<double>(obsNs - active_.prevGazeNs) * 1e-9;
+                if (dt >= 0.0012 && dt <= 0.060) {
+                    float invDt = static_cast<float>(1.0 / dt);
+                    active_.velVec[0] = 0.45f * ((samp.gazeDir[0] - active_.prevGazeDir[0]) * invDt) + 0.55f * active_.velVec[0];
+                    active_.velVec[1] = 0.45f * ((samp.gazeDir[1] - active_.prevGazeDir[1]) * invDt) + 0.55f * active_.velVec[1];
+                    active_.velVec[2] = 0.45f * ((samp.gazeDir[2] - active_.prevGazeDir[2]) * invDt) + 0.55f * active_.velVec[2];
 
-                float vgDot = active_.velVec[0] * samp.gazeDir[0] +
-                              active_.velVec[1] * samp.gazeDir[1] +
-                              active_.velVec[2] * samp.gazeDir[2];
-                float tang[3] = {
-                    active_.velVec[0] - vgDot * samp.gazeDir[0],
-                    active_.velVec[1] - vgDot * samp.gazeDir[1],
-                    active_.velVec[2] - vgDot * samp.gazeDir[2],
-                };
-                float tangRadS = std::sqrt(tang[0] * tang[0] + tang[1] * tang[1] + tang[2] * tang[2]);
-                float speedDegS = std::min(700.0f, tangRadS * (180.0f / 3.14159265f));
-                active_.smoothSpeedDegS = speedDegS;
-
-                float effSpeed = std::max(0.0f, speedDegS - 18.0f);
-                if (effSpeed > 0.0f && sfNormalize3(tang)) {
-                    float leadRad = std::min(0.04363f, effSpeed * (3.14159265f / 180.0f) * 0.012f);  // <= 2.5 deg
-                    float cL = std::cos(leadRad), sL = std::sin(leadRad);
-                    float pred[3] = {
-                        cL * samp.gazeDir[0] + sL * tang[0],
-                        cL * samp.gazeDir[1] + sL * tang[1],
-                        cL * samp.gazeDir[2] + sL * tang[2],
+                    float vgDot = active_.velVec[0] * samp.gazeDir[0] +
+                                  active_.velVec[1] * samp.gazeDir[1] +
+                                  active_.velVec[2] * samp.gazeDir[2];
+                    float tang[3] = {
+                        active_.velVec[0] - vgDot * samp.gazeDir[0],
+                        active_.velVec[1] - vgDot * samp.gazeDir[1],
+                        active_.velVec[2] - vgDot * samp.gazeDir[2],
                     };
-                    float predU = 0.0f, predV = 0.0f;
-                    if (sfNormalize3(pred) &&
-                        sfSolveScreenPlaneUV(samp.eyeOrigin, pred, samp.screenOrigin,
-                                             samp.screenAxisU, samp.screenAxisV, predU, predV) &&
-                        predU >= 0.0f && predU <= 1.0f && predV >= 0.0f && predV <= 1.0f) {
-                        std::memcpy(pkt.gazeDirection, pred, sizeof(pkt.gazeDirection));
-                        pkt.gazeUV[0] = predU;
-                        pkt.gazeUV[1] = predV;
-                    }
+                    float tangRadS = std::sqrt(tang[0] * tang[0] + tang[1] * tang[1] + tang[2] * tang[2]);
+                    active_.smoothSpeedDegS = std::min(700.0f, tangRadS * (180.0f / 3.14159265f));
+                } else {
+                    active_.smoothSpeedDegS = 0.0f;
+                    active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
                 }
-            } else {
-                active_.smoothSpeedDegS = 0.0f;
-                active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
+            }
+            std::memcpy(active_.prevGazeDir, samp.gazeDir, sizeof(active_.prevGazeDir));
+            active_.prevGazeNs = obsNs;
+            active_.lastSampleMonoNs = obsNs;
+            active_.hasPrevGaze = true;
+        }
+
+        float effSpeed = std::max(0.0f, active_.smoothSpeedDegS - 18.0f);
+        if (effSpeed > 0.0f) {
+            float vgDot = active_.velVec[0] * samp.gazeDir[0] +
+                          active_.velVec[1] * samp.gazeDir[1] +
+                          active_.velVec[2] * samp.gazeDir[2];
+            float tang[3] = {
+                active_.velVec[0] - vgDot * samp.gazeDir[0],
+                active_.velVec[1] - vgDot * samp.gazeDir[1],
+                active_.velVec[2] - vgDot * samp.gazeDir[2],
+            };
+            if (sfNormalize3(tang)) {
+                float leadRad = std::min(0.04363f, effSpeed * (3.14159265f / 180.0f) * 0.012f);  // <= 2.5 deg
+                float cL = std::cos(leadRad), sL = std::sin(leadRad);
+                float pred[3] = {
+                    cL * samp.gazeDir[0] + sL * tang[0],
+                    cL * samp.gazeDir[1] + sL * tang[1],
+                    cL * samp.gazeDir[2] + sL * tang[2],
+                };
+                float predU = 0.0f, predV = 0.0f;
+                if (sfNormalize3(pred) &&
+                    sfSolveScreenPlaneUV(samp.eyeOrigin, pred, samp.screenOrigin,
+                                         samp.screenAxisU, samp.screenAxisV, predU, predV) &&
+                    predU >= 0.0f && predU <= 1.0f && predV >= 0.0f && predV <= 1.0f) {
+                    std::memcpy(pkt.gazeDirection, pred, sizeof(pkt.gazeDirection));
+                    pkt.gazeUV[0] = predU;
+                    pkt.gazeUV[1] = predV;
+                }
             }
         }
-        std::memcpy(active_.prevGazeDir, samp.gazeDir, sizeof(active_.prevGazeDir));
-        active_.prevGazeNs = sampleMonoNs;
-        active_.hasPrevGaze = true;
     } else {
         active_.hasPrevGaze = false;
         active_.smoothSpeedDegS = 0.0f;
         active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
     }
 
-    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + 1.0f);
-    pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + 1.0f);
+    const float marginDeg = std::max(1.0f, std::min(12.0f, samp.protectionMarginDeg));
+    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + marginDeg);
+    pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + marginDeg);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
 
@@ -428,10 +451,15 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
                                         strfmt("gaze_diag_%llx.json", static_cast<unsigned long long>(active_.nonce)));
         std::string diagJson = strfmt(
             "{\n"
-            "  \"schema\": 1,\n"
+            "  \"schema\": 2,\n"
             "  \"appid\": %u,\n"
             "  \"nonce\": \"%llx\",\n"
             "  \"sample_mono_ns\": %llu,\n"
+            "  \"independent_raw\": %s,\n"
+            "  \"calib_epoch\": %u,\n"
+            "  \"confidence_pct\": %u,\n"
+            "  \"protection_margin_deg\": %.3f,\n"
+            "  \"valve_discrepancy_deg\": %.3f,\n"
             "  \"overlay_key\": %s,\n"
             "  \"raw_left_ndc\": [%.5f, %.5f],\n"
             "  \"raw_right_ndc\": [%.5f, %.5f],\n"
@@ -444,7 +472,12 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
             "}\n",
             active_.appid,
             static_cast<unsigned long long>(active_.nonce),
-            static_cast<unsigned long long>(sampleMonoNs),
+            static_cast<unsigned long long>(obsNs),
+            samp.independentRaw ? "true" : "false",
+            samp.calibEpoch,
+            static_cast<unsigned>(samp.confidencePct),
+            static_cast<double>(marginDeg),
+            static_cast<double>(samp.valveDiscrepancyDeg),
             jsonEscape(samp.overlayKey).c_str(),
             static_cast<double>(samp.rawLeftNdc[0]), static_cast<double>(samp.rawLeftNdc[1]),
             static_cast<double>(samp.rawRightNdc[0]), static_cast<double>(samp.rawRightNdc[1]),

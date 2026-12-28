@@ -309,14 +309,37 @@ bool revokeCompositorLease(const HudPaths& paths) {
 
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]) {
+    TrustedGazeObservation obs{};
+    obs.valid = hwValid;
+    obs.forceNeutral = !hwValid;
+    obs.confidencePct = hwValid ? 90u : 0u;
+    obs.protectionMarginDeg = 1.0f;
+    if (leftNdc)  { obs.leftNdc[0]  = leftNdc[0];  obs.leftNdc[1]  = leftNdc[1]; }
+    if (rightNdc) { obs.rightNdc[0] = rightNdc[0]; obs.rightNdc[1] = rightNdc[1]; }
+    return writeTrustedGazeBrokerPacket(paths, seq, obs);
+}
+
+bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const TrustedGazeObservation& obs) {
+    const uint64_t nowNs = hudMonoNs();
     SfGazeBrokerPacket pkt = {};
-    pkt.magic        = kSfGazeBrokerMagic;
-    pkt.version      = kSfGazeBrokerVersion;
-    pkt.seq          = (seq & ~1ULL) + 2ULL;
-    pkt.sampleMonoNs = hudMonoNs();
-    if (leftNdc)  { pkt.leftNdc[0]  = leftNdc[0];  pkt.leftNdc[1]  = leftNdc[1]; }
-    if (rightNdc) { pkt.rightNdc[0] = rightNdc[0]; pkt.rightNdc[1] = rightNdc[1]; }
-    pkt.hwValid = hwValid ? 1u : 0u;
+    pkt.magic   = kSfGazeBrokerMagic;
+    pkt.version = kSfGazeBrokerVersion;
+    pkt.seq     = (seq & ~1ULL) + 2ULL;
+    // Preserve true sensor exposure timestamp when fresh (< 80 ms); otherwise stamp current broker time
+    pkt.sampleMonoNs = (obs.sampleMonoNs != 0ULL && obs.sampleMonoNs <= nowNs + 20000000ULL &&
+                        (nowNs <= obs.sampleMonoNs || (nowNs - obs.sampleMonoNs) <= 80000000ULL))
+                           ? obs.sampleMonoNs
+                           : nowNs;
+    pkt.leftNdc[0]  = obs.leftNdc[0];  pkt.leftNdc[1]  = obs.leftNdc[1];
+    pkt.rightNdc[0] = obs.rightNdc[0]; pkt.rightNdc[1] = obs.rightNdc[1];
+    pkt.hwValid     = obs.valid ? 1u : 0u;
+    uint8_t flags   = SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY;
+    if (!obs.valid || obs.forceNeutral) flags |= SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL;
+    if (obs.independentRaw)             flags |= SF_GAZE_BROKER_FLAG_INDEPENDENT_RAW;
+    pkt.brokerFlags         = flags;
+    pkt.calibEpochLo        = static_cast<uint8_t>(obs.calibEpoch & 0xFFu);
+    pkt.confidencePct       = obs.confidencePct;
+    pkt.protectionMarginDeg = obs.protectionMarginDeg > 0.0f ? obs.protectionMarginDeg : 1.0f;
     return writeBinaryPacketAtomic(paths.gazeBrokerHost(), &pkt, sizeof(pkt), 0644);
 }
 

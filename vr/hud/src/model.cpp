@@ -139,6 +139,31 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     return c;
 }
 
+std::vector<const FlatPreset*> curatedFlatPresetsForApp(uint32_t appid) {
+    std::vector<const FlatPreset*> out;
+    if (!appid) return out;
+    for (const FlatPreset& p : kCuratedFlatPresets) {
+        if (p.appid == appid) out.push_back(&p);
+    }
+    return out;
+}
+
+SfFlatConfig flatPresetLiveConfig(const FlatPreset& p, const SfFlatConfig& base) {
+    SfFlatConfig c = base;
+    c.enabled = true;
+    c.mode = p.mode;
+    c.eyetrack = p.eyetrack;
+    c.foveaDeg = p.foveaDeg;
+    c.midDeg = p.midDeg;
+    c.maxFragment = p.maxFragment;
+    c.fpsLimit = p.fpsLimit;
+    c.upscale = p.upscale;
+    c.sharpTier = p.sharpTier;
+    c.upscaleFxaa = p.upscaleFxaa;
+    sfClampFlatConfig(c);
+    return c;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Paths
 
@@ -652,7 +677,7 @@ SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDi
             appid == 1079800u || appid == 885000u || appid == 620980u) {
             return SF_ENGINE_UNITY;
         }
-        if (isDir(joinPath(installDir, "Engine/Binaries")) || appid == 846470u) {
+        if (isDir(joinPath(installDir, "Engine/Binaries")) || appid == 846470u || appid == 1003590u) {
             return SF_ENGINE_UNREAL;
         }
     }

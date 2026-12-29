@@ -202,6 +202,19 @@ static void testLiveConfig() {
     CHECK_EQ(curatedPresetsForApp(1079800)[0]->fdm, 1);
     CHECK_EQ(curatedPresetsForApp(1079800)[1]->hz, 90);
     CHECK_EQ(curatedPresetsForApp(1079800)[1]->fdm, 0);
+
+    CHECK_EQ(kCuratedFlatPresetCount, 1);
+    CHECK(curatedFlatPresetsForApp(0).empty());
+    CHECK(curatedFlatPresetsForApp(1544360).empty());
+    CHECK_EQ(curatedFlatPresetsForApp(1003590).size(), size_t(1));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->id), std::string("tetris_flat_bal"));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->name), std::string("Balanced"));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->flatRes), std::string("Default"));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->fpsLimit, 90u);
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->upscale, uint8_t(SF_THEATER_UPSCALE_CALM));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->sharpTier, uint8_t(1));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->maxFragment, uint8_t(2));
+    CHECK_NEAR(curatedFlatPresetsForApp(1003590)[0]->foveaDeg, 13.0f, 1e-4);
 }
 
 static void testDiscovery() {
@@ -2116,6 +2129,83 @@ static void testFlatTheaterSessionAndUi() {
     bool cleanAfterDisable = verifyAppStockState(p, 1544360, stockRep);
     if (!cleanAfterDisable) std::fprintf(stderr, "stockRep for 1544360: %s\n", stockRep.c_str());
     CHECK(cleanAfterDisable);
+
+    // Curated Flat / Theater preset verification on Tetris Effect: Connected (1003590, hybrid UE4 title):
+    put(p.steamRoot + "/steamapps/appmanifest_1003590.acf",
+        acf(1003590, "Tetris Effect: Connected", "Tetris Effect Connected"));
+    put(p.steamRoot + "/steamapps/common/Tetris Effect Connected/TetrisEffect-Win64-Shipping.exe", "pe");
+    put(p.steamRoot + "/steamapps/common/Tetris Effect Connected/Engine/Binaries/ThirdParty/OpenVR/openvr_api.dll", "dll");
+    lo.vrTypes[1003590] = 5 | kLaunchFlagHasFlat;
+    lo.resOverrides[1003590] = "Default";
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+
+    app.selectApp(1003590);
+    d.frame();
+    CHECK(d.click("game.hybridmode.1"));  // Switch Tetris Effect to Flat Theater mode
+    app.waitJobs();
+    d.frame();
+    CHECK(findWidget(ui, "flat.preset.0").w > 0);
+    CHECK(findWidget(ui, "flat.preset.1").w <= 0);
+    CHECK_EQ(app.matchingFlatPreset(), -1);
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+
+    // Locked while OFF: clicking flat.preset.0 mutates nothing and shows toast
+    CHECK(d.click("flat.preset.0"));
+    CHECK(!fileExists(p.flatLiveHost(1003590)));
+    CHECK(app.status().text.find("Turn Theater VRS ON") != std::string::npos);
+
+    // Enable Theater VRS (defaults to 1920x1080 + Stock upscaler -> preset not yet matched)
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(lo.resOverrides[1003590], std::string("1920x1080"));
+    CHECK_EQ(app.matchingFlatPreset(), -1);
+
+    // Click Curated Preset "Balanced" (`flat.preset.0`) -> 720p ("Default") + SGSR 1 Med + 2x2 VRS @ 90 FPS, 13 deg!
+    CHECK(d.click("flat.preset.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(lo.resOverrides[1003590], std::string("Default"));
+    CHECK_EQ(app.matchingFlatPreset(), 0);
+    SfFlatConfig tetBal = readFlatLiveConfig(p, 1003590);
+    CHECK(tetBal.enabled);
+    CHECK_EQ(static_cast<int>(tetBal.mode), static_cast<int>(SF_FLAT_MODE_THEATER_VRS));
+    CHECK(tetBal.eyetrack);
+    CHECK_NEAR(tetBal.foveaDeg, 13.0f, 1e-4);
+    CHECK_NEAR(tetBal.midDeg, 24.0f, 1e-4);
+    CHECK_EQ(tetBal.maxFragment, uint8_t(2));
+    CHECK_EQ(tetBal.fpsLimit, 90u);
+    CHECK_EQ(tetBal.upscale, uint8_t(SF_THEATER_UPSCALE_CALM));
+    CHECK_EQ(tetBal.sharpTier, uint8_t(1));
+    CHECK(tetBal.upscaleFxaa);
+
+    // Scroll down to Foveal HUD toggle (`flat.debug`) and verify toggling debug ring keeps "Balanced" matched!
+    d.in.inside = true;
+    d.in.x = 900.0f;
+    d.in.y = 500.0f;
+    d.in.scroll = 200.0f;
+    d.frame();
+    d.in.scroll = 0.0f;
+    for (int step = 0; step < 12; ++step) {
+        d.now += 25.0;
+        d.frame();
+    }
+    CHECK(findWidget(ui, "flat.debug").w > 0);
+    CHECK(d.click("flat.debug"));
+    CHECK(readFlatLiveConfig(p, 1003590).debug);
+    CHECK_EQ(app.matchingFlatPreset(), 0);
+
+    // Disable Theater VRS -> 100% stock restoration verified!
+    app.setEnabled(false);
+    app.waitJobs();
+    bool tetClean = verifyAppStockState(p, 1003590, stockRep);
+    if (!tetClean) std::fprintf(stderr, "stockRep for 1003590: %s\n", stockRep.c_str());
+    CHECK(tetClean);
 }
 
 static void testLibraryRecencyAndFavorites() {

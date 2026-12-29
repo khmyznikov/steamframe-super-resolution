@@ -13,6 +13,7 @@
 
 #include "core/compositor_lease.h"
 #include "core/config_schema.h"
+#include "core/flat_config.h"
 #include "core/gaze_filter.h"
 #include "core/version.h"
 #include "json.h"
@@ -147,6 +148,38 @@ inline constexpr Preset kCuratedPresets[] = {
 inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
 std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);
 LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base);
+
+struct FlatPreset {
+    uint32_t appid;       // Steam AppID this curated flat/Theater preset was hardware-validated on
+    const char* id;
+    const char* title;
+    const char* caption;  // short tile caption, e.g. "90 FPS · BAL"
+    const char* name;     // tile name, e.g. "Balanced"
+    const char* detail;
+    const char* flatRes;  // "Default" (720p), "1920x1080", or "2560x1440"
+    SfFlatMode mode;      // SF_FLAT_MODE_THEATER_VRS, SF_FLAT_MODE_FIXED, or SF_FLAT_MODE_OBSERVE
+    bool eyetrack;
+    float foveaDeg;
+    float midDeg;
+    uint8_t maxFragment;  // 2 = Balanced (2x2), 4 = Perf (4x4)
+    uint32_t fpsLimit;    // 0 = Off, or 30..120
+    uint8_t upscale;      // SF_THEATER_UPSCALE_STOCK / CALM (SGSR 1) / CRISP
+    uint8_t sharpTier;    // 0 = Soft, 1 = Med, 2 = High
+    bool upscaleFxaa;     // Ridge FXAA inside Calm SGSR 1
+    int affinity;         // -1 = leave untouched, 0 = off, 1 = on
+};
+
+// Hardware-validated per-title curated presets for Flat / SteamVR Theater mode.
+inline constexpr FlatPreset kCuratedFlatPresets[] = {
+    // Tetris Effect: Connected (1003590) — Flat / SteamVR Theater mode
+    {1003590u, "tetris_flat_bal", "Tetris Effect 90 FPS Balanced", "90 FPS \xC2\xB7 BAL", "Balanced",
+     "720p \xC2\xB7 SGSR 1 + 2x2 VRS @ 90 FPS", "Default", SF_FLAT_MODE_THEATER_VRS, true, 13.0f, 24.0f,
+     2u, 90u, SF_THEATER_UPSCALE_CALM, 1u, true, -1},
+};
+inline constexpr int kCuratedFlatPresetCount =
+    static_cast<int>(sizeof(kCuratedFlatPresets) / sizeof(kCuratedFlatPresets[0]));
+std::vector<const FlatPreset*> curatedFlatPresetsForApp(uint32_t appid);
+SfFlatConfig flatPresetLiveConfig(const FlatPreset& p, const SfFlatConfig& base);
 
 struct HudPaths {
     std::string steamRoot = "/home/steamos/.local/share/Steam";

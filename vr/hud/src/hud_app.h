@@ -133,6 +133,7 @@ public:
     void setGameBoostPreset(GameBoostPreset preset);
     void setFlatConfig(const SfFlatConfig& c);
     void setFlatResolution(const std::string& res);
+    void applyFlatPreset(int index);
     void setHybridFlatMode(bool wantFlat);
     void setFavorite(uint32_t appid, bool fav);
     void toggleFavorite(uint32_t appid);
@@ -172,6 +173,7 @@ public:
     int hz() const { return hz_; }
     const StatusLine& status() const { return status_; }
     int matchingPreset() const;
+    int matchingFlatPreset() const;
     bool advancedOpen() const { return advanced_; }
     bool isSelectedUpscalerOff() const;
     std::string appVersion = buildVersion();  // e.g. "v0.1.0" (GH release tag) or "local · Dec 25, 2026 02:05"
@@ -205,6 +207,7 @@ private:
     float nextLaunchCardHeight() const;
     void drawLive(Ui& ui, const Rect& r);
     void drawNextLaunch(Ui& ui, const Rect& r);
+    void drawFlatPresets(Ui& ui, const Rect& r);
     void drawFlatTheaterPanel(Ui& ui, const Rect& r);
     void drawSettingsPage(Ui& ui, const Rect& r);
     void drawToast(Ui& ui);

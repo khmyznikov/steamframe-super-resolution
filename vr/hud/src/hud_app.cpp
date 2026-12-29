@@ -348,6 +348,10 @@ void HudApp::refreshGames() {
 
 void HudApp::selectApp(uint32_t appid) {
     if (liveDirty_) writeLiveNow();
+    if (selected_ != appid) {
+        rightScrollTarget_ = 0.0;
+        rightScroll_ = 0.0;
+    }
     selected_ = appid;
     live_ = readLiveConfig(paths_, appid, &liveFromAppFile_);
     flatLive_ = readFlatLiveConfig(paths_, appid);
@@ -430,6 +434,101 @@ void HudApp::setFlatResolution(const std::string& res) {
     });
 }
 
+void HudApp::applyFlatPreset(int index) {
+    GameInfo* g = findGame(selected_);
+    if (!g || !usesFlatTheaterBroker(g->runtime) || enableBusy_) return;
+    if (!requireUpscalerEnabled()) return;
+    std::vector<const FlatPreset*> presets = curatedFlatPresetsForApp(selected_);
+    if (index < 0 || static_cast<size_t>(index) >= presets.size()) return;
+    const FlatPreset& p = *presets[static_cast<size_t>(index)];
+
+    SfFlatConfig nextCfg = flatPresetLiveConfig(p, flatLive_);
+    flatLive_ = nextCfg;
+    std::string liveErr;
+    if (!writeFlatLiveConfig(paths_, g->appid, nextCfg, &liveErr)) {
+        setStatus(StatusLine::Error, "Flat config write failed: " + liveErr);
+        return;
+    }
+
+    uint32_t appid = g->appid;
+    std::string wantRes = (p.flatRes && p.flatRes[0]) ? std::string(p.flatRes) : std::string("1920x1080");
+    std::string prevRes = g->flatRes;
+    bool needResUpdate = (prevRes != wantRes);
+    bool prevAff = g->cpuAffinity;
+    bool wantAff = (p.affinity >= 0) ? (p.affinity != 0) : prevAff;
+    bool needAffUpdate = (p.affinity >= 0 && prevAff != wantAff);
+    std::string presetTitle = p.title;
+
+    if (!needResUpdate && !needAffUpdate) {
+        setStatus(StatusLine::Ok,
+                  std::string("Preset \xE2\x80\x9C") + presetTitle + "\xE2\x80\x9D applied (hot-reload \xE2\x89\xA4 200 ms)");
+        return;
+    }
+
+    g->flatRes = wantRes;
+    if (needAffUpdate) g->cpuAffinity = wantAff;
+    LaunchOptionsClient* lo = lo_;
+    HudPaths paths = paths_;
+    post([this, paths, appid, wantRes, prevRes, needResUpdate, wantAff, prevAff, needAffUpdate, presetTitle, lo] {
+        ProfilesDb db(paths.profilesJson());
+        db.load();
+        std::string err;
+        bool resOk = !needResUpdate;
+        if (needResUpdate) {
+            std::string curRes = "Default", ver;
+            bool haveBackup = db.hasOrigFlatRes(appid);
+            if (!haveBackup && lo && lo->getResolutionOverride(appid, curRes, err)) {
+                db.recordOrigFlatRes(appid, curRes);
+                db.save(nullptr);
+                haveBackup = true;
+            }
+            if (!lo) {
+                err = "Steam CEF client unavailable";
+            } else if (!haveBackup) {
+                if (err.empty()) err = "Failed to snapshot original ResolutionOverride";
+            } else if (lo->setResolutionOverride(appid, wantRes, ver, err) && (ver == wantRes || ver.empty())) {
+                resOk = true;
+                db.setFlatRes(appid, wantRes);
+                db.save(nullptr);
+            }
+        }
+        bool affOk = !needAffUpdate;
+        std::string verOpts;
+        if (needAffUpdate) {
+            db.setCpuAffinity(appid, wantAff);
+            std::string cur, loErr;
+            std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, wantAff, false);
+            if (lo && lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verOpts, loErr)) {
+                affOk = true;
+                db.recordEnabled(appid, cur, newOpts);
+            } else if (err.empty()) {
+                err = loErr.empty() ? std::string("LaunchOptions update failed") : loErr;
+            }
+            db.save(nullptr);
+        }
+        postResult([this, appid, wantRes, prevRes, needResUpdate, resOk, wantAff, prevAff, needAffUpdate, affOk, verOpts, presetTitle, err] {
+            db_.load();
+            if (GameInfo* gi = findGame(appid)) {
+                if (needResUpdate) gi->flatRes = resOk ? wantRes : prevRes;
+                if (needAffUpdate) {
+                    gi->cpuAffinity = affOk ? wantAff : prevAff;
+                    if (affOk) {
+                        gi->launchOptions = verOpts;
+                        gi->launchOptionsKnown = true;
+                    }
+                }
+            }
+            if (resOk && affOk) {
+                std::string resLbl = (wantRes == "Default") ? "720p Perf" : wantRes;
+                std::string note = needResUpdate ? (" \xC2\xB7 Window res " + resLbl + " on next launch") : "";
+                setStatus(StatusLine::Ok, std::string("Preset \xE2\x80\x9C") + presetTitle + "\xE2\x80\x9D applied" + note);
+            } else {
+                setStatus(StatusLine::Error, std::string("Preset \xE2\x80\x9C") + presetTitle + "\xE2\x80\x9D failed: " + err);
+            }
+        });
+    });
+}
+
 static std::string buildAppLaunchOpts(const HudPaths& paths, uint32_t appid, GameRuntime runtime,
                                       SfEngineProfile engineProfile, bool cpuAffinity, bool gameBoost,
                                       bool fdm, const LiveConfig& live);
@@ -442,6 +541,8 @@ void HudApp::setHybridFlatMode(bool wantFlat) {
 
     uint32_t appid = g->appid;
     bool wasEnabled = g->enabled;
+    rightScrollTarget_ = 0.0;
+    rightScroll_ = 0.0;
     g->runtime = newRt;
     if (!db_.hasCpuAffinity(appid)) {
         g->cpuAffinity = !wantFlat;
@@ -1939,6 +2040,30 @@ int HudApp::matchingPreset() const {
     return -1;
 }
 
+int HudApp::matchingFlatPreset() const {
+    const GameInfo* g = selectedGame();
+    if (!g || !usesFlatTheaterBroker(g->runtime) || !g->enabled) return -1;
+    std::vector<const FlatPreset*> presets = curatedFlatPresetsForApp(selected_);
+    if (presets.empty()) return -1;
+    std::string curRes = g->flatRes.empty() ? std::string("1920x1080") : g->flatRes;
+    for (size_t i = 0; i < presets.size(); ++i) {
+        const FlatPreset& p = *presets[i];
+        if (curRes != p.flatRes) continue;
+        if (flatLive_.mode != p.mode || flatLive_.eyetrack != p.eyetrack ||
+            std::fabs(flatLive_.foveaDeg - p.foveaDeg) >= 0.05f ||
+            flatLive_.maxFragment != p.maxFragment ||
+            flatLive_.fpsLimit != p.fpsLimit ||
+            flatLive_.upscale != p.upscale ||
+            flatLive_.sharpTier != p.sharpTier ||
+            flatLive_.upscaleFxaa != p.upscaleFxaa) {
+            continue;
+        }
+        if (p.affinity >= 0 && g->cpuAffinity != (p.affinity != 0)) continue;
+        return static_cast<int>(i);
+    }
+    return -1;
+}
+
 void HudApp::onTheaterReset() {
     if (vr_) vr_->invalidateTheaterCalibration();
     flatSessions_.resetTrackingState();
@@ -2012,7 +2137,9 @@ bool isPerGameSettingWidget(const std::string& id) {
     if (startsWith(id, "live.")) return id != "live.advanced";
     if (startsWith(id, "next.")) return true;
     if (startsWith(id, "flat.")) return true;
-    if (startsWith(id, "game.")) return id != "game.enable" && id != "game.launch";
+    if (startsWith(id, "game.")) {
+        return id != "game.enable" && id != "game.launch" && id != "game.hybridmode" && id != "game.fav";
+    }
     return false;
 }
 }  // namespace
@@ -3224,13 +3351,75 @@ void HudApp::drawTooltip(Ui& ui) {
                       tooltip_.text, lineH);
 }
 
+void HudApp::drawFlatPresets(Ui& ui, const Rect& r) {
+    const Theme& t = ui.theme;
+    std::vector<const FlatPreset*> presets = curatedFlatPresetsForApp(selected_);
+    card(ui, r, "CURATED PRESETS", "Hardware-verified Theater settings");
+    if (presets.empty()) return;
+    bool lockedOff = isSelectedUpscalerOff();
+    int active = matchingFlatPreset();
+    int count = static_cast<int>(presets.size());
+    const float gap = 12.0f;
+    float w = (r.w - 36.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(count);
+    for (int i = 0; i < count; ++i) {
+        const FlatPreset& p = *presets[static_cast<size_t>(i)];
+        Rect c{r.x + 18.0f + (w + gap) * static_cast<float>(i), r.y + 40.0f, w, r.h - 52.0f};
+        std::string id = strfmt("flat.preset.%d", i);
+        Ui::Hit h = ui.interact(id, c);
+        float hv = ui.anim(id + "#hover", (!lockedOff && h.hovered) ? 1.0f : 0.0f);
+        bool on = (!lockedOff && i == active);
+        float k = ui.anim(id + "#on", on ? 1.0f : 0.0f, 14.0f);
+        ui.dl.shadow(Rect{c.x, c.y + 3.0f + 2.0f * hv, c.w, c.h}, 14.0f, 6.0f + 6.0f * hv, rgb(0x000000, 0.30f + 0.15f * hv));
+        ui.dl.rrect(c, 14.0f, lerp(lerp(t.panelHi, rgb(0x26323F), hv), t.accentDeep, 0.55f * k),
+                    lerp(lerp(t.well, t.panel, hv), rgb(0x0E2236), 0.6f * k));
+        ui.dl.stroke(c, 14.0f, on ? 2.0f : 1.0f, on ? t.accentHi : lerp(t.stroke, t.strokeHi, hv));
+        std::string tierName = p.name ? p.name : "";
+        Color accent = lockedOff ? t.faint
+                     : (tierName == "Performance" ? t.good
+                                                  : (tierName == "Balanced" ? t.accentHi : t.warn));
+        if (on) {
+            float ccx = c.right() - 20.0f, ccy = c.y + 18.0f;
+            ui.dl.circle(ccx, ccy, 10.0f, t.accent);
+            ui.dl.line(ccx - 4.5f, ccy, ccx - 1.0f, ccy + 3.5f, 2.4f, rgb(0xFFFFFF));
+            ui.dl.line(ccx - 1.0f, ccy + 3.5f, ccx + 5.0f, ccy - 3.5f, 2.4f, rgb(0xFFFFFF));
+        }
+        ui.dl.textIn(ui.font, Rect{c.x + 14.0f, c.y + 6.0f, c.w - 46.0f, 20.0f}, kSmall, accent, p.caption, Align::Left, 0.45f);
+        ui.dl.textIn(ui.font, Rect{c.x + 14.0f, c.y + 26.0f, c.w - 22.0f, 24.0f}, kBody, lockedOff ? t.dim : t.text, p.name, Align::Left, 0.4f);
+        ui.dl.textIn(ui.font, Rect{c.x + 14.0f, c.y + 50.0f, c.w - 22.0f, 18.0f}, 15.0f, lockedOff ? t.faint : t.dim, p.detail, Align::Left);
+        if (h.clicked) applyFlatPreset(i);
+    }
+}
+
 void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
     const GameInfo* g = selectedGame();
     if (!g) return;
 
     const float gap = 10.0f;
-    Rect statusCard{r.x, r.y, r.w, 144.0f};
+    const bool hasPresets = !curatedFlatPresetsForApp(g->appid).empty();
+    const float presetsH = hasPresets ? 122.0f : 0.0f;
+    const float statusH = 144.0f;
+    const float ctrlH = hasPresets ? 358.0f : (r.h - statusH - gap);
+    const float contentH = (hasPresets ? (presetsH + gap) : 0.0f) + statusH + gap + ctrlH;
+    const float maxScroll = std::max(0.0f, contentH - r.h);
+
+    float cardY = r.y;
+    if (hasPresets) {
+        float delta = ui.scrollFor("right.scroll", r);
+        rightScrollTarget_ = std::max(0.0, std::min(static_cast<double>(maxScroll), rightScrollTarget_ + delta));
+        rightScroll_ = ui.dragScrolling("right.scroll")
+                           ? ui.animSnap("right.scrollAnim", static_cast<float>(rightScrollTarget_))
+                           : ui.anim("right.scrollAnim", static_cast<float>(rightScrollTarget_), 16.0f);
+        ui.pushClip(Rect{r.x - 16.0f, r.y, r.w + 32.0f, r.h});
+        cardY = r.y - static_cast<float>(rightScroll_);
+        drawFlatPresets(ui, Rect{r.x, cardY, r.w, presetsH});
+        cardY += presetsH + gap;
+    } else {
+        rightScrollTarget_ = 0.0;
+        rightScroll_ = 0.0;
+    }
+
+    Rect statusCard{r.x, cardY, r.w, statusH};
     card(ui, statusCard, "THEATER FOVEATED RENDERING & UPSCALER",
          "Eye-tracked Adreno 750 8x8 attachment VRS + 1-pass compositor foveated upscaling");
 
@@ -3285,7 +3474,7 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     statCell(sx, sy + 46.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
     statCell(sx + colW + 12.0f, sy + 46.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
 
-    Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, r.h - statusCard.h - gap};
+    Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, ctrlH};
     card(ui, ctrlCard, "THEATER VRS & UPSCALER", "720p Perf + Foveated Upscale or 1080p/1440p Cinema + VRS & FPS cap");
 
     const float lw = 178.0f, x0 = 22.0f, rowH = 36.0f, rowGap = 5.0f;
@@ -3439,6 +3628,15 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
     ui.dl.textIn(ui.font, Rect{dbgSw.right() + 12.0f, y, 360.0f, rowH}, kSmall, dbgOn ? t.accentHi : t.dim,
                  dbgOn ? "Eye-Sight Ring ON (Cyan = Gaze, Amber = Fallback)" : "Hidden", Align::Left, 0.2f);
+
+    if (hasPresets) {
+        ui.popClip();
+        if (maxScroll > 0.0f) {
+            float barH = std::max(40.0f, r.h * r.h / contentH);
+            float by = r.y + (r.h - barH) * static_cast<float>(rightScroll_ / maxScroll);
+            ui.dl.rrect(Rect{ui.dl.width() - 13.0f, by, 4.0f, barH}, 2.0f, withAlpha(t.strokeHi, 0.9f));
+        }
+    }
 }
 
 void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {

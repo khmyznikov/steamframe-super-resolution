@@ -2166,7 +2166,8 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
                               : (rt.valid && rt.gpuMs > 0.0 ? rt.gpuMs : NAN);
     bool hasDrops = !flatActive && rt.valid && rt.droppedPerSec > 0.05;
     bool hasReproj = !flatActive && std::isfinite(reprojPct) && reprojPct >= 1.0;
-    bool flatNoEye = flatActive && flatTelem_.reason == "gaze_unavailable_1x1";
+    bool flatNoEye = flatActive && (flatTelem_.reason == "gaze_unavailable_coarse" ||
+                                    flatTelem_.reason == "gaze_unavailable_1x1");
 
     Color statusCol = hasDrops ? t.bad : ((hasReproj || flatNoEye) ? t.warn : (std::isfinite(appFps) ? t.good : t.accentHi));
 
@@ -2190,7 +2191,7 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
             repStr = "OBSERVE";
             repCol = t.accentHi;
         } else if (flatNoEye) {
-            repStr = "1x1 NO EYE";
+            repStr = "0% NO EYE";
             repCol = t.warn;
         } else if (flatTelem_.selectedInstances > 0) {
             repStr = strfmt("%.0f%% 1x1", flatTelem_.cov1x1 * 100.0);
@@ -3112,12 +3113,15 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     std::string statusTxt = !g->enabled ? "Disabled (100% stock)"
                           : !fresh ? "Waiting for game session\xE2\x80\xA6"
                           : flatTelem_.applicationVrs ? "Passthrough \xE2\x80\x94 game owns VRS"
-                          : flatTelem_.reason == "gaze_unavailable_1x1" ? "Full-rate 1x1 \xE2\x80\x94 eye tracking unavailable"
+                          : (flatTelem_.reason == "gaze_unavailable_coarse" ||
+                             flatTelem_.reason == "gaze_unavailable_1x1") ? "Coarse VRS (0% 1x1) \xE2\x80\x94 eye tracking unavailable"
                           : flatTelem_.mode == "observe" ? "Observing passes (no shading changes)"
                           : flatTelem_.selectedInstances > 0 ? "Eye-tracked VRS active"
                                                              : ("Attached \xC2\xB7 " + flatTelem_.reason);
     Color stCol = (!g->enabled || !fresh) ? t.dim
-                : (flatTelem_.reason == "gaze_unavailable_1x1" || flatTelem_.applicationVrs) ? t.warn
+                : (flatTelem_.reason == "gaze_unavailable_coarse" ||
+                   flatTelem_.reason == "gaze_unavailable_1x1" ||
+                   flatTelem_.applicationVrs) ? t.warn
                 : t.good;
 
     std::string resTxt = (fresh && flatTelem_.swapW > 0)

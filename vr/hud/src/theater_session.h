@@ -123,6 +123,9 @@ private:
         float velVec[3] = {0.0f, 0.0f, 0.0f};
         float smoothSpeedDegS = 0.0f;
         float saccadeBoostDeg = 0.0f;
+        bool hasHeldSample = false;
+        uint64_t lastValidHoldNs = 0ULL;
+        TheaterOverlaySample heldSample{};
         std::string appDir;
         double lastDiagWriteMs = -1e9;
     };

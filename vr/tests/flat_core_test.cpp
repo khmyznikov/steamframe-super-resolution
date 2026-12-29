@@ -169,6 +169,19 @@ int main() {
     CHECK(!sfValidateTheaterGazePacket(snap, 0x99ULL, 1544360u, 1920u, 1080u, 3ULL, 1015000000ULL));
     CHECK(!sfValidateTheaterGazePacket(snap, 0x1122334455667788ULL, 999u, 1920u, 1080u, 3ULL, 1015000000ULL));
     CHECK(!sfValidateTheaterGazePacket(snap, 0x1122334455667788ULL, 1544360u, 1920u, 1080u, 4ULL, 1015000000ULL));
+    // Off-screen gaze UV (looking past TV bezel, e.g. u=1.45) MUST stay valid and yield 0% 1x1!
+    snap.gazeUV[0] = 1.45f; snap.gazeUV[1] = 0.50f;
+    CHECK(sfValidateTheaterGazePacket(snap, 0x1122334455667788ULL, 1544360u, 1920u, 1080u, 3ULL, 1015000000ULL));
+    {
+        float offDir[3] = {1.0f, 0.0f, -0.4f}; // ~68 deg off to the right of TV
+        sfNormalize3(offDir);
+        SfFlatVrsMapStats stOff{}, stCoarse{};
+        sfFlatVrsGenerateAngularMap(map.data(), 1920, 1080, eye0, offDir, scrO, axU, axV,
+                                    cos15, cos28, fullRect, 4u, true, &stOff);
+        CHECK(stOff.tiles1x1 == 0u && stOff.tiles4x4 == stOff.totalTiles);
+        sfFlatVrsFillCoarse(map.data(), stOff.totalTiles, 2u, true, &stCoarse);
+        CHECK(stCoarse.tiles1x1 == 0u && stCoarse.tiles2x2 == stOff.totalTiles && stCoarse.tiles4x4 == 0u);
+    }
 
     // 7. Flat config INI parser
     const char* ini = "version=1\nenabled=1\nmode=theater_vrs\neyetrack=1\nfovea_deg=16.5\nmid_deg=30\nmax_fragment=4\ndebug=1\n";

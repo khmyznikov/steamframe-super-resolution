@@ -547,9 +547,9 @@ void main() {
         CHECK(pxAt(ox, oy) == 5 || pxAt(ox, oy) == 10, "opposite peripheral corner must be 2x2/4x4");
     }
 
-    // Verify Slot 7 (stale gaze): neutralized to 1x1 everywhere!
+    // Verify Slot 7 (stale / no-eye gaze in theater_vrs): shades coarsely at 0% 1x1 everywhere (zero FPS cliff)!
     readbackTarget(7);
-    CHECK(pxAt(32, 32) == 0 && pxAt(960, 540) == 0 && pxAt(1880, 1040) == 0, "stale gaze neutralized to 1x1");
+    CHECK(pxAt(32, 32) > 0 && pxAt(960, 540) > 0 && pxAt(1880, 1040) > 0, "stale / no-eye gaze shaded coarsely at 0% 1x1");
 
     // 5. Bounded memory reuse test: replay 32 iterations on primCbs[1] without growing resources!
     for (int iter = 0; iter < 32; ++iter) {
@@ -889,13 +889,13 @@ void main() {
             CHECK(cornerFoveaR == 0, "reusable CB submit #2: new gaze corner (32,52) must update to 1x1 without rerecord");
             CHECK(centerMovedR > 0, "reusable CB submit #2: old center (960,560) must update to coarse VRS without rerecord");
 
-            // Submit #3 without re-recording after gaze packet becomes invalid -> must fall back to 1x1 everywhere!
+            // Submit #3 without re-recording after gaze packet becomes invalid -> must fall back to 0% 1x1 coarse VRS everywhere!
             pkt7.flags = 0u;
             sfWriteTheaterGazePacket(shm7, pkt7);
             CHECK(vkQueueSubmit(q7, 1, &si7, VK_NULL_HANDLE) == VK_SUCCESS, "reusable CB submit #3 (gaze lost)");
             vkQueueWaitIdle(q7);
-            CHECK(px7[(size_t(52) * W + 32) * 4 + 0] == 0 && px7[(size_t(560) * W + 960) * 4 + 0] == 0,
-                  "reusable CB submit #3: lost gaze must neutralize entire map to 1x1 without rerecord");
+            CHECK(px7[(size_t(52) * W + 32) * 4 + 0] > 0 && px7[(size_t(560) * W + 960) * 4 + 0] > 0,
+                  "reusable CB submit #3: lost gaze must shade coarsely at 0% 1x1 without rerecord");
 
             // 7b. vkd3d-proton multi-CB SUSPENDING + RESUMING recorded OUT OF ORDER (`cbRes` recorded BEFORE `cbSus`!):
             //     Both halves must bind the exact same persistent SharedExtentRate VkImageView with zero barriers

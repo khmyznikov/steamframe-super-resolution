@@ -173,9 +173,10 @@ static inline bool sfValidateTheaterGazePacket(
         !__builtin_isfinite(pkt.cosMid)) {
         return false;
     }
-    // Gaze UV must hit on-screen (with small guard tolerance); off-screen misses neutralize to 1x1.
-    if (pkt.gazeUV[0] < -0.02f || pkt.gazeUV[0] > 1.02f ||
-        pkt.gazeUV[1] < -0.02f || pkt.gazeUV[1] > 1.02f) {
+    // Allow off-screen gaze UVs up to [-6, +7] so glancing past the Theater TV bezel smoothly tapers
+    // foveal coverage down to 0% 1x1 instead of snapping to a 100%-1x1 GPU spike!
+    if (pkt.gazeUV[0] < -6.0f || pkt.gazeUV[0] > 7.0f ||
+        pkt.gazeUV[1] < -6.0f || pkt.gazeUV[1] > 7.0f) {
         return false;
     }
     float dirLen2 = pkt.gazeDirection[0] * pkt.gazeDirection[0] +

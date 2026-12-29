@@ -51,6 +51,27 @@ static inline void sfFlatVrsFillNeutral(uint8_t* dst, uint32_t totalTiles, SfFla
     }
 }
 
+// Fills all tiles at peripheral coarse shading rate (`0% 1x1`) when eye tracking is unavailable (`NO EYE`)
+// in active Theater VRS mode so off-axis / eyes-closed / HMD-off states never cause 100%-1x1 FPS dips.
+static inline void sfFlatVrsFillCoarse(
+    uint8_t* dst, uint32_t totalTiles,
+    uint32_t maxFragmentSize, bool allow4x4,
+    SfFlatVrsMapStats* outStats = nullptr
+) {
+    if (!dst) return;
+    const bool use4x4 = (maxFragmentSize >= 4u && allow4x4);
+    const uint8_t b = use4x4 ? kSfFlatVrsRate4x4 : kSfFlatVrsRate2x2;
+    for (uint32_t i = 0u; i < totalTiles; ++i) {
+        dst[i] = b;
+    }
+    if (outStats) {
+        outStats->totalTiles = totalTiles;
+        outStats->tiles1x1   = 0u;
+        outStats->tiles2x2   = use4x4 ? 0u : totalTiles;
+        outStats->tiles4x4   = use4x4 ? totalTiles : 0u;
+    }
+}
+
 // Generates a screen-centered radially symmetric test map (for `mode=fixed` diagnostics).
 static inline void sfFlatVrsGenerateFixedCenterMap(
     uint8_t* dst, uint32_t renderW, uint32_t renderH,

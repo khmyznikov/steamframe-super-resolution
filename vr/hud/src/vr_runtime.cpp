@@ -920,6 +920,10 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         float uv[2] = {};
     } eyeHits[2];
 
+    float eyeWorldOrig[2][3]{};
+    float eyeWorldDir[2][3]{};
+    bool  eyeRayOk[2] = {false, false};
+
     for (int eye = 0; eye < 2; ++eye) {
         float wOrig[3] = {
             poseM[0][3] + poseM[0][0] * obs.headOrig[eye][0] + poseM[0][1] * obs.headOrig[eye][1] + poseM[0][2] * obs.headOrig[eye][2],
@@ -932,6 +936,9 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
             poseM[2][0] * obs.headDir[eye][0] + poseM[2][1] * obs.headDir[eye][1] + poseM[2][2] * obs.headDir[eye][2],
         };
         if (!sfNormalize3(wDir)) continue;
+        std::memcpy(eyeWorldOrig[eye], wOrig, sizeof(wOrig));
+        std::memcpy(eyeWorldDir[eye], wDir, sizeof(wDir));
+        eyeRayOk[eye] = true;
 
         ovr::VROverlayIntersectionParams_t params{
             {wOrig[0], wOrig[1], wOrig[2]},
@@ -957,7 +964,63 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
             return false;
         }
     } else if (!eyeHits[0].valid && !eyeHits[1].valid) {
-        return false;
+        // Off-screen gaze continuation: the user's eyes ARE tracked, they simply glanced past the TV bezel!
+        // Project the live 3D cyclopean gaze ray onto our cached 3D screen plane so foveal coverage tapers
+        // smoothly across the bezel down to 0% 1x1 (100% coarse VRS) instead of spiking to 100% 1x1!
+        if (!basisValid_ || cachedTheaterHandle_ != ov || cachedWidthM_ <= 0.05f || cachedHeightM_ <= 0.05f ||
+            (!eyeRayOk[0] && !eyeRayOk[1])) {
+            return false;
+        }
+        int rCnt = 0;
+        float cycOrig[3] = {0.0f, 0.0f, 0.0f};
+        float cycDir[3]  = {0.0f, 0.0f, 0.0f};
+        for (int e = 0; e < 2; ++e) {
+            if (!eyeRayOk[e]) continue;
+            cycOrig[0] += eyeWorldOrig[e][0]; cycOrig[1] += eyeWorldOrig[e][1]; cycOrig[2] += eyeWorldOrig[e][2];
+            cycDir[0]  += eyeWorldDir[e][0];  cycDir[1]  += eyeWorldDir[e][1];  cycDir[2]  += eyeWorldDir[e][2];
+            ++rCnt;
+        }
+        if (rCnt == 0 || !sfNormalize3(cycDir)) return false;
+        const float invR = 1.0f / static_cast<float>(rCnt);
+        cycOrig[0] *= invR; cycOrig[1] *= invR; cycOrig[2] *= invR;
+
+        std::memcpy(out.eyeOrigin, cycOrig, sizeof(out.eyeOrigin));
+        std::memcpy(out.gazeDir, cycDir, sizeof(out.gazeDir));
+        std::memcpy(out.screenOrigin, cachedPlaneOrigin_, sizeof(out.screenOrigin));
+        for (int k = 0; k < 3; ++k) {
+            out.screenAxisU[k] = cachedRightUnit_[k] * cachedWidthM_;
+            out.screenAxisV[k] = -cachedUpUnit_[k] * cachedHeightM_;
+        }
+
+        float uOff = -5.0f, vOff = -5.0f;
+        if (sfSolveScreenPlaneUV(out.eyeOrigin, out.gazeDir,
+                                 out.screenOrigin, out.screenAxisU, out.screenAxisV, uOff, vOff)) {
+            uOff = std::max(-5.5f, std::min(6.5f, uOff));
+            vOff = std::max(-5.5f, std::min(6.5f, vOff));
+        }
+        out.gazeGameUV[0] = uOff;
+        out.gazeGameUV[1] = vOff;
+
+        out.contentRect[0] = 0.0f; out.contentRect[1] = 0.0f;
+        out.contentRect[2] = 1.0f; out.contentRect[3] = 1.0f;
+        if (fn.GetOverlayTextureBounds) {
+            ovr::VRTextureBounds_t b{};
+            if (fn.GetOverlayTextureBounds(ov, &b) == ovr::VROverlayError_None) {
+                float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+                float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+                if (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                    (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                     std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f)) {
+                    if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
+                                                 out.gazeGameUV[0], out.gazeGameUV[1],
+                                                 out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        out.mappingValid = true;
+        return true;
     }
 
     float hitPt[3] = {0.0f, 0.0f, 0.0f};

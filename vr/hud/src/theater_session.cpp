@@ -179,6 +179,8 @@ void FlatSessionManager::resetTrackingState() {
     active_.prevGazeNs = 0ULL;
     active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
     active_.smoothSpeedDegS = 0.0f;
+    active_.hasHeldSample = false;
+    active_.lastValidHoldNs = 0ULL;
     if (active_.valid) active_.mapGen++;
 }
 
@@ -322,6 +324,20 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
     if (vr && vr->connected()) {
         vr->sampleTheaterOverlay(active_.appid, samp);
     }
+    if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
+        active_.heldSample = samp;
+        active_.lastValidHoldNs = sampleMonoNs;
+        active_.hasHeldSample = true;
+    } else if (samp.overlayVisible && active_.hasHeldSample && sampleMonoNs >= active_.lastValidHoldNs &&
+               (sampleMonoNs - active_.lastValidHoldNs) <= 200000000ULL) {
+        // Hold last valid Theater sample across brief (<200 ms) blinks / eccentric pupil dropouts before
+        // transitioning to 0%-1x1 coarse no-eye shading!
+        samp = active_.heldSample;
+        samp.sampleMonoNs = sampleMonoNs;
+        samp.protectionMarginDeg = std::min(12.0f, samp.protectionMarginDeg + 1.5f);
+    } else if (!samp.overlayVisible) {
+        active_.hasHeldSample = false;
+    }
     lastSample_ = samp;
 
     SfTheaterGazePacket pkt{};
@@ -423,7 +439,7 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
                 if (sfNormalize3(pred) &&
                     sfSolveScreenPlaneUV(samp.eyeOrigin, pred, samp.screenOrigin,
                                          samp.screenAxisU, samp.screenAxisV, predU, predV) &&
-                    predU >= 0.0f && predU <= 1.0f && predV >= 0.0f && predV <= 1.0f) {
+                    predU >= -5.5f && predU <= 6.5f && predV >= -5.5f && predV <= 6.5f) {
                     std::memcpy(pkt.gazeDirection, pred, sizeof(pkt.gazeDirection));
                     pkt.gazeUV[0] = predU;
                     pkt.gazeUV[1] = predV;

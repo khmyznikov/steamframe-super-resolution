@@ -4947,12 +4947,14 @@ static void populateOneRateResource(
         } else {
             ubo.uGazeAndMode[0] = 0.5f;
             ubo.uGazeAndMode[1] = 0.5f;
-            ubo.uGazeAndMode[2] = 3.0f;  // Dashed amber no-eye 1x1 indicator
+            ubo.uGazeAndMode[2] = 3.0f;  // Dashed amber no-eye coarse-VRS (0% 1x1) indicator
+            ubo.uBaseMinusEye[3] = 0.09f;
         }
         memcpy(mapped, &ubo, sizeof(ubo));
     }
 
     if (needVrsMap) {
+        static constexpr uint8_t kCacheModeNoEyeCoarse = 250u;
         uint32_t effMaxFrag = (cfg.mode == SF_FLAT_MODE_THEATER_VRS && validGazePkt)
                                   ? ((pkt.maxFragmentSize >= 4u && cfg.maxFragment >= 4u) ? 4u : 2u)
                                   : (cfg.maxFragment >= 4u ? 4u : 2u);
@@ -4967,8 +4969,10 @@ static void populateOneRateResource(
         CpuMapCacheKey ck{};
         ck.valid = true;
         ck.gazeSeq = validGazePkt ? pkt.sequence : 0ULL;
-        ck.mode = (!cfg.enabled || (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt))
+        ck.mode = (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_OBSERVE)
                       ? static_cast<uint8_t>(SF_FLAT_MODE_NEUTRAL)
+                  : (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt)
+                      ? kCacheModeNoEyeCoarse
                       : static_cast<uint8_t>(cfg.mode);
         ck.maxFrag = static_cast<uint8_t>(effMaxFrag);
         ck.allow4x4 = hwHas4x4 ? 1u : 0u;
@@ -4999,7 +5003,8 @@ static void populateOneRateResource(
         }
 
         if (!cacheHit) {
-            if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+            if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL ||
+                cfg.mode == SF_FLAT_MODE_OBSERVE) {
                 sfFlatVrsFillNeutral(vrsDst, totalTiles, &stats);
             } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
                 sfFlatVrsGenerateFixedCenterMap(vrsDst, renderW, renderH, 0.24f, 0.45f,
@@ -5012,7 +5017,7 @@ static void populateOneRateResource(
                     pkt.cosFovea, pkt.cosMid, pkt.contentRect,
                     effMaxFrag, hwHas4x4, &stats);
             } else {
-                sfFlatVrsFillNeutral(vrsDst, totalTiles, &stats);
+                sfFlatVrsFillCoarse(vrsDst, totalTiles, effMaxFrag, hwHas4x4, &stats);
             }
             if (totalTiles <= kCpuCacheMaxTiles) {
                 LockGuard lk(gLock);
@@ -5042,7 +5047,7 @@ static void populateOneRateResource(
         d.lastCpuMapUs = static_cast<float>(static_cast<double>(t1 - t0) * 1e-3);
         d.lastGazeAgeMs = gazeAgeMs;
         if (usedFallBack && cfg.mode == SF_FLAT_MODE_THEATER_VRS) {
-            strncpy(d.statusReason, "gaze_unavailable_1x1", sizeof(d.statusReason) - 1);
+            strncpy(d.statusReason, "gaze_unavailable_coarse", sizeof(d.statusReason) - 1);
         }
     }
 }
@@ -5172,12 +5177,15 @@ static void maybeUploadSharedExtents(
                 ck.renderW = se.renderW;
                 ck.renderH = se.renderH;
             } else {
+                static constexpr uint8_t kCacheModeNoEyeCoarse = 250u;
                 const uint32_t extEffMaxFrag =
                     (effMaxFrag > se.sampleFragCap) ? static_cast<uint32_t>(se.sampleFragCap) : effMaxFrag;
                 const bool extAllow4x4 = hwHas4x4 && (se.sampleFragCap >= 4u);
                 ck.gazeSeq = validGazePkt ? pkt.sequence : 0ULL;
-                ck.mode = (!cfg.enabled || (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt))
+                ck.mode = (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_OBSERVE)
                               ? static_cast<uint8_t>(SF_FLAT_MODE_NEUTRAL)
+                          : (cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt)
+                              ? kCacheModeNoEyeCoarse
                               : static_cast<uint8_t>(cfg.mode);
                 ck.maxFrag = static_cast<uint8_t>(extEffMaxFrag);
                 ck.allow4x4 = extAllow4x4 ? 1u : 0u;
@@ -5206,6 +5214,10 @@ static void maybeUploadSharedExtents(
             de.key = ck;
             VkDeviceSize tileBytes = static_cast<VkDeviceSize>(se.rateW) * static_cast<VkDeviceSize>(se.rateH);
             totalBytes += (tileBytes + 63u) & ~VkDeviceSize(63u);
+        }
+        if (usedFallBack && cfg.enabled && cfg.mode == SF_FLAT_MODE_THEATER_VRS) {
+            strncpy(d.statusReason, "gaze_unavailable_coarse", sizeof(d.statusReason) - 1);
+            d.lastGazeAgeMs = 0.0f;
         }
         if (dirtyCount == 0u) return;
 
@@ -5289,7 +5301,8 @@ static void maybeUploadSharedExtents(
             // Generate directly into L1-cached `d.cpuTileCache` when <= 64 KB (0 stack pressure, 0 WC readbacks!)
             if (totalTiles <= kCpuCacheMaxTiles) {
                 LockGuard lk(gLock);
-                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL ||
+                    cfg.mode == SF_FLAT_MODE_OBSERVE) {
                     sfFlatVrsFillNeutral(d.cpuTileCache, totalTiles, &st);
                 } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
                     sfFlatVrsGenerateFixedCenterMap(d.cpuTileCache, de.renderW, de.renderH, 0.24f, 0.45f,
@@ -5302,13 +5315,14 @@ static void maybeUploadSharedExtents(
                         pkt.cosFovea, pkt.cosMid, pkt.contentRect,
                         deMaxFrag, deAllow4x4, &st);
                 } else {
-                    sfFlatVrsFillNeutral(d.cpuTileCache, totalTiles, &st);
+                    sfFlatVrsFillCoarse(d.cpuTileCache, totalTiles, deMaxFrag, deAllow4x4, &st);
                 }
                 d.cpuCacheStats = st;
                 d.cpuCacheKey = de.key;
                 memcpy(dst, d.cpuTileCache, totalTiles);
             } else {
-                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL) {
+                if (!cfg.enabled || cfg.mode == SF_FLAT_MODE_OFF || cfg.mode == SF_FLAT_MODE_NEUTRAL ||
+                    cfg.mode == SF_FLAT_MODE_OBSERVE) {
                     sfFlatVrsFillNeutral(dst, totalTiles, &st);
                 } else if (cfg.mode == SF_FLAT_MODE_FIXED) {
                     sfFlatVrsGenerateFixedCenterMap(dst, de.renderW, de.renderH, 0.24f, 0.45f,
@@ -5321,7 +5335,7 @@ static void maybeUploadSharedExtents(
                         pkt.cosFovea, pkt.cosMid, pkt.contentRect,
                         deMaxFrag, deAllow4x4, &st);
                 } else {
-                    sfFlatVrsFillNeutral(dst, totalTiles, &st);
+                    sfFlatVrsFillCoarse(dst, totalTiles, deMaxFrag, deAllow4x4, &st);
                 }
             }
         }
@@ -5421,7 +5435,7 @@ static void maybeUploadSharedExtents(
         d.lastCov4x4 = 0.0f;
     }
     if (usedFallBack && cfg.mode == SF_FLAT_MODE_THEATER_VRS) {
-        strncpy(d.statusReason, "gaze_unavailable_1x1", sizeof(d.statusReason) - 1);
+        strncpy(d.statusReason, "gaze_unavailable_coarse", sizeof(d.statusReason) - 1);
     }
 }
 

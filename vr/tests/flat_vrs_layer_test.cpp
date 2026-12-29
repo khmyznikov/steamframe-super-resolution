@@ -981,6 +981,416 @@ void main() {
         vkDestroyInstance(inst7, nullptr);
     }
 
+    // 8. Legacy Vulkan 1.1 VkRenderPass conformance test (Portal 2 bundled dxvk_d3d9.dll / Unity / Godot Mobile):
+    //    - Creates VK_API_VERSION_1_1 instance & device WITHOUT VK_KHR_dynamic_rendering or VK_KHR_fragment_shading_rate!
+    //    - Shares ONE patched 3D VkRenderPass across both a 512x512 non-scene RT (must stay 1x1!) and 1920x1080 scene RT!
+    //    - Presents via a depthless swapchain VkRenderPass (finalLayout = PRESENT_SRC_KHR) and verifies post-EndRenderPass cyan ring!
+    {
+        VkApplicationInfo ai8{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "portal2_dxvk1_test", 1, "source", 1, VK_API_VERSION_1_1};
+        VkInstanceCreateInfo ici8{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai8};
+        VkInstance inst8 = VK_NULL_HANDLE;
+        CHECK(vkCreateInstance(&ici8, nullptr, &inst8) == VK_SUCCESS, "vk1.1 legacy inst");
+        uint32_t pdc8 = 1;
+        VkPhysicalDevice pd8 = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(inst8, &pdc8, &pd8);
+        float qp8 = 1.0f;
+        VkDeviceQueueCreateInfo dq8{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &qp8};
+        VkDeviceCreateInfo dci8{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &dq8, 0, nullptr, 0, nullptr};
+        VkDevice dev8 = VK_NULL_HANDLE;
+        CHECK(vkCreateDevice(pd8, &dci8, nullptr, &dev8) == VK_SUCCESS, "vk1.1 legacy device (zero app extensions)");
+
+        VkQueue q8 = VK_NULL_HANDLE;
+        vkGetDeviceQueue(dev8, 0, 0, &q8);
+        VkPhysicalDeviceMemoryProperties mp8{};
+        vkGetPhysicalDeviceMemoryProperties(pd8, &mp8);
+
+        auto mkImg8 = [&](uint32_t iw, uint32_t ih, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+                          VkImage& im, VkDeviceMemory& mm, VkImageView& iv) {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                 {iw, ih, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u,
+                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            vkCreateImage(dev8, &ci, nullptr, &im);
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev8, im, &mr);
+            uint32_t mt = findMemType(mp8, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev8, &ma, nullptr, &mm);
+            vkBindImageMemory(dev8, im, mm, 0);
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D,
+                                      fmt, {}, {asp, 0, 1, 0, 1}};
+            vkCreateImageView(dev8, &vci, nullptr, &iv);
+        };
+
+        // First >=640x360 color attachment becomes headless synthetic swapchain image!
+        VkImage swImg8{}, rtImg8{}, dpImg8{}, smImg8{}, smDp8{};
+        VkDeviceMemory swMem8{}, rtMem8{}, dpMem8{}, smMem8{}, smDpMem8{};
+        VkImageView swView8{}, rtView8{}, dpView8{}, smView8{}, smDpView8{};
+        mkImg8(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, swImg8, swMem8, swView8);
+        mkImg8(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, rtImg8, rtMem8, rtView8);
+        mkImg8(W, H, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, dpImg8, dpMem8, dpView8);
+        mkImg8(512, 512, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, smImg8, smMem8, smView8);
+        mkImg8(512, 512, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, smDp8, smDpMem8, smDpView8);
+
+        VkBuffer rbScene8{}, rbSmall8{}, rbSwap8{};
+        VkDeviceMemory rbSceneMem8{}, rbSmallMem8{}, rbSwapMem8{};
+        void *rbScenePtr8 = nullptr, *rbSmallPtr8 = nullptr, *rbSwapPtr8 = nullptr;
+        auto mkRb8 = [&](VkDeviceSize sz, VkBuffer& b, VkDeviceMemory& m, void*& ptr) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            vkCreateBuffer(dev8, &bci, nullptr, &b);
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev8, b, &mr);
+            uint32_t mt = findMemType(mp8, mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev8, &ma, nullptr, &m);
+            vkBindBufferMemory(dev8, b, m, 0);
+            vkMapMemory(dev8, m, 0, sz, 0, &ptr);
+        };
+        mkRb8(VkDeviceSize(W) * H * 4, rbScene8, rbSceneMem8, rbScenePtr8);
+        mkRb8(VkDeviceSize(512) * 512 * 4, rbSmall8, rbSmallMem8, rbSmallPtr8);
+        mkRb8(VkDeviceSize(W) * H * 4, rbSwap8, rbSwapMem8, rbSwapPtr8);
+
+        uint64_t nonce8 = 0ULL;
+        CHECK(findSessionNonce(testDir, nonce8), "vk1.1 legacy session json published");
+        char gp8[320];
+        std::snprintf(gp8, sizeof(gp8), "%s/gaze_%llx.bin", testDir, static_cast<unsigned long long>(nonce8));
+        int gfd8 = open(gp8, O_RDWR);
+        auto* shm8 = static_cast<SfTheaterGazePacket*>(
+            mmap(nullptr, sizeof(SfTheaterGazePacket), PROT_READ | PROT_WRITE, MAP_SHARED, gfd8, 0));
+
+        // 3D Scene VkRenderPass (color + D24S8)
+        VkAttachmentDescription sceneAtts[2]{};
+        sceneAtts[0].format = colorFmt;
+        sceneAtts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        sceneAtts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sceneAtts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        sceneAtts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        sceneAtts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        sceneAtts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        sceneAtts[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        sceneAtts[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+        sceneAtts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        sceneAtts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sceneAtts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        sceneAtts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sceneAtts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        sceneAtts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        sceneAtts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference colRef8{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference dsRef8{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription spScene8{};
+        spScene8.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        spScene8.colorAttachmentCount = 1;
+        spScene8.pColorAttachments = &colRef8;
+        spScene8.pDepthStencilAttachment = &dsRef8;
+        VkRenderPassCreateInfo rpciScene8{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 2, sceneAtts, 1, &spScene8, 0, nullptr};
+        VkRenderPass rpScene8 = VK_NULL_HANDLE;
+        CHECK(vkCreateRenderPass(dev8, &rpciScene8, nullptr, &rpScene8) == VK_SUCCESS && rpScene8 != VK_NULL_HANDLE,
+              "vkCreateRenderPass 3D scene pass upgraded to VRS");
+
+        // Swapchain presenter VkRenderPass (depthless color -> finalLayout = PRESENT_SRC_KHR)
+        VkAttachmentDescription presAtt8 = sceneAtts[0];
+        presAtt8.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        VkSubpassDescription spPres8{};
+        spPres8.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        spPres8.colorAttachmentCount = 1;
+        spPres8.pColorAttachments = &colRef8;
+        VkRenderPassCreateInfo rpciPres8{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &presAtt8, 1, &spPres8, 0, nullptr};
+        VkRenderPass rpPres8 = VK_NULL_HANDLE;
+        CHECK(vkCreateRenderPass(dev8, &rpciPres8, nullptr, &rpPres8) == VK_SUCCESS && rpPres8 != VK_NULL_HANDLE,
+              "vkCreateRenderPass presenter pass");
+
+        VkImageView fbSceneViews8[2] = {rtView8, dpView8};
+        VkFramebufferCreateInfo fbciScene8{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpScene8, 2, fbSceneViews8, W, H, 1};
+        VkFramebuffer fbScene8 = VK_NULL_HANDLE;
+        CHECK(vkCreateFramebuffer(dev8, &fbciScene8, nullptr, &fbScene8) == VK_SUCCESS, "fbScene8 1920x1080");
+
+        VkImageView fbSmallViews8[2] = {smView8, smDpView8};
+        VkFramebufferCreateInfo fbciSmall8{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpScene8, 2, fbSmallViews8, 512, 512, 1};
+        VkFramebuffer fbSmall8 = VK_NULL_HANDLE;
+        CHECK(vkCreateFramebuffer(dev8, &fbciSmall8, nullptr, &fbSmall8) == VK_SUCCESS, "fbSmall8 512x512 on same rpScene8");
+
+        VkFramebufferCreateInfo fbciPres8{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpPres8, 1, &swView8, W, H, 1};
+        VkFramebuffer fbPres8 = VK_NULL_HANDLE;
+        CHECK(vkCreateFramebuffer(dev8, &fbciPres8, nullptr, &fbPres8) == VK_SUCCESS, "fbPres8 swapchain");
+
+        VkShaderModule vs8{}, fs8{};
+        VkShaderModuleCreateInfo vsci8{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vertSpv.size() * 4, vertSpv.data()};
+        VkShaderModuleCreateInfo fsci8{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fragSpv.size() * 4, fragSpv.data()};
+        vkCreateShaderModule(dev8, &vsci8, nullptr, &vs8);
+        vkCreateShaderModule(dev8, &fsci8, nullptr, &fs8);
+        VkPipelineLayoutCreateInfo plci8{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayout pl8{};
+        vkCreatePipelineLayout(dev8, &plci8, nullptr, &pl8);
+        VkPipelineShaderStageCreateInfo stg8[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs8, "main"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs8, "main"},
+        };
+        VkPipelineDepthStencilStateCreateInfo dss8 = dss;
+        dss8.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        VkPipelineColorBlendAttachmentState cba8 = cba;
+        cba8.blendEnable = VK_FALSE;
+        VkPipelineColorBlendStateCreateInfo cbs8{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0,
+                                                 VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba8};
+        VkGraphicsPipelineCreateInfo gpci8{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0,
+                                           2, stg8, &vis, &ias, nullptr, &vps, &rs, &ms, &dss8, &cbs8, &dyns, pl8, rpScene8, 0};
+        VkPipeline pipeScene8 = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(dev8, VK_NULL_HANDLE, 1, &gpci8, nullptr, &pipeScene8) == VK_SUCCESS &&
+              pipeScene8 != VK_NULL_HANDLE, "legacy rpScene8 pipeline patched");
+
+        VkCommandPool cp8{};
+        VkCommandPoolCreateInfo cpci8{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+        vkCreateCommandPool(dev8, &cpci8, nullptr, &cp8);
+        VkCommandBuffer cb8{};
+        VkCommandBufferAllocateInfo cbai8{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp8,
+                                          VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(dev8, &cbai8, &cb8);
+
+        const float eye8[3] = {0.0f, 1.2f, 0.0f};
+        const float hit8[3] = {0.0f, 1.2f, -2.0f};
+        const float gdir8[3] = {0.0f, 0.0f, -1.0f};
+        const float right8[3] = {1.0f, 0.0f, 0.0f}, up8[3] = {0.0f, 1.0f, 0.0f};
+        float scrO8[3]{}, axU8[3]{}, axV8[3]{};
+        sfBuildAnchoredScreenBasis(hit8, 0.5f, 0.5f, right8, 3.66f, up8, 2.06f, scrO8, axU8, axV8);
+
+        SfTheaterGazePacket pkt8{};
+        pkt8.magic = kSfTheaterGazeMagic;
+        pkt8.version = kSfTheaterGazeVersion;
+        pkt8.size = kSfTheaterGazeSize;
+        pkt8.appid = 1544360u;
+        pkt8.sessionNonce = nonce8;
+        pkt8.swapchainGeneration = 1ULL;
+        pkt8.renderWidth = W;
+        pkt8.renderHeight = H;
+        pkt8.flags = kSfTheaterRequiredActiveFlags;
+        pkt8.maxFragmentSize = 4u;
+        pkt8.gazeUV[0] = 0.5f;
+        pkt8.gazeUV[1] = 0.5f;
+        pkt8.cosFovea = sfCosDegClamped(15.0f);
+        pkt8.cosMid   = sfCosDegClamped(28.0f);
+        std::memcpy(pkt8.eyeOrigin, eye8, 12);
+        std::memcpy(pkt8.gazeDirection, gdir8, 12);
+        std::memcpy(pkt8.screenOrigin, scrO8, 12);
+        std::memcpy(pkt8.screenAxisU, axU8, 12);
+        std::memcpy(pkt8.screenAxisV, axV8, 12);
+        pkt8.contentRect[0] = 0.0f; pkt8.contentRect[1] = 0.0f;
+        pkt8.contentRect[2] = 1.0f; pkt8.contentRect[3] = 1.0f;
+
+        VkClearValue clears8[2]{};
+        clears8[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        clears8[1].depthStencil = {1.0f, 0};
+
+        for (int iter = 0; iter < 3; ++iter) {
+            VkCommandBufferBeginInfo bi8{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            vkBeginCommandBuffer(cb8, &bi8);
+
+            // (a) 512x512 portal/aux RT using rpScene8 -> MUST receive 1x1 neutral shading everywhere!
+            VkRenderPassBeginInfo rpbiSmall{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rpScene8, fbSmall8,
+                                            {{0, 0}, {512, 512}}, 2, clears8};
+            vkCmdBeginRenderPass(cb8, &rpbiSmall, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb8, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeScene8);
+            VkViewport vpSm{0, 0, 512.0f, 512.0f, 0, 1};
+            VkRect2D scSm{{0, 0}, {512, 512}};
+            vkCmdSetViewport(cb8, 0, 1, &vpSm);
+            vkCmdSetScissor(cb8, 0, 1, &scSm);
+            for (int dr = 0; dr < 24; ++dr) vkCmdDraw(cb8, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb8);
+
+            // (b) 1920x1080 3D scene RT using rpScene8 -> MUST receive foveated 1x1 center + coarse outer VRS!
+            VkRenderPassBeginInfo rpbiScene{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rpScene8, fbScene8,
+                                            {{0, 0}, {W, H}}, 2, clears8};
+            vkCmdBeginRenderPass(cb8, &rpbiScene, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb8, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeScene8);
+            VkViewport vpSc{0, 0, float(W), float(H), 0, 1};
+            VkRect2D scSc{{0, 0}, {W, H}};
+            vkCmdSetViewport(cb8, 0, 1, &vpSc);
+            vkCmdSetScissor(cb8, 0, 1, &scSc);
+            for (int dr = 0; dr < 32; ++dr) vkCmdDraw(cb8, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb8);
+
+            // (c) Swapchain presenter VkRenderPass (finalLayout = PRESENT_SRC_KHR) -> CmdEndRenderPass MUST draw cyan ring!
+            VkRenderPassBeginInfo rpbiPres{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rpPres8, fbPres8,
+                                           {{0, 0}, {W, H}}, 1, clears8};
+            vkCmdBeginRenderPass(cb8, &rpbiPres, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cb8);
+
+            VkImageMemoryBarrier toRb8{};
+            toRb8.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            toRb8.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            toRb8.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            toRb8.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            toRb8.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            toRb8.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toRb8.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toRb8.image = swImg8;
+            toRb8.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb8, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &toRb8);
+
+            VkBufferImageCopy bicSc{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+            VkBufferImageCopy bicSm{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {512, 512, 1}};
+            vkCmdCopyImageToBuffer(cb8, rtImg8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbScene8, 1, &bicSc);
+            vkCmdCopyImageToBuffer(cb8, smImg8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbSmall8, 1, &bicSm);
+            vkCmdCopyImageToBuffer(cb8, swImg8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbSwap8, 1, &bicSc);
+            vkEndCommandBuffer(cb8);
+
+            pkt8.sampleMonoNs = monoNs();
+            sfWriteTheaterGazePacket(shm8, pkt8);
+            VkSubmitInfo si8{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb8};
+            CHECK(vkQueueSubmit(q8, 1, &si8, VK_NULL_HANDLE) == VK_SUCCESS, "vk1.1 legacy submit");
+            vkQueueWaitIdle(q8);
+        }
+
+        const auto* pxScene8 = static_cast<const uint8_t*>(rbScenePtr8);
+        const auto* pxSmall8 = static_cast<const uint8_t*>(rbSmallPtr8);
+        const auto* pxSwap8  = static_cast<const uint8_t*>(rbSwapPtr8);
+        CHECK(pxScene8[(size_t(560) * W + 960) * 4 + 0] == 0, "legacy VkRenderPass scene center must be 1x1");
+        CHECK(pxScene8[(size_t(32) * W + 32) * 4 + 0] > 0, "legacy VkRenderPass scene corner must be coarse VRS");
+        CHECK(pxSmall8[(size_t(16) * 512 + 16) * 4 + 0] == 0 && pxSmall8[(size_t(496) * 512 + 496) * 4 + 0] == 0,
+              "legacy VkRenderPass 512x512 portal/aux RT must remain 100% neutral 1x1");
+        int cyan8 = 0;
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint8_t* p = pxSwap8 + (size_t(540) * W + x) * 4;
+            if (p[1] > 180 && p[2] > 200) ++cyan8;
+        }
+        CHECK(cyan8 >= 4, "legacy VkRenderPass PRESENT_SRC_KHR presenter must inject cyan Foveal HUD ring");
+
+        // 8b. 4x MSAA Legacy VkRenderPass + pResolveAttachments (Portal 2 default 4x MSAA!):
+        //     Even with max_fragment=4 requested, layer must auto-cap 4x MSAA VRS to 2x2 (2*2*4=16 <= 16),
+        //     producing 1x1 (R==0) in fovea and 2x2 (R==5, NOT 10!) in periphery after MSAA resolve!
+        {
+            auto mkMsaa8 = [&](VkSampleCountFlagBits sc, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+                               VkImage& im, VkDeviceMemory& mm, VkImageView& iv) {
+                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                     {W, H, 1}, 1, 1, sc, VK_IMAGE_TILING_OPTIMAL, u,
+                                     VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                vkCreateImage(dev8, &ci, nullptr, &im);
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(dev8, im, &mr);
+                uint32_t mt = findMemType(mp8, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+                vkAllocateMemory(dev8, &ma, nullptr, &mm);
+                vkBindImageMemory(dev8, im, mm, 0);
+                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D,
+                                          fmt, {}, {asp, 0, 1, 0, 1}};
+                vkCreateImageView(dev8, &vci, nullptr, &iv);
+            };
+            VkImage msCol8{}, msDp8{};
+            VkDeviceMemory msColMem8{}, msDpMem8{};
+            VkImageView msColView8{}, msDpView8{};
+            mkMsaa8(VK_SAMPLE_COUNT_4_BIT, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                    msCol8, msColMem8, msColView8);
+            mkMsaa8(VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, msDp8, msDpMem8, msDpView8);
+
+            VkAttachmentDescription msAtts[3]{};
+            msAtts[0] = sceneAtts[0];
+            msAtts[0].samples = VK_SAMPLE_COUNT_4_BIT;
+            msAtts[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            msAtts[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            msAtts[1] = sceneAtts[1];
+            msAtts[1].samples = VK_SAMPLE_COUNT_4_BIT;
+            msAtts[2] = sceneAtts[0]; // 1x resolve target -> TRANSFER_SRC_OPTIMAL
+            msAtts[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            msAtts[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+            VkAttachmentReference msResRef8{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription spMsaa8{};
+            spMsaa8.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            spMsaa8.colorAttachmentCount = 1;
+            spMsaa8.pColorAttachments = &colRef8;
+            spMsaa8.pResolveAttachments = &msResRef8;
+            spMsaa8.pDepthStencilAttachment = &dsRef8;
+            VkRenderPassCreateInfo rpciMsaa8{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 3, msAtts, 1, &spMsaa8, 0, nullptr};
+            VkRenderPass rpMsaa8 = VK_NULL_HANDLE;
+            CHECK(vkCreateRenderPass(dev8, &rpciMsaa8, nullptr, &rpMsaa8) == VK_SUCCESS, "vkCreateRenderPass 4x MSAA + resolve");
+
+            VkImageView fbMsViews8[3] = {msColView8, msDpView8, rtView8};
+            VkFramebufferCreateInfo fbciMsaa8{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpMsaa8, 3, fbMsViews8, W, H, 1};
+            VkFramebuffer fbMsaa8 = VK_NULL_HANDLE;
+            CHECK(vkCreateFramebuffer(dev8, &fbciMsaa8, nullptr, &fbMsaa8) == VK_SUCCESS, "fbMsaa8 4x MSAA");
+
+            VkPipelineMultisampleStateCreateInfo ms4 = ms;
+            ms4.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+            VkGraphicsPipelineCreateInfo gpciMsaa8 = gpci8;
+            gpciMsaa8.pMultisampleState = &ms4;
+            gpciMsaa8.renderPass = rpMsaa8;
+            VkPipeline pipeMsaa8 = VK_NULL_HANDLE;
+            CHECK(vkCreateGraphicsPipelines(dev8, VK_NULL_HANDLE, 1, &gpciMsaa8, nullptr, &pipeMsaa8) == VK_SUCCESS &&
+                  pipeMsaa8 != VK_NULL_HANDLE, "4x MSAA legacy pipeline patched");
+
+            VkClearValue msClears8[3]{};
+            msClears8[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            msClears8[1].depthStencil = {1.0f, 0};
+            std::memset(rbScenePtr8, 0xFF, VkDeviceSize(W) * H * 4);
+            for (int iter = 0; iter < 3; ++iter) {
+                VkCommandBufferBeginInfo bi8{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                vkBeginCommandBuffer(cb8, &bi8);
+                VkRenderPassBeginInfo rpbiMs{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rpMsaa8, fbMsaa8,
+                                             {{0, 0}, {W, H}}, 3, msClears8};
+                vkCmdBeginRenderPass(cb8, &rpbiMs, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(cb8, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeMsaa8);
+                VkViewport vpSc{0, 0, float(W), float(H), 0, 1};
+                VkRect2D scSc{{0, 0}, {W, H}};
+                vkCmdSetViewport(cb8, 0, 1, &vpSc);
+                vkCmdSetScissor(cb8, 0, 1, &scSc);
+                for (int dr = 0; dr < 32; ++dr) vkCmdDraw(cb8, 3, 1, 0, 0);
+                vkCmdEndRenderPass(cb8);
+                VkBufferImageCopy bicSc{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+                vkCmdCopyImageToBuffer(cb8, rtImg8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbScene8, 1, &bicSc);
+                vkEndCommandBuffer(cb8);
+
+                pkt8.sampleMonoNs = monoNs();
+                sfWriteTheaterGazePacket(shm8, pkt8);
+                VkSubmitInfo si8{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb8};
+                CHECK(vkQueueSubmit(q8, 1, &si8, VK_NULL_HANDLE) == VK_SUCCESS, "4x MSAA submit");
+                vkQueueWaitIdle(q8);
+            }
+            CHECK(pxScene8[(size_t(560) * W + 960) * 4 + 0] == 0, "4x MSAA scene center must be 1x1");
+            CHECK(pxScene8[(size_t(32) * W + 32) * 4 + 0] == 5, "4x MSAA scene corner must auto-cap to 2x2 (R==5)");
+
+            vkDestroyPipeline(dev8, pipeMsaa8, nullptr);
+            vkDestroyFramebuffer(dev8, fbMsaa8, nullptr);
+            vkDestroyRenderPass(dev8, rpMsaa8, nullptr);
+            vkDestroyImageView(dev8, msDpView8, nullptr);  vkDestroyImage(dev8, msDp8, nullptr);  vkFreeMemory(dev8, msDpMem8, nullptr);
+            vkDestroyImageView(dev8, msColView8, nullptr); vkDestroyImage(dev8, msCol8, nullptr); vkFreeMemory(dev8, msColMem8, nullptr);
+        }
+
+        munmap(shm8, sizeof(SfTheaterGazePacket));
+        close(gfd8);
+        vkDestroyCommandPool(dev8, cp8, nullptr);
+        vkDestroyPipeline(dev8, pipeScene8, nullptr);
+        vkDestroyPipelineLayout(dev8, pl8, nullptr);
+        vkDestroyShaderModule(dev8, vs8, nullptr);
+        vkDestroyShaderModule(dev8, fs8, nullptr);
+        vkDestroyFramebuffer(dev8, fbPres8, nullptr);
+        vkDestroyFramebuffer(dev8, fbSmall8, nullptr);
+        vkDestroyFramebuffer(dev8, fbScene8, nullptr);
+        vkDestroyRenderPass(dev8, rpPres8, nullptr);
+        vkDestroyRenderPass(dev8, rpScene8, nullptr);
+        vkDestroyBuffer(dev8, rbSwap8, nullptr);  vkFreeMemory(dev8, rbSwapMem8, nullptr);
+        vkDestroyBuffer(dev8, rbSmall8, nullptr); vkFreeMemory(dev8, rbSmallMem8, nullptr);
+        vkDestroyBuffer(dev8, rbScene8, nullptr); vkFreeMemory(dev8, rbSceneMem8, nullptr);
+        vkDestroyImageView(dev8, smDpView8, nullptr); vkDestroyImage(dev8, smDp8, nullptr); vkFreeMemory(dev8, smDpMem8, nullptr);
+        vkDestroyImageView(dev8, smView8, nullptr);   vkDestroyImage(dev8, smImg8, nullptr); vkFreeMemory(dev8, smMem8, nullptr);
+        vkDestroyImageView(dev8, dpView8, nullptr);   vkDestroyImage(dev8, dpImg8, nullptr); vkFreeMemory(dev8, dpMem8, nullptr);
+        vkDestroyImageView(dev8, rtView8, nullptr);   vkDestroyImage(dev8, rtImg8, nullptr); vkFreeMemory(dev8, rtMem8, nullptr);
+        vkDestroyImageView(dev8, swView8, nullptr);   vkDestroyImage(dev8, swImg8, nullptr); vkFreeMemory(dev8, swMem8, nullptr);
+        vkDestroyDevice(dev8, nullptr);
+        vkDestroyInstance(inst8, nullptr);
+    }
+
     char rmCmd[320];
     std::snprintf(rmCmd, sizeof(rmCmd), "rm -rf %s", testDir);
     (void)std::system(rmCmd);

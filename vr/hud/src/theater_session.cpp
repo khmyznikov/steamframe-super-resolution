@@ -517,14 +517,8 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
     }
 
     const float marginDeg = std::max(1.0f, std::min(12.0f, samp.protectionMarginDeg));
-    // When Theater Upscaler (`upscale != Stock`) is paired with a <= 900p base target, keep the 1x1 VRS foveal
-    // cone >= 15 deg (+ marginDeg) so vrcompositor's fsharp_2d pass reconstructs pure 1x1-shaded texels!
-    float effFoveaDeg = active_.cfg.foveaDeg;
-    if (active_.cfg.upscale != 0u && active_.height > 0u && active_.height <= 900u && effFoveaDeg < 15.0f) {
-        effFoveaDeg = 15.0f;
-    }
-    pkt.cosFovea = sfCosDegClamped(effFoveaDeg + marginDeg);
-    pkt.cosMid = sfCosDegClamped(std::max(effFoveaDeg + 9.0f, active_.cfg.midDeg) + marginDeg);
+    pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + marginDeg);
+    pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + marginDeg);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
     syncTheaterCompositorLease(nowMs, paths, samp.overlayVisible);

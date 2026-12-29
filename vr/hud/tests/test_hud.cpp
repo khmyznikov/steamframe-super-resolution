@@ -2036,6 +2036,33 @@ static void testFlatTheaterSessionAndUi() {
     }
     vr.theaterVisible = true;
     app.pollBackgroundAffinity(d.now + 580.0);
+
+    // Verify 720p (`height: 720`) + `upscale=2` strictly honors user `fovea_deg = 10.0` (never silently clamped to 15 deg)!
+    {
+        SfFlatConfig c10 = readFlatLiveConfig(p, 1544360);
+        c10.foveaDeg = 10.0f;
+        c10.upscale = SF_THEATER_UPSCALE_CRISP;
+        CHECK(writeFlatLiveConfig(p, 1544360, c10));
+        put(flatDir + "/session_9999_abcdef01.json",
+            "{\n"
+            "  \"schema\": 1,\n"
+            "  \"appid\": 1544360,\n"
+            "  \"pid\": 9999,\n"
+            "  \"nonce\": \"abcdef01\",\n"
+            "  \"swapchain_gen\": 3,\n"
+            "  \"width\": 1280,\n"
+            "  \"height\": 720,\n"
+            "  \"synthetic_test\": true\n"
+            "}\n");
+        app.pollBackgroundAffinity(d.now + 860.0);
+        std::string g720 = slurp(flatDir + "/gaze_abcdef01.bin");
+        if (g720.size() == sizeof(SfTheaterGazePacket)) {
+            SfTheaterGazePacket gp{};
+            std::memcpy(&gp, g720.data(), sizeof(gp));
+            // FakeBridge default protectionMarginDeg is 1.0 deg -> 10.0 + 1.0 = 11.0 deg (cos(11 deg) = 0.98163)
+            CHECK_NEAR(gp.cosFovea, sfCosDegClamped(11.0f), 1e-4);
+        }
+    }
     put(flatDir + "/status_abcdef01.json",
         "{\n"
         "  \"schema\": 1,\n"

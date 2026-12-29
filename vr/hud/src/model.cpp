@@ -56,7 +56,7 @@ static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
            k == "zerocopy" || k == "compfuse" || k == "compalgo" || k == "fxaa" || k == "affinity" || k == "fdm" ||
            k == "engine" || k == "msrtss" || k == "conserv" || k == "uclamp" || k == "watervrs" ||
-           k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+           k == "scenevrs" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
 std::string formatLiveIni(const LiveConfig& c) {
@@ -213,6 +213,12 @@ std::string HudPaths::hostVulkanFlatManifest() const {
                     : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
                                               : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
     return joinPath(dir, "VkLayer_SF_vr_flat_vrs.json");
+}
+std::string HudPaths::hostVulkanSceneVrsManifest() const {
+    std::string dir = !hostVulkanDir.empty() ? hostVulkanDir
+                    : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
+                                              : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
+    return joinPath(dir, "VkLayer_SF_vr_scene_vrs.json");
 }
 std::vector<std::string> HudPaths::steamvrSettingsCandidates() const {
     std::vector<std::string> out;
@@ -1196,7 +1202,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
-                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm) {
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm, bool enableSceneVrs) {
     if (runtime == GameRuntime::LeptonAndroid) {
         const char* fdmPrefix = enableFdm
             ? "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -1219,6 +1225,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
+    const char* sceneVrsPart = enableSceneVrs ? " SF_VR_ENABLE_SCENE_VRS=1" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
         std::string vkOptPart = enableVkOpt ? " SF_VR_ENABLE_VK_OPT=1" : "";
         std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
@@ -1228,16 +1235,16 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                     ? "FEX_PROFILESTATS=0 "
                                     : "";
         return strfmt(
-            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
             "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
-            paths.openvrShimHost().c_str(), vkOptPart.c_str(), engPart.c_str(), paths.sockHost().c_str(),
+            paths.openvrShimHost().c_str(), vkOptPart.c_str(), sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(),
             paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
             tasksetPrefix, boostSuffix);
     }
     return strfmt(
-        "SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
+        "SF_VR_ENABLE_OPENXR=1%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
         "SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
-        paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
+        sceneVrsPart, paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
         boostSuffix);
 }
 
@@ -1750,6 +1757,28 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         vkManifest.set("file_format_version", Json::string("1.0.0"));
         vkManifest.set("layer", vkLayer);
         if (!writeFileAtomic(paths.hostVulkanFlatManifest(), vkManifest.dump(2) + "\n", 0644, &err)) {
+            r.error = err;
+            return r;
+        }
+        Json scDisEnv = Json::object();
+        scDisEnv.set("SF_VR_DISABLE_SCENE_VRS", Json::string("1"));
+        scDisEnv.set("SF_VR_ENABLE_FLAT_VRS", Json::string("1"));
+        Json scEnEnv = Json::object();
+        scEnEnv.set("SF_VR_ENABLE_SCENE_VRS", Json::string("1"));
+        Json scLayer = Json::object();
+        scLayer.set("name", Json::string("VK_LAYER_SF_vr_scene_vrs"));
+        scLayer.set("type", Json::string("GLOBAL"));
+        scLayer.set("library_path", Json::string(paths.vkFlatVrsSoHost()));
+        scLayer.set("api_version", Json::string("1.3.268"));
+        scLayer.set("implementation_version", Json::string("1"));
+        scLayer.set("description", Json::string("Steam Frame Stereo VR Eye-Tracked Scene Variable Rate Shading Layer"));
+        scLayer.set("enable_environment", scEnEnv);
+        scLayer.set("disable_environment", scDisEnv);
+        scLayer.set("functions", funcs);
+        Json scManifest = Json::object();
+        scManifest.set("file_format_version", Json::string("1.0.0"));
+        scManifest.set("layer", scLayer);
+        if (!writeFileAtomic(paths.hostVulkanSceneVrsManifest(), scManifest.dump(2) + "\n", 0644, &err)) {
             r.error = err;
             return r;
         }

@@ -1,0 +1,22 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_SF_vr_scene_vrs",
+    "type": "GLOBAL",
+    "library_path": "./libVkLayer_SF_vr_flat_vrs.so",
+    "api_version": "1.3.268",
+    "implementation_version": "1",
+    "description": "Steam Frame Stereo VR Eye-Tracked Scene Variable Rate Shading Layer",
+    "enable_environment": {
+      "SF_VR_ENABLE_SCENE_VRS": "1"
+    },
+    "disable_environment": {
+      "SF_VR_DISABLE_SCENE_VRS": "1",
+      "SF_VR_ENABLE_FLAT_VRS": "1"
+    },
+    "functions": {
+      "vkGetInstanceProcAddr": "sf_flat_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "sf_flat_GetDeviceProcAddr"
+    }
+  }
+}

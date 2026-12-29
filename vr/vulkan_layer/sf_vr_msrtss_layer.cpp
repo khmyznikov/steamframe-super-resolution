@@ -2356,9 +2356,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
     VkSampleCountFlagBits appSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleMask appMask = 0x1u;
     VkExtent2D restoreFragSize = kDefaultVrs1x1;
+    const char* sceneVrsEnv = getenv("SF_VR_ENABLE_SCENE_VRS");
+    const VkFragmentShadingRateCombinerOpKHR defaultAttOp =
+        (sceneVrsEnv && strcmp(sceneVrsEnv, "1") == 0)
+            ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR
+            : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     VkFragmentShadingRateCombinerOpKHR restoreCombinerOps[2] = {
         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+        defaultAttOp
     };
     {
         LockGuard lk(gLock);

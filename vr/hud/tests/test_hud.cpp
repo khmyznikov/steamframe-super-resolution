@@ -2525,6 +2525,92 @@ static void testEyeTrackingLogUsercalUnpoison() {
     CHECK(!st.hmdOffSeen);
 }
 
+static void testVrSceneVrsStagingAndUi() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
+    put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_msrtss.so", "vk_msrtss");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_compositor.so", "vk_comp");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_flat_vrs.so", "vk_flat_and_scene_vrs");
+    mkdirs(p.steamRoot + "/androidarm64");
+
+    // Add a Proton OpenVR game (629730) and a Host OpenXR game (1592190) alongside Source HL2VR (658920)
+    std::string sa = p.steamRoot + "/steamapps";
+    put(sa + "/appmanifest_629730.acf",
+        "\"AppState\"\n{\n\t\"appid\"\t\"629730\"\n\t\"name\"\t\"Blade and Sorcery\"\n\t\"installdir\"\t\"BladeAndSorcery\"\n}\n");
+    mkdirs(sa + "/common/BladeAndSorcery/BladeAndSorcery_Data/Plugins/x86_64");
+    put(sa + "/common/BladeAndSorcery/BladeAndSorcery.exe", "pe");
+    put(sa + "/common/BladeAndSorcery/BladeAndSorcery_Data/Plugins/x86_64/openvr_api.dll", "dll");
+
+    put(sa + "/appmanifest_1592190.acf",
+        "\"AppState\"\n{\n\t\"appid\"\t\"1592190\"\n\t\"name\"\t\"BONELAB\"\n\t\"installdir\"\t\"BONELAB\"\n}\n");
+    mkdirs(sa + "/common/BONELAB/BONELAB_Steam_Windows64_Data/Plugins/x86_64");
+    put(sa + "/common/BONELAB/BONELAB_Steam_Windows64.exe", "pe");
+    put(sa + "/common/BONELAB/BONELAB_Steam_Windows64_Data/Plugins/x86_64/openxr_loader.dll", "dll");
+
+    StageResult sr = ensureLayersStaged(p);
+    CHECK(sr.error.empty() && sr.flatVrsLayer);
+    CHECK(fileExists(p.hostVulkanSceneVrsManifest()));
+    std::string scJson = slurp(p.hostVulkanSceneVrsManifest());
+    CHECK(scJson.find("VK_LAYER_SF_vr_scene_vrs") != std::string::npos);
+    CHECK(scJson.find("SF_VR_ENABLE_SCENE_VRS") != std::string::npos);
+    CHECK(scJson.find("SF_VR_ENABLE_FLAT_VRS") != std::string::npos);
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    lo.opts[629730] = "-vrmode openvr %command%";
+    lo.opts[1592190] = "%command%";
+
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, &vr, &lo, /*asyncJobs=*/false);
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+
+    // 1. Proton OpenVR (629730): default scenevrs=0 omits SF_VR_ENABLE_SCENE_VRS=1;
+    //    clicking Scene VRS `2x2 Bal` writes `scenevrs=1` AND injects `SF_VR_ENABLE_SCENE_VRS=1`;
+    //    disabling Upscaler restores exact `-vrmode openvr %command%` (`--verify-stock` PASS)!
+    app.selectApp(629730);
+    app.setEnabled(true);
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") == std::string::npos);
+    CHECK(findWidget(ui, "game.scenevrs.1").w > 0);
+    CHECK(d.click("game.scenevrs.1"));
+    app.waitJobs();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(629730))).getExtraInt("scenevrs", 0), 1);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    CHECK(d.click("game.scenevrs.0"));
+    app.waitJobs();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(629730))).getExtraInt("scenevrs", 0), 0);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") == std::string::npos);
+    CHECK(d.click("game.scenevrs.2"));
+    app.waitJobs();
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[629730], std::string("-vrmode openvr %command%"));
+    std::string stockRep;
+    CHECK(verifyAppStockState(p, 629730, stockRep));
+
+    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` and restores stock cleanly
+    app.selectApp(1592190);
+    app.setEnabled(true);
+    app.waitJobs();
+    app.setSceneVrs(2);
+    app.waitJobs();
+    CHECK(lo.opts[1592190].find("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[1592190], std::string("%command%"));
+    CHECK(verifyAppStockState(p, 1592190, stockRep));
+}
+
 int main() {
     struct {
         const char* name;
@@ -2549,6 +2635,7 @@ int main() {
         {"theater_geometry_reset", testTheaterGeometryAndReset},
         {"settings_autostart_updater", testSettingsAutoStartUnloadAndUpdater},
         {"eyetracking_log_unpoison", testEyeTrackingLogUsercalUnpoison},
+        {"vr_scene_vrs_staging_ui", testVrSceneVrsStagingAndUi},
     };
     for (auto& t : tests) {
         int before = gFailures;

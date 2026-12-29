@@ -180,6 +180,7 @@ struct HudPaths {
     std::string hostVulkanImplicitManifest() const;
     std::string hostVulkanCompositorManifest() const;
     std::string hostVulkanFlatManifest() const;
+    std::string hostVulkanSceneVrsManifest() const;
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
@@ -344,7 +345,8 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime);
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost);
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
-                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false);
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false,
+                               bool enableSceneVrs = false);
 bool launchOptionsEnabled(const std::string& opts);
 bool hasAnySrlLaunchMarker(const std::string& opts);
 std::string stripSrlLaunchOptions(const std::string& opts);

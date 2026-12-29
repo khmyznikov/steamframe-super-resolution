@@ -124,6 +124,7 @@ public:
     void setEnabled(bool enable);
     void setCpuAffinity(bool enable);
     void setFdm(bool enable);
+    void setSceneVrs(int mode);
     void setPerfOverlay(bool enable);
     bool perfOverlayEnabled() const { return perfOverlay_; }
     // Samples telemetry at 4 Hz (250 ms) for the in-game bottom-center perf bar; returns true when redrawn needed.

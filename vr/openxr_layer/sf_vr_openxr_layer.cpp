@@ -20,6 +20,9 @@
 #include "../core/version.h"
 #include "../include/openxr_min.h"
 #include "../include/sf_vr_proto.h"
+#ifndef SF_ANDROID_BIONIC
+#include "../include/sf_vr_shared_gaze.h"
+#endif
 #include "../shaders/sgsr1_calm_gles.h"
 #if defined(SF_ENABLE_NPU_PROTOTYPE)
 #include "pack_eye_s2d4_u8_spv.h"
@@ -500,6 +503,66 @@ static InstanceData   gInstances[kMaxInstances];
 static SessionData    gSessions[kMaxSessions];
 static SwapchainData  gSwapchains[kMaxSwapchains];
 static SfVrLayerStats gStats = {};
+
+#ifndef SF_ANDROID_BIONIC
+static SfVrSharedGazeState gOxrSharedGaze = {
+    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f,
+    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}
+};
+
+__attribute__((constructor))
+static void initOxrSharedGazeEnv() {
+    char addrBuf[32] = {};
+    snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gOxrSharedGaze)));
+    setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+}
+
+static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {
+    float uvX[2] = {0.5f, 0.5f};
+    float uvY[2] = {0.5f, 0.5f};
+    float radFrac = 0.28f;
+    uint8_t etActive = 0u, etHw = 0u, flags = 0u;
+    if (sd) {
+        for (int e = 0; e < 2; ++e) {
+            float nx = sd->gaze.gazeNdc[e][0];
+            float ny = sd->gaze.gazeNdc[e][1];
+            if (nx < -1.0f) nx = -1.0f; else if (nx > 1.0f) nx = 1.0f;
+            if (ny < -1.0f) ny = -1.0f; else if (ny > 1.0f) ny = 1.0f;
+            uvX[e] = 0.5f + 0.5f * nx;
+            uvY[e] = 0.5f - 0.5f * ny;
+        }
+        radFrac = (0.5f * static_cast<float>((sd->foveatedRoiLowPx / 4) * 4) * 1.25f) / 1536.0f
+                  + ((sd->eyeTrackMode == 1) ? (0.5f * sd->gazeProtectTanBonus) : 0.0f);
+        if (radFrac < 0.12f) radFrac = 0.12f;
+        if (radFrac > 0.75f) radFrac = 0.75f;
+        etActive = sd->gaze.active ? 1u : 0u;
+        etHw = sd->gaze.hwValid ? 1u : 0u;
+        if (sd->gazeForceNeutral) flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
+    }
+    uint32_t rw = id.scaledRecW > 0u ? id.scaledRecW : id.origRecW;
+    uint32_t rh = id.scaledRecH > 0u ? id.scaledRecH : id.origRecH;
+    uint16_t ew16 = (rw > 65535u) ? 65535u : static_cast<uint16_t>(rw);
+    uint16_t eh16 = (rh > 65535u) ? 65535u : static_cast<uint16_t>(rh);
+    uint64_t tsNs = nowMonoNs();
+
+    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store(&gOxrSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
+    __atomic_store(&gOxrSharedGaze.srcUvX[1], &uvX[1], __ATOMIC_RELAXED);
+    __atomic_store(&gOxrSharedGaze.srcUvY[0], &uvY[0], __ATOMIC_RELAXED);
+    __atomic_store(&gOxrSharedGaze.srcUvY[1], &uvY[1], __ATOMIC_RELAXED);
+    __atomic_store(&gOxrSharedGaze.roiRadiusFrac, &radFrac, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeTrackActive, etActive, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeTrackHwValid, etHw, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.flags, flags, __ATOMIC_RELAXED);
+    __atomic_store(&gOxrSharedGaze.sampleMonoNs, &tsNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.frameIndex, frameIdx, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+}
+#endif
 
 static InstanceData* findInstance(XrInstance inst) {
     for (uint32_t i = 0; i < kMaxInstances; i++) {
@@ -2610,6 +2673,9 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
                 id->origRecH = origH0;
                 id->scaledRecW = views[0].recommendedImageRectWidth;
                 id->scaledRecH = views[0].recommendedImageRectHeight;
+#ifndef SF_ANDROID_BIONIC
+                publishOxrSharedGaze(*id, nullptr, 0u);
+#endif
             }
         }
         // Log only once on initial enumeration or if runtime recommended dimensions change (UE4 polls this 2x/frame)
@@ -3588,6 +3654,9 @@ static void updateSessionEyeGaze(const InstanceData& id, XrSession session, Sess
     }
     sd.gaze.updateFrame(sd.eyeTrackMode, hwOk, rawL, rawR,
                         sd.synthGazeX, sd.synthGazeY, sd.eyeGeom);
+#ifndef SF_ANDROID_BIONIC
+    publishOxrSharedGaze(id, &sd, static_cast<uint32_t>(gStats.frames + 1u));
+#endif
 }
 
 static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
@@ -3610,7 +3679,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         sdPtr->lastUsedGlDirect = false;
         sdPtr->lastUsedVkDirect = false;
         sdPtr->lastGpuUpscaleMs = 0.0;
-        if (sdPtr->dispMode == DISP_PASSTHRU && sdPtr->eyeTrackMode != 0) {
+        if (sdPtr->dispMode == DISP_PASSTHRU) {
             updateSessionEyeGaze(id, session, *sdPtr);
         }
         XrResult passthruRes = id.nextEndFrame(session, frameEndInfo);

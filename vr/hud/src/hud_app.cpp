@@ -920,7 +920,11 @@ static std::string buildAppLaunchOpts(const HudPaths& paths, uint32_t appid, Gam
                        (live.getExtraInt("msrtss", 0) >= 2 ||
                         (engineProfile == SF_ENGINE_SOURCE_DXVK9 && live.getExtraInt("alphass", 1) != 0));
     bool enableFdm = (runtime == GameRuntime::LeptonAndroid) && (fdm || live.getExtraInt("fdm", 0) != 0);
-    return buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost, enableVkOpt, engineProfile, enableFdm);
+    int diskSceneVrs = appid ? readLiveConfig(paths, appid).getExtraInt("scenevrs", 0) : 0;
+    int sceneVrs = live.getExtraInt("scenevrs", diskSceneVrs);
+    bool enableSceneVrs = (runtime == GameRuntime::OpenVrLegacy || runtime == GameRuntime::HostProton) && (sceneVrs > 0);
+    return buildLaunchOptions(paths, appid, runtime, cpuAffinity, gameBoost, enableVkOpt, engineProfile, enableFdm,
+                              enableSceneVrs);
 }
 
 void HudApp::applyPreset(int index) {
@@ -1343,6 +1347,56 @@ void HudApp::setFdm(bool enable) {
             setStatus(StatusLine::Ok,
                       enable ? "Hardware FDM ON \xC2\xB7 Eye-tracked Adreno FDM active on next launch"
                              : "Hardware FDM OFF \xC2\xB7 Full-rate peripheral shading on next launch");
+        });
+    });
+}
+
+void HudApp::setSceneVrs(int mode) {
+    GameInfo* g = findGame(selected_);
+    if (!g || (g->runtime != GameRuntime::OpenVrLegacy && g->runtime != GameRuntime::HostProton)) return;
+    if (!requireUpscalerEnabled()) return;
+    mode = std::max(0, std::min(2, mode));
+
+    LiveConfig c = live_;
+    c.setExtra("scenevrs", std::to_string(mode));
+    setLive(c, true);
+
+    HudPaths paths = paths_;
+    uint32_t appid = g->appid;
+    GameRuntime runtime = g->runtime;
+    SfEngineProfile engProf = g->engineProfile;
+    bool layerEnabled = g->enabled;
+    bool cpuAffinity = g->cpuAffinity;
+    bool fdm = g->fdm;
+    bool gameBoost = g->supportsBoostCfg && g->gameBoost;
+    LiveConfig liveSnap = live_;
+    LaunchOptionsClient* lo = lo_;
+    post([this, paths, appid, runtime, engProf, layerEnabled, cpuAffinity, fdm, gameBoost, mode, liveSnap, lo] {
+        std::string verified, loErr;
+        bool updatedLo = false;
+        if (layerEnabled && lo) {
+            ProfilesDb db(paths.profilesJson());
+            db.load();
+            std::string cur;
+            std::string newOpts = buildAppLaunchOpts(paths, appid, runtime, engProf, cpuAffinity, gameBoost, fdm, liveSnap);
+            if (lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verified, loErr)) {
+                db.recordEnabled(appid, cur, newOpts);
+                db.save(nullptr);
+                updatedLo = true;
+            }
+        }
+        postResult([this, appid, mode, updatedLo, verified] {
+            db_.load();
+            if (updatedLo) {
+                if (GameInfo* game = findGame(appid)) {
+                    game->launchOptions = verified;
+                    game->launchOptionsKnown = true;
+                }
+            }
+            const char* lbl = (mode == 2) ? "Scene VRS 4x4 Perf \xC2\xB7 Eye-tracked 1x1/2x2/4x4 peripheral shading"
+                            : (mode == 1) ? "Scene VRS 2x2 Bal \xC2\xB7 Eye-tracked 1x1/2x1/2x2 peripheral shading"
+                                          : "Scene VRS Off \xC2\xB7 Full 1x1 scene shading";
+            setStatus(StatusLine::Ok, lbl);
         });
     });
 }
@@ -2694,7 +2748,12 @@ float HudApp::nextLaunchCardHeight() const {
     const GameInfo* g = selectedGame();
     float h = 42.0f + 46.0f;             // Render size row
     if (selected_ != 0) h += 54.0f;      // Display res + Hz row (per-game SteamVR setting)
-    if (g != nullptr && g->supported()) h += 61.0f;  // Per-platform optimization row (FDM on Lepton / Affinity + Boost on Host)
+    if (g != nullptr && g->supported()) {
+        h += 61.0f;                      // Per-platform optimization row (FDM on Lepton / Affinity + Scene VRS or Boost on Host)
+        if (g->runtime != GameRuntime::LeptonAndroid && g->supportsBoostCfg) {
+            h += 50.0f;                  // Extra Scene VRS row beneath Affinity + Boost on Source titles
+        }
+    }
     return h + 14.0f;
 }
 
@@ -3023,17 +3082,40 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         return;
     }
 
+    static const char* kSceneVrsTipTitle = "Stereo Eye-Tracked Scene VRS";
+    static const char* kSceneVrsTipBody =
+        "Injects Adreno 750 8x8 hardware Fragment Shading Rate maps into 3D VR eye passes driven by real-time "
+        "stereo eye tracking. Keeps your fovea at 1x1 native shading while shading peripheral 3D geometry at "
+        "2x1/2x2 (Bal) or 2x2/4x4 (Perf). Pairs with 1-Pass Fuse for higher render_px clarity or lower GPU power.";
+    int sceneVrsSel = std::max(0, std::min(2, live_.getExtraInt("scenevrs", 0)));
+
     if (!g->supportsBoostCfg) {
-        rowLabelInfo(ui, "game.affinity.info", Rect{r.x + x0, y, lw, optH}, "CPU Affinity", "CPU Affinity Fix",
+        float leftW = 282.0f;
+        float ax = r.x + x0;
+        rowLabelInfo(ui, "game.affinity.info", Rect{ax, y, leftW - 70.0f, optH}, "CPU Affinity", "CPU Affinity Fix",
                      "Pins the game main thread to Cortex-X4 Prime (CPU 7) and balances critical render & DXVK "
                      "threads across Cortex-A720 cores (CPU 2\xE2\x80\x93" "6) while steering around softapmanager.");
         bool affOn = g->cpuAffinity;
-        Rect affSw{r.x + x0 + lw, y + (optH - 34) * 0.5f, 62, 34};
+        Rect affSw{ax + leftW - 62, y + (optH - 34) * 0.5f, 62, 34};
+        ui.dl.textIn(ui.font, Rect{ax + 150, y, affSw.x - (ax + 150) - 8, optH}, kSmall,
+                     affOn ? t.good : t.faint, affOn ? "A720" : "Off", Align::Right, 0.2f);
         if (toggle(ui, "game.affinity", affSw, affOn, !enableBusy_ && !launchBusy_)) {
             setCpuAffinity(!affOn);
         }
-        ui.dl.textIn(ui.font, Rect{affSw.right() + 12, y, 280, optH}, kSmall, affOn ? t.good : t.dim,
-                     affOn ? "Prime CPU 7 + A720 Render Pool" : "Off (Default OS Scheduling)", Align::Left, 0.2f);
+
+        float divX = ax + leftW + 12;
+        ui.dl.rrect(Rect{divX - 0.5f, y + 8, 1, optH - 16}, 0.5f, withAlpha(t.stroke, 0.8f));
+
+        float bx = divX + 12;
+        float rightW = (r.x + x0 + innerW) - bx;
+        rowLabelInfo(ui, "game.scenevrs.info", Rect{bx, y, 132.0f, optH}, "Scene VRS",
+                     kSceneVrsTipTitle, kSceneVrsTipBody);
+        float vrsTw = ui.font.measure("Scene VRS", kBody);
+        float segX = bx + vrsTw + 42.0f;
+        Rect vrsSeg{segX, y + 3, (bx + rightW) - segX, optH - 6};
+        int vi = segmented(ui, "game.scenevrs", vrsSeg, {"Off", "2x2 Bal", "4x4 Perf"}, sceneVrsSel,
+                           !enableBusy_ && !launchBusy_);
+        if (vi >= 0) setSceneVrs(vi);
         return;
     }
 
@@ -3067,6 +3149,14 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     if (bi >= 0) {
         setGameBoostPreset(static_cast<GameBoostPreset>(bi));
     }
+
+    y += optH + 6.0f;
+    rowLabelInfo(ui, "game.scenevrs.info", Rect{r.x + x0, y, lw, optH}, "Scene VRS",
+                 kSceneVrsTipTitle, kSceneVrsTipBody);
+    Rect vrsSeg{r.x + x0 + lw, y + 3, std::min(380.0f, cw), optH - 6};
+    int vi = segmented(ui, "game.scenevrs", vrsSeg, {"Off", "2x2 Bal", "4x4 Perf"}, sceneVrsSel,
+                       !enableBusy_ && !launchBusy_);
+    if (vi >= 0) setSceneVrs(vi);
 }
 
 void HudApp::drawToast(Ui& ui) {

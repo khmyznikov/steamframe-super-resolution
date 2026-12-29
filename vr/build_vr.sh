@@ -163,12 +163,13 @@ cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_v
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
 
-# 3e. Compile freestanding SteamVR Theater Eye-Tracked Attachment VRS Vulkan layer for flat games
+# 3e. Compile freestanding SteamVR Theater & Stereo VR Scene Eye-Tracked Attachment VRS Vulkan layer
 "$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_flat_vrs_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_flat_vrs.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_flat_vrs.json" "$OUT_DIR/VkLayer_SF_vr_flat_vrs.json"
+cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_scene_vrs.json" "$OUT_DIR/VkLayer_SF_vr_scene_vrs.json"
 
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer (against Lepton rootfs on-device,
 #    or exact Bionic ELF64 versioned stubs when building release bundles in CI)

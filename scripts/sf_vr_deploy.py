@@ -215,6 +215,7 @@ if [ -d "$HOME/.local/share/sf-vr-hud/layers" ]; then
   atomic_install ./build/VkLayer_SF_vr_compositor.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_compositor.json" 644
   atomic_install ./build/libVkLayer_SF_vr_flat_vrs.so "$HOME/.local/share/sf-vr-hud/layers/libVkLayer_SF_vr_flat_vrs.so" 755
   atomic_install ./build/VkLayer_SF_vr_flat_vrs.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_flat_vrs.json" 644
+  atomic_install ./build/VkLayer_SF_vr_scene_vrs.json "$HOME/.local/share/sf-vr-hud/layers/VkLayer_SF_vr_scene_vrs.json" 644
 fi
 rm -f "$HOME/.local/share/sf-vr-hud/VERSION"
 

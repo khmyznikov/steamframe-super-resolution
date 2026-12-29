@@ -74,6 +74,7 @@ enum SfLiveSeenBit : uint32_t {
     SF_SEEN_JITTER_SY   = 1u << 19,
     SF_SEEN_JITTER_OFF  = 1u << 20,
     SF_SEEN_ENGINE      = 1u << 21,
+    SF_SEEN_SCENEVRS    = 1u << 22,
 };
 
 struct SfLiveConfig {
@@ -101,6 +102,7 @@ struct SfLiveConfig {
     float    jitterSignY    = 0.0f;
     int32_t  jitterRingOff  = 0;
     int32_t  engineProfile  = SF_ENGINE_GENERIC;
+    int32_t  sceneVrs       = 0;   // 0 = Off, 1 = 2x2 Balanced (1x1->2x1->2x2), 2 = 4x4 Perf (1x1->2x2->4x4)
 };
 
 static inline bool sfStrEq(const char* a, const char* b) {
@@ -391,6 +393,10 @@ static inline void sfParseLiveIniBuffer(
             } else if (sfStrStartsWith(p, "engine=")) {
                 cfg.engineProfile = sfParseEngineProfile(p + 7);
                 cfg.seenMask |= SF_SEEN_ENGINE;
+            } else if (sfStrStartsWith(p, "scenevrs=")) {
+                int32_t sv = sfParseInt(p + 9);
+                cfg.sceneVrs = (sv >= 2) ? 2 : ((sv >= 1) ? 1 : 0);
+                cfg.seenMask |= SF_SEEN_SCENEVRS;
             }
         }
         p = (*end) ? (end + 1) : end;

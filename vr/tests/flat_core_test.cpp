@@ -183,12 +183,22 @@ int main() {
         CHECK(stCoarse.tiles1x1 == 0u && stCoarse.tiles2x2 == stOff.totalTiles && stCoarse.tiles4x4 == 0u);
     }
 
-    // 7. Flat config INI parser
-    const char* ini = "version=1\nenabled=1\nmode=theater_vrs\neyetrack=1\nfovea_deg=16.5\nmid_deg=30\nmax_fragment=4\ndebug=1\n";
+    // 7. Flat config INI parser (including fps_limit=0/30..120 clamping)
+    const char* ini = "version=1\nenabled=1\nmode=theater_vrs\neyetrack=1\nfovea_deg=16.5\nmid_deg=30\nmax_fragment=4\nfps_limit=60\ndebug=1\n";
     SfFlatConfig cfg{};
     sfParseFlatConfigIni(ini, std::strlen(ini), cfg);
     CHECK(cfg.enabled && cfg.mode == SF_FLAT_MODE_THEATER_VRS && cfg.eyetrack && cfg.debug);
-    CHECK(std::fabs(cfg.foveaDeg - 16.5f) < 1e-4f && std::fabs(cfg.midDeg - 30.0f) < 1e-4f && cfg.maxFragment == 4u);
+    CHECK(std::fabs(cfg.foveaDeg - 16.5f) < 1e-4f && std::fabs(cfg.midDeg - 30.0f) < 1e-4f &&
+          cfg.maxFragment == 4u && cfg.fpsLimit == 60u);
+    {
+        SfFlatConfig cLow{}, cOff{};
+        const char* iniLow = "fps_limit=5\n";
+        const char* iniOff = "fps_limit=0\n";
+        sfParseFlatConfigIni(iniLow, std::strlen(iniLow), cLow);
+        sfParseFlatConfigIni(iniOff, std::strlen(iniOff), cOff);
+        CHECK(cLow.fpsLimit == 15u);
+        CHECK(cOff.fpsLimit == 0u);
+    }
 
     // 8. Tear-free PROT_READ `/dev/shm/eye-server.mmap` protocol + Usercal-poisoning invariance + Observability gates
     {

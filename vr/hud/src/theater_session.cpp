@@ -39,6 +39,7 @@ std::string formatFlatLiveIni(const SfFlatConfig& c) {
         "fovea_deg=%.1f\n"
         "mid_deg=%.1f\n"
         "max_fragment=%u\n"
+        "fps_limit=%u\n"
         "debug=%d\n",
         c.version,
         c.enabled ? 1 : 0,
@@ -47,6 +48,7 @@ std::string formatFlatLiveIni(const SfFlatConfig& c) {
         static_cast<double>(c.foveaDeg),
         static_cast<double>(c.midDeg),
         c.maxFragment >= 4u ? 4u : 2u,
+        c.fpsLimit,
         c.debug ? 1 : 0);
 }
 
@@ -123,6 +125,7 @@ FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid)
         out.rateW = static_cast<uint32_t>(ri.at(0).asNumber(0));
         out.rateH = static_cast<uint32_t>(ri.at(1).asNumber(0));
     }
+    out.fpsLimit = static_cast<uint32_t>(j.get("fps_limit").asNumber(0));
     out.presentFps = j.get("present_fps").asNumber(0.0);
     out.gpuMs = j.get("gpu_ms").asNumber(0.0);
     out.gazeAgeMs = j.get("gaze_age_ms").asNumber(0.0);

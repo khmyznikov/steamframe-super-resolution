@@ -21,6 +21,7 @@ struct SfFlatConfig {
     float      foveaDeg    = 13.0f;
     float      midDeg      = 24.0f;
     uint32_t   maxFragment = 2u;   // 2 = Balanced (1x1 -> 2x1 -> 2x2), 4 = Experimental Perf (1x1 -> 2x2 -> 4x4)
+    uint32_t   fpsLimit    = 0u;   // 0 = Off/Unlimited (headset VSync), or 30..120 FPS Theater swapchain cap
     bool       debug       = false;
 };
 
@@ -92,6 +93,10 @@ static inline void sfClampFlatConfig(SfFlatConfig& c) {
     if (c.midDeg < c.foveaDeg + 4.0f) c.midDeg = c.foveaDeg + 4.0f;
     if (c.midDeg > 55.0f) c.midDeg = 55.0f;
     c.maxFragment = (c.maxFragment >= 4u) ? 4u : 2u;
+    if (c.fpsLimit != 0u) {
+        if (c.fpsLimit < 15u) c.fpsLimit = 15u;
+        if (c.fpsLimit > 240u) c.fpsLimit = 240u;
+    }
 }
 
 static inline void sfParseFlatConfigIni(const char* buf, size_t len, SfFlatConfig& cfg) {
@@ -130,6 +135,8 @@ static inline void sfParseFlatConfigIni(const char* buf, size_t len, SfFlatConfi
                     cfg.debug = (uv != 0u);
                 } else if (sfFlatStrEq(k, kn, "max_fragment") && sfFlatParseUint(v, vn, uv)) {
                     cfg.maxFragment = uv;
+                } else if (sfFlatStrEq(k, kn, "fps_limit") && sfFlatParseUint(v, vn, uv)) {
+                    cfg.fpsLimit = uv;
                 } else if (sfFlatStrEq(k, kn, "fovea_deg") && sfFlatParseFloat(v, vn, fv)) {
                     cfg.foveaDeg = fv;
                 } else if (sfFlatStrEq(k, kn, "mid_deg") && sfFlatParseFloat(v, vn, fv)) {

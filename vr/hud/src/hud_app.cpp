@@ -2149,9 +2149,13 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
 
     const bool flatActive = (activeAppId_ == 0u) && flatTelem_.valid && flatTelem_.ageSec < 3.5 && flatTelem_.swapW > 0u;
     double hzRef = displayHz_ > 1.0f ? static_cast<double>(displayHz_) : 90.0;
-    if (flatActive && flatTelem_.presentFps > 1.0) {
-        // Snap flat frame-time graph reference to nearest standard game cap (60 / 90 / 120 Hz)
-        hzRef = (flatTelem_.presentFps < 70.0) ? 60.0 : (flatTelem_.presentFps < 102.0 ? 90.0 : 120.0);
+    if (flatActive) {
+        if (flatTelem_.fpsLimit >= 15u) {
+            hzRef = static_cast<double>(flatTelem_.fpsLimit);
+        } else if (flatTelem_.presentFps > 1.0) {
+            // Snap flat frame-time graph reference to nearest standard game cap (60 / 90 / 120 Hz)
+            hzRef = (flatTelem_.presentFps < 70.0) ? 60.0 : (flatTelem_.presentFps < 102.0 ? 90.0 : 120.0);
+        }
     }
     double budgetMs = 1000.0 / hzRef;
     const CompositorRates& rt = perfRates_.valid ? perfRates_ : rates_;
@@ -2220,7 +2224,8 @@ void HudApp::drawPerfOverlay(DrawList& dl, const FontAtlas& font, float width, f
                             : flatTelem_.cov2x2 > 0.01 ? "VRS 2x2"
                                                        : "VRS 1x1";
         subLine = strfmt("%ux%u %s", flatTelem_.swapW, flatTelem_.swapH, tierLbl);
-        if (std::isfinite(hw_.gpuW)) subLine += strfmt("  \xC2\xB7  GPU %.2fW", hw_.gpuW);
+        if (flatTelem_.fpsLimit >= 15u) subLine += strfmt(" \xC2\xB7 Cap %u", flatTelem_.fpsLimit);
+        if (std::isfinite(hw_.gpuW)) subLine += strfmt(" \xC2\xB7 GPU %.2fW", hw_.gpuW);
     } else if (layerTelem_.valid && layerTelem_.ageSec < 5.0 && layerTelem_.appW > 0) {
         if (layerTelem_.mode == "passthru") {
             subLine = strfmt("%u\xC2\xB2 1-Pass", layerTelem_.appW);
@@ -3105,9 +3110,9 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     if (!g) return;
 
     const float gap = 10.0f;
-    Rect statusCard{r.x, r.y, r.w, 150.0f};
+    Rect statusCard{r.x, r.y, r.w, 144.0f};
     card(ui, statusCard, "THEATER FOVEATED RENDERING \xC2\xB7 EXPERIMENTAL",
-         "Eye-tracked Adreno 750 8x8 attachment VRS for big virtual screens");
+         "Eye-tracked Adreno 750 8x8 attachment VRS & independent Theater FPS limiter");
 
     bool fresh = flatTelem_.valid && flatTelem_.ageSec < 5.0 && flatTelem_.appid == g->appid;
     std::string statusTxt = !g->enabled ? "Disabled (100% stock)"
@@ -3125,7 +3130,11 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
                 : t.good;
 
     std::string resTxt = (fresh && flatTelem_.swapW > 0)
-                             ? strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f fps", flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps)
+                             ? (flatTelem_.fpsLimit >= 15u
+                                    ? strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f / %u fps",
+                                             flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps, flatTelem_.fpsLimit)
+                                    : strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f fps",
+                                             flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps))
                              : std::string("\xE2\x80\x94");
     std::string passTxt = fresh ? strfmt("%llu / %llu  (%llu sec-CB)",
                                          static_cast<unsigned long long>(flatTelem_.selectedInstances),
@@ -3138,7 +3147,7 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
                                       flatTelem_.gazeAgeMs)
                              : std::string("\xE2\x80\x94");
 
-    float sx = statusCard.x + 22.0f, sy = statusCard.y + 42.0f;
+    float sx = statusCard.x + 22.0f, sy = statusCard.y + 40.0f;
     float colW = (statusCard.w - 56.0f) * 0.5f;
     auto statCell = [&](float cx, float cy, const char* lbl, const std::string& val, Color vc) {
         ui.dl.textIn(ui.font, Rect{cx, cy, colW, 16}, kCaps, t.faint, lbl, Align::Left, 0.25f);
@@ -3146,13 +3155,13 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     };
     statCell(sx, sy, "STATUS", statusTxt, stCol);
     statCell(sx + colW + 12.0f, sy, "GAME WINDOW & PRESENT FPS", resTxt, t.text);
-    statCell(sx, sy + 48.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
-    statCell(sx + colW + 12.0f, sy + 48.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
+    statCell(sx, sy + 46.0f, "SCENE PASSES (VRS / TOTAL)", passTxt, t.text);
+    statCell(sx + colW + 12.0f, sy + 46.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
 
     Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, r.h - statusCard.h - gap};
-    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Unlocks 1080p/1440p cinema clarity at 720p GPU budget");
+    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Unlocks 1080p/1440p cinema clarity & independent battery-saving FPS cap");
 
-    const float lw = 178.0f, x0 = 22.0f, rowH = 44.0f, rowGap = 8.0f;
+    const float lw = 178.0f, x0 = 22.0f, rowH = 40.0f, rowGap = 6.0f;
     float cw = ctrlCard.w - x0 - lw - 22.0f;
     float y = ctrlCard.y + 42.0f;
 
@@ -3193,13 +3202,36 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
 
     y += rowH + rowGap;
+    rowLabelInfo(ui, "flat.fps_limit.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "FPS Limit",
+                 "Independent Theater Game Frame Limiter (30-120 + Off)",
+                 "Caps the flat game's Vulkan swapchain rate (e.g. 60, 40, or 30 FPS to save battery & heat) while "
+                 "SteamVR keeps tracking your head and hands at full 120 Hz. Drag all the way right for Off (Unlimited). "
+                 "Applies live in <= 200 ms with zero game restart.");
+    double fpsSliderVal = (flatLive_.fpsLimit >= 30u && flatLive_.fpsLimit <= 120u)
+                              ? static_cast<double>(((flatLive_.fpsLimit + 5u) / 10u) * 10u)
+                              : 130.0;
+    bool relFps = false;
+    float sw = cw - 110.0f;
+    if (slider(ui, "flat.fps_limit", Rect{ctrlCard.x + x0 + lw, y, sw, rowH},
+               fpsSliderVal, 30.0, 130.0, 10.0, true, relFps) || relFps) {
+        int snapped = static_cast<int>(std::lround(fpsSliderVal / 10.0)) * 10;
+        SfFlatConfig c = flatLive_;
+        c.fpsLimit = (snapped >= 130 || snapped < 30) ? 0u : static_cast<uint32_t>(snapped);
+        if (relFps) setFlatConfig(c);
+        else flatLive_ = c;
+    }
+    std::string fpsCapLbl = (flatLive_.fpsLimit >= 15u) ? strfmt("%u FPS", flatLive_.fpsLimit) : std::string("Off");
+    Color fpsCapCol = (flatLive_.fpsLimit >= 15u) ? t.accentHi : t.dim;
+    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + sw, y, 110.0f, rowH}, 20, fpsCapCol,
+                 fpsCapLbl, Align::Right, 0.35f);
+
+    y += rowH + rowGap;
     rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal angle",
                  "1x1 Native Foveal Half-Angle",
                  "Angular radius (in degrees from your gaze ray) rendered at 100% native 1x1 pixel shading. "
                  "13\xC2\xB0 radius (~26\xC2\xB0 cone) + 2x1 parafoveal cushion gives seamless motion on cinema screens.");
     double fovDeg = flatLive_.foveaDeg;
     bool rel = false;
-    float sw = cw - 110.0f;
     if (slider(ui, "flat.fovea", Rect{ctrlCard.x + x0 + lw, y, sw, rowH}, fovDeg, 4.0, 22.0, 1.0, true, rel) || rel) {
         SfFlatConfig c = flatLive_;
         c.foveaDeg = static_cast<float>(fovDeg);
@@ -3207,14 +3239,14 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         if (rel) setFlatConfig(c);
         else flatLive_ = c;
     }
-    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + sw, y, 110.0f, rowH}, 22, t.text,
+    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + sw, y, 110.0f, rowH}, 20, t.text,
                  strfmt("%.0f\xC2\xB0", static_cast<double>(flatLive_.foveaDeg)), Align::Right, 0.4f);
 
     y += rowH + rowGap;
     rowLabelInfo(ui, "flat.eyetrack.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye Track",
                  "Live Theater Gaze Intersection",
-                 "Projects your 3D eye gaze onto the SteamVR Theater screen at 250 Hz. Automatically neutralizes to "
-                 "full 1x1 native shading whenever eye tracking is unavailable or you look off-screen.");
+                 "Projects your 3D eye gaze onto the SteamVR Theater screen. Smoothly tapers to 0% 1x1 coarse VRS "
+                 "when you glance off the TV screen or when eye tracking is unavailable.");
     bool etOn = flatLive_.eyetrack;
     Rect etSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
     if (toggle(ui, "flat.eyetrack", etSw, etOn, true)) {
@@ -3225,8 +3257,8 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         }
         setFlatConfig(c);
     }
-    ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 220.0f, rowH}, kSmall, etOn ? t.good : t.warn,
-                 etOn ? "Dynamic Gaze (1x1 fallback)" : "Fixed Screen Center (Test)", Align::Left, 0.2f);
+    ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 226.0f, rowH}, kSmall, etOn ? t.good : t.warn,
+                 etOn ? "Dynamic Gaze (0% off-screen)" : "Fixed Screen Center (Test)", Align::Left, 0.2f);
 
     // Launch-time CPU affinity on the right side of the same row (default OFF per Astra 8.4)
     Rect affSw{ctrlCard.right() - 22.0f - 60.0f, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};

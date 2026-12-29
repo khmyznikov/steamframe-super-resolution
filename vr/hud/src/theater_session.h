@@ -57,6 +57,7 @@ struct FlatLayerTelemetry {
     bool gpl = false;
     uint32_t swapW = 0u, swapH = 0u;
     uint32_t rateW = 0u, rateH = 0u;
+    uint32_t fpsLimit = 0u;
     double presentFps = 0.0;
     double gpuMs = 0.0;
     double gazeAgeMs = 0.0;

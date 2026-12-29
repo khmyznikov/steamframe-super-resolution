@@ -1884,6 +1884,7 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(findWidget(ui, "flat.res.2").w > 0);
     CHECK(findWidget(ui, "flat.quality.0").w > 0);
     CHECK(findWidget(ui, "flat.quality.1").w > 0);
+    CHECK(findWidget(ui, "flat.fps_limit").w > 0);
     CHECK(findWidget(ui, "flat.fovea").w > 0);
     CHECK(findWidget(ui, "flat.eyetrack").w > 0);
     CHECK(findWidget(ui, "flat.debug").w > 0);
@@ -1912,6 +1913,41 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(d.click("flat.res.2"));  // Switch Window res -> 2560x1440 (1440p SSAA)
     app.waitJobs();
     CHECK_EQ(lo.resOverrides[1544360], std::string("2560x1440"));
+
+    // Verify Theater FPS Limiter slider (30..120 step 10 + Off at right end):
+    // 1. Center of [30..130] == 80 FPS -> writes fps_limit=80 into flat/1544360/live.ini
+    CHECK(d.click("flat.fps_limit"));
+    CHECK_EQ(readFlatLiveConfig(p, 1544360).fpsLimit, 80u);
+    // 2. Right end of slider (130) == Off (Unlimited) -> writes fps_limit=0 into flat/1544360/live.ini
+    {
+        d.frame();
+        Rect sr = findWidget(ui, "flat.fps_limit");
+        d.in.x = sr.right() - 2.0f;
+        d.in.y = sr.cy();
+        d.in.inside = true;
+        d.frame();
+        d.in.down = d.in.pressed = true;
+        d.frame();
+        d.in.down = false;
+        d.in.released = true;
+        d.frame();
+        CHECK_EQ(readFlatLiveConfig(p, 1544360).fpsLimit, 0u);
+    }
+    // 3. Left end of slider (30) == 30 FPS -> writes fps_limit=30
+    {
+        d.frame();
+        Rect sr = findWidget(ui, "flat.fps_limit");
+        d.in.x = sr.x + 2.0f;
+        d.in.y = sr.cy();
+        d.in.inside = true;
+        d.frame();
+        d.in.down = d.in.pressed = true;
+        d.frame();
+        d.in.down = false;
+        d.in.released = true;
+        d.frame();
+        CHECK_EQ(readFlatLiveConfig(p, 1544360).fpsLimit, 30u);
+    }
 
     // Launch flat game -> calls launchFlatGame (NOT VR launchApp!)
     CHECK(d.click("game.launch"));

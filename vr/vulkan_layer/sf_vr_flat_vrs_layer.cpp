@@ -593,6 +593,8 @@ struct DeviceSlot {
     uint64_t              lastPresentWindowNs = 0ULL;
     uint32_t              presentsInWindow = 0u;
     float                 presentFps = 0.0f;
+    uint64_t              nextFrameDeadlineNs = 0ULL;
+    uint32_t              lastFpsLimit = 0u;
 
     // Telemetry counters
     uint64_t              totalPipelines = 0ULL;
@@ -1540,6 +1542,7 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         "  \"scene_extent\": [%u, %u],\n"
         "  \"tile_extent\": [8, 8],\n"
         "  \"rate_image\": [%u, %u],\n"
+        "  \"fps_limit\": %u,\n"
         "  \"present_fps\": %.2f,\n"
         "  \"gpu_ms\": %.2f,\n"
         "  \"gaze_age_ms\": %.2f,\n"
@@ -1569,7 +1572,7 @@ static void maybePublishStatusUnlocked(DeviceSlot& d, uint64_t nowNs) {
         vrsCap ? "true" : "false",
         appVrs ? "true" : "false",
         sawGpl ? "true" : "false",
-        swW, swH, scW, scH, rw, rh, pFps, gpuMs, gazeMs, cpuUs,
+        swW, swH, scW, scH, rw, rh, cfg.enabled ? cfg.fpsLimit : 0u, pFps, gpuMs, gazeMs, cpuUs,
         static_cast<unsigned long long>(totPipe),
         static_cast<unsigned long long>(patPipe),
         static_cast<unsigned long long>(gplSub),
@@ -3161,8 +3164,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
             physDev = d->physDev;
             allowed = d->allowedProcess;
             trimFifo = d->cfg.enabled &&
-                       d->cfg.mode != SF_FLAT_MODE_OFF &&
-                       d->cfg.mode != SF_FLAT_MODE_OBSERVE;
+                       ((d->cfg.mode != SF_FLAT_MODE_OFF && d->cfg.mode != SF_FLAT_MODE_OBSERVE) ||
+                        d->cfg.fpsLimit >= 15u);
             if (d->inst) pfnSurfCaps = d->inst->GetSurfCaps;
         }
     }
@@ -3430,7 +3433,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
         pollLiveConfigIfNeeded(*devPtr, nowNs);
         maybePublishStatusUnlocked(*devPtr, nowNs);
     }
-    return pfn(queue, pPresentInfo);
+    VkResult presRes = pfn(queue, pPresentInfo);
+
+    // Post-present drift-free monotonic frame limiter: presents the finished frame to Gamescope immediately
+    // (zero added display latency), then sleeps via CLOCK_MONOTONIC TIMER_ABSTIME before returning to the
+    // game's input/simulation loop while vrcompositor keeps tracking head & hands at full 120 Hz!
+    if (devPtr) {
+        uint64_t targetNs = 0ULL;
+        uint64_t afterNs  = nowMonoNs();
+        {
+            LockGuard lk(gLock);
+            uint32_t fpsCap = (devPtr->allowedProcess && devPtr->cfg.enabled) ? devPtr->cfg.fpsLimit : 0u;
+            if (fpsCap >= 15u && fpsCap <= 240u) {
+                const uint64_t periodNs = (1000000000ULL + fpsCap / 2u) / fpsCap;
+                if (devPtr->lastFpsLimit != fpsCap || devPtr->nextFrameDeadlineNs == 0ULL) {
+                    devPtr->lastFpsLimit = fpsCap;
+                    devPtr->nextFrameDeadlineNs = afterNs + periodNs;
+                } else {
+                    devPtr->nextFrameDeadlineNs += periodNs;
+                    if (afterNs > devPtr->nextFrameDeadlineNs + periodNs) {
+                        devPtr->nextFrameDeadlineNs = afterNs + periodNs;
+                    }
+                }
+                targetNs = devPtr->nextFrameDeadlineNs;
+            } else {
+                devPtr->lastFpsLimit = 0u;
+                devPtr->nextFrameDeadlineNs = 0ULL;
+            }
+        }
+        if (targetNs > afterNs) {
+            timespec ts{};
+            ts.tv_sec  = static_cast<time_t>(targetNs / 1000000000ULL);
+            ts.tv_nsec = static_cast<long>(targetNs % 1000000000ULL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+        }
+    }
+    return presRes;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(

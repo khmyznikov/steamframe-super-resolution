@@ -858,6 +858,27 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     out.overlayVisible = true;
     out.overlayAppId = appid;
     out.overlayKey = chosenKey;
+    if (fn.GetOverlayTextureSize) {
+        uint32_t tw = 0u, th = 0u;
+        if (fn.GetOverlayTextureSize(ov, &tw, &th) == ovr::VROverlayError_None) {
+            out.overlayTexW = tw;
+            out.overlayTexH = th;
+        }
+    }
+    ovr::VROverlayHandle_t ovLayer1 = 0;
+    {
+        std::string l1Key = chosenKey + ".layer1";
+        if (fn.FindOverlay(l1Key.c_str(), &ovLayer1) == ovr::VROverlayError_None && ovLayer1 != 0) {
+            out.layer1Visible = fn.IsOverlayVisible(ovLayer1);
+            if (fn.GetOverlayTextureSize) {
+                uint32_t lw = 0u, lh = 0u;
+                if (fn.GetOverlayTextureSize(ovLayer1, &lw, &lh) == ovr::VROverlayError_None) {
+                    out.layer1TexW = lw;
+                    out.layer1TexH = lh;
+                }
+            }
+        }
+    }
 
     const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
     if (handleChanged) {
@@ -1231,18 +1252,30 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     out.contentRect[3] = 1.0f;
     if (fn.GetOverlayTextureBounds) {
         ovr::VRTextureBounds_t b{};
+        bool haveSubrect = false;
         if (fn.GetOverlayTextureBounds(ov, &b) == ovr::VROverlayError_None) {
             float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
             float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
-            if (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
-                (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
-                 std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f)) {
-                if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
-                                             out.gazeGameUV[0], out.gazeGameUV[1],
-                                             out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
-                    out.mappingValid = false;
-                    return false;
-                }
+            haveSubrect = (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                           (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                            std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f));
+        }
+        if (!haveSubrect && out.layer1Visible && ovLayer1 != 0 &&
+            fn.GetOverlayTextureBounds(ovLayer1, &b) == ovr::VROverlayError_None) {
+            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+            haveSubrect = (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                           (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                            std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f));
+        }
+        if (haveSubrect) {
+            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+            if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
+                                         out.gazeGameUV[0], out.gazeGameUV[1],
+                                         out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
+                out.mappingValid = false;
+                return false;
             }
         }
     }

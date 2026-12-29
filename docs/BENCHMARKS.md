@@ -97,3 +97,16 @@ Stepping `render_px` up to **`2160²`** (`2592²` internal `4× MSAA` per eye = 
 | | `1728²` `1-Pass Fuse` + **`Scene VRS 2×2`** *(auto-capped)* | **`21.29 FPS`** | **`46.36 ms` / `40.66 ms`** | **`44.35 ms`** | **`+12.2%` FPS, `-11.14 ms` (`-20.1%`) P50 GPU** |
 | ***Half-Life 2: VR Mod* (`658920`)** — Source `d1_canals_01` (`OpenVR`) | `1728²` `1-Pass Fuse` + `AlphaSS` + `watervrs` | **`90.25 FPS`** (`0.0%` reproj) | **`4.20 ms` / `3.69 ms`** | **`4.52 ms`** | Auto-detects `mobile.cfg` `hlvr_enable_foveated_rendering 1` (`app_owned_vrs`) & passes through cleanly (`1.20 W` GPU, `9.50 W` `VPH`) |
 
+---
+
+### E. Flat Theater `720p` Base + Eye-Tracked VRS + 1-Pass `fsharp_2d` Foveated Upscaling
+
+For flat desktop games played on SteamVR's virtual Theater screen (`valve.steam.desktopgame.<appid>[.layer1]`), `VK_LAYER_SF_vr_compositor` fuses **`Calm SGSR 1`** (+ Ridge FXAA) or **`Crisp`** RGB vector reconstruction directly into `vrcompositor`'s `120 Hz` `DrawOverlays` foveal pass (`fsharp_2d_*.spv`, gated by an independent fail-closed `theater_compositor_lease.bin` that revokes immediately when the SteamVR Dashboard opens) while `VK_LAYER_SF_vr_flat_vrs` shades peripheral 3D passes at `2×1`/`2×2`:
+
+| *Portal 2* (`620`, `sp_a2_bridge_intro`, `4× MSAA`) | Swapchain | Present FPS | Game GPU | `1×1` / `2×2` VRS | GPU Power | Total `VPH` |
+| :--- | :---: | ---: | ---: | :---: | ---: | ---: |
+| `1080p` Cinema + Foveated VRS (`Stock` overlay filter) | `1920 × 1080` | `120.0 FPS` | `4.68 ms` | `10.2%` / `89.8%` | `3.79 W` | `17.00 W` |
+| `720p` Unfoveated (`Observe`, `100% 1×1`) | `1280 × 720` | `120.0 FPS` | `2.89 ms` | `100%` / `0%` | `3.08 W` | `15.50 W` |
+| **`720p` Perf + Foveated VRS + 1-Pass `Crisp` Upscaler** | **`1280 × 720`** | **`120.1 FPS`** | **`2.41 ms` (`-48.5%` vs `1080p`)** | **`10.2%` / `89.8%`** | **`2.64 W` (`-30.3%`)** | **`14.49 W` (`-2.51 W`)** |
+
+

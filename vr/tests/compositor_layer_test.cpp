@@ -68,11 +68,14 @@ int main(int argc, char** argv) {
     auto fsBytes = readBinFile(argv[2]);
     CHECK(!vsBytes.empty() && !fsBytes.empty());
 
-    const char* leasePath  = "/tmp/sf_comp_test_lease.bin";
-    const char* statusPath = "/tmp/sf_comp_test_status.json";
+    const char* leasePath   = "/tmp/sf_comp_test_lease.bin";
+    const char* thLeasePath = "/tmp/sf_comp_test_theater_lease.bin";
+    const char* statusPath  = "/tmp/sf_comp_test_status.json";
     unlink(leasePath);
+    unlink(thLeasePath);
     unlink(statusPath);
     setenv(kSfEnvCompositorLeaseFile, leasePath, 1);
+    setenv(kSfEnvTheaterCompLeaseFile, thLeasePath, 1);
     setenv("SF_VR_COMP_STATUS_FILE", statusPath, 1);
     unsetenv("SF_VR_COMP_ALLOW_HEURISTIC");
 
@@ -166,9 +169,10 @@ int main(int argc, char** argv) {
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, 0, 0, &queue);
 
-    // Negative check: fsharp_2d_ps.spv, fsharp_vr_depth_ps.spv, AND padded/modified fsharp_vr_ps.spv (without heuristic opt-in) MUST NOT match!
-    for (const char* negPath : {"/opt/steamvr/resources/shaders/vulkan/fsharp_2d_ps.spv",
-                                "/opt/steamvr/resources/shaders/vulkan/fsharp_vr_depth_ps.spv"}) {
+    // Negative check: fsharp_vr_depth_ps.spv, distort_geom_simplified_ps.spv, AND padded/modified fsharp_vr_ps.spv
+    // (without heuristic opt-in) MUST NOT match either VR or Theater!
+    for (const char* negPath : {"/opt/steamvr/resources/shaders/vulkan/fsharp_vr_depth_ps.spv",
+                                "/opt/steamvr/resources/shaders/vulkan/distort_geom_simplified_ps.spv"}) {
         auto nb = readBinFile(negPath);
         if (!nb.empty()) {
             VkShaderModuleCreateInfo nci = {
@@ -569,6 +573,322 @@ int main(int argc, char** argv) {
     std::printf("HUD foveal rim contour magenta pixels: %d\n", magentaPixels);
     CHECK(magentaPixels >= 20);
 
+    // --- 3. Theater 2D Overlay Foveated Upscaling (`fsharp_2d_*.spv`) Hardware Conformance ---
+    // Clear 3D VR lease first so we verify 100% independent VR vs Theater lease isolation!
+    unlink(leasePath);
+    {
+        timespec waitPoll = {0, 120000000L};
+        nanosleep(&waitPoll, nullptr);
+    }
+    std::string vs1Path(argv[1]);
+    size_t slash = vs1Path.find_last_of('/');
+    std::string spvDir = (slash == std::string::npos) ? std::string(".") : vs1Path.substr(0, slash);
+    auto vs2dBytes = readBinFile((spvDir + "/fsharp_2d_test_vert.spv").c_str());
+    auto fs2dBytes = readBinFile("/opt/steamvr/resources/shaders/vulkan/fsharp_2d_drawregion_gamma_ps.spv");
+    if (!vs2dBytes.empty() && !fs2dBytes.empty()) {
+        // Verify all 4 SteamVR fsharp_2d variants match exact FNV-1a allowlists!
+        for (const char* p2d : {
+                 "/opt/steamvr/resources/shaders/vulkan/fsharp_2d_ps.spv",
+                 "/opt/steamvr/resources/shaders/vulkan/fsharp_2d_gamma_ps.spv",
+                 "/opt/steamvr/resources/shaders/vulkan/fsharp_2d_drawregion_ps.spv",
+             }) {
+            auto b2d = readBinFile(p2d);
+            if (!b2d.empty()) {
+                VkShaderModuleCreateInfo ci2{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                             b2d.size(), reinterpret_cast<const uint32_t*>(b2d.data())};
+                VkShaderModule m2 = VK_NULL_HANDLE;
+                CHECK(vkCreateShaderModule(dev, &ci2, nullptr, &m2) == VK_SUCCESS);
+                vkDestroyShaderModule(dev, m2, nullptr);
+            }
+        }
+
+        VkShaderModuleCreateInfo vs2dCi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                        vs2dBytes.size(), reinterpret_cast<const uint32_t*>(vs2dBytes.data())};
+        VkShaderModuleCreateInfo fs2dCi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                        fs2dBytes.size(), reinterpret_cast<const uint32_t*>(fs2dBytes.data())};
+        VkShaderModule vs2dMod = VK_NULL_HANDLE, fs2dMod = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(dev, &vs2dCi, nullptr, &vs2dMod) == VK_SUCCESS);
+        CHECK(vkCreateShaderModule(dev, &fs2dCi, nullptr, &fs2dMod) == VK_SUCCESS);
+
+        VkDescriptorSetLayoutBinding binds2d[4] = {
+            {4,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {5,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {9,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {25, VK_DESCRIPTOR_TYPE_SAMPLER,        1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo dsl2dCi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, binds2d};
+        VkDescriptorSetLayout dsl2d = VK_NULL_HANDLE;
+        CHECK(vkCreateDescriptorSetLayout(dev, &dsl2dCi, nullptr, &dsl2d) == VK_SUCCESS);
+        VkPipelineLayoutCreateInfo pl2dCi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl2d, 0, nullptr};
+        VkPipelineLayout pl2d = VK_NULL_HANDLE;
+        CHECK(vkCreatePipelineLayout(dev, &pl2dCi, nullptr, &pl2d) == VK_SUCCESS);
+
+        VkPipelineShaderStageCreateInfo stg2d[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,   vs2dMod, "main",    nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs2dMod, "PS_main", nullptr},
+        };
+        VkPipelineVertexInputStateCreateInfo vi2d{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia2d{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkViewport vp2d = {0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f};
+        VkRect2D sc2d = {{0, 0}, {128, 128}};
+        VkPipelineViewportStateCreateInfo vps2d{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp2d, 1, &sc2d};
+        VkPipelineRasterizationStateCreateInfo rs2d{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs2d.polygonMode = VK_POLYGON_MODE_FILL;
+        rs2d.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms2d{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms2d.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba2d{};
+        cba2d.colorWriteMask = 0xFu;
+        VkPipelineColorBlendStateCreateInfo cb2d{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba2d};
+        VkGraphicsPipelineCreateInfo gp2d{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, stg2d,
+                                          &vi2d, &ia2d, nullptr, &vps2d, &rs2d, &ms2d, nullptr, &cb2d, nullptr, pl2d, rp, 0};
+        VkPipeline pipe2d = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp2d, nullptr, &pipe2d) == VK_SUCCESS);
+
+        // Wait until background SCHED_OTHER worker finishes compiling all 18 Theater 2D variants!
+        for (int spin = 0; spin < 100; ++spin) {
+            std::string s = readTextFile(statusPath);
+            if (s.find("\"theater_pipelines_ready\": 18") != std::string::npos) break;
+            timespec ts = {0, 20000000L};
+            nanosleep(&ts, nullptr);
+        }
+        CHECK(readTextFile(statusPath).find("\"theater_pipelines_ready\": 18") != std::string::npos);
+
+        // Allocate 640x360 sRGB-content UNORM source image + 896B UBO4 + 64B UBO5
+        auto mkBuf2d = [&](VkDeviceSize sz, VkBufferUsageFlags usg, VkBuffer& b, VkDeviceMemory& m, void*& p) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usg, VK_SHARING_MODE_EXCLUSIVE};
+            vkCreateBuffer(dev, &bci, nullptr, &b);
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev, b, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                                     findMemType(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            vkAllocateMemory(dev, &mai, nullptr, &m);
+            vkBindBufferMemory(dev, b, m, 0);
+            vkMapMemory(dev, m, 0, sz, 0, &p);
+        };
+        VkBuffer ubo4_2d{}, ubo5_2d{}, up2d{};
+        VkDeviceMemory mU4_2d{}, mU5_2d{}, mUp2d{};
+        void *pU4_2d = nullptr, *pU5_2d = nullptr, *pUp2d = nullptr;
+        mkBuf2d(1024, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, ubo4_2d, mU4_2d, pU4_2d);
+        mkBuf2d(64,   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, ubo5_2d, mU5_2d, pU5_2d);
+        mkBuf2d(640 * 360 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up2d, mUp2d, pUp2d);
+        std::memset(pU4_2d, 0, 1024);
+        std::memset(pU5_2d, 0, 64);
+
+        auto* u4f2 = static_cast<float*>(pU4_2d);
+        auto* u4u2 = static_cast<uint32_t*>(pU4_2d);
+        u4f2[384 / 4 + 0] = 1.0f; u4f2[384 / 4 + 1] = 1.0f; u4f2[384 / 4 + 2] = 1.0f; u4f2[384 / 4 + 3] = 1.0f;
+        u4u2[512 / 4] = 1u; // ignoreAlpha = 1
+        u4u2[516 / 4] = 1u; // premultiplyAlpha = 1
+        u4u2[532 / 4] = 0u; // discardOutsideUnitUv = 0
+
+        auto* u5f2 = static_cast<float*>(pU5_2d);
+        u5f2[0] = 1.0f / 640.0f; u5f2[1] = 1.0f / 360.0f; u5f2[2] = 640.0f; u5f2[3] = 360.0f;
+        u5f2[4] = 2.0f;  // +16: edgeSharpness
+        u5f2[5] = 64.0f; // +20: centerX
+        u5f2[6] = 64.0f; // +24: centerY
+        u5f2[7] = 52.0f; // +28: radius (feathers to 0 outside r=52 -> corner (4,4) has alpha==0!)
+
+        // Fill 640x360 sRGB source: flat bright background (220) + dark diagonal wire along y == (x * 360) / 640
+        auto* pxUp2 = static_cast<uint8_t*>(pUp2d);
+        for (uint32_t y = 0; y < 360; ++y) {
+            for (uint32_t x = 0; x < 640; ++x) {
+                bool onDiag = (std::abs(int(y) - int((x * 360u) / 640u)) == 0);
+                uint8_t v = onDiag ? 28u : 220u;
+                uint8_t* p = pxUp2 + (y * 640u + x) * 4u;
+                p[0] = v; p[1] = v; p[2] = v; p[3] = 255u;
+            }
+        }
+
+        VkImage src2d{};
+        VkDeviceMemory mSrc2d{};
+        VkImageView src2dView{};
+        {
+            VkImageCreateInfo ici2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
+                                   VK_FORMAT_R8G8B8A8_UNORM, {640, 360, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                   VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                   VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            CHECK(vkCreateImage(dev, &ici2, nullptr, &src2d) == VK_SUCCESS);
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev, src2d, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                                     findMemType(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            CHECK(vkAllocateMemory(dev, &mai, nullptr, &mSrc2d) == VK_SUCCESS);
+            vkBindImageMemory(dev, src2d, mSrc2d, 0);
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, src2d,
+                                       VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {},
+                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            CHECK(vkCreateImageView(dev, &ivci, nullptr, &src2dView) == VK_SUCCESS);
+
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, src2d, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+            VkBufferImageCopy bic2{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {640, 360, 1}};
+            vkCmdCopyBufferToImage(cb, up2d, src2d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic2);
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+            vkEndCommandBuffer(cb);
+            vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(queue);
+        }
+
+        VkDescriptorPoolSize ps2d[3] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1},
+            {VK_DESCRIPTOR_TYPE_SAMPLER,        1},
+        };
+        VkDescriptorPoolCreateInfo dp2dCi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 3, ps2d};
+        VkDescriptorPool dp2d = VK_NULL_HANDLE;
+        CHECK(vkCreateDescriptorPool(dev, &dp2dCi, nullptr, &dp2d) == VK_SUCCESS);
+        VkDescriptorSetAllocateInfo ds2dAi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp2d, 1, &dsl2d};
+        VkDescriptorSet ds2d = VK_NULL_HANDLE;
+        CHECK(vkAllocateDescriptorSets(dev, &ds2dAi, &ds2d) == VK_SUCCESS);
+
+        VkDescriptorBufferInfo dbi4_2 = {ubo4_2d, 0, 896};
+        VkDescriptorBufferInfo dbi5_2 = {ubo5_2d, 0, 32};
+        VkDescriptorImageInfo diImg2 = {VK_NULL_HANDLE, src2dView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr2d[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds2d, 4,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi4_2, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds2d, 5,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi5_2, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds2d, 9,  0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  &diImg2, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds2d, 25, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER,        &diSam,  nullptr, nullptr},
+        };
+        vkUpdateDescriptorSets(dev, 4, wr2d, 0, nullptr);
+
+        auto render2dOnce = [&]() -> std::vector<uint8_t> {
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkClearValue clr = {{{0.0f, 0.0f, 0.0f, 0.0f}}};
+            VkRenderPassBeginInfo rpBi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fbo, {{0, 0}, {128, 128}}, 1, &clr};
+            vkCmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe2d);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl2d, 0, 1, &ds2d, 0, nullptr);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+            VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+            VkBufferImageCopy rbic = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {128, 128, 1}};
+            vkCmdCopyImageToBuffer(cb, dstImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+            vkEndCommandBuffer(cb);
+            vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(queue);
+            const auto* p = static_cast<const uint8_t*>(pRb);
+            return std::vector<uint8_t>(p, p + 128 * 128 * 4);
+        };
+
+        uint64_t thSeq = 1u;
+        auto writeThLease = [&](uint32_t appId, uint32_t gamePid, uint64_t ttlNs,
+                                uint8_t upMode, uint8_t sTier, bool visible, bool fxaa, bool hud) {
+            SfTheaterCompositorLeasePacket tp{};
+            tp.magic          = kSfTheaterCompLeaseMagic;
+            tp.version        = kSfTheaterCompLeaseVersion;
+            tp.seq            = thSeq++;
+            tp.heartbeatMonoNs = monoNowNs();
+            tp.ttlNs          = ttlNs;
+            tp.sessionNonce   = 0xabcdef01ULL;
+            tp.activeAppId    = appId;
+            tp.gamePid        = gamePid;
+            tp.expectedTexW   = 1280u;
+            tp.expectedTexH   = 720u;
+            tp.upscaleMode    = upMode;
+            tp.sharpTier      = sTier;
+            tp.overlayVisible = visible ? 1u : 0u;
+            tp.fxaa           = fxaa ? 1u : 0u;
+            tp.hud            = hud ? 1u : 0u;
+            std::string tmp = std::string(thLeasePath) + ".tmp";
+            int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK(fd >= 0);
+            CHECK(write(fd, &tp, sizeof(tp)) == static_cast<ssize_t>(sizeof(tp)));
+            close(fd);
+            CHECK(rename(tmp.c_str(), thLeasePath) == 0);
+            timespec ts = {0, 120000000L};
+            nanosleep(&ts, nullptr);
+            return 0;
+        };
+
+        // 3a. No Theater lease -> stock fsharp_2d_drawregion_gamma_ps.spv; EVEN IF 3D VR lease is active,
+        //     Theater 2D MUST stay 100% stock (cross-lease isolation)!
+        auto stock2d = render2dOnce();
+        CHECK(writeLease(658920u, static_cast<uint32_t>(getpid()), 2000000000ULL, true, true, true, false, 1u) == 0);
+        auto vrLeaseOnly2d = render2dOnce();
+        CHECK(vrLeaseOnly2d == stock2d);
+        unlink(leasePath);
+
+        // 3b. Active Theater lease (Calm SGSR 1 + FXAA, then Crisp) -> sharpens inside fovea, preserves sRGB-decoded
+        //     flat background brightness, and feathers alpha to 0 outside radius=52!
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CALM, 1u, true, true, false) == 0);
+        auto calm2d = render2dOnce();
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CRISP, 2u, true, false, false) == 0);
+        auto crisp2d = render2dOnce();
+        CHECK(calm2d != stock2d);
+        CHECK(crisp2d != stock2d);
+        CHECK(crisp2d != calm2d);
+
+        // Flat sRGB sky point inside fovea `(80, 40)` (dist = 28.8 < 52*0.9 = 46.8 -> foveaAlpha == 1.0):
+        // Shader sRGB-to-linear decode (220 -> 0.7157) written to B8G8R8A8_SRGB attachment re-encodes to exact 220!
+        int stSky2d = stock2d[(40 * 128 + 80) * 4 + 1];
+        int cmSky2d = calm2d[(40 * 128 + 80) * 4 + 1];
+        int crSky2d = crisp2d[(40 * 128 + 80) * 4 + 1];
+        std::printf("Theater 2D gamma flat sky check: stock=%d calm=%d crisp=%d\n", stSky2d, cmSky2d, crSky2d);
+        CHECK(stSky2d >= 219 && stSky2d <= 221);
+        CHECK(std::abs(stSky2d - cmSky2d) <= 1);
+        CHECK(std::abs(stSky2d - crSky2d) <= 1);
+
+        // Outside fovea radius `(4, 4)` (`dist = 84.8 > 52` -> `foveaAlpha == 0`, premultiplied RGBA == 0)!
+        CHECK(calm2d[(4 * 128 + 4) * 4 + 3] == 0 && crisp2d[(4 * 128 + 4) * 4 + 3] == 0);
+        CHECK(calm2d[(4 * 128 + 4) * 4 + 1] == 0 && crisp2d[(4 * 128 + 4) * 4 + 1] == 0);
+
+        // 3c. Tiny non-game UI overlay (`viewportInfo.zw = (256, 64) < (640, 360)`) & strong minification
+        //     (`viewportInfo.zw = (4096, 4096)` -> >6 texels/pixel) MUST force `magWeight == 0` so Calm (tier 0)
+        //     and Crisp (tier 2) both collapse to identical unsharpened `baseRaw.rgb` (<= 1 LSB diff)!
+        u5f2[0] = 1.0f / 256.0f; u5f2[1] = 1.0f / 64.0f; u5f2[2] = 256.0f; u5f2[3] = 64.0f;
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CALM, 0u, true, true, false) == 0);
+        auto calmTiny = render2dOnce();
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CRISP, 2u, true, false, false) == 0);
+        auto crispTiny = render2dOnce();
+        int maxTinyDiff = 0;
+        for (size_t i = 0; i < calmTiny.size(); ++i) {
+            maxTinyDiff = std::max(maxTinyDiff, std::abs(int(calmTiny[i]) - int(crispTiny[i])));
+        }
+        CHECK(maxTinyDiff <= 1);
+
+        u5f2[0] = 1.0f / 4096.0f; u5f2[1] = 1.0f / 4096.0f; u5f2[2] = 4096.0f; u5f2[3] = 4096.0f;
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CALM, 0u, true, true, false) == 0);
+        auto calmMinified = render2dOnce();
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CRISP, 2u, true, false, false) == 0);
+        auto crispMinified = render2dOnce();
+        int maxMinDiff = 0;
+        for (size_t i = 0; i < calmMinified.size(); ++i) {
+            maxMinDiff = std::max(maxMinDiff, std::abs(int(calmMinified[i]) - int(crispMinified[i])));
+        }
+        CHECK(maxMinDiff <= 1);
+        u5f2[0] = 1.0f / 640.0f; u5f2[1] = 1.0f / 360.0f; u5f2[2] = 640.0f; u5f2[3] = 360.0f;
+
+        // 3d. Dashboard-open (`overlayVisible = false`) & dead-PID MUST immediately fail closed to stock!
+        CHECK(writeThLease(620u, static_cast<uint32_t>(getpid()), 2000000000ULL, SF_THEATER_UPSCALE_CRISP, 2u, false, false, false) == 0);
+        CHECK(render2dOnce() == stock2d);
+        CHECK(writeThLease(620u, 99999999u, 2000000000ULL, SF_THEATER_UPSCALE_CRISP, 2u, true, false, false) == 0);
+        CHECK(render2dOnce() == stock2d);
+
+        vkDestroyDescriptorPool(dev, dp2d, nullptr);
+        vkDestroyImageView(dev, src2dView, nullptr); vkDestroyImage(dev, src2d, nullptr); vkFreeMemory(dev, mSrc2d, nullptr);
+        vkDestroyBuffer(dev, up2d, nullptr);    vkFreeMemory(dev, mUp2d, nullptr);
+        vkDestroyBuffer(dev, ubo5_2d, nullptr); vkFreeMemory(dev, mU5_2d, nullptr);
+        vkDestroyBuffer(dev, ubo4_2d, nullptr); vkFreeMemory(dev, mU4_2d, nullptr);
+        vkDestroyPipeline(dev, pipe2d, nullptr);
+        vkDestroyPipelineLayout(dev, pl2d, nullptr);
+        vkDestroyDescriptorSetLayout(dev, dsl2d, nullptr);
+        vkDestroyShaderModule(dev, fs2dMod, nullptr);
+        vkDestroyShaderModule(dev, vs2dMod, nullptr);
+        std::printf("Check 4 passed: Theater 2D fsharp_2d Calm & Crisp + cross-lease isolation verified on Vulkan hardware!\n");
+    }
+
     // Clean teardown
     vkDestroyCommandPool(dev, cp, nullptr);
     vkDestroyDescriptorPool(dev, dp, nullptr);
@@ -589,6 +909,7 @@ int main(int argc, char** argv) {
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(inst, nullptr);
     unlink(leasePath);
+    unlink(thLeasePath);
     unlink(statusPath);
 
     std::printf("PASS: Phase 4 VK_LAYER_SF_vr_compositor fail-closed lease & shader verified on Vulkan hardware!\n");

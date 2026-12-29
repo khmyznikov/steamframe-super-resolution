@@ -170,6 +170,10 @@ std::string HudPaths::compositorLeaseHost() const {
     if (const char* envP = getenv(kSfEnvCompositorLeaseFile); envP && envP[0]) return envP;
     return joinPath(sharedHost(), "compositor_lease.bin");
 }
+std::string HudPaths::theaterCompositorLeaseHost() const {
+    if (const char* envP = getenv(kSfEnvTheaterCompLeaseFile); envP && envP[0]) return envP;
+    return joinPath(sharedHost(), "theater_compositor_lease.bin");
+}
 std::string HudPaths::gazeBrokerHost() const {
     if (const char* envP = getenv(kSfEnvGazeBrokerFile); envP && envP[0]) return envP;
     return joinPath(sharedHost(), "gaze_broker.bin");
@@ -317,6 +321,37 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
 
 bool revokeCompositorLease(const HudPaths& paths) {
     return writeCompositorLease(paths, 0u, 0u, false, false, false, false, 0.45, 0u);
+}
+
+bool writeTheaterCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t gamePid,
+                                 uint64_t sessionNonce, uint16_t expectedTexW, uint16_t expectedTexH,
+                                 uint8_t upscaleMode, uint8_t sharpTier, bool overlayVisible,
+                                 bool fxaa, bool hud, uint64_t ttlNs) {
+    static uint64_t sThLeaseSeq = 1u;
+    const bool en = overlayVisible && activeAppId != 0u &&
+                    (upscaleMode == SF_THEATER_UPSCALE_CALM || upscaleMode == SF_THEATER_UPSCALE_CRISP);
+    SfTheaterCompositorLeasePacket pkt = {};
+    pkt.magic           = kSfTheaterCompLeaseMagic;
+    pkt.version         = kSfTheaterCompLeaseVersion;
+    pkt.seq             = sThLeaseSeq++;
+    pkt.heartbeatMonoNs = hudMonoNs();
+    pkt.ttlNs           = ttlNs;
+    pkt.sessionNonce    = en ? sessionNonce : 0ULL;
+    pkt.activeAppId     = en ? activeAppId : 0u;
+    pkt.gamePid         = en ? gamePid : 0u;
+    pkt.expectedTexW    = en ? expectedTexW : 0u;
+    pkt.expectedTexH    = en ? expectedTexH : 0u;
+    pkt.upscaleMode     = en ? upscaleMode : static_cast<uint8_t>(SF_THEATER_UPSCALE_STOCK);
+    pkt.sharpTier       = (sharpTier <= 2u) ? sharpTier : 1u;
+    pkt.overlayVisible  = en ? 1u : 0u;
+    pkt.fxaa            = fxaa ? 1u : 0u;
+    pkt.hud             = hud ? 1u : 0u;
+    return writeBinaryPacketAtomic(paths.theaterCompositorLeaseHost(), &pkt, sizeof(pkt), 0644);
+}
+
+bool revokeTheaterCompositorLease(const HudPaths& paths) {
+    return writeTheaterCompositorLease(paths, 0u, 0u, 0ULL, 0u, 0u,
+                                       SF_THEATER_UPSCALE_STOCK, 1u, false, false, false, 0u);
 }
 
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
@@ -1525,13 +1560,22 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
         }
     }
 
-    // Check compositor_lease.bin is not actively targeting this appid
+    // Check compositor_lease.bin and theater_compositor_lease.bin are not actively targeting this appid
     std::string leaseBytes;
     if (readFile(paths.compositorLeaseHost(), leaseBytes, 256) && leaseBytes.size() == sizeof(SfCompositorLeasePacket)) {
         SfCompositorLeasePacket pkt = {};
         std::memcpy(&pkt, leaseBytes.data(), sizeof(pkt));
         if (sfEvaluateCompositorLease(pkt, hudMonoNs()) != 0u && pkt.activeAppId == appid) {
             issues.push_back("compositor_lease.bin is still active for this AppID");
+        }
+    }
+    std::string thLeaseBytes;
+    if (readFile(paths.theaterCompositorLeaseHost(), thLeaseBytes, 256) &&
+        thLeaseBytes.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tpkt = {};
+        std::memcpy(&tpkt, thLeaseBytes.data(), sizeof(tpkt));
+        if (sfEvaluateTheaterCompositorLease(tpkt, hudMonoNs()) != 0u && tpkt.activeAppId == appid) {
+            issues.push_back("theater_compositor_lease.bin is still active for this AppID");
         }
     }
 

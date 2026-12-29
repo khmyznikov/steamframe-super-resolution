@@ -75,6 +75,11 @@ bool copyFileAtomic(const std::string& src, const std::string& dst, unsigned mod
         if (err) *err = strfmt("read %s: %s", src.c_str(), std::strerror(errno));
         return false;
     }
+    std::string existing;
+    if (readFile(dst, existing, 512u << 20) && existing == data) {
+        chmod(dst.c_str(), mode);
+        return true;
+    }
     return writeFileAtomic(dst, data, mode, err);
 }
 

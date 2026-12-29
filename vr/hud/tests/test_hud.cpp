@@ -1996,9 +1996,46 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(diagAfterStandby.find("0.70000") != std::string::npos);
     vr.theaterVisible = true;
 
-    // Toggle Foveal HUD (`flat.debug`) ON and verify flat/1544360/live.ini + Perf HUD flat telemetry!
+    // Toggle Foveal HUD (`flat.debug`) + Theater Upscaler (`flat.upscale` -> Crisp, `flat.sharp` -> High)
+    // and verify widget bounds, flat/1544360/live.ini, and theater_compositor_lease.bin lifecycle!
+    d.frame();
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+    CHECK(findWidget(ui, "flat.upscale.2").w > 0);
+    CHECK(d.click("flat.upscale.2"));  // Crisp
+    CHECK(d.click("flat.sharp.2"));    // High
     CHECK(d.click("flat.debug"));
     CHECK(slurp(p.flatLiveHost(1544360)).find("debug=1") != std::string::npos);
+    CHECK_EQ(readFlatLiveConfig(p, 1544360).upscale, uint8_t(SF_THEATER_UPSCALE_CRISP));
+    CHECK_EQ(readFlatLiveConfig(p, 1544360).sharpTier, uint8_t(2));
+
+    // Advance >200 ms so FlatSessionManager reloads live.ini and publishes theater_compositor_lease.bin!
+    app.pollBackgroundAffinity(d.now + 560.0);
+    std::string thLeaseRaw = slurp(p.theaterCompositorLeaseHost());
+    CHECK_EQ(thLeaseRaw.size(), sizeof(SfTheaterCompositorLeasePacket));
+    if (thLeaseRaw.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tp{};
+        std::memcpy(&tp, thLeaseRaw.data(), sizeof(tp));
+        CHECK_EQ(tp.activeAppId, 1544360u);
+        CHECK_EQ(tp.upscaleMode, uint8_t(SF_THEATER_UPSCALE_CRISP));
+        CHECK_EQ(tp.sharpTier, uint8_t(2));
+        CHECK_EQ(tp.overlayVisible, uint8_t(1));
+    }
+
+    // Opening SteamVR Dashboard (`vr.theaterVisible = false`) MUST immediately revoke theater_compositor_lease.bin!
+    vr.theaterVisible = false;
+    app.pollBackgroundAffinity(d.now + 570.0);
+    thLeaseRaw = slurp(p.theaterCompositorLeaseHost());
+    if (thLeaseRaw.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tp{};
+        std::memcpy(&tp, thLeaseRaw.data(), sizeof(tp));
+        CHECK_EQ(tp.overlayVisible, uint8_t(0));
+        CHECK_EQ(tp.upscaleMode, uint8_t(SF_THEATER_UPSCALE_STOCK));
+    }
+    vr.theaterVisible = true;
+    app.pollBackgroundAffinity(d.now + 580.0);
     put(flatDir + "/status_abcdef01.json",
         "{\n"
         "  \"schema\": 1,\n"

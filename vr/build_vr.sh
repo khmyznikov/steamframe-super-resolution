@@ -105,8 +105,11 @@ glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"     
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"           -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"          -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_2d_calm.frag"           -o "$OUT_DIR/spv/fsharp_2d_calm.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_2d_crisp.frag"          -o "$OUT_DIR/spv/fsharp_2d_crisp.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/flat_debug_ring.frag"          -o "$OUT_DIR/spv/flat_debug_ring.spv"
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"              -o "$OUT_DIR/spv/fsharp_test_vert.spv"
+glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_2d_test.vert"           -o "$OUT_DIR/spv/fsharp_2d_test_vert.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
 import struct, sys
@@ -121,6 +124,8 @@ items = [
     ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
     ("fsharp_vr_calm.spv",   "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
     ("fsharp_vr_crisp.spv",  "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
+    ("fsharp_2d_calm.spv",   "fsharp_2d_calm_spv.h",           "kFsharp2dCalmSpv"),
+    ("fsharp_2d_crisp.spv",  "fsharp_2d_crisp_spv.h",          "kFsharp2dCrispSpv"),
     ("flat_debug_ring.spv",  "flat_debug_ring_frag_spv.h",     "kFlatDebugRingFragSpv"),
 ]
 if (spv_dir / "pack.spv").is_file() and (spv_dir / "unpack.spv").is_file():

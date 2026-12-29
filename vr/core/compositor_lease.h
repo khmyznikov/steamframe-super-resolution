@@ -108,3 +108,104 @@ static inline uint32_t sfEvaluateCompositorLease(const SfCompositorLeasePacket& 
     uint32_t algo = (pkt.compAlgo == SF_COMP_ALGO_CRISP) ? SF_COMP_ALGO_CRISP : SF_COMP_ALGO_CALM;
     return sfPackCompositorState(true, tier, pkt.fxaa != 0u, pkt.hud != 0u, isPt, algo);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Independent Fail-Closed Theater 2D Overlay Lease (`fsharp_2d_*.spv` in DrawOverlays)
+// Published ONLY while a Flat/Theater game with `upscale != Stock` is actively running AND
+// its `valve.steam.desktopgame.<appid>` overlay is visible (automatically revoked when the
+// SteamVR Dashboard opens, Theater closes, the game exits, or TTL expires).
+
+static constexpr uint32_t kSfTheaterCompLeaseMagic         = 0x5346544Cu; // 'SFTL'
+static constexpr uint32_t kSfTheaterCompLeaseVersion       = 1u;
+static constexpr const char* kSfEnvTheaterCompLeaseFile    = "SF_VR_THEATER_COMP_LEASE_FILE";
+
+enum SfTheaterUpscaleMode : uint8_t {
+    SF_THEATER_UPSCALE_STOCK = 0u, // Untouched Valve stock fsharp_2d_*.spv
+    SF_THEATER_UPSCALE_CALM  = 1u, // Calm SGSR v1 (+ Ridge FXAA for <= 1440p)
+    SF_THEATER_UPSCALE_CRISP = 2u, // Crisp RGB vector edge reconstruction
+};
+
+struct SfTheaterCompositorLeasePacket {
+    uint32_t magic;            // kSfTheaterCompLeaseMagic ('SFTL')
+    uint32_t version;          // kSfTheaterCompLeaseVersion (1)
+    uint64_t seq;              // Monotonic sequence number
+    uint64_t heartbeatMonoNs;  // CLOCK_MONOTONIC timestamp in nanoseconds
+    uint64_t ttlNs;            // Validity window in nanoseconds (clamped <= 10 s)
+    uint64_t sessionNonce;     // Active flat session nonce
+    uint32_t activeAppId;      // Active Flat/Theater Steam AppID (must be != 0)
+    uint32_t gamePid;          // Active game process ID (0 if synthetic test)
+    uint16_t expectedTexW;     // Observed client/plane width (e.g. 1280, 1920, 2560)
+    uint16_t expectedTexH;     // Observed client/plane height (e.g. 720, 1080, 1440)
+    uint8_t  upscaleMode;      // SfTheaterUpscaleMode: 0=Stock, 1=Calm, 2=Crisp
+    uint8_t  sharpTier;        // 0=Low (0.65x), 1=Med (1.00x), 2=High (1.40x)
+    uint8_t  overlayVisible;   // 1 = Theater game overlay visible (Dashboard closed), 0 = hidden
+    uint8_t  fxaa;             // 1 = enable Ridge FXAA pre-filter in Calm mode
+    uint8_t  hud;              // 1 = draw foveal contour indicator when flat debug=1
+    uint8_t  reserved[7];
+};
+
+static_assert(sizeof(SfTheaterCompositorLeasePacket) == 64, "SfTheaterCompositorLeasePacket ABI mismatch");
+static_assert(offsetof(SfTheaterCompositorLeasePacket, sessionNonce) == 32, "sessionNonce offset mismatch");
+static_assert(offsetof(SfTheaterCompositorLeasePacket, activeAppId) == 40, "activeAppId offset mismatch");
+static_assert(offsetof(SfTheaterCompositorLeasePacket, upscaleMode) == 52, "upscaleMode offset mismatch");
+
+// Packed Theater compositor state word:
+//   bit 0:    active (1 = replace fsharp_2d_*.spv, 0 = stock Valve)
+//   bits 1-2: sharpTier (0..2)
+//   bit 3:    fxaa (Calm mode)
+//   bit 4:    hud
+//   bit 5:    algo (0 = Calm SGSR 1, 1 = Crisp)
+static inline uint32_t sfPackTheaterCompositorState(
+    bool active, uint32_t sharpTier, bool fxaa, bool hud, uint32_t compAlgo
+) {
+    if (!active) return 0u;
+    uint32_t tier = (sharpTier <= 2u) ? sharpTier : 1u;
+    uint32_t effFxaa = (compAlgo == SF_COMP_ALGO_CRISP) ? 0u : (fxaa ? 1u : 0u);
+    return 1u |
+           (tier << 1u) |
+           (effFxaa << 3u) |
+           ((hud ? 1u : 0u) << 4u) |
+           (((compAlgo == SF_COMP_ALGO_CRISP) ? 1u : 0u) << 5u);
+}
+
+static inline bool sfUnpackTheaterCompositorState(
+    uint32_t packed, uint32_t& outSharpTier, bool& outFxaa, bool& outHud, uint32_t& outCompAlgo
+) {
+    if ((packed & 1u) == 0u) {
+        outSharpTier = 1u;
+        outFxaa = false;
+        outHud = false;
+        outCompAlgo = 0u;
+        return false;
+    }
+    outSharpTier = (packed >> 1u) & 3u;
+    if (outSharpTier > 2u) outSharpTier = 1u;
+    outFxaa = ((packed >> 3u) & 1u) != 0u;
+    outHud = ((packed >> 4u) & 1u) != 0u;
+    outCompAlgo = (packed >> 5u) & 1u;
+    return true;
+}
+
+static inline uint32_t sfEvaluateTheaterCompositorLease(
+    const SfTheaterCompositorLeasePacket& pkt, uint64_t nowMonoNs
+) {
+    if (pkt.magic != kSfTheaterCompLeaseMagic || pkt.version != kSfTheaterCompLeaseVersion) {
+        return 0u;
+    }
+    if (pkt.activeAppId == 0u || pkt.overlayVisible == 0u ||
+        (pkt.upscaleMode != SF_THEATER_UPSCALE_CALM && pkt.upscaleMode != SF_THEATER_UPSCALE_CRISP)) {
+        return 0u;
+    }
+    uint64_t ttl = pkt.ttlNs;
+    if (ttl == 0u) ttl = kSfCompositorLeaseDefaultTtlNs;
+    if (ttl > 10000000000ULL) ttl = 10000000000ULL;
+    if (pkt.heartbeatMonoNs > nowMonoNs + 250000000ULL) {
+        return 0u;
+    }
+    if (nowMonoNs > pkt.heartbeatMonoNs && (nowMonoNs - pkt.heartbeatMonoNs) > ttl) {
+        return 0u;
+    }
+    uint32_t algo = (pkt.upscaleMode == SF_THEATER_UPSCALE_CRISP) ? SF_COMP_ALGO_CRISP : SF_COMP_ALGO_CALM;
+    uint32_t tier = (pkt.sharpTier <= 2u) ? pkt.sharpTier : 1u;
+    return sfPackTheaterCompositorState(true, tier, pkt.fxaa != 0u, pkt.hud != 0u, algo);
+}

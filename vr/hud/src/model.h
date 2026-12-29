@@ -166,6 +166,7 @@ struct HudPaths {
     std::string telemetryContainer(uint32_t appid) const;
     std::string profilesJson() const;
     std::string compositorLeaseHost() const;
+    std::string theaterCompositorLeaseHost() const;
     std::string gazeBrokerHost() const;
     std::string gazeBrokerContainer() const;
     std::string sockHost() const;
@@ -213,6 +214,11 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
                           uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs,
                           uint8_t compAlgo = SF_COMP_ALGO_CALM);
 bool revokeCompositorLease(const HudPaths& paths);
+bool writeTheaterCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t gamePid,
+                                 uint64_t sessionNonce, uint16_t expectedTexW, uint16_t expectedTexH,
+                                 uint8_t upscaleMode, uint8_t sharpTier, bool overlayVisible,
+                                 bool fxaa, bool hud, uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs);
+bool revokeTheaterCompositorLease(const HudPaths& paths);
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]);
 bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const TrustedGazeObservation& obs);

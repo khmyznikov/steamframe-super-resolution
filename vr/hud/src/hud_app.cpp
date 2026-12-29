@@ -391,27 +391,38 @@ void HudApp::setFlatResolution(const std::string& res) {
     if (!g || !usesFlatTheaterBroker(g->runtime) || enableBusy_) return;
     if (!requireUpscalerEnabled()) return;
     uint32_t appid = g->appid;
+    std::string prevRes = g->flatRes;
     g->flatRes = res;
-    db_.setFlatRes(appid, res);
-    db_.save(nullptr);
     LaunchOptionsClient* lo = lo_;
     HudPaths paths = paths_;
-    post([this, paths, appid, res, lo] {
+    post([this, paths, appid, res, prevRes, lo] {
         ProfilesDb db(paths.profilesJson());
         db.load();
         std::string curRes = "Default", err, ver;
-        if (!db.hasOrigFlatRes(appid) && lo && lo->getResolutionOverride(appid, curRes, err)) {
+        bool haveBackup = db.hasOrigFlatRes(appid);
+        if (!haveBackup && lo && lo->getResolutionOverride(appid, curRes, err)) {
             db.recordOrigFlatRes(appid, curRes);
+            db.save(nullptr);
+            haveBackup = true;
         }
-        db.setFlatRes(appid, res);
-        db.save(nullptr);
-        bool ok = lo && lo->setResolutionOverride(appid, res, ver, err);
-        postResult([this, appid, res, ok, err] {
+        bool ok = false;
+        if (!lo) {
+            err = "Steam CEF client unavailable";
+        } else if (!haveBackup) {
+            err = err.empty() ? std::string("Failed to snapshot original ResolutionOverride") : err;
+        } else if (lo->setResolutionOverride(appid, res, ver, err) && (ver == res || ver.empty())) {
+            ok = true;
+            db.setFlatRes(appid, res);
+            db.save(nullptr);
+        }
+        postResult([this, appid, res, prevRes, ok, err] {
             db_.load();
-            if (GameInfo* gi = findGame(appid)) gi->flatRes = res;
+            if (GameInfo* gi = findGame(appid)) gi->flatRes = ok ? res : prevRes;
             if (ok) {
-                setStatus(StatusLine::Ok, "Window res set to " + (res == "Default" ? std::string("720p Stock") : res) +
-                                          " (restart game to apply)");
+                setStatus(StatusLine::Ok,
+                          "Window res set to " +
+                              (res == "Default" ? std::string("720p Perf (pair with SGSR 1 / Crisp Upscaler)") : res) +
+                              " \xC2\xB7 restart game to apply");
             } else {
                 setStatus(StatusLine::Error, "SetAppResolutionOverride failed: " + err);
             }
@@ -506,21 +517,30 @@ void HudApp::setHybridFlatMode(bool wantFlat) {
                     ok = true;
                     db.recordEnabled(appid, baseOrig, srlOpts);
                     std::string curFlatRes = "Default", resErr, verRes;
-                    if (!db.hasOrigFlatRes(appid) && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
+                    bool haveBackup = db.hasOrigFlatRes(appid);
+                    if (!haveBackup && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
                         db.recordOrigFlatRes(appid, curFlatRes);
+                        haveBackup = true;
                     }
-                    std::string wantRes = db.flatRes(appid, "1920x1080");
-                    db.setFlatRes(appid, wantRes);
-                    lo->setResolutionOverride(appid, wantRes, verRes, resErr);
+                    if (haveBackup) {
+                        std::string wantRes = db.flatRes(appid, "1920x1080");
+                        if (lo->setResolutionOverride(appid, wantRes, verRes, resErr) &&
+                            (verRes == wantRes || verRes.empty())) {
+                            db.setFlatRes(appid, wantRes);
+                        }
+                    }
                 }
                 (void)fullOpts;
             } else {
                 if (db.hasOrigFlatRes(appid)) {
                     std::string origFlatRes = db.origFlatRes(appid);
                     std::string verRes, resErr;
-                    lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
-                    restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
-                    db.clearOrigFlatRes(appid);
+                    bool cefOk = lo->setResolutionOverride(appid, origFlatRes, verRes, resErr) &&
+                                 (verRes == origFlatRes || verRes.empty());
+                    bool diskOk = restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                    if (cefOk || diskOk) {
+                        db.clearOrigFlatRes(appid);
+                    }
                 }
                 captureStockVideoIfNeeded(db, appid);
                 if (live.renderPx <= 0) live.renderPx = 1728;
@@ -658,6 +678,7 @@ void HudApp::unloadApp() {
         revokeCompositorLease(paths_);
         leasePublishedActive_ = false;
     }
+    revokeTheaterCompositorLease(paths_);
     flatSessions_.closeAll();
     if (vr_) vr_->hideDashboardOverlay();
     if (svc_) {
@@ -1074,12 +1095,18 @@ void HudApp::setEnabled(bool enable) {
                     db.recordEnabled(appid, cur, newOpts);
                     // Unlock 1920x1080 (or user-selected flat_res) via Steam PerAppId ResolutionOverride!
                     std::string curFlatRes = "Default", resErr, verRes;
-                    if (!db.hasOrigFlatRes(appid) && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
+                    bool haveBackup = db.hasOrigFlatRes(appid);
+                    if (!haveBackup && lo->getResolutionOverride(appid, curFlatRes, resErr)) {
                         db.recordOrigFlatRes(appid, curFlatRes);
+                        haveBackup = true;
                     }
-                    std::string wantFlatRes = db.flatRes(appid, "1920x1080");
-                    db.setFlatRes(appid, wantFlatRes);
-                    lo->setResolutionOverride(appid, wantFlatRes, verRes, resErr);
+                    if (haveBackup) {
+                        std::string wantFlatRes = db.flatRes(appid, "1920x1080");
+                        if (lo->setResolutionOverride(appid, wantFlatRes, verRes, resErr) &&
+                            (verRes == wantFlatRes || verRes.empty())) {
+                            db.setFlatRes(appid, wantFlatRes);
+                        }
+                    }
                     db.save(nullptr);
                 }
             } else {
@@ -1149,9 +1176,12 @@ void HudApp::setEnabled(bool enable) {
                 if (db.hasOrigFlatRes(appid)) {
                     std::string origFlatRes = db.origFlatRes(appid);
                     std::string verRes, resErr;
-                    if (lo) lo->setResolutionOverride(appid, origFlatRes, verRes, resErr);
-                    restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
-                    db.clearOrigFlatRes(appid);
+                    bool cefOk = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, resErr) &&
+                                 (verRes == origFlatRes || verRes.empty());
+                    bool diskOk = restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+                    if (cefOk || diskOk) {
+                        db.clearOrigFlatRes(appid);
+                    }
                 }
                 if (db.hasStockVideo(appid)) {
                     restoreStockVideoIfRecorded(db, appid);
@@ -3201,31 +3231,38 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
 
     const float gap = 10.0f;
     Rect statusCard{r.x, r.y, r.w, 144.0f};
-    card(ui, statusCard, "THEATER FOVEATED RENDERING \xC2\xB7 EXPERIMENTAL",
-         "Eye-tracked Adreno 750 8x8 attachment VRS & independent Theater FPS limiter");
+    card(ui, statusCard, "THEATER FOVEATED RENDERING & UPSCALER",
+         "Eye-tracked Adreno 750 8x8 attachment VRS + 1-pass compositor foveated upscaling");
 
     bool fresh = flatTelem_.valid && flatTelem_.ageSec < 5.0 && flatTelem_.appid == g->appid;
+    std::string upSuffix = (flatLive_.upscale == SF_THEATER_UPSCALE_CRISP) ? " + Crisp"
+                         : (flatLive_.upscale == SF_THEATER_UPSCALE_CALM)  ? " + SGSR 1"
+                                                                            : "";
     std::string statusTxt = !g->enabled ? "Disabled (100% stock)"
                           : !fresh ? "Waiting for game session\xE2\x80\xA6"
-                          : flatTelem_.applicationVrs ? "Passthrough \xE2\x80\x94 game owns VRS"
+                          : flatTelem_.applicationVrs ? ("Passthrough \xE2\x80\x94 game owns VRS" + upSuffix)
                           : (flatTelem_.reason == "gaze_unavailable_coarse" ||
                              flatTelem_.reason == "gaze_unavailable_1x1") ? "Coarse VRS (0% 1x1) \xE2\x80\x94 eye tracking unavailable"
-                          : flatTelem_.mode == "observe" ? "Observing passes (no shading changes)"
-                          : flatTelem_.selectedInstances > 0 ? "Eye-tracked VRS active"
-                                                             : ("Attached \xC2\xB7 " + flatTelem_.reason);
+                          : flatTelem_.mode == "observe" ? ("Observing passes" + upSuffix)
+                          : flatTelem_.selectedInstances > 0 ? ("Eye-tracked VRS" + upSuffix + " active")
+                                                             : ("Attached \xC2\xB7 " + flatTelem_.reason + upSuffix);
     Color stCol = (!g->enabled || !fresh) ? t.dim
                 : (flatTelem_.reason == "gaze_unavailable_coarse" ||
                    flatTelem_.reason == "gaze_unavailable_1x1" ||
                    flatTelem_.applicationVrs) ? t.warn
                 : t.good;
 
-    std::string resTxt = (fresh && flatTelem_.swapW > 0)
-                             ? (flatTelem_.fpsLimit >= 15u
-                                    ? strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f / %u fps",
-                                             flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps, flatTelem_.fpsLimit)
-                                    : strfmt("%u \xC3\x97 %u  \xC2\xB7  %.0f fps",
-                                             flatTelem_.swapW, flatTelem_.swapH, flatTelem_.presentFps))
-                             : std::string("\xE2\x80\x94");
+    std::string resTxt = "\xE2\x80\x94";
+    if (fresh && flatTelem_.swapW > 0) {
+        std::string dimPart = (flatTelem_.sceneW > 0 &&
+                               (flatTelem_.sceneW != flatTelem_.swapW || flatTelem_.sceneH != flatTelem_.swapH))
+                                  ? strfmt("%u\xC3\x97%u (3D %u\xC3\x97%u)",
+                                           flatTelem_.swapW, flatTelem_.swapH, flatTelem_.sceneW, flatTelem_.sceneH)
+                                  : strfmt("%u \xC3\x97 %u", flatTelem_.swapW, flatTelem_.swapH);
+        resTxt = (flatTelem_.fpsLimit >= 15u)
+                     ? strfmt("%s  \xC2\xB7  %.0f / %u fps", dimPart.c_str(), flatTelem_.presentFps, flatTelem_.fpsLimit)
+                     : strfmt("%s  \xC2\xB7  %.0f fps", dimPart.c_str(), flatTelem_.presentFps);
+    }
     std::string passTxt = fresh ? strfmt("%llu / %llu  (%llu sec-CB)",
                                          static_cast<unsigned long long>(flatTelem_.selectedInstances),
                                          static_cast<unsigned long long>(flatTelem_.renderingInstances),
@@ -3249,24 +3286,52 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     statCell(sx + colW + 12.0f, sy + 46.0f, "TILE COVERAGE & GAZE AGE", covTxt, t.text);
 
     Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, r.h - statusCard.h - gap};
-    card(ui, ctrlCard, "THEATER VRS SETTINGS", "Unlocks 1080p/1440p cinema clarity & independent battery-saving FPS cap");
+    card(ui, ctrlCard, "THEATER VRS & UPSCALER", "720p Perf + Foveated Upscale or 1080p/1440p Cinema + VRS & FPS cap");
 
-    const float lw = 178.0f, x0 = 22.0f, rowH = 40.0f, rowGap = 6.0f;
+    const float lw = 178.0f, x0 = 22.0f, rowH = 36.0f, rowGap = 5.0f;
     float cw = ctrlCard.w - x0 - lw - 22.0f;
-    float y = ctrlCard.y + 42.0f;
+    float y = ctrlCard.y + 40.0f;
 
     rowLabelInfo(ui, "flat.res.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Window res",
                  "Gamescope Virtual Display Resolution",
-                 "SteamOS caps flat games to 1280x720 by default. Selecting 1080p or 1440p unlocks crisp cinema "
-                 "resolution inside your 1x1 gaze cone while VRS shades the periphery at 2x1/2x2 (applies on next launch; "
-                 "automatically restored to Stock when disabled).");
-    static const std::vector<std::string> kFlatResLabels = {"720p (Stock)", "1080p (Cinema)", "1440p (SSAA)"};
+                 "720p (Perf): Cuts full-frame post-FX & bandwidth by 56% \xE2\x80\x94 pair with SGSR 1 or Crisp Upscaler below "
+                 "while VRS shades peripheral 3D geometry at 2x1/2x2!  1080p (Cinema) / 1440p (SSAA): Native sharp 2D UI "
+                 "+ eye-tracked 3D VRS (applies on next game launch; automatically restored to Stock when disabled).");
+    static const std::vector<std::string> kFlatResLabels = {"720p (Perf)", "1080p (Cinema)", "1440p (SSAA)"};
     static const char* const kFlatResValues[] = {"Default", "1920x1080", "2560x1440"};
     int resIdx = (g->flatRes == "Default") ? 0 : (g->flatRes == "2560x1440" ? 2 : 1);
     int nr = segmented(ui, "flat.res", Rect{ctrlCard.x + x0 + lw, y + 2, std::min(500.0f, cw), rowH - 4},
                        kFlatResLabels, resIdx, !enableBusy_);
     if (nr >= 0) {
         setFlatResolution(kFlatResValues[nr]);
+    }
+
+    y += rowH + rowGap;
+    rowLabelInfo(ui, "flat.upscale.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Upscaler",
+                 "1-Pass Theater Foveated Upscaler (vrcompositor)",
+                 "Reconstructs sub-texel edges directly inside SteamVR's 120 Hz Theater lens-overlay pass with zero "
+                 "extra game render targets or mouse-scaling bugs.  Stock: Valve default.  SGSR 1: Calm edge-directed "
+                 "reconstruction + Ridge FXAA for realistic 3D worlds.  Crisp: RGB vector reconstruction for sharp UI & text.");
+    static const std::vector<std::string> kFlatUpOpts = {"Stock", "SGSR 1", "Crisp"};
+    int upIdx = (flatLive_.upscale <= 2u) ? static_cast<int>(flatLive_.upscale) : 0;
+    float upSegW = 292.0f;
+    int nu = segmented(ui, "flat.upscale", Rect{ctrlCard.x + x0 + lw, y + 2, upSegW, rowH - 4},
+                       kFlatUpOpts, upIdx, true);
+    if (nu >= 0) {
+        SfFlatConfig c = flatLive_;
+        c.upscale = static_cast<uint8_t>(nu);
+        setFlatConfig(c);
+    }
+    float shSegW = 246.0f;
+    Rect shSeg{ctrlCard.right() - 22.0f - shSegW, y + 2, shSegW, rowH - 4};
+    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + upSegW + 10.0f, y, shSeg.x - (ctrlCard.x + x0 + lw + upSegW + 18.0f), rowH},
+                 kSmall, flatLive_.upscale != 0u ? t.dim : t.faint, "Sharp", Align::Right, 0.2f);
+    int shIdx = (flatLive_.sharpTier <= 2u) ? static_cast<int>(flatLive_.sharpTier) : 1;
+    int ns = segmented(ui, "flat.sharp", shSeg, {"Soft", "Med", "High"}, shIdx, flatLive_.upscale != 0u);
+    if (ns >= 0) {
+        SfFlatConfig c = flatLive_;
+        c.sharpTier = static_cast<uint8_t>(ns);
+        setFlatConfig(c);
     }
 
     y += rowH + rowGap;
@@ -3670,9 +3735,11 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
         if (db.hasOrigFlatRes(appid)) {
             std::string origFlatRes = db.origFlatRes(appid);
             std::string verRes, rErr;
-            bool setResCef = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, rErr);
-            if (!setResCef) restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
-            db.clearOrigFlatRes(appid);
+            bool setResCef = lo && lo->setResolutionOverride(appid, origFlatRes, verRes, rErr) &&
+                             (verRes == origFlatRes || verRes.empty());
+            bool setResDisk = false;
+            if (!setResCef) setResDisk = restoreDiskLocalConfigFlatRes(paths, appid, origFlatRes);
+            if (setResCef || setResDisk) db.clearOrigFlatRes(appid);
             touched = true;
         }
         if (isDir(paths.flatAppDirHost(appid))) {
@@ -3697,6 +3764,7 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
     }
 
     revokeCompositorLease(paths);
+    revokeTheaterCompositorLease(paths);
     db.save(nullptr);
 
     report = strfmt("Restored %zu game(s) to 100%% stock settings.\n", restoredCount);

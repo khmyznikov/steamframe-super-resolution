@@ -158,7 +158,7 @@ rm -rf ./build/spv
 LD_LIBRARY_PATH=./build/hud ./build/hud/sf_vr_hud_tests
 ./build/flat_core_test
 ./build/flat_vrs_layer_test ./build
-VK_LAYER_PATH=./build SF_VR_COMPOSITOR_TEST=1 ./build/compositor_layer_test ./build/spv/fsharp_test_vert.spv /opt/steamvr/resources/shaders/vulkan/fsharp_vr_ps.spv | tail -n 4
+VK_IMPLICIT_LAYER_PATH=/nonexistent VK_LAYER_PATH=./build SF_VR_COMPOSITOR_TEST=1 ./build/compositor_layer_test ./build/spv/fsharp_test_vert.spv /opt/steamvr/resources/shaders/vulkan/fsharp_vr_ps.spv | tail -n 5
 ./build/msrtss_layer_test ./build/libVkLayer_SF_vr_msrtss.so | tail -n 3
 printf "mode=sgsr1\\nrender_px=1728\\n" > /tmp/sf_deploy_ovr.ini
 LD_PRELOAD=./build/libsf_vr_openvr_upscale.so SF_VR_ENABLE_OPENVR=1 SF_VR_LIVE_FILE=/tmp/sf_deploy_ovr.ini SF_VR_TELEMETRY_FILE=/tmp/sf_deploy_ovr.json ./build/openvr_shim_test ./build/libmock_vrclient.so /tmp/sf_deploy_ovr.json | tail -n 3

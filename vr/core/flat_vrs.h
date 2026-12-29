@@ -149,9 +149,9 @@ static inline void sfFlatVrsGenerateAngularMap(
     uint32_t c1 = 0u, c2 = 0u, c4 = 0u;
 
     for (uint32_t ty = 0u; ty < rateH; ++ty) {
-        uint32_t pyPx = ty * 8u + 4u;
-        if (pyPx >= renderH) pyPx = renderH - 1u;
-        float vTex = (static_cast<float>(pyPx) + 0.5f) * invH;
+        uint32_t y0Px = ty * 8u;
+        uint32_t y1Px = (y0Px + 8u <= renderH) ? (y0Px + 8u) : renderH;
+        float vTex = (0.5f * static_cast<float>(y0Px + y1Px)) * invH;
         bool vInside = (vTex >= v0 && vTex <= v1);
         float vSurf = (vTex - v0) / spanV;
 

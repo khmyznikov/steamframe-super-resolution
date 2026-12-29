@@ -373,6 +373,7 @@ int runVr(const Options& o, char** argv) {
     HostServiceControlClient hostSvc;
     CurlReleaseUpdateClient curlUpdater;
     int rc = 0;
+    bool wantUnload = false;
     bool wantRestartIntoUpdate = false;
     std::string updatedBinaryPath;
     {
@@ -629,6 +630,7 @@ int runVr(const Options& o, char** argv) {
                 }
                 usleep(ui.animating() || in.down ? 11000 : 16000);
             }
+            wantUnload = app.shouldUnload();
             wantRestartIntoUpdate = app.shouldRestartIntoUpdate();
             updatedBinaryPath = app.updatedBinaryPath();
             app.flushLive();
@@ -649,6 +651,9 @@ int runVr(const Options& o, char** argv) {
         std::fprintf(stderr, "sf_vr_hud: restarting into updated binary %s\n", updatedBinaryPath.c_str());
         execv(updatedBinaryPath.c_str(), argv);
         std::fprintf(stderr, "sf_vr_hud: execv(%s) failed: %s\n", updatedBinaryPath.c_str(), std::strerror(errno));
+    }
+    if (wantUnload && rc == 0) {
+        rc = 42; // Matches systemd RestartPreventExitStatus=42 so Unload App stays stopped even under Restart=always
     }
     return rc;
 }

@@ -21,6 +21,42 @@ inline constexpr const char* kPerfOverlayKey = "steamframe.sf_vr_hud.perf_bar";
 inline constexpr const char* kImportedEnvKeys[] = {"VR_OVERRIDE", "OPENVR_CONFIG_PATH", "XDG_RUNTIME_DIR", "STEAM_RUNTIME",
                                                    "LD_LIBRARY_PATH", "PATH", "HOME"};
 
+// Incremental state parser for SteamVR's `Steam/logs/eyetracking.txt` (`Usercal solve` + `Usercal terms`).
+// Allows exact closed-form inversion (`sfUndoValveUsercal`) of live `Usercal` poisoning while extracting a
+// bounded, click-RMS-gated personal visual-axis median prior.
+struct EyeTrackingLogState {
+    static constexpr uint32_t kCleanCap = 32u;
+
+    int                 logPid                = -1;
+    bool                hasStartupBanner      = false;
+    bool                hmdOffSeen            = false;
+    bool                pendingPhysicalRewear = false;
+    bool                awaitingTerms         = false;
+    uint32_t            solveHoldFrames       = 0u;
+    SfValveStereoUsercal live{};
+
+    float    cleanAlphaRad[kCleanCap]{};
+    float    cleanBetaRad[kCleanCap]{};
+    uint32_t cleanCount     = 0u;
+    uint32_t cleanHead      = 0u;
+    bool     hasCleanMedian = false;
+    float    medianAlphaRad = 0.0f;
+    float    medianBetaRad  = 0.0f;
+
+    void resetForNewFile() {
+        logPid = -1;
+        hasStartupBanner = false;
+        hmdOffSeen = false;
+        pendingPhysicalRewear = false;
+        awaitingTerms = false;
+        solveHoldFrames = 0u;
+        live = SfValveStereoUsercal{};
+    }
+
+    void ingestLine(const std::string& line);
+    void ingestText(const std::string& chunk);
+};
+
 class OpenVrRuntime : public SteamVrBridge {
 public:
     ~OpenVrRuntime() override;
@@ -109,6 +145,8 @@ public:
     } fn;
 
 private:
+    bool sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool allowLearning);
+    bool syncEyeTrackingLog(uint64_t nowMonoNs);
     bool ensureEyeTransformsCached();
     bool ensureEyeServerMmap(uint64_t nowMonoNs);
     void closeEyeServerMmap();
@@ -133,7 +171,14 @@ private:
     uint64_t lastEyeMmapProbeNs_ = 0;
     uint64_t lastFreshEyeSampleNs_ = 0;
     uint64_t lastValidBlinkHoldNs_ = 0;
+    uint32_t lastUnpoisonedSeq_ = 0;
     TrustedGazeObservation lastValidTrustedObs_{};
+    EyeTrackingLogState eyeLogState_{};
+    std::string eyeLogPath_;
+    uint64_t eyeLogIno_ = 0;
+    off_t eyeLogOffset_ = 0;
+    uint64_t lastEyePidProbeNs_ = 0;
+    int cachedRunningEtPid_ = -1;
     float lastTheaterDistM_ = 0.0f;
     uint64_t lastTheaterDistNs_ = 0;
     SfPoseHistoryRing poseRing_{};

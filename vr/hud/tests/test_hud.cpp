@@ -2421,6 +2421,74 @@ static void testSettingsAutoStartUnloadAndUpdater() {
     }
 }
 
+static void testEyeTrackingLogUsercalUnpoison() {
+    // Replay exact verbatim Steam Frame `Steam/logs/eyetracking.txt` lines:
+    // 1. Old daemon PID=2504 poisoned state MUST be cleared when active PID=2474 starts up!
+    const std::string logStream =
+        "Sun Dec 27 2026 19:22:07.882610 [Info] - startup with PID=2504, cmd=/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking\n"
+        "Sun Dec 27 2026 20:09:45.676177 [Info] - Usercal solve (14.2 ms): L rot (1.23 -9.49 -1.52) deg k 1.073, R rot (0.25 -9.03 0.25) deg k 1.008\n"
+        "Sun Dec 27 2026 20:09:45.676210 [Info] - Usercal terms: click n 7 rms 7.82, stereo n 63 rms 1.40, overlay n 20 (2 trimmed) rms 2.10, vor n 8 rms 1.15\n"
+        "Mon Dec 28 2026 15:02:13.249894 [Info] - startup with PID=2474, cmd=/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking\n";
+
+    EyeTrackingLogState st{};
+    st.ingestText(logStream);
+    CHECK_EQ(st.logPid, 2474);
+    CHECK_EQ(st.live.solveCount, 0u);
+    CHECK(std::fabs(st.live.eye[0].rotDeg[1]) < 1e-6f); // Startup with PID=2474 wiped stale PID=2504 Usercal!
+
+    // 2. Clean on-gaze click solves (click rms <= 3.5 deg, stereo rms <= 2.8 deg) populate BOTH `live` AND clean personal visual-axis median!
+    const std::string cleanSolves =
+        "Mon Dec 28 2026 15:06:22.400422 [Info] - Usercal solve (11.1 ms): L rot (-2.80 -1.36 -1.55) deg k 1.045, R rot (-2.55 -2.26 0.27) deg k 1.007\n"
+        "Mon Dec 28 2026 15:06:22.400455 [Info] - Usercal terms: click n 1 rms 0.70, stereo n 64 rms 1.15, overlay n 24 (2 trimmed) rms 1.90, vor n 10 rms 0.95\n"
+        "Mon Dec 28 2026 15:08:52.712505 [Info] - Usercal solve (10.8 ms): L rot (-2.75 -1.49 -1.45) deg k 1.049, R rot (-3.07 -2.01 0.14) deg k 1.003\n"
+        "Mon Dec 28 2026 15:08:52.712540 [Info] - Usercal terms: click n 2 rms 0.59, stereo n 64 rms 1.08, overlay n 28 (3 trimmed) rms 1.75, vor n 12 rms 0.92\n"
+        "Mon Dec 28 2026 15:09:49.556666 [Info] - Usercal solve (12.0 ms): L rot (-2.88 -1.58 -1.54) deg k 1.046, R rot (-2.94 -1.94 -0.10) deg k 0.999\n"
+        "Mon Dec 28 2026 15:09:49.556700 [Info] - Usercal terms: click n 4 rms 2.02, stereo n 64 rms 1.22, overlay n 30 (3 trimmed) rms 1.82, vor n 14 rms 1.01\n";
+    st.ingestText(cleanSolves);
+    CHECK_EQ(st.live.solveCount, 3u);
+    CHECK_EQ(st.cleanCount, 3u);
+    CHECK(st.hasCleanMedian);
+    const float cleanAlphaBeforePoison = st.medianAlphaRad;
+    const float cleanBetaBeforePoison  = st.medianBetaRad;
+    CHECK(std::fabs(cleanAlphaBeforePoison - (+1.76f * kSfDeg2Rad)) < (0.15f * kSfDeg2Rad));
+    CHECK(std::fabs(cleanBetaBeforePoison  - (-2.91f * kSfDeg2Rad)) < (0.15f * kSfDeg2Rad));
+
+    // 3. Dashboard toggling (`15 Hz <-> 100 Hz`) + runaway off-gaze HUD click poisoning (`rms = 13.99..15.31 deg`):
+    //    - `pendingPhysicalRewear` MUST remain false across Dashboard frequency transitions!
+    //    - `live` MUST track exact poisoned `L/R rot & k` so `sfUndoValveUsercal` cancels 100% of the 18.6 deg shift!
+    //    - `medianAlphaRad` / `medianBetaRad` MUST completely reject poisoned solves (`click_rms > 3.5 deg`)!
+    //    - `solveHoldFrames` MUST arm to 2 on the >1 deg step jump!
+    const std::string poisonedRunaway =
+        "Mon Dec 28 2026 15:11:32.393982 [Info] - setting eye tracking frequency to 100 Hz (requested: 120)\n"
+        "Mon Dec 28 2026 15:11:53.030975 [Info] - Usercal solve (16.4 ms): L rot (-11.79 -13.10 -4.83) deg k 1.028, R rot (-10.03 -18.51 1.15) deg k 1.003\n"
+        "Mon Dec 28 2026 15:11:53.031010 [Info] - Usercal terms: click n 7 rms 15.31, stereo n 64 rms 2.40, overlay n 32 (8 trimmed) rms 4.50, vor n 14 rms 1.30\n"
+        "Mon Dec 28 2026 15:12:03.658482 [Info] - setting eye tracking frequency to 15 Hz (requested: 10)\n"
+        "Mon Dec 28 2026 15:14:21.747047 [Info] - Usercal solve (15.8 ms): L rot (-12.96 -14.20 -5.26) deg k 1.055, R rot (-11.64 -20.31 0.46) deg k 0.972\n"
+        "Mon Dec 28 2026 15:14:21.747082 [Info] - Usercal terms: click n 7 rms 13.99, stereo n 64 rms 2.15, overlay n 32 (7 trimmed) rms 4.10, vor n 16 rms 1.25\n";
+    st.ingestText(poisonedRunaway);
+    CHECK(!st.pendingPhysicalRewear);
+    CHECK_EQ(st.live.solveCount, 5u);
+    CHECK_EQ(st.cleanCount, 3u); // Zero poisoned solves admitted!
+    CHECK_EQ(st.solveHoldFrames, 2u);
+    CHECK(std::fabs(st.live.clickRmsDeg - 13.99f) < 1e-4f);
+    CHECK(std::fabs(st.live.eye[0].rotDeg[0] - (-12.96f)) < 1e-4f);
+    CHECK(std::fabs(st.live.eye[0].rotDeg[1] - (-14.20f)) < 1e-4f);
+    CHECK(std::fabs(st.live.eye[0].k - 1.055f) < 1e-4f);
+    CHECK(std::fabs(st.live.eye[1].rotDeg[1] - (-20.31f)) < 1e-4f);
+    CHECK(std::fabs(st.live.eye[1].k - 0.972f) < 1e-4f);
+    // Clean personal prior stayed 100% immune to poisoned clicks!
+    CHECK(std::fabs(st.medianAlphaRad - cleanAlphaBeforePoison) < 1e-6f);
+    CHECK(std::fabs(st.medianBetaRad  - cleanBetaBeforePoison)  < 1e-6f);
+
+    // 4. Physical HMD removal & re-wear (`HMD off, stopping eye tracking` -> `HMD on, starting eye tracking`) MUST set `pendingPhysicalRewear = true`!
+    const std::string hmdRewear =
+        "Mon Dec 28 2026 15:18:00.000000 [Info] - HMD off, stopping eye tracking\n"
+        "Mon Dec 28 2026 15:18:09.000000 [Info] - HMD on, starting eye tracking\n";
+    st.ingestText(hmdRewear);
+    CHECK(st.pendingPhysicalRewear);
+    CHECK(!st.hmdOffSeen);
+}
+
 int main() {
     struct {
         const char* name;
@@ -2444,6 +2512,7 @@ int main() {
         {"library_recency_favorites", testLibraryRecencyAndFavorites},
         {"theater_geometry_reset", testTheaterGeometryAndReset},
         {"settings_autostart_updater", testSettingsAutoStartUnloadAndUpdater},
+        {"eyetracking_log_unpoison", testEyeTrackingLogUsercalUnpoison},
     };
     for (auto& t : tests) {
         int before = gFailures;

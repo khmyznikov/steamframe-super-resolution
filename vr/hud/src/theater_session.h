@@ -23,10 +23,14 @@ struct TheaterOverlaySample {
     bool independentRaw = false;
     uint32_t overlayAppId = 0u;
     uint32_t calibEpoch = 1u;
+    uint32_t usercalSolves = 0u;
     uint8_t confidencePct = 90u;
     uint64_t sampleMonoNs = 0ULL;
     float protectionMarginDeg = 1.0f;
     float valveDiscrepancyDeg = 0.0f;
+    float usercalClickRmsDeg = 0.0f;
+    float usercalRotL[3] = {0.0f, 0.0f, 0.0f};
+    float usercalRotR[3] = {0.0f, 0.0f, 0.0f};
     std::string overlayKey;
     float rawLeftNdc[2] = {0.0f, 0.0f};
     float rawRightNdc[2] = {0.0f, 0.0f};

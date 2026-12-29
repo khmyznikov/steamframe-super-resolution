@@ -189,13 +189,17 @@ LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFi
 
 struct TrustedGazeObservation {
     bool     valid               = false;
-    bool     independentRaw      = false; // true when sourced from pre-Usercal /dev/shm/eye-server.mmap
+    bool     independentRaw      = false; // true when sourced from Usercal-inverted /dev/shm/eye-server.mmap
     bool     forceNeutral        = false; // true when authority invalidates gaze (do not fall back to Valve runtime)
     uint64_t sampleMonoNs        = 0ULL;  // sensor exposure CLOCK_MONOTONIC timestamp in ns (0 = stamp at publish)
     uint32_t calibEpoch          = 1u;
+    uint32_t usercalSolves       = 0u;
     uint8_t  confidencePct       = 0u;
     float    protectionMarginDeg = 1.0f;
     float    valveDiscrepancyDeg = 0.0f;
+    float    usercalClickRmsDeg  = 0.0f;
+    float    usercalRotL[3]      = {0.0f, 0.0f, 0.0f};
+    float    usercalRotR[3]      = {0.0f, 0.0f, 0.0f};
     float    leftNdc[2]          = {0.0f, 0.0f};
     float    rightNdc[2]         = {0.0f, 0.0f};
     float    headDir[2][3]       = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, -1.0f}};

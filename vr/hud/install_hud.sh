@@ -124,12 +124,10 @@ elif [ -x "$BUILD_DIR/sf_vr_record" ]; then
   mv -f "$PREFIX/bin/sf_vr_record.new" "$PREFIX/bin/sf_vr_record"
 fi
 
-# Bottom-bar thumbnail + SteamVR application manifest (registered by the binary via
-# IVRApplications::AddApplicationManifest + SetApplicationAutoLaunch on its first SteamVR session).
+# Bottom-bar thumbnail (manifest is written right after start.sh so SteamVR launches via systemd start.sh).
 if ! "$BIN" --write-icon "$PREFIX/icon.png" --icon-size 256 > /dev/null; then
   echo "warning: icon render failed (no Vulkan device?); the HUD renders it again at runtime" >&2
 fi
-"$BIN" --write-manifest "$PREFIX/sf_vr_hud.vrmanifest" --binary "$BIN" --icon "$PREFIX/icon.png" > /dev/null
 
 # Install helper start.sh & uninstall.sh + Application Launcher (.desktop) entries
 cat > "$PREFIX/start.sh.tmp" << 'START_EOF'
@@ -155,6 +153,8 @@ fi
 START_EOF
 chmod 0755 "$PREFIX/start.sh.tmp"
 mv -f "$PREFIX/start.sh.tmp" "$PREFIX/start.sh"
+
+"$BIN" --write-manifest "$PREFIX/sf_vr_hud.vrmanifest" --binary "$PREFIX/start.sh" --icon "$PREFIX/icon.png" > /dev/null
 
 install -m 0755 "${BASH_SOURCE[0]}" "$PREFIX/install_hud.sh.tmp"
 mv -f "$PREFIX/install_hud.sh.tmp" "$PREFIX/install_hud.sh"
@@ -203,8 +203,9 @@ Description=Steam Frame OpenXR upscaler - native SteamVR dashboard flyout (sf_vr
 [Service]
 Type=simple
 ExecStart=$BIN --service --manifest $PREFIX/sf_vr_hud.vrmanifest --icon $PREFIX/icon.png ${SF_VR_HUD_ARGS:-}
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartPreventExitStatus=42
+RestartSec=2
 Nice=5
 
 [Install]
@@ -223,6 +224,10 @@ if have_systemd; then
     host_systemctl enable sf-vr-hud.service
     echo "sf-vr-hud.service enabled (journalctl --user -u sf-vr-hud -f)"
   fi
+  host_systemctl stop sf-vr-hud.service 2>/dev/null || true
+  for stray_pid in $(pgrep -u "$(id -u)" -x sf_vr_hud 2>/dev/null || true); do
+    kill -TERM "$stray_pid" 2>/dev/null || true
+  done
   host_systemctl restart sf-vr-hud.service
 fi
 echo "Installed $BIN"

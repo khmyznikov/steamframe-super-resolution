@@ -451,7 +451,7 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
                                         strfmt("gaze_diag_%llx.json", static_cast<unsigned long long>(active_.nonce)));
         std::string diagJson = strfmt(
             "{\n"
-            "  \"schema\": 2,\n"
+            "  \"schema\": 3,\n"
             "  \"appid\": %u,\n"
             "  \"nonce\": \"%llx\",\n"
             "  \"sample_mono_ns\": %llu,\n"
@@ -460,6 +460,10 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
             "  \"confidence_pct\": %u,\n"
             "  \"protection_margin_deg\": %.3f,\n"
             "  \"valve_discrepancy_deg\": %.3f,\n"
+            "  \"usercal_solves\": %u,\n"
+            "  \"usercal_click_rms_deg\": %.2f,\n"
+            "  \"usercal_rot_l_deg\": [%.2f, %.2f, %.2f],\n"
+            "  \"usercal_rot_r_deg\": [%.2f, %.2f, %.2f],\n"
             "  \"overlay_key\": %s,\n"
             "  \"raw_left_ndc\": [%.5f, %.5f],\n"
             "  \"raw_right_ndc\": [%.5f, %.5f],\n"
@@ -478,6 +482,10 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
             static_cast<unsigned>(samp.confidencePct),
             static_cast<double>(marginDeg),
             static_cast<double>(samp.valveDiscrepancyDeg),
+            samp.usercalSolves,
+            static_cast<double>(samp.usercalClickRmsDeg),
+            static_cast<double>(samp.usercalRotL[0]), static_cast<double>(samp.usercalRotL[1]), static_cast<double>(samp.usercalRotL[2]),
+            static_cast<double>(samp.usercalRotR[0]), static_cast<double>(samp.usercalRotR[1]), static_cast<double>(samp.usercalRotR[2]),
             jsonEscape(samp.overlayKey).c_str(),
             static_cast<double>(samp.rawLeftNdc[0]), static_cast<double>(samp.rawLeftNdc[1]),
             static_cast<double>(samp.rawRightNdc[0]), static_cast<double>(samp.rawRightNdc[1]),

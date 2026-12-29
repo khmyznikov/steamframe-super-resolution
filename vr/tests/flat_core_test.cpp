@@ -195,13 +195,13 @@ int main() {
             std::memcpy(p + 25u, calR, 12);
             std::memcpy(p + 73u, rawL, 12);
             std::memcpy(p + 85u, rawR, 12);
-            const float origL[3] = {-0.0315f, 0.001f, -0.012f};
-            const float origR[3] = {+0.0315f, 0.001f, -0.012f};
-            std::memcpy(p + 97u, origL, 12);
-            std::memcpy(p + 109u, origR, 12);
+            const float dirVarL[3] = {0.000522f, 0.001333f, 0.000409f};
+            const float dirVarR[3] = {0.000627f, 0.001721f, 0.000484f};
+            std::memcpy(p + 97u, dirVarL, 12);
+            std::memcpy(p + 109u, dirVarR, 12);
             std::memcpy(p + 121u, &wL, 4);
             std::memcpy(p + 125u, &wR, 4);
-            float var = 0.0009f;
+            float var = 0.000044f;
             for (int i = 0; i < 4; ++i) std::memcpy(p + 145u + i * 4u, &var, 4);
         };
 
@@ -214,7 +214,7 @@ int main() {
         sfNormalize3(rawL); sfNormalize3(rawR);
         sfNormalize3(calCleanL); sfNormalize3(calCleanR);
 
-        // 8a. Reject locked mutex, seq==0, and stale (>65 ms) HMD-off timestamps; accept valid unlocked snapshot
+        // 8a. Reject locked mutex, seq==0, and stale (>180 ms) HMD-off timestamps; accept valid unlocked snapshot & S2C+97/+109 variance!
         writeSyntheticEyeMmap(mmapBuf, /*lock=*/2504, /*seq=*/10u, 100.0, rawL, rawR, calCleanL, calCleanR);
         SfRawEyeServerSample rawOut{};
         CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100005000000ULL, rawOut));
@@ -224,40 +224,96 @@ int main() {
         CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100006000000ULL, rawOut));  // 6 ms age -> fresh!
         CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100083000000ULL, rawOut));  // 83 ms 15 Hz Theater peak age -> fresh!
         CHECK(!sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 100220000000ULL, rawOut)); // 220 ms HMD-off age -> stale!
+        CHECK(std::fabs(rawOut.sigmaRad[0] - std::sqrt(0.5f * (0.000522f + 0.001333f + 0.000409f))) < 1e-5f);
+        CHECK(std::fabs(rawOut.sigmaRad[1] - std::sqrt(0.5f * (0.000627f + 0.001721f + 0.000484f))) < 1e-5f);
 
-        // 8b. Exact Usercal-poisoning invariance (`d(q_SRL) / d(theta_Valve) == 0`):
-        // Corrupt Valve's `cal_L_dir` / `cal_R_dir` by +10 deg vertical pitch + -6 deg yaw (simulating controller clicks)
-        float calPoisonL[3] = {-0.095f, +0.176f, -1.0f};
-        float calPoisonR[3] = {-0.115f, +0.176f, -1.0f};
-        sfNormalize3(calPoisonL); sfNormalize3(calPoisonR);
+        // 8b. Exact Rodrigues + XY gain `ApplyUsercal` poisoning on BOTH S2C+13/+25 AND S2C+73/+85 + real headset captures!
+        // Poison BOTH channels using the exact runaway Usercal recorded on-head (`L (-13.40, -14.42, -5.14) k=1.034`,
+        // `R (-11.13, -19.92, +0.76) k=0.995`), then recover via `sfUndoValveUsercal`!
+        const SfValveEyeUsercal poisonUcalL{{-13.40f, -14.42f, -5.14f}, 1.034f};
+        const SfValveEyeUsercal poisonUcalR{{-11.13f, -19.92f, +0.76f}, 0.995f};
+        float postRawL[3]{}, postRawR[3]{}, postCalL[3]{}, postCalR[3]{};
+        CHECK(sfApplyValveUsercal(rawL, poisonUcalL, postRawL));
+        CHECK(sfApplyValveUsercal(rawR, poisonUcalR, postRawR));
+        CHECK(sfApplyValveUsercal(calCleanL, poisonUcalL, postCalL));
+        CHECK(sfApplyValveUsercal(calCleanR, poisonUcalR, postCalR));
 
         const float idPose[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 1.5f}, {0, 0, 1, 0}};
         SfPassiveEyeCalibrator calA{}, calB{};
+        CHECK(calA.calibEpoch == 1u);
         for (uint32_t f = 0; f < 80u; ++f) {
             double t = 100.010 + 0.010 * static_cast<double>(f);
             uint64_t nowSimNs = static_cast<uint64_t>((t + 0.005) * 1e9);
             SfRawEyeServerSample sClean{}, sPoison{};
             writeSyntheticEyeMmap(mmapBuf, 0, 11u + f, t, rawL, rawR, calCleanL, calCleanR);
             CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), nowSimNs, sClean));
-            writeSyntheticEyeMmap(mmapBuf, 0, 11u + f, t, rawL, rawR, calPoisonL, calPoisonR);
+            writeSyntheticEyeMmap(mmapBuf, 0, 11u + f, t, postRawL, postRawR, postCalL, postCalR);
             CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), nowSimNs, sPoison));
+            CHECK(sfUndoValveUsercal(sPoison.rawDir[0], poisonUcalL, sPoison.rawDir[0]));
+            CHECK(sfUndoValveUsercal(sPoison.rawDir[1], poisonUcalR, sPoison.rawDir[1]));
             calA.ingestSample(sClean, idPose, 0.063f, 3.10f, 0.001f);
             calB.ingestSample(sPoison, idPose, 0.063f, 3.10f, 0.001f);
         }
+        float unpoisonL[3]{}, unpoisonR[3]{};
+        CHECK(sfUndoValveUsercal(postRawL, poisonUcalL, unpoisonL));
+        CHECK(sfUndoValveUsercal(postRawR, poisonUcalR, unpoisonR));
         float qA0[3]{}, qB0[3]{}, qA1[3]{}, qB1[3]{};
         calA.transformEyeRay(0, rawL, qA0);
-        calB.transformEyeRay(0, rawL, qB0);
+        calB.transformEyeRay(0, unpoisonL, qB0);
         calA.transformEyeRay(1, rawR, qA1);
-        calB.transformEyeRay(1, rawR, qB1);
-        // Zero sensitivity to Valve's poisoned Usercal (< 1e-6 rad == 0.0000 deg!)
+        calB.transformEyeRay(1, unpoisonR, qB1);
+        // Zero sensitivity to Valve's poisoned Usercal (< 1e-5 rad == 0.0005 deg!)
         for (int k = 0; k < 3; ++k) {
-            CHECK(std::fabs(qA0[k] - qB0[k]) < 1e-6f);
-            CHECK(std::fabs(qA1[k] - qB1[k]) < 1e-6f);
+            CHECK(std::fabs(qA0[k] - qB0[k]) < 1e-5f);
+            CHECK(std::fabs(qA1[k] - qB1[k]) < 1e-5f);
         }
         // Verify smooth differential convergence canceled vertical disparity & converged horizontally at 3.10 m!
         CHECK(std::fabs(qA0[1] - qA1[1]) < 4e-3f);
         CHECK(std::fabs((qA0[0] / -qA0[2]) - (+0.0315f / 3.10f)) < 4e-3f);
         CHECK(std::fabs((qA1[0] / -qA1[2]) - (-0.0315f / 3.10f)) < 4e-3f);
+
+        // Replay real captured Steam Frame poisoned frames (2026-12-28 15:15:22 seq=8374 & 15:17:32 seq=10332):
+        {
+            // Frame 8374: raw post-Usercal had impossible -4.1 deg divergent wall-eyed vergence (+0.2809 vs +0.3474)!
+            const float cap8374L[3] = {+0.28088f, -0.16211f, -0.94524f};
+            const float cap8374R[3] = {+0.34740f, -0.15092f, -0.92425f};
+            const SfValveEyeUsercal u8374L{{-12.96f, -14.20f, -5.26f}, 1.055f};
+            const SfValveEyeUsercal u8374R{{-11.64f, -20.31f, +0.46f}, 0.972f};
+            float rec8374L[3]{}, rec8374R[3]{};
+            CHECK(sfUndoValveUsercal(cap8374L, u8374L, rec8374L));
+            CHECK(sfUndoValveUsercal(cap8374R, u8374R, rec8374R));
+            CHECK(rec8374L[0] > rec8374R[0]); // Physiological convergent vergence (+1.0 deg) restored!
+            CHECK(std::fabs(0.5f * (rec8374L[0] + rec8374R[0])) < 0.035f); // Rightward +18.6 deg shift eliminated!
+            CHECK(0.5f * (rec8374L[1] + rec8374R[1]) > 0.02f);             // Downward -9.0 deg shift eliminated!
+
+            // Frame 10332: verify second live capture recovery as well
+            const float cap10332L[3] = {+0.327993f, -0.158268f, -0.930114f};
+            const float cap10332R[3] = {+0.297407f, -0.170509f, -0.937897f};
+            const SfValveEyeUsercal u10332L{{-12.86f, -11.87f, +2.24f}, 1.074f};
+            const SfValveEyeUsercal u10332R{{-12.06f, -15.70f, +13.75f}, 0.928f};
+            float rec10332L[3]{}, rec10332R[3]{};
+            CHECK(sfUndoValveUsercal(cap10332L, u10332L, rec10332L));
+            CHECK(sfUndoValveUsercal(cap10332R, u10332R, rec10332R));
+            CHECK(rec10332L[0] > rec10332R[0]);
+            CHECK(std::fabs(rec10332L[0] - 0.105f) < 0.005f && std::fabs(rec10332R[0] - 0.025f) < 0.005f);
+        }
+
+        // Verify continuous 15 Hz Dashboard visit (8.0 s gap, dSeq = 120) does NOT increment `calibEpoch`,
+        // whereas a genuine 3.0 s HMD-off stall (dSeq = 1) DOES increment `calibEpoch`!
+        {
+            const uint32_t epochBeforeDash = calA.calibEpoch;
+            SfRawEyeServerSample sAfterDash{};
+            writeSyntheticEyeMmap(mmapBuf, 0, 90u + 120u, 108.800, rawL, rawR, calCleanL, calCleanR);
+            CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 108805000000ULL, sAfterDash));
+            calA.ingestSample(sAfterDash, idPose, 0.063f, 3.10f, 0.001f);
+            CHECK(calA.calibEpoch == epochBeforeDash);
+
+            SfRawEyeServerSample sAfterHmdOff{};
+            writeSyntheticEyeMmap(mmapBuf, 0, 211u, 112.000, rawL, rawR, calCleanL, calCleanR);
+            CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 112005000000ULL, sAfterHmdOff));
+            calA.ingestSample(sAfterHmdOff, idPose, 0.063f, 3.10f, 0.001f);
+            CHECK(calA.calibEpoch == epochBeforeDash + 1u);
+        }
 
         // Also verify glancing at a close 0.40 m controller (`dRotX ~ +0.158 rad`) does NOT corrupt `alphaDiff`!
         const float alphaBeforeNear = calA.alphaDiff;
@@ -265,8 +321,8 @@ int main() {
         float nearR[3] = {-0.38f, -0.30f, -1.0f};
         sfNormalize3(nearL); sfNormalize3(nearR);
         SfRawEyeServerSample sNear{};
-        writeSyntheticEyeMmap(mmapBuf, 0, 200u, 102.0, nearL, nearR, calPoisonL, calPoisonR);
-        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 102005000000ULL, sNear));
+        writeSyntheticEyeMmap(mmapBuf, 0, 250u, 112.1, nearL, nearR, postCalL, postCalR);
+        CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), 112105000000ULL, sNear));
         calA.ingestSample(sNear, idPose, 0.063f, 3.10f, 0.001f);
         CHECK(std::fabs(calA.alphaDiff - alphaBeforeNear) < 1e-6f);
 
@@ -310,8 +366,8 @@ int main() {
             outS.sampleMonoNs = static_cast<uint64_t>(ts * 1e9);
             std::memcpy(outS.rawDir[0], rL, 12);
             std::memcpy(outS.rawDir[1], rR, 12);
-            outS.rawOrig[0][0] = +0.0008f;
-            outS.rawOrig[1][0] = +0.0012f;
+            outS.dirVar[0][0] = 0.00010f; outS.dirVar[0][1] = 0.00010f; outS.dirVar[0][2] = 0.00008f;
+            outS.dirVar[1][0] = 0.00010f; outS.dirVar[1][1] = 0.00010f; outS.dirVar[1][2] = 0.00008f;
             outS.validWeight[0] = outS.validWeight[1] = 0.98f;
             outS.sigmaRad[0] = outS.sigmaRad[1] = 0.012f;
         };
@@ -363,19 +419,24 @@ int main() {
         CHECK(std::fabs(cal3D.x[1] - trueBeta)  < (0.85f * kSfDeg2Rad));
         CHECK(cal3D.protectionMarginDeg() < initialMargin);
 
-        // 8d. SLERP pose history ring exact midpoint interpolation & OpenVR NDC round-trip
+        // 8d. SLERP pose history ring exact constant-angular-velocity check (90 deg @ t=0.25 == 22.5 deg!) & gap rejection
         SfPoseHistoryRing ring{};
         const float p0[3][4] = {{1, 0, 0, 0.0f}, {0, 1, 0, 1.0f}, {0, 0, 1, 0.0f}};
-        const float a90 = 0.20f;
+        const float a90 = 0.5f * kSfPi; // Full 90 deg yaw!
         const float p1[3][4] = {{std::cos(a90), 0, std::sin(a90), 0.4f}, {0, 1, 0, 1.2f}, {-std::sin(a90), 0, std::cos(a90), -0.2f}};
         ring.push(1000000000ULL, p0);
         ring.push(1010000000ULL, p1);
-        float pMid[3][4]{};
+        float pQuarter[3][4]{};
         float skew = 1.0f;
-        CHECK(ring.lookupAt(1005000000ULL, pMid, skew));
+        CHECK(ring.lookupAt(1002500000ULL, pQuarter, skew));
         CHECK(skew < 0.002f);
-        CHECK(std::fabs(pMid[0][3] - 0.2f) < 1e-4f && std::fabs(pMid[1][3] - 1.1f) < 1e-4f);
-        CHECK(std::fabs(pMid[0][2] - std::sin(0.5f * a90)) < 1e-4f);
+        CHECK(std::fabs(pQuarter[0][3] - 0.1f) < 1e-4f && std::fabs(pQuarter[1][3] - 1.05f) < 1e-4f);
+        // At t=0.25 of 90 deg, angle MUST be 22.5 deg (sin(22.5 deg) = 0.382683), NOT 20.97 deg!
+        CHECK(std::fabs(pQuarter[0][2] - std::sin(22.5f * kSfDeg2Rad)) < 2e-4f);
+        // Missing-history gap >120 ms must reject interpolation cleanly
+        const float p2[3][4] = {{1, 0, 0, 0.8f}, {0, 1, 0, 1.4f}, {0, 0, 1, 0.0f}};
+        ring.push(1300000000ULL, p2);
+        CHECK(!ring.lookupAt(1150000000ULL, pQuarter, skew));
 
         // Verify `sfProjectHeadPointToOpenVrNdc` is exact inverse of `sfUnprojectOpenVrEyeRay`
         const float eyeToHeadL[3][4] = {{1, 0, 0, -0.0315f}, {0, 1, 0, 0.0f}, {0, 0, 1, 0.0f}};

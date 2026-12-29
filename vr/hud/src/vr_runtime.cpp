@@ -1,6 +1,8 @@
 #include "vr_runtime.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -38,7 +40,128 @@ const char* eyeServerMmapPath() {
     const char* env = std::getenv("SF_VR_EYE_SERVER_MMAP");
     return (env && env[0] != '\0') ? env : "/dev/shm/eye-server.mmap";
 }
+
+float computeArrayMedian(const float* src, uint32_t count) {
+    if (count == 0u) return 0.0f;
+    float tmp[EyeTrackingLogState::kCleanCap]{};
+    const uint32_t n = std::min(count, EyeTrackingLogState::kCleanCap);
+    for (uint32_t i = 0u; i < n; ++i) tmp[i] = src[i];
+    std::sort(tmp, tmp + n);
+    if ((n & 1u) != 0u) return tmp[n / 2u];
+    return 0.5f * (tmp[n / 2u - 1u] + tmp[n / 2u]);
+}
 }  // namespace
+
+void EyeTrackingLogState::ingestLine(const std::string& line) {
+    // 1. Daemon startup banner: Usercal starts at exact identity `((0,0,0), k=1.0)`
+    size_t spPos = line.find("startup with PID=");
+    if (spPos != std::string::npos) {
+        int parsedPid = -1;
+        if (std::sscanf(line.c_str() + spPos, "startup with PID=%d", &parsedPid) == 1 && parsedPid > 0) {
+            logPid = parsedPid;
+        }
+        hasStartupBanner = true;
+        hmdOffSeen = false;
+        pendingPhysicalRewear = false;
+        awaitingTerms = false;
+        solveHoldFrames = 0u;
+        live = SfValveStereoUsercal{};
+        return;
+    }
+
+    // 2. Physical HMD off -> HMD on transitions (note: `eyetracking` preserves `live` Usercal across HMD off/on!)
+    if (line.find("HMD off, stopping eye tracking") != std::string::npos) {
+        hmdOffSeen = true;
+        awaitingTerms = false;
+        return;
+    }
+    if (line.find("HMD on, starting eye tracking") != std::string::npos) {
+        if (hmdOffSeen) {
+            pendingPhysicalRewear = true;
+            hmdOffSeen = false;
+        }
+        awaitingTerms = false;
+        return;
+    }
+
+    // 3. Synchronous `Usercal solve (... ms): L rot (rx ry rz) deg k kL, R rot (rx ry rz) deg k kR`
+    if (line.find("Usercal solve") != std::string::npos) {
+        size_t pos = line.find("): L rot (");
+        if (pos != std::string::npos) {
+            float lx = 0.0f, ly = 0.0f, lz = 0.0f, lk = 1.0f;
+            float rx = 0.0f, ry = 0.0f, rz = 0.0f, rk = 1.0f;
+            if (std::sscanf(line.c_str() + pos, "): L rot (%f %f %f) deg k %f, R rot (%f %f %f) deg k %f",
+                            &lx, &ly, &lz, &lk, &rx, &ry, &rz, &rk) == 8 &&
+                std::isfinite(lx) && std::isfinite(ly) && std::isfinite(lz) && std::isfinite(lk) &&
+                std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz) && std::isfinite(rk)) {
+                const float dL = std::hypot(lx - live.eye[0].rotDeg[0], ly - live.eye[0].rotDeg[1]);
+                const float dR = std::hypot(rx - live.eye[1].rotDeg[0], ry - live.eye[1].rotDeg[1]);
+                if (std::max(dL, dR) > 1.0f) {
+                    // Hold output across 2 sensor exposures (~10-67 ms) so async solver->camera thread handoff never twitches
+                    solveHoldFrames = 2u;
+                }
+                live.eye[0].rotDeg[0] = lx; live.eye[0].rotDeg[1] = ly; live.eye[0].rotDeg[2] = lz; live.eye[0].k = lk;
+                live.eye[1].rotDeg[0] = rx; live.eye[1].rotDeg[1] = ry; live.eye[1].rotDeg[2] = rz; live.eye[1].k = rk;
+                ++live.solveCount;
+                awaitingTerms = true;
+                return;
+            }
+        }
+    }
+
+    // 4. Paired `Usercal terms: click n <nc> rms <c_rms>, stereo n <ns> rms <s_rms>, overlay n <no> (<trm> trimmed) rms <o_rms>, vor n <nv> rms <v_rms>`
+    if (awaitingTerms) {
+        size_t tpos = line.find("Usercal terms: click n ");
+        if (tpos != std::string::npos) {
+            awaitingTerms = false;
+            int clickN = 0, stereoN = 0, overlayN = 0, trimmedN = 0, vorN = 0;
+            float clickRms = 99.0f, stereoRms = 99.0f, overlayRms = 99.0f, vorRms = 99.0f;
+            int nRead = std::sscanf(
+                line.c_str() + tpos,
+                "Usercal terms: click n %d rms %f, stereo n %d rms %f, overlay n %d (%d trimmed) rms %f, vor n %d rms %f",
+                &clickN, &clickRms, &stereoN, &stereoRms, &overlayN, &trimmedN, &overlayRms, &vorN, &vorRms);
+            if (nRead >= 4 && std::isfinite(clickRms) && std::isfinite(stereoRms)) {
+                live.clickRmsDeg = clickRms;
+                // Seed personal visual-axis offset ONLY from genuinely clean, unpoisoned solves!
+                const auto& eL = live.eye[0];
+                const auto& eR = live.eye[1];
+                const bool smallAngles = std::fabs(eL.rotDeg[0]) <= 6.5f && std::fabs(eL.rotDeg[1]) <= 6.5f &&
+                                         std::fabs(eR.rotDeg[0]) <= 6.5f && std::fabs(eR.rotDeg[1]) <= 6.5f;
+                const bool saneGain = eL.k >= 0.90f && eL.k <= 1.12f && eR.k >= 0.90f && eR.k <= 1.12f;
+                const bool cleanClickOrClickFree =
+                    ((clickN == 0 && nRead >= 9 && (vorN >= 6 || overlayN >= 16)) ||
+                     (clickN >= 1 && clickRms <= 3.5f)) &&
+                    (stereoRms <= 2.8f);
+                if (smallAngles && saneGain && cleanClickOrClickFree) {
+                    const float aRad = -0.5f * (eL.rotDeg[1] + eR.rotDeg[1]) * kSfDeg2Rad;
+                    const float bRad = +0.5f * (eL.rotDeg[0] + eR.rotDeg[0]) * kSfDeg2Rad;
+                    cleanAlphaRad[cleanHead] = aRad;
+                    cleanBetaRad[cleanHead]  = bRad;
+                    cleanHead = (cleanHead + 1u) % kCleanCap;
+                    if (cleanCount < kCleanCap) ++cleanCount;
+                    medianAlphaRad = computeArrayMedian(cleanAlphaRad, cleanCount);
+                    medianBetaRad  = computeArrayMedian(cleanBetaRad, cleanCount);
+                    hasCleanMedian = true;
+                }
+            }
+        }
+    }
+}
+
+void EyeTrackingLogState::ingestText(const std::string& chunk) {
+    size_t start = 0;
+    while (start < chunk.size()) {
+        size_t nl = chunk.find('\n', start);
+        if (nl == std::string::npos) {
+            ingestLine(chunk.substr(start));
+            break;
+        }
+        size_t len = nl - start;
+        if (len > 0 && chunk[start + len - 1] == '\r') --len;
+        ingestLine(chunk.substr(start, len));
+        start = nl + 1;
+    }
+}
 
 OpenVrRuntime::~OpenVrRuntime() { shutdown(); }
 
@@ -311,7 +434,106 @@ bool OpenVrRuntime::sampleValveEyeGazeRaw(float outLeftNdc[2], float outRightNdc
     return true;
 }
 
+bool OpenVrRuntime::syncEyeTrackingLog(uint64_t nowMonoNs) {
+    const char* envLog  = std::getenv("SF_VR_EYETRACKING_LOG");
+    const char* envMmap = std::getenv("SF_VR_EYE_SERVER_MMAP");
+    const bool explicitLog  = (envLog  && envLog[0]  != '\0');
+    const bool explicitMmap = (envMmap && envMmap[0] != '\0');
+
+    std::string targetLog;
+    if (explicitLog) {
+        targetLog = envLog;
+    } else if (explicitMmap) {
+        // Synthetic test mmap without an explicit log override uses identity Usercal `(0,0,0), k=1`
+        return true;
+    } else {
+        std::string candHome = joinPath(homeDir(), ".local/share/Steam/logs/eyetracking.txt");
+        if (isFile(candHome)) {
+            targetLog = candHome;
+        } else if (isFile("/home/steamos/.local/share/Steam/logs/eyetracking.txt")) {
+            targetLog = "/home/steamos/.local/share/Steam/logs/eyetracking.txt";
+        } else {
+            return false; // Fail-closed on Steam Frame if `eyetracking.txt` is missing
+        }
+    }
+
+    struct stat st = {};
+    if (::stat(targetLog.c_str(), &st) != 0) {
+        return false;
+    }
+
+    const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+    if (targetLog != eyeLogPath_ || ino != eyeLogIno_ || st.st_size < eyeLogOffset_) {
+        eyeLogPath_ = targetLog;
+        eyeLogIno_ = ino;
+        eyeLogOffset_ = 0;
+        eyeLogState_.resetForNewFile();
+    }
+
+    if (st.st_size > eyeLogOffset_) {
+        int fd = ::open(targetLog.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            // Bound initial catch-up to the last 2 MB if a multi-day log grew huge, while keeping line boundaries
+            if (eyeLogOffset_ == 0 && st.st_size > (2LL << 20)) {
+                // Read first 4 KB first so we still capture `startup with PID=` at the top of the file!
+                char headBuf[4096]{};
+                ssize_t hn = ::pread(fd, headBuf, sizeof(headBuf) - 1, 0);
+                if (hn > 0) {
+                    std::string headStr(headBuf, static_cast<size_t>(hn));
+                    size_t lastNl = headStr.rfind('\n');
+                    if (lastNl != std::string::npos) eyeLogState_.ingestText(headStr.substr(0, lastNl));
+                }
+                eyeLogOffset_ = st.st_size - (2LL << 20);
+            }
+            if (::lseek(fd, eyeLogOffset_, SEEK_SET) == eyeLogOffset_) {
+                const size_t toRead = static_cast<size_t>(std::min<off_t>(st.st_size - eyeLogOffset_, 2LL << 20));
+                std::string buf(toRead, '\0');
+                ssize_t n = ::read(fd, buf.data(), toRead);
+                if (n > 0) {
+                    buf.resize(static_cast<size_t>(n));
+                    // Only consume up to the final complete `\n` so partial mid-flush lines wait for next poll!
+                    size_t lastNl = buf.rfind('\n');
+                    if (lastNl != std::string::npos) {
+                        size_t startOff = 0;
+                        if (eyeLogOffset_ > 0 && st.st_size > (2LL << 20) && eyeLogOffset_ == st.st_size - (2LL << 20)) {
+                            size_t firstNl = buf.find('\n');
+                            if (firstNl != std::string::npos && firstNl < lastNl) startOff = firstNl + 1;
+                        }
+                        if (lastNl >= startOff) {
+                            eyeLogState_.ingestText(buf.substr(startOff, lastNl - startOff));
+                        }
+                        eyeLogOffset_ += static_cast<off_t>(lastNl + 1);
+                    }
+                }
+            }
+            ::close(fd);
+        }
+    }
+
+    if (explicitLog) {
+        return eyeLogState_.hasStartupBanner;
+    }
+
+    // Cross-check `startup with PID=` against the running `eyetracking` process (1 Hz cache)
+    if (lastEyePidProbeNs_ == 0ULL || nowMonoNs < lastEyePidProbeNs_ ||
+        (nowMonoNs - lastEyePidProbeNs_) >= 1000000000ULL) {
+        lastEyePidProbeNs_ = nowMonoNs;
+        cachedRunningEtPid_ = findProcessByComm("eyetracking");
+    }
+    if (!eyeLogState_.hasStartupBanner) return false;
+    if (cachedRunningEtPid_ > 0 && eyeLogState_.logPid > 0 && eyeLogState_.logPid != cachedRunningEtPid_) {
+        // Log file has not yet rolled over to the newly spawned `eyetracking` PID -> force re-read & fail closed
+        eyeLogIno_ = 0;
+        return false;
+    }
+    return true;
+}
+
 bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
+    return sampleTrustedEyeGazeInternal(out, /*allowLearning=*/true);
+}
+
+bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool allowLearning) {
     out = TrustedGazeObservation{};
     if (!initialized_) {
         out.forceNeutral = true;
@@ -341,11 +563,7 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         }
     }
 
-    // Primary Trusted Authority path: pre-Usercal CDSP rays from `/dev/shm/eye-server.mmap`.
-    // CRITICAL: `eyetracking` stamps `base + 5` using `CLOCK_MONOTONIC_RAW` (which drifts +0.5s+ from
-    // NTP-slewed `CLOCK_MONOTONIC` over hours of uptime!). Validate freshness in `CLOCK_MONOTONIC_RAW`
-    // (with fallback to `CLOCK_MONOTONIC` for synthetic test files), then translate the sensor exposure
-    // age onto `CLOCK_MONOTONIC` so `poseRing_`, `gaze_broker.bin`, and `FlatSessionManager` share one clock!
+    // Primary Trusted Authority path: `/dev/shm/eye-server.mmap` + exact closed-form `ApplyUsercal` inversion!
     if (haveTransforms && ensureEyeServerMmap(nowNs)) {
         out.independentRaw = true;
         out.calibEpoch = passiveEyeCalib_.calibEpoch;
@@ -372,6 +590,59 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
         raw.sampleMonoNs = (nowNs > sensorAgeNs) ? (nowNs - sensorAgeNs) : nowNs;
         lastFreshEyeSampleNs_ = nowNs;
 
+        const bool isNewSeq = (raw.seq != lastUnpoisonedSeq_);
+        if (isNewSeq || eyeLogPath_.empty()) {
+            if (!syncEyeTrackingLog(nowNs)) {
+                out.valid = false;
+                out.forceNeutral = true;
+                out.confidencePct = 0u;
+                out.protectionMarginDeg = 12.0f;
+                return false;
+            }
+            if (eyeLogState_.pendingPhysicalRewear) {
+                eyeLogState_.pendingPhysicalRewear = false;
+                passiveEyeCalib_.onFitChanged();
+            }
+            if (eyeLogState_.hasCleanMedian) {
+                passiveEyeCalib_.setPersonalVisualPrior(eyeLogState_.medianAlphaRad, eyeLogState_.medianBetaRad);
+            }
+        }
+        lastUnpoisonedSeq_ = raw.seq;
+
+        out.usercalSolves      = eyeLogState_.live.solveCount;
+        out.usercalClickRmsDeg = eyeLogState_.live.clickRmsDeg;
+        std::memcpy(out.usercalRotL, eyeLogState_.live.eye[0].rotDeg, sizeof(out.usercalRotL));
+        std::memcpy(out.usercalRotR, eyeLogState_.live.eye[1].rotDeg, sizeof(out.usercalRotR));
+
+        // Hold output across 2 sensor exposures right after a >1 deg Usercal solve jump so any 1-frame async
+        // thread handoff inside `eyetracking` (`0x10dec8`) never causes a transient twitch!
+        if (isNewSeq && eyeLogState_.solveHoldFrames > 0u) {
+            --eyeLogState_.solveHoldFrames;
+            if (lastValidTrustedObs_.valid) {
+                out = lastValidTrustedObs_;
+                out.sampleMonoNs = raw.sampleMonoNs;
+                out.calibEpoch = passiveEyeCalib_.calibEpoch;
+                out.usercalSolves = eyeLogState_.live.solveCount;
+                out.usercalClickRmsDeg = eyeLogState_.live.clickRmsDeg;
+                std::memcpy(out.usercalRotL, eyeLogState_.live.eye[0].rotDeg, sizeof(out.usercalRotL));
+                std::memcpy(out.usercalRotR, eyeLogState_.live.eye[1].rotDeg, sizeof(out.usercalRotR));
+                out.protectionMarginDeg = std::max(out.protectionMarginDeg, 2.5f);
+                return true;
+            }
+        }
+
+        // Exact closed-form `sfUndoValveUsercal` on `S2C+73/+85` (`p = normalize(R^T * diag(1/k, 1/k, 1) * y)`)
+        for (int e = 0; e < 2; ++e) {
+            if (raw.validWeight[e] >= 0.55f) {
+                float preDir[3]{};
+                if (sfUndoValveUsercal(raw.rawDir[e], eyeLogState_.live.eye[e], preDir)) {
+                    std::memcpy(raw.rawDir[e], preDir, sizeof(preDir));
+                } else {
+                    raw.validWeight[e] = 0.0f;
+                }
+            }
+        }
+
         float poseAtExp[3][4]{};
         float timingSkewSec = 0.050f;
         if (!poseRing_.lookupAt(raw.sampleMonoNs, poseAtExp, timingSkewSec) && haveCurPose) {
@@ -381,11 +652,11 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
                 : 0.006f;
         }
 
-        const float knownDepthM = (lastTheaterDistNs_ != 0ULL && nowNs >= lastTheaterDistNs_ &&
+        const float knownDepthM = (allowLearning && lastTheaterDistNs_ != 0ULL && nowNs >= lastTheaterDistNs_ &&
                                    (nowNs - lastTheaterDistNs_) <= 250000000ULL)
                                       ? lastTheaterDistM_
                                       : 0.0f;
-        passiveEyeCalib_.ingestSample(raw, poseAtExp, cachedIpdM_, knownDepthM, timingSkewSec);
+        passiveEyeCalib_.ingestSample(raw, poseAtExp, cachedIpdM_, knownDepthM, timingSkewSec, allowLearning);
         out.calibEpoch = passiveEyeCalib_.calibEpoch;
         out.sampleMonoNs = raw.sampleMonoNs;
 
@@ -429,14 +700,6 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
             return false;
         }
 
-        // `rawOrig[e]` in `/dev/shm/eye-server.mmap` (+97/+109) is a ~1-2 mm eyeball-center slip offset
-        // relative to nominal eye center — ADD it onto `eyeToHead_[e].m[:, 3]` (+/-IPD/2), never overwrite!
-        for (int e = 0; e < 2; ++e) {
-            out.headOrig[e][0] = eyeToHead_[e].m[0][3] + raw.rawOrig[e][0];
-            out.headOrig[e][1] = eyeToHead_[e].m[1][3] + raw.rawOrig[e][1];
-            out.headOrig[e][2] = eyeToHead_[e].m[2][3] + raw.rawOrig[e][2];
-        }
-
         float ndc[2][2]{};
         for (int e = 0; e < 2; ++e) {
             const float headPt[3] = {
@@ -455,7 +718,7 @@ bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
             }
         }
 
-        // Diagnostic comparison against Valve's Usercal-transformed gaze (never affects SRL output!)
+        // True angular discrepancy (degrees) between SRL's un-poisoned gaze and Valve's post-Usercal gaze!
         float ourCyc[3] = {
             out.headDir[0][0] + out.headDir[1][0],
             out.headDir[0][1] + out.headDir[1][1],
@@ -518,8 +781,10 @@ bool OpenVrRuntime::sampleEyeGaze(float outLeftNdc[2], float outRightNdc[2]) {
 }
 
 void OpenVrRuntime::invalidateTheaterCalibration() {
-    // Lifecycle separation (Astra Section 9): overlay show/hide or window drag ONLY invalidates screen geometry,
-    // NEVER head-space eye calibration (`passiveEyeCalib_`) or HMD standing-pose history (`poseRing_`)!
+    // Lifecycle separation (Astra Section 9): overlay show/hide or window drag ONLY invalidates screen geometry &
+    // active fixation window, NEVER head-space eye calibration (`passiveEyeCalib_`) or HMD pose history (`poseRing_`)!
+    passiveEyeCalib_.clearFixationWindow();
+    lastTheaterDistNs_ = 0;
     cachedTheaterHandle_ = 0;
     cachedTheaterKey_.clear();
     basisValid_ = false;
@@ -531,6 +796,7 @@ void OpenVrRuntime::invalidateTheaterCalibration() {
 void OpenVrRuntime::onTrackingUniverseReset() {
     // Standing/Seated recenter changes world frame, NOT eyeball-to-HMD optics!
     poseRing_.clear();
+    passiveEyeCalib_.clearFixationWindow();
     lastTheaterDistNs_ = 0;
     invalidateTheaterCalibration();
 }
@@ -579,9 +845,12 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         }
     }
     if (ov == 0) {
+        // Keep `eyetracking.txt` tailing, `poseRing_`, and `passiveEyeCalib_.lastSeq` warm while the user is
+        // toggling settings on the SRL Dashboard tab (`allowLearning = false`), so returning to the game
+        // resumes immediately with ZERO spurious `calib_epoch` / `protection_margin` resets!
+        TrustedGazeObservation warmObs{};
+        (void)sampleTrustedEyeGazeInternal(warmObs, /*allowLearning=*/false);
         if (cachedTheaterHandle_ != 0 || basisValid_) {
-            // Overlay hidden (e.g. user opened SRL Dashboard tab or minimized window) -> force fresh
-            // eye + screen calibration as soon as the user returns to the game!
             invalidateTheaterCalibration();
         }
         return false;
@@ -599,16 +868,20 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         return false;
     }
 
-    // 2. Sample Trusted Gaze Authority (`PROT_READ` pre-Usercal `/dev/shm/eye-server.mmap` + passive calibrator),
+    // 2. Sample Trusted Gaze Authority (`PROT_READ` `/dev/shm/eye-server.mmap` + `sfUndoValveUsercal` + passive calibrator),
     //    which also records the current HMD standing pose into `poseRing_`.
     TrustedGazeObservation obs{};
-    const bool gazeOk = sampleTrustedEyeGaze(obs);
+    const bool gazeOk = sampleTrustedEyeGazeInternal(obs, /*allowLearning=*/true);
     out.independentRaw      = obs.independentRaw;
     out.calibEpoch          = obs.calibEpoch;
+    out.usercalSolves       = obs.usercalSolves;
     out.confidencePct       = obs.confidencePct;
     out.sampleMonoNs        = obs.sampleMonoNs;
     out.protectionMarginDeg = obs.protectionMarginDeg;
     out.valveDiscrepancyDeg = obs.valveDiscrepancyDeg;
+    out.usercalClickRmsDeg  = obs.usercalClickRmsDeg;
+    std::memcpy(out.usercalRotL, obs.usercalRotL, sizeof(out.usercalRotL));
+    std::memcpy(out.usercalRotR, obs.usercalRotR, sizeof(out.usercalRotR));
 
     ovr::TrackedDevicePose_t hmdPose{};
     fn.GetDeviceToAbsoluteTrackingPose(ovr::TrackingUniverseStanding, 0.0f, &hmdPose, 1);
@@ -710,10 +983,15 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     }
 
     const float invHits = 1.0f / static_cast<float>(hits);
-    lastTheaterDistM_  = distSum * invHits;
-    lastTheaterDistNs_ = nowNs;
     hitPt[0] *= invHits; hitPt[1] *= invHits; hitPt[2] *= invHits;
     hitNorm[0] *= invHits; hitNorm[1] *= invHits; hitNorm[2] *= invHits;
+    // Store optical-axis Z depth `-headHit.z` (rather than slant distance) so `B / Z` vergence disparity is exact!
+    const float dvx = hitPt[0] - poseM[0][3];
+    const float dvy = hitPt[1] - poseM[1][3];
+    const float dvz = hitPt[2] - poseM[2][3];
+    const float opticalDepthM = -(poseM[0][2] * dvx + poseM[1][2] * dvy + poseM[2][2] * dvz);
+    lastTheaterDistM_  = (opticalDepthM >= 0.35f) ? opticalDepthM : (distSum * invHits);
+    lastTheaterDistNs_ = nowNs;
     const bool hasHitNorm = sfNormalize3(hitNorm);
     out.eyeOrigin[0] *= invHits;
     out.eyeOrigin[1] *= invHits;

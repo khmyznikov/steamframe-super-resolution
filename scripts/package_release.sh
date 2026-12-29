@@ -394,10 +394,8 @@ if [ -d "\$STEAM_ROOT/androidarm64" ]; then
   atomic_install "\$PREFIX/layers/android/libXrApiLayer_SF_vr_upscale.so" "\$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" 0755
 fi
 
-# Generate dashboard icon + SteamVR manifest
+# Generate dashboard icon (manifest is written right after start.sh so SteamVR launches via systemd start.sh)
 "\$PREFIX/bin/sf_vr_hud" --write-icon "\$PREFIX/icon.png" --icon-size 256 >/dev/null 2>&1 || true
-"\$PREFIX/bin/sf_vr_hud" --write-manifest "\$PREFIX/sf_vr_hud.vrmanifest" \
-  --binary "\$PREFIX/bin/sf_vr_hud" --icon "\$PREFIX/icon.png" >/dev/null
 
 # Add Desktop Mode Application Launcher entries for 1-click Start & Confirmed Uninstall
 cat > "\$PREFIX/start.sh.tmp" <<'START_EOF'
@@ -423,6 +421,9 @@ fi
 START_EOF
 chmod 0755 "\$PREFIX/start.sh.tmp"
 mv -f "\$PREFIX/start.sh.tmp" "\$PREFIX/start.sh"
+
+"\$PREFIX/bin/sf_vr_hud" --write-manifest "\$PREFIX/sf_vr_hud.vrmanifest" \
+  --binary "\$PREFIX/start.sh" --icon "\$PREFIX/icon.png" >/dev/null
 
 mkdir -p "\$APP_DIR"
 cat > "\$APP_DIR/start-srl.desktop.tmp" <<DESK_START
@@ -465,8 +466,9 @@ Description=SteamFrame Super Resolution Layer - SteamVR Dashboard Overlay (sf_vr
 [Service]
 Type=simple
 ExecStart=\$PREFIX/bin/sf_vr_hud --service --manifest \$PREFIX/sf_vr_hud.vrmanifest --icon \$PREFIX/icon.png --layer-build-dir \$PREFIX/layers \${SF_VR_HUD_ARGS:-}
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartPreventExitStatus=42
+RestartSec=2
 Nice=5
 
 [Install]
@@ -482,6 +484,10 @@ if [ "\${SF_VR_HUD_NO_SYSTEMD:-0}" != "1" ] && command -v systemctl >/dev/null 2
   else
     host_systemctl enable sf-vr-hud.service
   fi
+  host_systemctl stop sf-vr-hud.service 2>/dev/null || true
+  for stray_pid in \$(pgrep -u "\$(id -u)" -x sf_vr_hud 2>/dev/null || true); do
+    kill -TERM "\$stray_pid" 2>/dev/null || true
+  done
   host_systemctl restart sf-vr-hud.service
 fi
 

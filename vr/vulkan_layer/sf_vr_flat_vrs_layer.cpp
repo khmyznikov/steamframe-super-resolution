@@ -1743,6 +1743,7 @@ static void readVrSceneGazeSnapshotUnlocked(
     out = VrSceneGazeSnapshot{};
     float roiFrac = (0.5f * static_cast<float>(((roiLowPx > 0 ? roiLowPx : 616) / 4) * 4) * 1.25f) / 1536.0f;
     bool gotInProc = false;
+    bool hasHeldInProcUv = false;
 
     if (sh != nullptr) {
         for (int spin = 0; spin < 4; ++spin) {
@@ -1765,16 +1766,19 @@ static void readVrSceneGazeSnapshotUnlocked(
                 bool fresh = (sampleNs != 0ULL && nowNs + 50000000ULL >= sampleNs &&
                               (nowNs <= sampleNs || (nowNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
                 if (rf >= 0.12f && rf <= 0.75f) roiFrac = rf;
+                const bool uvsOk = (ux0 >= 0.0f && ux0 <= 1.0f && uy0 >= 0.0f && uy0 <= 1.0f &&
+                                    ux1 >= 0.0f && ux1 <= 1.0f && uy1 >= 0.0f && uy1 <= 1.0f);
                 if (ver >= 3u && (flg & SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL) != 0u && fresh) {
                     out.forceNeutral = true;
                     gotInProc = true;
-                } else if (etAct != 0u && fresh &&
-                           ux0 >= 0.0f && ux0 <= 1.0f && uy0 >= 0.0f && uy0 <= 1.0f &&
-                           ux1 >= 0.0f && ux1 <= 1.0f && uy1 >= 0.0f && uy1 <= 1.0f) {
+                } else if (fresh && uvsOk) {
                     out.u[0] = ux0; out.v[0] = uy0;
                     out.u[1] = ux1; out.v[1] = uy1;
-                    out.eyeTrackLive = true;
-                    out.gazeAgeMs = (nowNs > sampleNs) ? static_cast<float>(static_cast<double>(nowNs - sampleNs) * 1e-6) : 0.0f;
+                    out.eyeTrackLive = (etAct != 0u);
+                    hasHeldInProcUv = (etAct == 0u);
+                    if (etAct != 0u) {
+                        out.gazeAgeMs = (nowNs > sampleNs) ? static_cast<float>(static_cast<double>(nowNs - sampleNs) * 1e-6) : 0.0f;
+                    }
                     gotInProc = true;
                 }
                 break;
@@ -1800,10 +1804,8 @@ static void readVrSceneGazeSnapshotUnlocked(
                     (bp.seq & 1ULL) == 0ULL && bp.seq != 0ULL &&
                     bp.sampleMonoNs <= nowNs + 50000000ULL &&
                     (nowNs <= bp.sampleMonoNs || (nowNs - bp.sampleMonoNs) <= 180000000ULL)) {
-                    if ((bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) != 0u) {
-                        out.forceNeutral = true;
-                    } else if (bp.hwValid != 0u &&
-                               SfStereoGazeFilter::isValidNdcPair(bp.leftNdc[0], bp.leftNdc[1], bp.rightNdc[0], bp.rightNdc[1])) {
+                    if (bp.hwValid != 0u && (bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u &&
+                        SfStereoGazeFilter::isValidNdcPair(bp.leftNdc[0], bp.leftNdc[1], bp.rightNdc[0], bp.rightNdc[1])) {
                         float lx = bp.leftNdc[0] < -1.0f ? -1.0f : (bp.leftNdc[0] > 1.0f ? 1.0f : bp.leftNdc[0]);
                         float ly = bp.leftNdc[1] < -1.0f ? -1.0f : (bp.leftNdc[1] > 1.0f ? 1.0f : bp.leftNdc[1]);
                         float rx = bp.rightNdc[0] < -1.0f ? -1.0f : (bp.rightNdc[0] > 1.0f ? 1.0f : bp.rightNdc[0]);
@@ -1832,9 +1834,12 @@ static void readVrSceneGazeSnapshotUnlocked(
         if (rFov < minSgsr2) rFov = minSgsr2;
     }
     if (!out.eyeTrackLive && !out.forceNeutral) {
-        // Immersive VR fixed-center / transient no-eye sweet spot: keep central >=30% radius crisp 1x1!
-        out.u[0] = out.u[1] = 0.5f;
-        out.v[0] = out.v[1] = 0.5f;
+        // When in-process upscaler holds UVs across eye closure / edge dropout, keep VRS locked to that
+        // exact held UV; otherwise center on `(0.5, 0.5)` optical sweet spot with >=30% 1x1 radius.
+        if (!hasHeldInProcUv) {
+            out.u[0] = out.u[1] = 0.5f;
+            out.v[0] = out.v[1] = 0.5f;
+        }
         if (rFov < 0.30f) rFov = 0.30f;
     }
     float rMid = (rFov * 1.65f > rFov + 0.14f) ? (rFov * 1.65f) : (rFov + 0.14f);
@@ -1847,7 +1852,8 @@ static void readVrSceneGazeSnapshotUnlocked(
     const uint64_t qL1 = static_cast<uint64_t>(out.v[0] * 512.0f + 0.5f) & 0x3FFULL;
     const uint64_t qR0 = static_cast<uint64_t>(out.u[1] * 512.0f + 0.5f) & 0x3FFULL;
     const uint64_t qR1 = static_cast<uint64_t>(out.v[1] * 512.0f + 0.5f) & 0x3FFULL;
-    out.cacheHash = (uint64_t(out.forceNeutral ? 2u : (out.eyeTrackLive ? 1u : 0u)) << 44u) |
+    out.cacheHash = (1ULL << 46u) |
+                    (uint64_t(out.forceNeutral ? 2u : (out.eyeTrackLive ? 1u : 0u)) << 44u) |
                     (qL0 << 30u) | (qL1 << 20u) | (qR0 << 10u) | qR1;
 }
 

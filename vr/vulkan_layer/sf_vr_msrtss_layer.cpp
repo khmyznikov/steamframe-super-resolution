@@ -500,25 +500,25 @@ static void snapshotPassGazeLocked(CbEntry& cbe) {
         uint32_t s0 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1u) continue;
         float rx0 = 0.5f, ry0 = 0.5f, rx1 = 0.5f, ry1 = 0.5f, rf = 0.28f;
-        uint8_t etActive = 0u, ver = 0u;
+        uint8_t ver = 0u, flg = 0u;
         uint64_t sampleNs = 0u;
         __atomic_load(&gSharedGazePtr->srcUvX[0], &rx0, __ATOMIC_RELAXED);
         __atomic_load(&gSharedGazePtr->srcUvY[0], &ry0, __ATOMIC_RELAXED);
         __atomic_load(&gSharedGazePtr->srcUvX[1], &rx1, __ATOMIC_RELAXED);
         __atomic_load(&gSharedGazePtr->srcUvY[1], &ry1, __ATOMIC_RELAXED);
         __atomic_load(&gSharedGazePtr->roiRadiusFrac, &rf, __ATOMIC_RELAXED);
-        etActive = __atomic_load_n(&gSharedGazePtr->eyeTrackActive, __ATOMIC_RELAXED);
         ver      = __atomic_load_n(&gSharedGazePtr->version, __ATOMIC_RELAXED);
+        flg      = __atomic_load_n(&gSharedGazePtr->flags, __ATOMIC_RELAXED);
         if (ver >= kSfVrSharedGazeVersion) {
             __atomic_load(&gSharedGazePtr->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
         }
         uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
-        if (s0 == s1) {
+        if (s0 == s1 && s0 != 0u) {
             bool fresh = (ver < kSfVrSharedGazeVersion) ||
                          (sampleNs != 0u && curMonoNs + 50000000ULL >= sampleNs &&
                           (curMonoNs <= sampleNs || (curMonoNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
             if (rf >= 0.10f && rf <= 0.85f) cbe.passRadFrac = rf;
-            if (etActive != 0u && fresh) {
+            if (fresh && (ver < 3u || (flg & SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL) == 0u)) {
                 if (rx0 >= 0.0f && rx0 <= 1.0f && ry0 >= 0.0f && ry0 <= 1.0f) {
                     cbe.passUvX[0] = rx0;
                     cbe.passUvY[0] = ry0;

@@ -493,8 +493,16 @@ void main() {
             // (d) Depthless HDR (`RGBA16F`, `1728x1728`) post-process / SRL upscale pass MUST stay 1x1 (code==0 -> 0x0000)!
             if (pxPost[(size_t(32) * EW + 32) * 4] != 0x0000u) _exit(16);
 
-            // (e) FORCE_NEUTRAL must immediately restore 100% 1x1 (NEVER coarse 4x4 in VR!)
-            recordAndRun(4u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
+            // (e0) Eyes closed / beyond IR tracker cone (`eyeTrackActive=0`, `flags=0`): MUST hold `shGaze` UVs
+            //      (`(432,864)` 1x1) AND keep periphery 4x4 (`(32,32)` == 10), NEVER spiking to 100% 1x1!
+            shGaze.eyeTrackActive = 0u;
+            recordAndRun(4u, 0u);
+            if (pxL[(size_t(864) * EW + 432) * 4] != 0 || pxL[(size_t(32) * EW + 32) * 4] != 10 ||
+                pxR[(size_t(864) * EW + 1296) * 4] != 0 || pxR[(size_t(32) * EW + 32) * 4] != 10) _exit(21);
+            shGaze.eyeTrackActive = 1u;
+
+            // (e) Explicit session teardown `FORCE_NEUTRAL` must immediately restore 100% 1x1!
+            recordAndRun(5u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
             if (pxL[(size_t(32) * EW + 32) * 4] != 0 || pxR[(size_t(32) * EW + 32) * 4] != 0) _exit(17);
 
             vkDestroyDevice(dev, nullptr);

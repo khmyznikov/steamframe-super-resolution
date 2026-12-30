@@ -1877,6 +1877,7 @@ static void pollEyeGazeLocked(bool haveBroker, const SfGazeBrokerPacket& brokerP
     if (haveBroker && (brokerPkt.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u) {
         if (gSt.hasBrokerEpoch && brokerPkt.calibEpochLo != gSt.lastBrokerEpochLo) {
             gSt.hasFiltGaze = false;
+            gSt.eyeBlinkHoldFrames = 0;
         }
         gSt.lastBrokerEpochLo = brokerPkt.calibEpochLo;
         gSt.hasBrokerEpoch = true;
@@ -1898,13 +1899,15 @@ static void pollEyeGazeLocked(bool haveBroker, const SfGazeBrokerPacket& brokerP
             return;
         }
 
-        // Authoritative invalidation (`FORCE_NEUTRAL`): expand to full-frame upscale without falling back to Valve!
+        // Eyes closed (>160 ms) / beyond IR tracker cone / uncalibrated while broker is authoritative:
+        // Never fall back to Valve's `IVRSystem_026` slot 35, and NEVER expand `roiHalfTan` to full-frame
+        // (which explodes `2880^2 x 2` SGSR 2 temporal upscale ~9x to ~25 ms!). Freeze `curGazeHeadTanX/Y`
+        // in place (or `(0,0)` sweet-spot if never seen) at the configured angular ROI.
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = false;
-        gSt.gazeForceNeutral = true;
+        gSt.gazeForceNeutral = false;
         gSt.gazeProtectTanBonus = 0.0f;
         gSt.eyeBlinkHoldFrames = 0;
-        gSt.hasFiltGaze = false;
         return;
     }
 
@@ -3163,11 +3166,11 @@ static int hook_CompositorSubmit(
     // VkImage row 0 (eyeUV.y=0) is bottom (eg.tanD) and row H-1 (eyeUV.y=1) is top (eg.tanU).
     float tanY0 = vFlipped ? eg.tanD : eg.tanU;
     float tanY1 = vFlipped ? eg.tanU : eg.tanD;
-    // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
+    // Angularly constant foveal ROI radius across all render_px choices (1344..2160);
+    // never expand to full-frame (`4.0f`) on eye dropout so `2880^2 x 2` SGSR 2 never spikes GPU time!
     float roiNorm = fminf(static_cast<float>((snapRoiLowPx / 4) * 4) / 1536.0f, 1.0f);
-    float roiHalfTan = (snapEyeTrackMode == 1 && snapGazeForceNeutral)
-        ? 4.0f
-        : (0.42f * roiNorm * (eg.tanR - eg.tanL) + ((snapEyeTrackMode == 1) ? snapGazeProtectTanBonus : 0.0f));
+    float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL) +
+                       ((snapEyeTrackMode == 1) ? snapGazeProtectTanBonus : 0.0f);
 
     float jx = 0.0f, jy = 0.0f;
     float prevGazeTanX = eyeGazeTanX, prevGazeTanY = eyeGazeTanY;

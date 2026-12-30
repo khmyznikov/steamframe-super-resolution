@@ -1985,10 +1985,8 @@ static void upscaleOneEyeGlesDirect(
 
     int32_t roiLowW = minI32(sd.foveatedRoiLowPx, eyeInW);
     roiLowW = (roiLowW / 4) * 4;
-    float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
-        ? 4.0f
-        : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
-           + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
+    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
+                       + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f);
 
     int32_t baseFlags = (effDispMode & 15) |
                         (sd.hudOn ? kSfGfxFlagHud : 0) |
@@ -2139,10 +2137,8 @@ static void recordOneEyeVulkanDirect(
 
     int32_t roiLowW = minI32(sd.foveatedRoiLowPx, eyeInW);
     roiLowW = (roiLowW / 4) * 4;
-    float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
-        ? 4.0f
-        : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
-           + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
+    float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(eyeInW > 0 ? eyeInW : 1)) * (tR - tL)
+                       + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f);
 
     // sc.dsGfx binds sc.gfxLowViews (appFormat): when appFormat is SRGB, hardware texture unit decodes
     // sRGB->linear on sample and hardware ROP encodes linear->sRGB on write, so pass kSfGfxFlagSrgbInSrgbOut (2048)!
@@ -2522,10 +2518,8 @@ static void upscaleOneEyeView(
 
         double t2 = nowMs();
         int32_t feather = (roiLowW < static_cast<int32_t>(sc.lowW)) ? 32 : 0;
-        float roiHalfTan = (sd.eyeTrackMode == 1 && sd.gazeForceNeutral)
-            ? 4.0f
-            : (0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL)
-               + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f));
+        float roiHalfTan = 0.42f * (static_cast<float>(roiLowW) / static_cast<float>(sc.lowW)) * (tR - tL)
+                           + ((sd.eyeTrackMode == 1) ? sd.gazeProtectTanBonus : 0.0f);
         PushUnpack pUnpack = {
             static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
             static_cast<int32_t>(sc.outW), static_cast<int32_t>(sc.outH),
@@ -3643,13 +3637,13 @@ static void updateSessionEyeGaze(const InstanceData& id, XrSession session, Sess
                 if (extraDeg > 10.0f) extraDeg = 10.0f;
                 sd.gazeProtectTanBonus = extraDeg * 0.01745329f;
             } else {
-                sd.gazeForceNeutral = true;
+                // Eyes closed (>160 ms) / beyond IR tracker cone while Trusted Gaze Broker is authoritative:
+                // Never fall back to Valve's runtime gaze, and never expand `roiHalfTan` to full-screen
+                // or publish `FORCE_NEUTRAL` 1x1 VRS; hold last gaze (or `(0,0)` center) at normal ROI.
+                hwOk = false;
+                sd.gazeForceNeutral = false;
                 sd.gazeProtectTanBonus = 0.0f;
-                sd.gaze.invalidateImmediate();
-#ifndef SF_ANDROID_BIONIC
-                publishOxrSharedGaze(id, &sd, static_cast<uint32_t>(gStats.frames + 1u));
-#endif
-                return;
+                sd.gaze.blinkHoldFrames = 0;
             }
         } else {
             sd.gazeForceNeutral = false;

@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../core/gaze_filter.h"
 #include "sf_vr_shared_gaze.h"
 
 namespace {
@@ -1480,6 +1481,101 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.75f) < 1e-4f);
         CHECK(std::fabs(sharedGaze->srcUvY[0] - 0.70f) < 1e-4f);
         std::printf("Phase 2 WaitGetPoses 0-lag gaze + blink-hold + post-blink freeze checks passed!\n");
+
+        // Regression test: Trusted Gaze Broker (`gaze_broker.bin`) eye closure / off-tracker (`hwValid=0` +
+        // `SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY | SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL`) in `mode=sgsr2` MUST:
+        //   1. Never fall back to poisoned `IVRSystem_026` slot 35 (`+0.80, +0.80` -> UV `0.90`),
+        //   2. Freeze `srcUvX/Y` at last valid broker angle (`-0.50, 0.00` -> UV `[0.25, 0.50]`) without setting
+        //      `SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL`, and
+        //   3. Keep SGSR 2's foveal scissor bounded (`hud=1` cyan ring visible along y=1512, NOT blown up to
+        //      full-frame `roiHalfTan=4.0f` which spiked 2880^2 x 2 SGSR 2 to ~25 ms!).
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            std::string brokerFile(lf);
+            const auto slash = brokerFile.find_last_of('/');
+            brokerFile = (slash != std::string::npos) ? (brokerFile.substr(0, slash + 1) + "gaze_broker.bin")
+                                                      : std::string("gaze_broker.bin");
+            auto writeBroker = [&](uint64_t seqEven, uint8_t hwValid, uint8_t flags, float lx, float ly) {
+                struct timespec tsNow = {};
+                clock_gettime(CLOCK_MONOTONIC, &tsNow);
+                SfGazeBrokerPacket pkt = {};
+                pkt.magic = kSfGazeBrokerMagic;
+                pkt.version = kSfGazeBrokerVersion;
+                pkt.seq = seqEven;
+                pkt.sampleMonoNs = static_cast<uint64_t>(tsNow.tv_sec) * 1000000000ULL + static_cast<uint64_t>(tsNow.tv_nsec);
+                pkt.leftNdc[0] = lx;  pkt.leftNdc[1] = ly;
+                pkt.rightNdc[0] = lx; pkt.rightNdc[1] = ly;
+                pkt.hwValid = hwValid;
+                pkt.brokerFlags = flags;
+                pkt.calibEpochLo = 3u;
+                pkt.confidencePct = hwValid ? 95u : 0u;
+                pkt.protectionMarginDeg = 1.0f;
+                FILE* bf = std::fopen(brokerFile.c_str(), "wb");
+                CHECK(bf != nullptr);
+                if (bf) {
+                    std::fwrite(&pkt, 1, sizeof(pkt), bf);
+                    std::fclose(bf);
+                }
+            };
+
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=sgsr2\ncompare=fgpu\nroi=384\nhud=1\nscale=0.5714\nrender_px=1728\nsharpness=1.00\neyetrack=1\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+
+            // Poison Valve slot 35 to (+0.80, +0.80) while broker reports clean (-0.50, 0.00) -> UV [0.25, 0.50]
+            setMockGaze(true, 0.80f, 0.80f, 0.80f, 0.80f);
+            writeBroker(10ULL, 1u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY, -0.50f, 0.0f);
+            for (int k = 0; k < 4; ++k) {
+                CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+                (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+                (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+                CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+                CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            }
+            CHECK(sharedGaze->eyeTrackActive == 1u);
+            CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.25f) < 1e-3f);
+
+            // Close eyes (>160 ms): broker emits hwValid=0 + TRUSTED_AUTHORITY | FORCE_NEUTRAL
+            writeBroker(12ULL, 0u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY | SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL, 0.0f, 0.0f);
+            uint64_t closedOutImg = 0;
+            for (int k = 0; k < 4; ++k) {
+                CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
+                (void)getProjMat(sys, 0, 2.1f, 28378.0f);
+                (void)getProjMat(sys, 1, 2.1f, 28378.0f);
+                CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+                closedOutImg = cap->lastImage;
+                CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+            }
+            CHECK(sharedGaze->eyeTrackActive == 0u);
+            CHECK((sharedGaze->flags & SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL) == 0u);
+            CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.25f) < 1e-3f); // Held at -0.50 NDC (never Valve's 0.90!)
+
+            // Verify GPU SGSR 2 ROI stayed bounded (cyan HUD ring drawn along y=1512; roiHalfTan=4.0f drew 0 ring pixels!)
+            vkResetCommandBuffer(cb, 0);
+            vkBeginCommandBuffer(cb, &cbbi);
+            rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rbic.imageExtent = {3024, 3024, 1};
+            vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(closedOutImg), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &rbic);
+            vkEndCommandBuffer(cb);
+            CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+            vkQueueWaitIdle(queue);
+            rb = nullptr;
+            CHECK(vkMapMemory(dev, rbMem, 0, rbBytes, 0, reinterpret_cast<void**>(&rb)) == VK_SUCCESS);
+            int closedRingHits = 0;
+            for (int ox = 64; ox <= 2200; ++ox) {
+                const uint8_t* px = rb + (1512ull * 3024ull + static_cast<uint64_t>(ox)) * 4ull;
+                if (px[0] >= 240 && px[1] >= 200 && px[2] <= 65) closedRingHits++;
+            }
+            vkUnmapMemory(dev, rbMem);
+            std::printf("SGSR v2 eye-closed broker check: srcUvX=%.2f flags=0x%x boundedRingHits=%d\n",
+                        sharedGaze->srcUvX[0], sharedGaze->flags, closedRingHits);
+            CHECK(closedRingHits >= 2);
+            ::unlink(brokerFile.c_str());
+            setMockGaze(false, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
 
     // 5e. Phase 3 Zero-Copy GetSubmitTexture conformance (2-layer combined CVRSharedVulkanTexture):

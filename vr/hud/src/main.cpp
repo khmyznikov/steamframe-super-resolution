@@ -3,6 +3,7 @@
 // VR mode (default): waits for vrcompositor, imports its environment, VR_Init(VRApplication_Overlay),
 // registers the .vrmanifest (+auto-launch), creates a dashboard overlay whose thumbnail appears in the
 // SteamVR/Steam Frame bottom bar, and renders the flyout with Vulkan only while the overlay is visible.
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -86,6 +87,8 @@ void usage() {
         "  --status               print discovered games + telemetry as JSON\n"
         "  --verify-stock APPID   verify that APPID is in 100%% untouched stock state\n"
         "  --restore-all-stock    revert LaunchOptions, SteamVR overrides & game .cfg files across all games\n"
+        "  --bugreport [--select APPID] [--bugreport-duration SEC] [--bugreport-out ZIP]\n"
+        "                         collect a privacy-scrubbed diagnostic .zip into ~/Downloads (max 300s)\n"
         "  -V, --version          print build version string and exit\n"
         "  --verify-abi [JSON]    check pinned FnTables against a runtime openvr_api.json\n"
         "  --unregister           (SteamVR running) disable auto-launch + RemoveApplicationManifest\n",
@@ -718,6 +721,9 @@ int main(int argc, char** argv) {
     std::string writeIcon, writePerfPng, writeManifest, binaryPath, verifyJson;
     uint32_t iconSize = 256;
     bool dumpLayout = false, status = false, verifyAbi = false, unregister = false, restoreAllStock = false;
+    bool runBugReportCli = false;
+    long bugReportDurationSec = 0;
+    std::string bugReportOutZip;
     bool layerBuildSet = false;
     long printLoAppid = -1;
     std::string printLoRuntime;
@@ -783,6 +789,11 @@ int main(int argc, char** argv) {
         else if (a == "--set-live" && parseInt(next(), setLiveAppid)) setLiveSpec = next();
         else if (a == "--verify-stock" && parseInt(next(), verifyStockAppid) && verifyStockAppid > 0) {}
         else if (a == "--restore-all-stock") restoreAllStock = true;
+        else if (a == "--bugreport") runBugReportCli = true;
+        else if (a == "--bugreport-duration" && parseInt(next(), bugReportDurationSec)) {
+            bugReportDurationSec = std::max(0L, std::min<long>(kBugReportMaxDurationSec, bugReportDurationSec));
+        }
+        else if (a == "--bugreport-out") bugReportOutZip = next();
         else if (a == "--status") status = true;
         else if (a == "--list-presets") {
             for (const Preset& p : kCuratedPresets)
@@ -825,6 +836,99 @@ int main(int argc, char** argv) {
         bool ok = verifyAppStockState(o.paths, static_cast<uint32_t>(verifyStockAppid), rep);
         std::printf("%s", rep.c_str());
         return ok ? 0 : 1;
+    }
+    if (runBugReportCli) {
+        uint32_t curActive = 0, curPid = 0;
+        OpenVrRuntime vr;
+        bool vrConnected = false;
+        if (!o.noWait && findProcessByComm("vrcompositor") >= 0) {
+            importCompositorEnvironment(nullptr);
+            std::string vrErr;
+            if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                vrConnected = true;
+                curActive = vr.activeSceneAppId();
+                curPid = vr.activeScenePid();
+            }
+        }
+        const uint64_t startEp = static_cast<uint64_t>(std::time(nullptr));
+        BugReportSessionMeta meta{};
+        if (bugReportDurationSec > 0) {
+            std::string stErr;
+            if (!startBugReportSession(o.paths, o.selectSet ? o.selectApp : 0u, curActive, buildVersion(), meta, &stErr)) {
+                if (vrConnected) vr.shutdown();
+                std::fprintf(stderr, "sf_vr_hud: --bugreport failed to start staging: %s\n", stErr.c_str());
+                return 2;
+            }
+            PrivacyScrubber sc = PrivacyScrubber::fromSteamEnvironment(o.paths);
+            CompositorSample prevCs{};
+            std::vector<uint32_t> seenPids;
+            for (long s = 0; s < bugReportDurationSec && !gStop; ++s) {
+                if (vrConnected) {
+                    curActive = vr.activeSceneAppId();
+                    curPid = vr.activeScenePid();
+                }
+                CompositorSample cs{};
+                CompositorRates cr{};
+                if (vrConnected && vr.sampleCompositor(cs)) {
+                    cr = computeRates(prevCs, cs);
+                    prevCs = cs;
+                }
+                HwTelemetry hw = readHwTelemetry(o.paths.sysfsRoot);
+                LayerTelemetry lt = readLayerTelemetry(o.paths, curActive ? curActive : o.selectApp);
+                BugReportSamplePoint pt{};
+                pt.tElapsedSec = static_cast<double>(s);
+                pt.wallEpoch = static_cast<uint64_t>(std::time(nullptr));
+                pt.activeAppId = curActive;
+                pt.activePid = curPid;
+                pt.fps = cr.valid ? cr.presentFps : (lt.valid ? lt.fps : 0.0);
+                pt.reprojPct = (cr.valid && cr.presentFps > 0.5) ? std::min(100.0, 100.0 * cr.reprojFps / cr.presentFps) : 0.0;
+                pt.drops = cr.valid ? cr.droppedTotal : cs.dropped;
+                pt.appGpuMs = cr.valid ? cr.gpuMs : static_cast<double>(cs.gpuMs);
+                pt.layerEndframeMs = lt.valid ? lt.lastEndframeMs : 0.0;
+                pt.layerMode = lt.valid ? lt.mode : std::string();
+                pt.vphW = hw.totalW;
+                pt.gpuW = hw.gpuW;
+                pt.cpuW = hw.cpuW;
+                pt.npuW = hw.npuW;
+                pt.gpuMhz = hw.gpuMhz;
+                pt.gpuTempC = hw.gpuTempC;
+                pt.fanRpm = hw.fanRpm;
+                (void)appendBugReportSample(o.paths, pt);
+                if (curPid > 0 && std::find(seenPids.begin(), seenPids.end(), curPid) == seenPids.end()) {
+                    seenPids.push_back(curPid);
+                    (void)captureBugReportProcessSnapshot(o.paths, sc, curActive, curPid);
+                }
+                if (s + 1 < bugReportDurationSec && !gStop) ::sleep(1);
+            }
+        }
+        if (vrConnected) {
+            curActive = vr.activeSceneAppId();
+            curPid = vr.activeScenePid();
+            vr.shutdown();
+        }
+        BugReportBuildOptions bOpts{};
+        bOpts.paths = o.paths;
+        bOpts.reason = "cli_snapshot";
+        bOpts.appVersion = buildVersion();
+        bOpts.selectedAppId = o.selectSet ? o.selectApp : 0u;
+        bOpts.activeAppId = curActive;
+        bOpts.activePid = curPid;
+        bOpts.startedEpoch = startEp;
+        bOpts.outputZipOverride = bugReportOutZip;
+        BugReportResult res = finalizeBugReportZip(bOpts);
+        if (!res.ok) {
+            std::fprintf(stderr, "sf_vr_hud: --bugreport failed: %s\n", res.error.c_str());
+            return 2;
+        }
+        Json out = Json::object();
+        out.set("ok", Json::boolean(true));
+        out.set("zip_path", Json::string(res.zipPath));
+        out.set("zip_bytes", Json::number(static_cast<double>(res.zipBytes)));
+        out.set("file_count", Json::number(static_cast<double>(res.fileCount)));
+        out.set("duration_sec", Json::number(static_cast<double>(res.durationSec)));
+        out.set("redactions", Json::number(res.scrubStats.total()));
+        std::printf("%s\n", out.dump(2).c_str());
+        return 0;
     }
     if (restoreAllStock) {
         OpenVrRuntime vr;

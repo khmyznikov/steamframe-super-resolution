@@ -185,6 +185,39 @@ std::string HudPaths::installPrefixHost() const {
     return joinPath(homeDir(), ".local/share/sf-vr-hud");
 }
 
+std::string HudPaths::downloadsDirHost() const {
+    if (!downloadsDir.empty()) return downloadsDir;
+    if (const char* envD = getenv("SF_VR_DOWNLOADS_DIR"); envD && envD[0]) return envD;
+    const std::string home = homeDir();
+    std::string userDirs;
+    if (readFile(joinPath(home, ".config/user-dirs.dirs"), userDirs, 64u << 10)) {
+        for (const std::string& rawLine : split(userDirs, '\n')) {
+            std::string line = trim(rawLine);
+            if (line.empty() || line[0] == '#') continue;
+            if (!startsWith(line, "XDG_DOWNLOAD_DIR=")) continue;
+            std::string val = trim(line.substr(std::strlen("XDG_DOWNLOAD_DIR=")));
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+                val = val.substr(1, val.size() - 2);
+            }
+            if (startsWith(val, "$HOME/")) {
+                val = joinPath(home, val.substr(6));
+            } else if (val == "$HOME") {
+                val = home;
+            }
+            if (!val.empty() && val[0] == '/') return val;
+        }
+    }
+    return joinPath(home, "Downloads");
+}
+
+std::string HudPaths::bugReportStagingDir() const {
+    return joinPath(sharedHost(), "bugreport_active");
+}
+
+std::string HudPaths::bugReportSessionJson() const {
+    return joinPath(bugReportStagingDir(), "session.json");
+}
+
 std::string HudPaths::telemetryHost(uint32_t appid) const {
     return joinPath(sharedHost(), appid ? strfmt("telemetry_%u.json", appid) : std::string("telemetry.json"));
 }
@@ -909,6 +942,18 @@ void ProfilesDb::setAutoUpdate(bool on) {
     if (!db_.isObject()) db_ = Json::object();
     Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
     sub.set("auto_update", Json::boolean(on));
+    db_.set("_hud", std::move(sub));
+}
+
+bool ProfilesDb::bugReportActive(bool defaultVal) const {
+    const Json& r = db_.get("_hud");
+    return r.has("bug_report_active") ? r.get("bug_report_active").asBool(defaultVal) : defaultVal;
+}
+
+void ProfilesDb::setBugReportActive(bool on) {
+    if (!db_.isObject()) db_ = Json::object();
+    Json sub = db_.get("_hud").isObject() ? db_.get("_hud") : Json::object();
+    sub.set("bug_report_active", Json::boolean(on));
     db_.set("_hud", std::move(sub));
 }
 

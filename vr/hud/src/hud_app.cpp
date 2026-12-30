@@ -168,6 +168,50 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
         autoStart_ = true;
     }
     autoUpdate_ = db_.autoUpdate(false);
+    // Explicit startup invariant: bug report collection MUST ALWAYS start OFF, even if
+    // toolkit_profiles.json had bug_report_active=true from a tampered or interrupted state.
+    bugReportActive_ = false;
+    if (db_.bugReportActive(false)) {
+        db_.setBugReportActive(false);
+        db_.save(nullptr);
+    }
+    startupBugReportVerifiedOff_ = !bugReportActive_ && !db_.bugReportActive(false);
+    if (const char* envSkip = std::getenv("SF_VR_HUD_SKIP_SYS_CMDS"); envSkip && std::string(envSkip) == "1") {
+        bugReportSkipSysCmds_ = true;
+    }
+    // Self-healing crash recovery: if a previous sf_vr_hud, SteamVR, or SteamOS session crashed
+    // while `bugreport_active/session.json` was open, keep collection OFF and package a recovered
+    // privacy-scrubbed .zip into Downloads automatically!
+    BugReportSessionMeta interrupted{};
+    if (readBugReportSession(paths_, interrupted)) {
+        bugReportBusy_ = true;
+        BugReportBuildOptions recOpts{};
+        recOpts.paths = paths_;
+        recOpts.reason = "crash_recovered";
+        recOpts.appVersion = appVersion;
+        recOpts.selectedAppId = interrupted.selectedAppId;
+        recOpts.activeAppId = interrupted.initialActiveAppId;
+        recOpts.startedEpoch = interrupted.startedEpoch;
+        recOpts.origBootId = interrupted.bootId;
+        recOpts.skipSystemCommands = bugReportSkipSysCmds_;
+        post([this, recOpts] {
+            BugReportResult res = finalizeBugReportZip(recOpts);
+            postResult([this, res] {
+                bugReportBusy_ = false;
+                if (res.ok) {
+                    lastBugReportZip_ = res.zipPath;
+                    lastBugReportBytes_ = res.zipBytes;
+                    lastBugReportRecovered_ = true;
+                    bugReportError_.clear();
+                    setStatus(StatusLine::Ok, "Recovered interrupted bug report \xE2\x86\x92 Downloads/" +
+                                                  baseName(res.zipPath));
+                } else {
+                    bugReportError_ = res.error;
+                    cleanupBugReportStaging(paths_);
+                }
+            });
+        });
+    }
     live_ = readLiveConfig(paths_, 0, nullptr);
     if (updater_ && isGithubReleaseInstall()) {
         checkForUpdates(/*startupAuto=*/true);
@@ -176,6 +220,7 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
 
 HudApp::~HudApp() {
     flushLive();
+    finalizeBugReportSyncOnExit();
     if (leasePublishedActive_) {
         revokeCompositorLease(paths_);
         leasePublishedActive_ = false;
@@ -817,6 +862,7 @@ void HudApp::setAutoUpdate(bool enable) {
 
 void HudApp::unloadApp() {
     flushLive();
+    finalizeBugReportSyncOnExit();
     // Stop ephemeral runtime heartbeats cleanly while preserving 100% of game settings, LaunchOptions,
     // live_*.ini, flat/*/live.ini, steamvr.vrsettings, and Source boost configs!
     if (leasePublishedActive_) {
@@ -832,6 +878,169 @@ void HudApp::unloadApp() {
     }
     unloadRequested_ = true;
     setStatus(StatusLine::Info, "Unloading SRL daemon (game settings preserved)\xE2\x80\xA6");
+}
+
+double HudApp::bugReportRemainingSec(double nowMs) const {
+    if (!bugReportActive_) return 0.0;
+    double elapsedSec = (bugReportStartMs_ > -1e8 && nowMs >= bugReportStartMs_)
+                            ? (nowMs - bugReportStartMs_) * 1e-3
+                            : 0.0;
+    double rem = static_cast<double>(kBugReportMaxDurationSec) - elapsedSec;
+    return rem > 0.0 ? rem : 0.0;
+}
+
+void HudApp::startBugReport() {
+    if (bugReportActive_ || bugReportBusy_) return;
+    if (db_.bugReportActive(false)) {
+        db_.setBugReportActive(false);
+        db_.save(nullptr);
+    }
+    uint32_t curActive = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : activeAppId_;
+    std::string err;
+    if (!startBugReportSession(paths_, selected_, curActive, appVersion, bugReportMeta_, &err)) {
+        bugReportError_ = err;
+        setStatus(StatusLine::Error, "Bug report start failed: " + err);
+        return;
+    }
+    bugReportActive_ = true;
+    bugReportStartMs_ = nowMs_;
+    bugReportLastSampleMs_ = -1e9;
+    bugReportCompPrev_ = {};
+    bugReportSeenPids_.clear();
+    bugReportError_.clear();
+    lastBugReportRecovered_ = false;
+    tickBugReport(nowMs_);
+    setStatus(StatusLine::Ok, "Bug report recording started (5 min max \xC2\xB7 Stop & Save writes to Downloads)");
+}
+
+void HudApp::stopBugReport(const std::string& reason) {
+    if (!bugReportActive_ || bugReportBusy_) return;
+    bugReportActive_ = false;
+    bugReportBusy_ = true;
+    bugReportError_.clear();
+
+    BugReportBuildOptions opts{};
+    opts.paths = paths_;
+    opts.reason = reason;
+    opts.appVersion = appVersion;
+    opts.selectedAppId = selected_;
+    opts.activeAppId = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : activeAppId_;
+    opts.activePid = (vr_ && vr_->connected()) ? vr_->activeScenePid() : 0u;
+    opts.flatAppId = flatSessions_.activeFlatAppId();
+    opts.startedEpoch = bugReportMeta_.startedEpoch;
+    opts.origBootId = bugReportMeta_.bootId;
+    opts.skipSystemCommands = bugReportSkipSysCmds_;
+
+    post([this, opts, reason] {
+        BugReportResult res = finalizeBugReportZip(opts);
+        postResult([this, res, reason] {
+            bugReportBusy_ = false;
+            if (res.ok) {
+                lastBugReportZip_ = res.zipPath;
+                lastBugReportBytes_ = res.zipBytes;
+                lastBugReportRecovered_ = res.recovered;
+                bugReportError_.clear();
+                std::string prefix = (reason == "auto_5min_limit")
+                                         ? "5-min limit reached \xC2\xB7 Saved Downloads/"
+                                         : "Bug report saved \xE2\x86\x92 Downloads/";
+                setStatus(StatusLine::Ok, prefix + baseName(res.zipPath));
+            } else {
+                bugReportError_ = res.error;
+                setStatus(StatusLine::Error, "Bug report failed: " + res.error);
+            }
+        });
+    });
+}
+
+void HudApp::finalizeBugReportSyncOnExit() {
+    if (!bugReportActive_) return;
+    bugReportActive_ = false;
+    jobs_.waitIdle();
+    BugReportBuildOptions opts{};
+    opts.paths = paths_;
+    opts.reason = "app_shutdown";
+    opts.appVersion = appVersion;
+    opts.selectedAppId = selected_;
+    opts.activeAppId = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : activeAppId_;
+    opts.activePid = (vr_ && vr_->connected()) ? vr_->activeScenePid() : 0u;
+    opts.flatAppId = flatSessions_.activeFlatAppId();
+    opts.startedEpoch = bugReportMeta_.startedEpoch;
+    opts.origBootId = bugReportMeta_.bootId;
+    opts.skipSystemCommands = bugReportSkipSysCmds_;
+    BugReportResult res = finalizeBugReportZip(opts);
+    if (res.ok) {
+        lastBugReportZip_ = res.zipPath;
+        lastBugReportBytes_ = res.zipBytes;
+    }
+}
+
+void HudApp::tickBugReport(double nowMs) {
+    if (!bugReportActive_) return;
+    double elapsedMs = (bugReportStartMs_ > -1e8 && nowMs >= bugReportStartMs_)
+                           ? (nowMs - bugReportStartMs_)
+                           : 0.0;
+    uint64_t nowEpoch = static_cast<uint64_t>(std::time(nullptr));
+    if (elapsedMs >= kBugReportMaxDurationMs ||
+        (bugReportMeta_.deadlineEpoch > 0 && nowEpoch >= bugReportMeta_.deadlineEpoch)) {
+        stopBugReport("auto_5min_limit");
+        return;
+    }
+    if (bugReportLastSampleMs_ > -1e8 && (nowMs - bugReportLastSampleMs_) < kBugReportSamplePeriodMs) {
+        return;
+    }
+    bugReportLastSampleMs_ = nowMs;
+
+    uint32_t curActive = activeAppId_;
+    uint32_t curPid = 0;
+    CompositorSample cs{};
+    CompositorRates cr{};
+    TrustedGazeObservation gazeObs{};
+    if (vr_ && vr_->connected()) {
+        curActive = vr_->activeSceneAppId();
+        curPid = vr_->activeScenePid();
+        if (vr_->sampleCompositor(cs)) {
+            cr = computeRates(bugReportCompPrev_, cs);
+            bugReportCompPrev_ = cs;
+        }
+        (void)vr_->sampleTrustedEyeGaze(gazeObs);
+    }
+    uint32_t flatId = flatSessions_.activeFlatAppId();
+    HwTelemetry hw = readHwTelemetry(paths_.sysfsRoot);
+    LayerTelemetry lt = readLayerTelemetry(paths_, curActive ? curActive : selected_);
+    FlatLayerTelemetry ft = flatId ? readFlatLayerTelemetry(paths_, flatId) : FlatLayerTelemetry{};
+
+    BugReportSamplePoint pt{};
+    pt.tElapsedSec = elapsedMs * 1e-3;
+    pt.wallEpoch = nowEpoch;
+    pt.activeAppId = curActive;
+    pt.activePid = curPid;
+    pt.flatAppId = flatId;
+    pt.fps = cr.valid ? cr.presentFps : (lt.valid ? lt.fps : ft.presentFps);
+    pt.reprojPct = (cr.valid && cr.presentFps > 0.5) ? std::min(100.0, 100.0 * cr.reprojFps / cr.presentFps) : 0.0;
+    pt.drops = cr.valid ? cr.droppedTotal : cs.dropped;
+    pt.appGpuMs = cr.valid ? cr.gpuMs : static_cast<double>(cs.gpuMs);
+    pt.layerEndframeMs = lt.valid ? lt.lastEndframeMs : 0.0;
+    pt.layerMode = lt.valid ? lt.mode : std::string();
+    pt.vrsSelected = ft.selectedInstances;
+    pt.vphW = hw.totalW;
+    pt.gpuW = hw.gpuW;
+    pt.cpuW = hw.cpuW;
+    pt.npuW = hw.npuW;
+    pt.gpuMhz = hw.gpuMhz;
+    pt.gpuTempC = hw.gpuTempC;
+    pt.fanRpm = hw.fanRpm;
+    pt.eyetrackActive = gazeObs.valid;
+    pt.calibEpoch = gazeObs.calibEpoch;
+    (void)appendBugReportSample(paths_, pt);
+
+    if (curPid > 0 && bugReportSeenPids_.size() < 16 &&
+        std::find(bugReportSeenPids_.begin(), bugReportSeenPids_.end(), curPid) == bugReportSeenPids_.end()) {
+        bugReportSeenPids_.push_back(curPid);
+        HudPaths pCopy = paths_;
+        post([pCopy, curActive, curPid] {
+            captureBugReportProcessSnapshot(pCopy, PrivacyScrubber::fromSteamEnvironment(pCopy), curActive, curPid);
+        });
+    }
 }
 
 void HudApp::checkForUpdates(bool startupAuto) {
@@ -2071,6 +2280,7 @@ void HudApp::pollBackgroundAffinity(double nowMs) {
         lastNotedFlatAppId_ = curFlat;
         if (curFlat != 0u) noteAppLaunched(curFlat);
     }
+    tickBugReport(nowMs);
     if (!affinityTrackAppId_ || !vr_ || !vr_->connected()) return;
     if (nowMs - affinityTrackStartMs_ > 22000.0) {
         affinityTrackAppId_ = 0;
@@ -3808,29 +4018,29 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
 
 void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
-    const float gap = 10.0f;
+    const float gap = 8.0f;
 
     // 1. Top title card
-    Rect topCard{r.x, r.y, r.w, 78.0f};
+    Rect topCard{r.x, r.y, r.w, 72.0f};
     card(ui, topCard, "", "");
-    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 10.0f, topCard.w - 210.0f, 34.0f},
+    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 8.0f, topCard.w - 210.0f, 32.0f},
                  kTitle, t.text, "App Settings", Align::Left, 0.45f);
     std::string buildSub = isGithubReleaseInstall()
                                ? ("GitHub Release (" + effectiveInstalledTag() + ")")
                                : ("Local Developer Build (" + appVersion + ")");
     if (!footerInfo.empty()) buildSub += "  \xC2\xB7  " + footerInfo;
-    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 44.0f, topCard.w - 210.0f, 20.0f},
+    ui.dl.textIn(ui.font, Rect{topCard.x + 22.0f, topCard.y + 42.0f, topCard.w - 210.0f, 20.0f},
                  kSmall, t.dim, buildSub, Align::Left);
-    Rect backBtn{topCard.right() - 178.0f, topCard.y + 16.0f, 158.0f, 46.0f};
+    Rect backBtn{topCard.right() - 178.0f, topCard.y + 14.0f, 158.0f, 44.0f};
     if (button(ui, "settings.close", backBtn, "Back to Games", false)) {
         settingsOpen_ = false;
     }
 
     // 2. Daemon & Startup Lifecycle card
-    Rect daemonCard{r.x, topCard.bottom() + gap, r.w, 212.0f};
+    Rect daemonCard{r.x, topCard.bottom() + gap, r.w, 184.0f};
     card(ui, daemonCard, "DAEMON & STARTUP", "System boot & background service control");
-    const float lw = 186.0f, x0 = 22.0f, rowH = 46.0f;
-    float y = daemonCard.y + 44.0f;
+    const float lw = 186.0f, x0 = 22.0f, rowH = 42.0f;
+    float y = daemonCard.y + 40.0f;
 
     rowLabelInfo(ui, "settings.autostart.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Start on boot",
                  "Start Automatically on Boot",
@@ -3846,9 +4056,9 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
                             : "Disabled (stays off on boot until started manually)",
                  Align::Left, 0.2f);
 
-    y += rowH + 14.0f;
+    y += rowH + 10.0f;
     ui.dl.rrect(Rect{daemonCard.x + x0, y, daemonCard.w - 2.0f * x0, 1.0f}, 0.5f, withAlpha(t.strokeHi, 0.7f));
-    y += 14.0f;
+    y += 10.0f;
 
     rowLabelInfo(ui, "settings.unload.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Unload app",
                  "Close & Pause Background Helper",
@@ -3856,17 +4066,73 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
                  "saved game settings.\n---\n"
                  "Stops sf_vr_hud cleanly while leaving per-game profiles intact. Launch 'SRL' from the Desktop Apps "
                  "menu anytime to reopen it.");
-    ui.dl.textIn(ui.font, Rect{daemonCard.x + x0 + lw, y + 2.0f, daemonCard.w - x0 - lw - 210.0f, 44.0f}, kSmall, t.dim,
+    ui.dl.textIn(ui.font, Rect{daemonCard.x + x0 + lw, y + 1.0f, daemonCard.w - x0 - lw - 210.0f, 42.0f}, kSmall, t.dim,
                  "Stops daemon now (settings kept). Start again via 'SRL' in Apps.", Align::Left);
-    Rect unloadBtn{daemonCard.right() - 190.0f, y + 2.0f, 168.0f, 44.0f};
+    Rect unloadBtn{daemonCard.right() - 190.0f, y + 1.0f, 168.0f, 42.0f};
     if (button(ui, "settings.unload", unloadBtn, "Unload App", false, !unloadRequested_)) {
         unloadApp();
     }
 
-    // 3. GitHub Releases & Auto-Update card
-    Rect updCard{r.x, daemonCard.bottom() + gap, r.w, r.bottom() - (daemonCard.bottom() + gap)};
+    // 3. Opt-in Privacy-Scrubbed Bug Report & Telemetry Collector card
+    Rect bugCard{r.x, daemonCard.bottom() + gap, r.w, 130.0f};
+    card(ui, bugCard, "DIAGNOSTICS & BUG REPORT", "Privacy-scrubbed \xC2\xB7 5 min limit \xC2\xB7 saved to Downloads");
+    const float bugLw = 232.0f;
+    float by = bugCard.y + 40.0f;
+    rowLabelInfo(ui, "settings.bugreport.info", Rect{bugCard.x + x0, by, bugLw, rowH}, "Collect bug report data",
+                 "Collect Bug Report Data",
+                 "Records up to 5 minutes of performance stats and diagnostic logs into a .zip file in your Downloads "
+                 "folder so you can easily share it when reporting a problem. Personal details like your Steam ID and "
+                 "account name are automatically removed.\n---\n"
+                 "Captures SRL configs, SteamVR/OpenXR/game logs, systemd journals, crash stack traces, and 1 Hz hardware "
+                 "telemetry while scrubbing SteamID64, AccountID, usernames, IPs, MACs, serials, and tokens. Auto-stops "
+                 "after 5 minutes, self-recovers interrupted sessions on crash, and always starts Off on boot.");
+
+    std::string bugLine1, bugLine2;
+    Color bugCol1 = t.dim;
+    if (bugReportBusy_) {
+        bugLine1 = "Packaging & scrubbing bug report into Downloads\xE2\x80\xA6";
+        bugLine2 = "Redacting Steam IDs, account names, IPs, serials & tokens";
+        bugCol1 = t.accentHi;
+        ui.requestFrame();
+    } else if (bugReportActive_) {
+        int remSec = static_cast<int>(std::ceil(bugReportRemainingSec(nowMs_)));
+        int mm = remSec / 60, ss = remSec % 60;
+        bugLine1 = strfmt("Recording\xE2\x80\xA6 %02d:%02d left (auto-stops at 5:00)", mm, ss);
+        bugLine2 = "Reproduce the issue now \xC2\xB7 crash-safe recovery armed";
+        bugCol1 = t.good;
+        ui.requestFrame();
+    } else if (!bugReportError_.empty()) {
+        bugLine1 = "Report error: " + bugReportError_;
+        bugLine2 = "Off \xC2\xB7 Click Start to try again";
+        bugCol1 = t.warn;
+    } else if (!lastBugReportZip_.empty()) {
+        bugLine1 = (lastBugReportRecovered_ ? "Recovered: Downloads/" : "Saved: Downloads/") +
+                   baseName(lastBugReportZip_);
+        bugLine2 = strfmt("Off \xC2\xB7 %.1f KB ZIP \xC2\xB7 Steam IDs & personal data scrubbed",
+                          static_cast<double>(lastBugReportBytes_) / 1024.0);
+        bugCol1 = t.good;
+    } else {
+        bugLine1 = "Off \xC2\xB7 Click Start, reproduce the issue, then Stop & Save";
+        bugLine2 = "Saves a scrubbed .zip to Frame's Downloads folder (always Off on boot)";
+        bugCol1 = t.dim;
+    }
+
+    const float bugInfoX = bugCard.x + x0 + bugLw + 8.0f;
+    const float bugInfoW = bugCard.w - x0 - bugLw - 8.0f - 196.0f;
+    ui.dl.textIn(ui.font, Rect{bugInfoX, by + 1.0f, bugInfoW, 24.0f}, kSmall, bugCol1, bugLine1, Align::Left, 0.2f);
+    ui.dl.textIn(ui.font, Rect{bugInfoX, by + 26.0f, bugInfoW, 20.0f}, kCaps, t.faint, bugLine2, Align::Left);
+
+    Rect bugBtn{bugCard.right() - 190.0f, by + 2.0f, 168.0f, 42.0f};
+    std::string bugBtnLbl = bugReportBusy_ ? "Saving\xE2\x80\xA6" : (bugReportActive_ ? "Stop & Save" : "Start");
+    if (button(ui, "settings.bugreport", bugBtn, bugBtnLbl, /*primary=*/bugReportActive_, !bugReportBusy_, bugReportBusy_)) {
+        if (bugReportActive_) stopBugReport("manual_stop");
+        else startBugReport();
+    }
+
+    // 4. GitHub Releases & Auto-Update card
+    Rect updCard{r.x, bugCard.bottom() + gap, r.w, r.bottom() - (bugCard.bottom() + gap)};
     card(ui, updCard, "GITHUB UPDATES", githubRepo_);
-    float uy = updCard.y + 44.0f;
+    float uy = updCard.y + 38.0f;
 
     std::string statusHeadline;
     Color statusCol = t.text;
@@ -3908,10 +4174,10 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
             statusCol = t.dim;
             break;
     }
-    ui.dl.textIn(ui.font, Rect{updCard.x + x0, uy, updCard.w - 2.0f * x0, 28.0f}, kBody, statusCol,
+    ui.dl.textIn(ui.font, Rect{updCard.x + x0, uy, updCard.w - 2.0f * x0, 26.0f}, kBody, statusCol,
                  statusHeadline, Align::Left, 0.25f);
 
-    uy += 40.0f;
+    uy += 32.0f;
     rowLabelInfo(ui, "settings.autoupdate.info", Rect{updCard.x + x0, uy, lw, rowH}, "Auto-update",
                  "Automatic Updates",
                  "Automatically installs new verified releases on startup when no game is running.\n---\n"
@@ -3927,10 +4193,10 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
                              : "Check on startup and notify before installing",
                  Align::Left, 0.2f);
 
-    uy += rowH + 18.0f;
+    uy += rowH + 10.0f;
     bool busyUpd = (updateState_ == UpdateState::Checking || updateState_ == UpdateState::Installing ||
                     updateState_ == UpdateState::InstalledRestarting);
-    Rect checkBtn{updCard.x + x0, uy, 210.0f, 46.0f};
+    Rect checkBtn{updCard.x + x0, uy, 210.0f, 44.0f};
     if (button(ui, "settings.check_update", checkBtn,
                updateState_ == UpdateState::Checking ? "Checking\xE2\x80\xA6" : "Check for Updates",
                false, updater_ != nullptr && !busyUpd)) {
@@ -3941,7 +4207,7 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
     std::string installLbl = (updateState_ == UpdateState::Installing)
                                  ? "Installing\xE2\x80\xA6"
                                  : (canInstall ? ("Update to " + latestRelease_.tagName) : std::string("Up to Date"));
-    Rect installBtn{checkBtn.right() + 14.0f, uy, 240.0f, 46.0f};
+    Rect installBtn{checkBtn.right() + 14.0f, uy, 240.0f, 44.0f};
     if (button(ui, "settings.install_update", installBtn, installLbl, canInstall, canInstall)) {
         installAvailableUpdate();
     }

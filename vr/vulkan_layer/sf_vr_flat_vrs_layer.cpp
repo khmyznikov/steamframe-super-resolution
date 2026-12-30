@@ -859,7 +859,8 @@ struct DeviceSlot {
 };
 
 static InstanceSlot gInstances[kMaxInstances];
-static DeviceSlot   gDevices[kMaxDevices];
+alignas(DeviceSlot) static unsigned char gDevicesStorage[kMaxDevices * sizeof(DeviceSlot)];
+static DeviceSlot* const gDevices = reinterpret_cast<DeviceSlot*>(gDevicesStorage);
 
 // Resets a DeviceSlot in-place without materializing a ~1.1 MB temporary `DeviceSlot{}` rvalue on the stack
 // (which triggers a GCC 13 `gimple_add_tmp_var` ICE at `gimplify.cc:774` and bloats Wine/Proton stack frames).

@@ -199,7 +199,8 @@ struct DeviceSlot {
 
 static SpinLock     gLock;
 static InstanceSlot gInstances[kMaxInstances] = {};
-static DeviceSlot   gDevices[kMaxDevices] = {};
+alignas(DeviceSlot) static unsigned char gDevicesStorage[kMaxDevices * sizeof(DeviceSlot)];
+static DeviceSlot* const gDevices = reinterpret_cast<DeviceSlot*>(gDevicesStorage);
 
 static int32_t      gTargetMsrtss = 0;    // 0, 2, or 4 (Adreno 750 framebufferColorSampleCounts = 0x7)
 static int32_t      gTargetConserv = 0;   // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)

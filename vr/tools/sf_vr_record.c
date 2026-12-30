@@ -137,70 +137,97 @@ static void rgba_to_nv12_bt709(const uint8_t* __restrict src, int src_pitch, int
     const int ri = is_bgra ? 2 : 0;
     const int bi = is_bgra ? 0 : 2;
 
-    for (int row = 0; row < h; row++) {
-        int srow0 = vflip ? (h - 1 - row) : row;
+    int row = 0;
+    for (; row + 1 < h; row += 2) {
+        int srow0 = vflip ? (h - 1 - row)       : row;
+        int srow1 = vflip ? (h - 1 - (row + 1)) : (row + 1);
         const uint8_t* s0 = src + (size_t)srow0 * (size_t)src_pitch;
-        int srow1 = vflip ? (h - 1 - (row + 1 < h ? row + 1 : row)) : (row + 1 < h ? row + 1 : row);
         const uint8_t* s1 = src + (size_t)srow1 * (size_t)src_pitch;
-        uint8_t* dy = dst_y + (size_t)row * (size_t)dst_stride;
+        uint8_t* dy0 = dst_y + (size_t)row * (size_t)dst_stride;
+        uint8_t* dy1 = dy0 + (size_t)dst_stride;
         uint8_t* duv = dst_uv + (size_t)(row >> 1) * (size_t)dst_stride;
 
         int x = 0;
 #if defined(__aarch64__)
         for (; x + 16 <= w; x += 16) {
             uint8x16x4_t p0 = vld4q_u8(s0 + (size_t)x * 4);
+            uint8x16x4_t p1 = vld4q_u8(s1 + (size_t)x * 4);
             uint8x16_t r0 = is_bgra ? p0.val[2] : p0.val[0];
             uint8x16_t g0 = p0.val[1];
             uint8x16_t b0 = is_bgra ? p0.val[0] : p0.val[2];
+            uint8x16_t r1 = is_bgra ? p1.val[2] : p1.val[0];
+            uint8x16_t g1 = p1.val[1];
+            uint8x16_t b1 = is_bgra ? p1.val[0] : p1.val[2];
 
-            uint16x8_t y_lo = y_off;
-            y_lo = vmlal_u8(y_lo, vget_low_u8(r0), cy_r);
-            y_lo = vmlal_u8(y_lo, vget_low_u8(g0), cy_g);
-            y_lo = vmlal_u8(y_lo, vget_low_u8(b0), cy_b);
-            uint16x8_t y_hi = y_off;
-            y_hi = vmlal_u8(y_hi, vget_high_u8(r0), cy_r);
-            y_hi = vmlal_u8(y_hi, vget_high_u8(g0), cy_g);
-            y_hi = vmlal_u8(y_hi, vget_high_u8(b0), cy_b);
-            vst1q_u8(dy + x, vcombine_u8(vshrn_n_u16(y_lo, 8), vshrn_n_u16(y_hi, 8)));
+            uint16x8_t y0_lo = y_off;
+            y0_lo = vmlal_u8(y0_lo, vget_low_u8(r0), cy_r);
+            y0_lo = vmlal_u8(y0_lo, vget_low_u8(g0), cy_g);
+            y0_lo = vmlal_u8(y0_lo, vget_low_u8(b0), cy_b);
+            uint16x8_t y0_hi = y_off;
+            y0_hi = vmlal_u8(y0_hi, vget_high_u8(r0), cy_r);
+            y0_hi = vmlal_u8(y0_hi, vget_high_u8(g0), cy_g);
+            y0_hi = vmlal_u8(y0_hi, vget_high_u8(b0), cy_b);
+            vst1q_u8(dy0 + x, vcombine_u8(vshrn_n_u16(y0_lo, 8), vshrn_n_u16(y0_hi, 8)));
 
-            if ((row & 1) == 0) {
-                uint8x16x4_t p1 = vld4q_u8(s1 + (size_t)x * 4);
-                uint8x16_t r1 = is_bgra ? p1.val[2] : p1.val[0];
-                uint8x16_t g1 = p1.val[1];
-                uint8x16_t b1 = is_bgra ? p1.val[0] : p1.val[2];
+            uint16x8_t y1_lo = y_off;
+            y1_lo = vmlal_u8(y1_lo, vget_low_u8(r1), cy_r);
+            y1_lo = vmlal_u8(y1_lo, vget_low_u8(g1), cy_g);
+            y1_lo = vmlal_u8(y1_lo, vget_low_u8(b1), cy_b);
+            uint16x8_t y1_hi = y_off;
+            y1_hi = vmlal_u8(y1_hi, vget_high_u8(r1), cy_r);
+            y1_hi = vmlal_u8(y1_hi, vget_high_u8(g1), cy_g);
+            y1_hi = vmlal_u8(y1_hi, vget_high_u8(b1), cy_b);
+            vst1q_u8(dy1 + x, vcombine_u8(vshrn_n_u16(y1_lo, 8), vshrn_n_u16(y1_hi, 8)));
 
-                uint16x8_t r_avg = vrhaddq_u16(vpaddlq_u8(r0), vpaddlq_u8(r1));
-                uint16x8_t g_avg = vrhaddq_u16(vpaddlq_u8(g0), vpaddlq_u8(g1));
-                uint16x8_t b_avg = vrhaddq_u16(vpaddlq_u8(b0), vpaddlq_u8(b1));
-                int16x8_t r8 = vreinterpretq_s16_u16(vshrq_n_u16(r_avg, 1));
-                int16x8_t g8 = vreinterpretq_s16_u16(vshrq_n_u16(g_avg, 1));
-                int16x8_t b8 = vreinterpretq_s16_u16(vshrq_n_u16(b_avg, 1));
+            uint16x8_t r_avg = vrhaddq_u16(vpaddlq_u8(r0), vpaddlq_u8(r1));
+            uint16x8_t g_avg = vrhaddq_u16(vpaddlq_u8(g0), vpaddlq_u8(g1));
+            uint16x8_t b_avg = vrhaddq_u16(vpaddlq_u8(b0), vpaddlq_u8(b1));
+            int16x8_t r8 = vreinterpretq_s16_u16(vshrq_n_u16(r_avg, 1));
+            int16x8_t g8 = vreinterpretq_s16_u16(vshrq_n_u16(g_avg, 1));
+            int16x8_t b8 = vreinterpretq_s16_u16(vshrq_n_u16(b_avg, 1));
 
-                int16x8_t u = vaddq_s16(uv_off, vshrq_n_s16(
-                    vaddq_s16(vaddq_s16(vmulq_s16(r8, cu_r), vmulq_s16(g8, cu_g)), vmulq_s16(b8, cu_b)), 8));
-                int16x8_t v = vaddq_s16(uv_off, vshrq_n_s16(
-                    vaddq_s16(vaddq_s16(vmulq_s16(r8, cv_r), vmulq_s16(g8, cv_g)), vmulq_s16(b8, cv_b)), 8));
-                uint8x8x2_t uv_z;
-                uv_z.val[0] = vqmovun_s16(u);
-                uv_z.val[1] = vqmovun_s16(v);
-                vst2_u8(duv + x, uv_z);
-            }
+            int16x8_t u = vaddq_s16(uv_off, vshrq_n_s16(
+                vaddq_s16(vaddq_s16(vmulq_s16(r8, cu_r), vmulq_s16(g8, cu_g)), vmulq_s16(b8, cu_b)), 8));
+            int16x8_t v = vaddq_s16(uv_off, vshrq_n_s16(
+                vaddq_s16(vaddq_s16(vmulq_s16(r8, cv_r), vmulq_s16(g8, cv_g)), vmulq_s16(b8, cv_b)), 8));
+            uint8x8x2_t uv_z;
+            uv_z.val[0] = vqmovun_s16(u);
+            uv_z.val[1] = vqmovun_s16(v);
+            vst2_u8(duv + x, uv_z);
         }
 #endif
         for (; x + 1 < w; x += 2) {
             const uint8_t* p00 = s0 + (size_t)x * 4;
             const uint8_t* p01 = p00 + 4;
+            const uint8_t* p10 = s1 + (size_t)x * 4;
+            const uint8_t* p11 = p10 + 4;
+            dy0[x]     = clamp_u8(((47 * p00[ri] + 157 * p00[1] + 16 * p00[bi] + 128) >> 8) + 16);
+            dy0[x + 1] = clamp_u8(((47 * p01[ri] + 157 * p01[1] + 16 * p01[bi] + 128) >> 8) + 16);
+            dy1[x]     = clamp_u8(((47 * p10[ri] + 157 * p10[1] + 16 * p10[bi] + 128) >> 8) + 16);
+            dy1[x + 1] = clamp_u8(((47 * p11[ri] + 157 * p11[1] + 16 * p11[bi] + 128) >> 8) + 16);
+            int r = (p00[ri] + p01[ri] + p10[ri] + p11[ri] + 2) >> 2;
+            int g = (p00[1]  + p01[1]  + p10[1]  + p11[1]  + 2) >> 2;
+            int b = (p00[bi] + p01[bi] + p10[bi] + p11[bi] + 2) >> 2;
+            duv[x]     = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+            duv[x + 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+        }
+    }
+
+    if (row < h) {
+        int srow0 = vflip ? (h - 1 - row) : row;
+        const uint8_t* s0 = src + (size_t)srow0 * (size_t)src_pitch;
+        uint8_t* dy = dst_y + (size_t)row * (size_t)dst_stride;
+        uint8_t* duv = dst_uv + (size_t)(row >> 1) * (size_t)dst_stride;
+        for (int x = 0; x + 1 < w; x += 2) {
+            const uint8_t* p00 = s0 + (size_t)x * 4;
+            const uint8_t* p01 = p00 + 4;
             dy[x]     = clamp_u8(((47 * p00[ri] + 157 * p00[1] + 16 * p00[bi] + 128) >> 8) + 16);
             dy[x + 1] = clamp_u8(((47 * p01[ri] + 157 * p01[1] + 16 * p01[bi] + 128) >> 8) + 16);
-            if ((row & 1) == 0) {
-                const uint8_t* p10 = s1 + (size_t)x * 4;
-                const uint8_t* p11 = p10 + 4;
-                int r = (p00[ri] + p01[ri] + p10[ri] + p11[ri] + 2) >> 2;
-                int g = (p00[1]  + p01[1]  + p10[1]  + p11[1]  + 2) >> 2;
-                int b = (p00[bi] + p01[bi] + p10[bi] + p11[bi] + 2) >> 2;
-                duv[x]     = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
-                duv[x + 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
-            }
+            int r = (p00[ri] + p01[ri] + 1) >> 1;
+            int g = (p00[1]  + p01[1]  + 1) >> 1;
+            int b = (p00[bi] + p01[bi] + 1) >> 1;
+            duv[x]     = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+            duv[x + 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
         }
     }
 }

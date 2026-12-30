@@ -92,6 +92,7 @@ struct ProcessGate {
     int      gazeFd          = -1;
     SfTheaterGazePacket*        gazeShm      = nullptr;
     const SfVrSharedGazeState*  vrSharedGaze = nullptr;
+    char                        lastGazeAddrEnv[64] = {};
 };
 
 static ProcessGate gGate;
@@ -400,7 +401,7 @@ static constexpr uint32_t kMaxRetiredViews  = 64u;
 static constexpr uint32_t kMaxRetiredPipes  = 16u;
 static constexpr uint32_t kMaxTimerQueues   = 8u;
 static constexpr uint32_t kNumFrameTimers   = 32u;
-static constexpr uint32_t kMaxSharedExtents = 24u;
+static constexpr uint32_t kMaxSharedExtents = 64u;
 static constexpr uint32_t kNumUploadSlots   = 16u;
 static constexpr uint32_t kCpuCacheMaxTiles = 65536u; // Covers up to 2560x1632 at 8x8 tiles (64 KB)
 static constexpr VkDeviceSize kDebugUboStride = 256u;
@@ -491,17 +492,20 @@ struct RenderPassMeta {
 };
 
 struct FramebufferMeta {
-    uint64_t      hkey = 0ULL;  // 0 = empty, kTombstoneU64 = tombstone
-    VkFramebuffer fb = VK_NULL_HANDLE;
-    VkRenderPass  rp = VK_NULL_HANDLE;
-    bool          patched = false;
-    bool          isImageless = false;
-    int32_t       sharedExtIdx = -1;
-    uint32_t      origAttCount = 0u;
-    uint32_t      width = 0u;
-    uint32_t      height = 0u;
-    VkImageView   color0View = VK_NULL_HANDLE;
-    VkImageView   resolve0View = VK_NULL_HANDLE;
+    uint64_t       hkey = 0ULL;  // 0 = empty, kTombstoneU64 = tombstone
+    VkFramebuffer  fb = VK_NULL_HANDLE;
+    VkRenderPass   rp = VK_NULL_HANDLE;
+    bool           patched = false;
+    bool           isImageless = false;
+    int32_t        sharedExtIdx = -1;
+    uint32_t       origAttCount = 0u;
+    uint32_t       width = 0u;
+    uint32_t       height = 0u;
+    VkImageView    color0View = VK_NULL_HANDLE;
+    VkImageView    resolve0View = VK_NULL_HANDLE;
+    VkImage        fallbackImg = VK_NULL_HANDLE;
+    VkDeviceMemory fallbackMem = VK_NULL_HANDLE;
+    VkImageView    fallbackView = VK_NULL_HANDLE;
 };
 
 struct PipeMeta {
@@ -530,8 +534,8 @@ struct CmdBufMeta {
     bool            hasBoundGraphicsPipe = false;
     bool            boundPipePatched = true;
     bool            boundHasDynamicFsr = false;
-    uint32_t        sharedExtentMask = 0u;
-    uint32_t        neutralExtentMask = 0u;
+    uint64_t        sharedExtentMask = 0ULL;
+    uint64_t        neutralExtentMask = 0ULL;
     uint64_t        recordingGen = 0ULL;
     int32_t         boundResIdx[kMaxCbExtents] = {-1, -1, -1, -1};
     VkImageView     activeSwapView = VK_NULL_HANDLE;
@@ -599,6 +603,8 @@ struct SharedExtentRate {
     bool           layoutInitialized = false;
     uint8_t        sampleFragCap = 4u;
     uint8_t        eyeSlot = 0u;
+    uint32_t       fbRefCount = 0u;
+    uint64_t       lastUsedSerial = 0ULL;
     VkImage        image = VK_NULL_HANDLE;
     VkImageView    view = VK_NULL_HANDLE;
     VkDeviceMemory imageMem = VK_NULL_HANDLE;
@@ -826,6 +832,7 @@ struct DeviceSlot {
     PFN_vkCmdEndRenderPass          CmdEndRenderPass = nullptr;
     PFN_vkCmdEndRenderPass2         CmdEndRenderPass2 = nullptr;
     PFN_vkCmdPipelineBarrier        CmdPipelineBarrier = nullptr;
+    PFN_vkCmdClearColorImage        CmdClearColorImage = nullptr;
     PFN_vkCmdCopyBufferToImage      CmdCopyBufferToImage = nullptr;
     PFN_vkCmdCopyImage              CmdCopyImage = nullptr;
     PFN_vkCmdCopyImage2             CmdCopyImage2 = nullptr;
@@ -1077,28 +1084,87 @@ static const FramebufferMeta* findFramebufferLocked(const DeviceSlot& d, VkFrame
     return nullptr;
 }
 
+static void releaseFramebufferResourcesLocked(DeviceSlot& d, FramebufferMeta& e) {
+    if (e.sharedExtIdx >= 0 && static_cast<uint32_t>(e.sharedExtIdx) < kMaxSharedExtents) {
+        if (d.sharedExtents[e.sharedExtIdx].fbRefCount > 0u) {
+            d.sharedExtents[e.sharedExtIdx].fbRefCount--;
+        }
+        e.sharedExtIdx = -1;
+    }
+    if (e.fallbackView != VK_NULL_HANDLE && d.DestroyImageView) {
+        d.DestroyImageView(d.device, e.fallbackView, nullptr);
+        e.fallbackView = VK_NULL_HANDLE;
+    }
+    if (e.fallbackImg != VK_NULL_HANDLE && d.DestroyImage) {
+        d.DestroyImage(d.device, e.fallbackImg, nullptr);
+        e.fallbackImg = VK_NULL_HANDLE;
+    }
+    if (e.fallbackMem != VK_NULL_HANDLE && d.FreeMemory) {
+        d.FreeMemory(d.device, e.fallbackMem, nullptr);
+        e.fallbackMem = VK_NULL_HANDLE;
+    }
+}
+
+static void compactFramebuffersLocked(DeviceSlot& d) {
+    static FramebufferMeta scratch[kMaxFramebuffers];
+    uint32_t liveCnt = 0u;
+    for (uint32_t i = 0u; i < kMaxFramebuffers; ++i) {
+        if (d.framebuffers[i].hkey != 0ULL && d.framebuffers[i].hkey != kTombstoneU64) {
+            scratch[liveCnt++] = d.framebuffers[i];
+        }
+    }
+    memset(d.framebuffers, 0, sizeof(d.framebuffers));
+    d.fbLiveCount = 0u;
+    const uint32_t mask = kMaxFramebuffers - 1u;
+    for (uint32_t k = 0u; k < liveCnt; ++k) {
+        uint32_t idx = hashHandle64(scratch[k].hkey, mask);
+        for (uint32_t step = 0u; step < kMaxFramebuffers; ++step) {
+            if (d.framebuffers[idx].hkey == 0ULL) {
+                d.framebuffers[idx] = scratch[k];
+                d.fbLiveCount++;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+}
+
 static void upsertFramebufferLocked(DeviceSlot& d, const FramebufferMeta& val) {
     if (val.hkey == 0ULL || val.hkey == kTombstoneU64) return;
     if (d.fbLiveCount * 4u >= kMaxFramebuffers * 3u) {
-        memset(d.framebuffers, 0, sizeof(d.framebuffers));
-        d.fbLiveCount = 0u;
+        compactFramebuffersLocked(d);
     }
     const uint32_t mask = kMaxFramebuffers - 1u;
     uint32_t idx = hashHandle64(val.hkey, mask);
     int32_t firstTomb = -1;
     for (uint32_t step = 0u; step < kMaxFramebuffers; ++step) {
         FramebufferMeta& e = d.framebuffers[idx];
-        if (e.hkey == val.hkey) { e = val; return; }
+        if (e.hkey == val.hkey) {
+            releaseFramebufferResourcesLocked(d, e);
+            e = val;
+            if (e.sharedExtIdx >= 0 && static_cast<uint32_t>(e.sharedExtIdx) < kMaxSharedExtents) {
+                d.sharedExtents[e.sharedExtIdx].fbRefCount++;
+            }
+            return;
+        }
         if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
         if (e.hkey == 0ULL) {
             uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
             if (firstTomb < 0) d.fbLiveCount++;
             d.framebuffers[dst] = val;
+            if (val.sharedExtIdx >= 0 && static_cast<uint32_t>(val.sharedExtIdx) < kMaxSharedExtents) {
+                d.sharedExtents[val.sharedExtIdx].fbRefCount++;
+            }
             return;
         }
         idx = (idx + 1u) & mask;
     }
-    if (firstTomb >= 0) d.framebuffers[firstTomb] = val;
+    if (firstTomb >= 0) {
+        d.framebuffers[firstTomb] = val;
+        if (val.sharedExtIdx >= 0 && static_cast<uint32_t>(val.sharedExtIdx) < kMaxSharedExtents) {
+            d.sharedExtents[val.sharedExtIdx].fbRefCount++;
+        }
+    }
 }
 
 static void eraseFramebufferLocked(DeviceSlot& d, VkFramebuffer fb) {
@@ -1109,6 +1175,7 @@ static void eraseFramebufferLocked(DeviceSlot& d, VkFramebuffer fb) {
     for (uint32_t step = 0u; step < kMaxFramebuffers; ++step) {
         FramebufferMeta& e = d.framebuffers[idx];
         if (e.hkey == hk) {
+            releaseFramebufferResourcesLocked(d, e);
             e = FramebufferMeta{};
             e.hkey = kTombstoneU64;
             return;
@@ -1238,8 +1305,8 @@ static void releaseCmdBufResourceLocked(DeviceSlot& d, CmdBufMeta& cbm) {
     cbm.hasBoundGraphicsPipe = false;
     cbm.boundPipePatched = true;
     cbm.boundHasDynamicFsr = false;
-    cbm.sharedExtentMask = 0u;
-    cbm.neutralExtentMask = 0u;
+    cbm.sharedExtentMask = 0ULL;
+    cbm.neutralExtentMask = 0ULL;
     cbm.activeSwapView = VK_NULL_HANDLE;
     cbm.activeSwapImage = VK_NULL_HANDLE;
 }
@@ -1281,16 +1348,48 @@ static int32_t acquireSharedExtentLocked(
 
     int32_t freeIdx = -1;
     for (uint32_t i = 0; i < kMaxSharedExtents; ++i) {
-        const SharedExtentRate& se = d.sharedExtents[i];
+        SharedExtentRate& se = d.sharedExtents[i];
         if (se.allocated && se.renderW == renderW && se.renderH == renderH &&
             se.sampleFragCap == sampleFragCap && se.eyeSlot == eyeSlot) {
+            se.lastUsedSerial = d.submitSerial;
             return static_cast<int32_t>(i);
         }
         if (!se.allocated && freeIdx < 0) freeIdx = static_cast<int32_t>(i);
     }
     if (freeIdx < 0) {
-        d.poolExhaustions++;
-        return -1;
+        // Evict the oldest unreferenced (`fbRefCount == 0`) slot that is not referenced by any currently recording CB
+        uint64_t activeRecordMask = 0ULL;
+        for (uint32_t ci = 0u; ci < kMaxCmdBuffers; ++ci) {
+            const CmdBufMeta& cbm = d.cbs[ci];
+            if (cbm.hkey != 0ULL && cbm.hkey != kTombstoneU64 && cbm.recording) {
+                activeRecordMask |= (cbm.sharedExtentMask | cbm.neutralExtentMask);
+            }
+        }
+        int32_t lruIdx = -1;
+        uint64_t bestSerial = ~uint64_t(0);
+        for (uint32_t i = 0; i < kMaxSharedExtents; ++i) {
+            const SharedExtentRate& se = d.sharedExtents[i];
+            if (!se.allocated || se.fbRefCount > 0u || (activeRecordMask & (1ULL << i)) != 0ULL) continue;
+            if (se.lastUsedSerial < bestSerial) {
+                bestSerial = se.lastUsedSerial;
+                lruIdx = static_cast<int32_t>(i);
+            }
+        }
+        if (lruIdx >= 0) {
+            if (d.WaitForFences) {
+                for (uint32_t ui = 0u; ui < kNumUploadSlots; ++ui) {
+                    if (d.uploadSlots[ui].inFlight && d.uploadSlots[ui].fence != VK_NULL_HANDLE) {
+                        d.WaitForFences(d.device, 1u, &d.uploadSlots[ui].fence, VK_TRUE, 50000000ULL);
+                        d.uploadSlots[ui].inFlight = false;
+                    }
+                }
+            }
+            destroySharedExtentLocked(d, d.sharedExtents[lruIdx]);
+            freeIdx = lruIdx;
+        } else {
+            d.poolExhaustions++;
+            return -1;
+        }
     }
 
     SharedExtentRate ne{};
@@ -1339,6 +1438,8 @@ static int32_t acquireSharedExtentLocked(
     ne.layoutInitialized = false;
     ne.sampleFragCap = sampleFragCap;
     ne.eyeSlot = eyeSlot;
+    ne.fbRefCount = 0u;
+    ne.lastUsedSerial = d.submitSerial;
     ne.renderW = renderW;
     ne.renderH = renderH;
     ne.rateW = rateW;
@@ -1583,17 +1684,20 @@ static int32_t acquireRateResourceLocked(
 }
 
 static const SfVrSharedGazeState* resolveVrSharedGazeLocked() {
-    if (gGate.vrSharedGaze != nullptr) return gGate.vrSharedGaze;
     const char* s = getenv("SF_VR_GAZE_ADDR");
-    if (!s || !s[0]) return nullptr;
-    unsigned long long raw = strtoull(s, nullptr, 0);
-    if (raw == 0ULL) return nullptr;
-    const auto* cand = reinterpret_cast<const SfVrSharedGazeState*>(static_cast<uintptr_t>(raw));
-    if (cand->magic == kSfVrSharedGazeMagic) {
-        gGate.vrSharedGaze = cand;
-        return cand;
+    if (!s || !s[0]) {
+        gGate.vrSharedGaze = nullptr;
+        gGate.lastGazeAddrEnv[0] = '\0';
+        return nullptr;
     }
-    return nullptr;
+    if (gGate.vrSharedGaze != nullptr &&
+        strncmp(s, gGate.lastGazeAddrEnv, sizeof(gGate.lastGazeAddrEnv) - 1) == 0) {
+        return gGate.vrSharedGaze;
+    }
+    strncpy(gGate.lastGazeAddrEnv, s, sizeof(gGate.lastGazeAddrEnv) - 1);
+    gGate.lastGazeAddrEnv[sizeof(gGate.lastGazeAddrEnv) - 1] = '\0';
+    gGate.vrSharedGaze = sfParseVrSharedGazeEnv(s, static_cast<int>(getpid()));
+    return gGate.vrSharedGaze;
 }
 
 static void syncVrConfigToFlatFieldsLocked(DeviceSlot& d) {
@@ -1823,50 +1927,11 @@ static bool classifyVrSceneExtentAndSlotLocked(
         if (colH == subImg1) { outEyeSlot = SF_VR_VRS_EYE_RIGHT; d.vrLastEyeSlot = 1u; return true; }
     }
 
-    const bool isNewEyeClear = (color0LoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-                                color0LoadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-    if (color0Img == VK_NULL_HANDLE) {
-        outEyeSlot = d.vrLastEyeSlot;
-        return true;
-    }
-    if (color0Img == d.vrFrameEyeImgs[0]) {
-        if (isNewEyeClear && d.vrFrameEyeImgs[1] == VK_NULL_HANDLE && d.vrSawClearOnEye0) {
-            // Engine reuses the same temporary offscreen RT sequentially for Left Eye then Right Eye!
-            d.vrFrameEyeImgs[1] = color0Img;
-            d.vrLastEyeSlot = SF_VR_VRS_EYE_RIGHT;
-            outEyeSlot = SF_VR_VRS_EYE_RIGHT;
-        } else {
-            outEyeSlot = d.vrLastEyeSlot;
-        }
-        return true;
-    }
-    if (color0Img == d.vrFrameEyeImgs[1]) {
-        d.vrLastEyeSlot = SF_VR_VRS_EYE_RIGHT;
-        outEyeSlot = SF_VR_VRS_EYE_RIGHT;
-        return true;
-    }
-    if (d.vrFrameEyeImgs[0] == VK_NULL_HANDLE) {
-        d.vrFrameEyeImgs[0] = color0Img;
-        d.vrSawClearOnEye0 = isNewEyeClear;
-        d.vrLastEyeSlot = SF_VR_VRS_EYE_LEFT;
-        outEyeSlot = SF_VR_VRS_EYE_LEFT;
-        return true;
-    }
-    if (d.vrFrameEyeImgs[1] == VK_NULL_HANDLE) {
-        d.vrFrameEyeImgs[1] = color0Img;
-        d.vrLastEyeSlot = SF_VR_VRS_EYE_RIGHT;
-        outEyeSlot = SF_VR_VRS_EYE_RIGHT;
-        return true;
-    }
-    if (d.vrLastEyeSlot == SF_VR_VRS_EYE_RIGHT && isNewEyeClear) {
-        d.vrFrameEyeImgs[0] = color0Img;
-        d.vrFrameEyeImgs[1] = VK_NULL_HANDLE;
-        d.vrSawClearOnEye0 = true;
-        d.vrLastEyeSlot = SF_VR_VRS_EYE_LEFT;
-        outEyeSlot = SF_VR_VRS_EYE_LEFT;
-        return true;
-    }
-    outEyeSlot = d.vrLastEyeSlot;
+    // Unverified offscreen eye-sized target (e.g. deferred G-buffer normals/albedo + scene-color per eye):
+    // Always use `SF_VR_VRS_EYE_UNION` (binocular union keep-1x1 mask) rather than guessing Left/Right from
+    // distinct-image order, guaranteeing neither eye's fovea is ever shaded coarsely!
+    (void)color0LoadOp;
+    outEyeSlot = SF_VR_VRS_EYE_UNION;
     return true;
 }
 
@@ -2504,6 +2569,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
                 d.CmdEndRenderPass2      = reinterpret_cast<PFN_vkCmdEndRenderPass2>(nextGdpa(*pDevice, "vkCmdEndRenderPass2KHR"));
             }
             d.CmdPipelineBarrier         = reinterpret_cast<PFN_vkCmdPipelineBarrier>(nextGdpa(*pDevice, "vkCmdPipelineBarrier"));
+            d.CmdClearColorImage         = reinterpret_cast<PFN_vkCmdClearColorImage>(nextGdpa(*pDevice, "vkCmdClearColorImage"));
             d.CmdCopyBufferToImage       = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(nextGdpa(*pDevice, "vkCmdCopyBufferToImage"));
             d.CmdCopyImage               = reinterpret_cast<PFN_vkCmdCopyImage>(nextGdpa(*pDevice, "vkCmdCopyImage"));
             d.CmdCopyImage2              = reinterpret_cast<PFN_vkCmdCopyImage2>(nextGdpa(*pDevice, "vkCmdCopyImage2"));
@@ -2659,6 +2725,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->DestroyDevice;
+            for (uint32_t i = 0; i < kMaxFramebuffers; ++i) {
+                if (d->framebuffers[i].hkey != 0ULL && d->framebuffers[i].hkey != kTombstoneU64) {
+                    releaseFramebufferResourcesLocked(*d, d->framebuffers[i]);
+                }
+            }
             for (uint32_t i = 0; i < kMaxRateResources; ++i) {
                 destroyRateResourceLocked(*d, d->resources[i]);
             }
@@ -3174,6 +3245,71 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyRenderPass(
     if (pfn) pfn(device, renderPass, pAllocator);
 }
 
+static bool allocateFallbackNeutralFsrAttachmentLocked(
+    DeviceSlot& d, uint32_t fbW, uint32_t fbH,
+    VkImage& outImg, VkDeviceMemory& outMem, VkImageView& outView, uint32_t& outRateW, uint32_t& outRateH
+) {
+    outImg = VK_NULL_HANDLE;
+    outMem = VK_NULL_HANDLE;
+    outView = VK_NULL_HANDLE;
+    outRateW = 0u;
+    outRateH = 0u;
+    if (!d.CreateImage || !d.GetImageMemoryRequirements || !d.AllocateMemory ||
+        !d.BindImageMemory || !d.CreateImageView) {
+        return false;
+    }
+    sfFlatVrsRateExtent(fbW, fbH, outRateW, outRateH);
+    if (outRateW == 0u || outRateH == 0u) return false;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8_UINT;
+    ici.extent = {outRateW, outRateH, 1u};
+    ici.mipLevels = 1u;
+    ici.arrayLayers = 1u;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (d.CreateImage(d.device, &ici, nullptr, &outImg) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements imr{};
+    d.GetImageMemoryRequirements(d.device, outImg, &imr);
+    uint32_t imt = findMemoryType(d.memProps, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (imt == UINT32_MAX) imt = findMemoryType(d.memProps, imr.memoryTypeBits, 0);
+    if (imt == UINT32_MAX) {
+        d.DestroyImage(d.device, outImg, nullptr);
+        outImg = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryAllocateInfo iai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, imr.size, imt};
+    if (d.AllocateMemory(d.device, &iai, nullptr, &outMem) != VK_SUCCESS) {
+        d.DestroyImage(d.device, outImg, nullptr);
+        outImg = VK_NULL_HANDLE;
+        return false;
+    }
+    d.BindImageMemory(d.device, outImg, outMem, 0);
+
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = outImg;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R8_UINT;
+    // Per VUID-VkFramebufferCreateInfo-flags-04548, `layerCount == 1` on a fragment shading rate attachment
+    // is valid for ANY `VkFramebufferCreateInfo::layers >= 1` (including 6-layer cubemaps; layer 0 broadcasts).
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    if (d.CreateImageView(d.device, &vci, nullptr, &outView) != VK_SUCCESS) {
+        d.DestroyImage(d.device, outImg, nullptr);
+        d.FreeMemory(d.device, outMem, nullptr);
+        outImg = VK_NULL_HANDLE;
+        outMem = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
     VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer
@@ -3184,6 +3320,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
     bool allowed = false;
     int32_t extIdx = -1;
     VkImageView extView = VK_NULL_HANDLE;
+    VkImage fbFallbackImg = VK_NULL_HANDLE;
+    VkDeviceMemory fbFallbackMem = VK_NULL_HANDLE;
+    VkImageView fbFallbackView = VK_NULL_HANDLE;
     uint32_t rateW = 0u, rateH = 0u;
 
     if (!pCreateInfo || !pFramebuffer) return VK_ERROR_INITIALIZATION_FAILED;
@@ -3200,40 +3339,46 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
                 rpMeta = *rpm;
                 foundRp = true;
                 if (rpm->patched &&
-                    (pCreateInfo->layers == 1u || (gGate.vrSceneMode && pCreateInfo->layers == 2u)) &&
                     pCreateInfo->attachmentCount == rpm->origAttCount &&
                     rpm->origAttCount < 15u && pCreateInfo->width > 0u && pCreateInfo->height > 0u) {
-                    uint8_t fbEyeSlot = 0u;
-                    if (gGate.vrSceneMode) {
-                        if (rpm->isMultiview || pCreateInfo->layers == 2u || isImageless) {
-                            fbEyeSlot = SF_VR_VRS_EYE_UNION;
-                        } else if (pCreateInfo->width * 4u >= pCreateInfo->height * 7u &&
-                                   pCreateInfo->width * 4u <= pCreateInfo->height * 9u) {
-                            fbEyeSlot = SF_VR_VRS_EYE_SBS;
-                        } else if (pCreateInfo->pAttachments && rpm->color0AttIdx < pCreateInfo->attachmentCount) {
-                            VkImageView c0v = pCreateInfo->pAttachments[rpm->color0AttIdx];
-                            if (d->vrFbPairW != pCreateInfo->width || d->vrFbPairH != pCreateInfo->height) {
-                                d->vrFbPairW = pCreateInfo->width;
-                                d->vrFbPairH = pCreateInfo->height;
-                                d->vrFbColor0Views[0] = c0v;
-                                d->vrFbColor0Views[1] = VK_NULL_HANDLE;
-                                fbEyeSlot = SF_VR_VRS_EYE_LEFT;
-                            } else if (d->vrFbColor0Views[0] == VK_NULL_HANDLE || d->vrFbColor0Views[0] == c0v) {
-                                d->vrFbColor0Views[0] = c0v;
-                                fbEyeSlot = SF_VR_VRS_EYE_LEFT;
-                            } else if (d->vrFbColor0Views[1] == VK_NULL_HANDLE || d->vrFbColor0Views[1] == c0v) {
-                                d->vrFbColor0Views[1] = c0v;
-                                fbEyeSlot = SF_VR_VRS_EYE_RIGHT;
+                    if (pCreateInfo->layers == 1u || (gGate.vrSceneMode && pCreateInfo->layers == 2u)) {
+                        uint8_t fbEyeSlot = 0u;
+                        if (gGate.vrSceneMode) {
+                            if (rpm->isMultiview || pCreateInfo->layers == 2u || isImageless) {
+                                fbEyeSlot = SF_VR_VRS_EYE_UNION;
+                            } else if (pCreateInfo->width * 4u >= pCreateInfo->height * 7u &&
+                                       pCreateInfo->width * 4u <= pCreateInfo->height * 9u) {
+                                fbEyeSlot = SF_VR_VRS_EYE_SBS;
                             } else {
                                 fbEyeSlot = SF_VR_VRS_EYE_UNION;
+                                if (pCreateInfo->pAttachments && rpm->color0AttIdx < pCreateInfo->attachmentCount) {
+                                    const ViewMeta* c0m = findViewLocked(*d, pCreateInfo->pAttachments[rpm->color0AttIdx]);
+                                    const SfVrSharedGazeState* sh = resolveVrSharedGazeLocked();
+                                    if (c0m && sh && sh->version >= 3u && sh->submitImg[0] != 0ULL &&
+                                        sh->submitImg[1] != 0ULL && sh->submitImg[0] != sh->submitImg[1]) {
+                                        const uint64_t ch = handleKey64(c0m->image);
+                                        if (ch == sh->submitImg[0]) fbEyeSlot = SF_VR_VRS_EYE_LEFT;
+                                        else if (ch == sh->submitImg[1]) fbEyeSlot = SF_VR_VRS_EYE_RIGHT;
+                                    }
+                                }
                             }
                         }
+                        extIdx = acquireSharedExtentLocked(*d, pCreateInfo->width, pCreateInfo->height, rpm->sampleFragCap, fbEyeSlot);
+                        if (extIdx >= 0 && static_cast<uint32_t>(extIdx) < kMaxSharedExtents) {
+                            extView = d->sharedExtents[extIdx].view;
+                            rateW = d->sharedExtents[extIdx].rateW;
+                            rateH = d->sharedExtents[extIdx].rateH;
+                        }
                     }
-                    extIdx = acquireSharedExtentLocked(*d, pCreateInfo->width, pCreateInfo->height, rpm->sampleFragCap, fbEyeSlot);
-                    if (extIdx >= 0 && static_cast<uint32_t>(extIdx) < kMaxSharedExtents) {
-                        extView = d->sharedExtents[extIdx].view;
-                        rateW = d->sharedExtents[extIdx].rateW;
-                        rateH = d->sharedExtents[extIdx].rateH;
+                    // NEVER pair an N-attachment framebuffer with an N+1 patched VkRenderPass!
+                    // For multi-layer probes (e.g. 6-layer cubemaps) or if all 64 shared slots are pinned,
+                    // attach a dedicated per-framebuffer neutral 1x1 `R8_UINT` view (`layerCount = 1`).
+                    if (extView == VK_NULL_HANDLE) {
+                        if (allocateFallbackNeutralFsrAttachmentLocked(
+                                *d, pCreateInfo->width, pCreateInfo->height,
+                                fbFallbackImg, fbFallbackMem, fbFallbackView, rateW, rateH)) {
+                            extView = fbFallbackView;
+                        }
                     }
                 }
             }
@@ -3250,7 +3395,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
     size_t arenaUsed = 0u;
     bool fbPatched = false;
 
-    if (extIdx >= 0 && extView != VK_NULL_HANDLE) {
+    if (extView != VK_NULL_HANDLE && foundRp && rpMeta.patched) {
         const uint32_t origN = rpMeta.origAttCount;
         if (!isImageless && pCreateInfo->pAttachments != nullptr) {
             for (uint32_t i = 0u; i < origN; ++i) modAtts[i] = pCreateInfo->pAttachments[i];
@@ -3295,6 +3440,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
         }
     }
 
+    if (foundRp && rpMeta.patched && !fbPatched) {
+        if (fbFallbackImg != VK_NULL_HANDLE || fbFallbackView != VK_NULL_HANDLE || fbFallbackMem != VK_NULL_HANDLE) {
+            LockGuard lk(gLock);
+            DeviceSlot* d = findDeviceLocked(device);
+            if (d) {
+                if (fbFallbackView && d->DestroyImageView) d->DestroyImageView(device, fbFallbackView, nullptr);
+                if (fbFallbackImg && d->DestroyImage) d->DestroyImage(device, fbFallbackImg, nullptr);
+                if (fbFallbackMem && d->FreeMemory) d->FreeMemory(device, fbFallbackMem, nullptr);
+            }
+        }
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
     VkResult r = pfn(device, fbPatched ? &modFbci : pCreateInfo, pAllocator, pFramebuffer);
     if (r == VK_SUCCESS && allowed && *pFramebuffer != VK_NULL_HANDLE) {
         FramebufferMeta fm{};
@@ -3303,10 +3461,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
         fm.rp = pCreateInfo->renderPass;
         fm.patched = fbPatched;
         fm.isImageless = isImageless;
-        fm.sharedExtIdx = fbPatched ? extIdx : -1;
+        fm.sharedExtIdx = (fbPatched && fbFallbackView == VK_NULL_HANDLE) ? extIdx : -1;
         fm.origAttCount = foundRp ? rpMeta.origAttCount : pCreateInfo->attachmentCount;
         fm.width = pCreateInfo->width;
         fm.height = pCreateInfo->height;
+        fm.fallbackImg = fbFallbackImg;
+        fm.fallbackMem = fbFallbackMem;
+        fm.fallbackView = fbFallbackView;
         if (!isImageless && foundRp && pCreateInfo->pAttachments) {
             if (rpMeta.color0AttIdx < pCreateInfo->attachmentCount) {
                 fm.color0View = pCreateInfo->pAttachments[rpMeta.color0AttIdx];
@@ -3318,6 +3479,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
         LockGuard lk(gLock);
         DeviceSlot* d = findDeviceLocked(device);
         if (d) upsertFramebufferLocked(*d, fm);
+    } else if (fbFallbackImg != VK_NULL_HANDLE || fbFallbackView != VK_NULL_HANDLE || fbFallbackMem != VK_NULL_HANDLE) {
+        LockGuard lk(gLock);
+        DeviceSlot* d = findDeviceLocked(device);
+        if (d) {
+            if (fbFallbackView && d->DestroyImageView) d->DestroyImageView(device, fbFallbackView, nullptr);
+            if (fbFallbackImg && d->DestroyImage) d->DestroyImage(device, fbFallbackImg, nullptr);
+            if (fbFallbackMem && d->FreeMemory) d->FreeMemory(device, fbFallbackMem, nullptr);
+        }
     }
     return r;
 }
@@ -4984,7 +5153,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                     if (activeInject) {
                         int32_t eIdx = acquireSharedExtentLocked(*d, extW, extH, passSampleCap, isVrMode ? vrEyeSlot : 0u);
                         if (eIdx >= 0 && static_cast<uint32_t>(eIdx) < kMaxSharedExtents) {
-                            cbm->sharedExtentMask |= (1u << static_cast<uint32_t>(eIdx));
+                            cbm->sharedExtentMask |= (1ULL << static_cast<uint32_t>(eIdx));
                             rateView = d->sharedExtents[eIdx].view;
                             needDynSetFsr = (!cbm->hasBoundGraphicsPipe || cbm->boundHasDynamicFsr);
                             d->selectedInstances++;
@@ -5172,10 +5341,14 @@ static void handleLegacyRenderPassBegin(
     PFN_vkCmdBeginRenderPass pfn1 = nullptr;
     PFN_vkCmdBeginRenderPass2 pfn2 = nullptr;
     PFN_vkCmdSetFragmentShadingRateKHR pfnSetFsr = nullptr;
+    PFN_vkCmdPipelineBarrier pfnBar = nullptr;
+    PFN_vkCmdClearColorImage pfnClearCol = nullptr;
     bool fbPatched = false;
     bool isImageless = false;
     bool needDynSetFsr = false;
+    bool needFallbackClear = false;
     uint32_t origAttCount = 0u;
+    VkImage fallbackImg = VK_NULL_HANDLE;
     VkImageView extView = VK_NULL_HANDLE;
 
     {
@@ -5185,6 +5358,8 @@ static void handleLegacyRenderPassBegin(
         pfn1 = d->CmdBeginRenderPass;
         pfn2 = d->CmdBeginRenderPass2;
         pfnSetFsr = d->CmdSetFragmentShadingRateKHR;
+        pfnBar = d->CmdPipelineBarrier;
+        pfnClearCol = d->CmdClearColorImage;
         d->legacyRenderPasses++;
 
         if (pRenderPassBegin && d->allowedProcess) {
@@ -5292,7 +5467,7 @@ static void handleLegacyRenderPassBegin(
                     extentMatchesScene = (diff * 16ULL <= lhs);
                 }
 
-                const uint32_t eBit = (1u << eIdx);
+                const uint64_t eBit = (1ULL << eIdx);
                 extView = d->sharedExtents[eIdx].view;
 
                 if (!extentMatchesScene) d->rejExtent++;
@@ -5323,6 +5498,14 @@ static void handleLegacyRenderPassBegin(
                 } else if (cbm) {
                     cbm->neutralExtentMask |= eBit;
                 }
+            } else if (rpm && rpm->patched && fbm && fbm->patched && fbm->fallbackView != VK_NULL_HANDLE) {
+                fbPatched = true;
+                isImageless = fbm->isImageless;
+                origAttCount = rpm->origAttCount;
+                extView = fbm->fallbackView;
+                fallbackImg = fbm->fallbackImg;
+                needFallbackClear = (fallbackImg != VK_NULL_HANDLE);
+                d->rejExtent++;
             } else if (rpm && !rpm->patched) {
                 d->rejNoDepth++;
             }
@@ -5334,6 +5517,41 @@ static void handleLegacyRenderPassBegin(
         if (isRp2) pfn2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
         else pfn1(commandBuffer, pRenderPassBegin, contents);
         return;
+    }
+
+    if (needFallbackClear && pfnBar && pfnClearCol) {
+        VkImageMemoryBarrier toDst{};
+        toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toDst.srcAccessMask = 0u;
+        toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.image = fallbackImg;
+        toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        pfnBar(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               0u, 0u, nullptr, 0u, nullptr, 1u, &toDst);
+
+        VkClearColorValue zeroCol{};
+        VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        pfnClearCol(commandBuffer, fallbackImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroCol, 1u, &rng);
+
+        VkImageMemoryBarrier toFsr{};
+        toFsr.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toFsr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toFsr.dstAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
+        toFsr.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toFsr.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
+        toFsr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toFsr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toFsr.image = fallbackImg;
+        toFsr.subresourceRange = rng;
+        pfnBar(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               0u, 0u, nullptr, 0u, nullptr, 1u, &toFsr);
     }
 
     if (needDynSetFsr && pfnSetFsr) {
@@ -5625,7 +5843,7 @@ static void populateOneRateResource(
 
 static void inspectAndPopulateSubmittedCb(
     DeviceSlot& d, VkCommandBuffer cb, uint64_t submitMonoNs, uint64_t subSerial,
-    uint32_t& ioActiveMask, uint32_t& ioNeutralMask
+    uint64_t& ioActiveMask, uint64_t& ioNeutralMask
 ) {
     int32_t idxs[kMaxCbExtents] = {-1, -1, -1, -1};
     {
@@ -5643,11 +5861,11 @@ static void inspectAndPopulateSubmittedCb(
 
 // Uploads dirty `SharedExtentRate` images at queue-submission boundaries (strictly outside any suspended render pass!).
 static void maybeUploadSharedExtents(
-    DeviceSlot& d, VkQueue queue, uint32_t activeMask, uint32_t neutralMask, uint64_t submitMonoNs
+    DeviceSlot& d, VkQueue queue, uint64_t activeMask, uint64_t neutralMask, uint64_t submitMonoNs
 ) {
     neutralMask &= ~activeMask;
-    const uint32_t combinedMask = activeMask | neutralMask;
-    if (combinedMask == 0u || queue == VK_NULL_HANDLE) return;
+    const uint64_t combinedMask = activeMask | neutralMask;
+    if (combinedMask == 0ULL || queue == VK_NULL_HANDLE) return;
 
     struct DirtyExt {
         uint32_t       eIdx = 0u;
@@ -5704,7 +5922,7 @@ static void maybeUploadSharedExtents(
     bool usedFallBack = false;
 
     if (isVrMode) {
-        if (activeMask != 0u && cfg.enabled) {
+        if (activeMask != 0ULL && cfg.enabled) {
             readVrSceneGazeSnapshotUnlocked(
                 vrSh, brokerPath, vrEyeTrackMode, vrSynthX, vrSynthY, vrRoiLowPx, vrIsSgsr2, submitMonoNs, vrSnap);
             memcpy(&cosFovBits, &vrSnap.foveaFrac, sizeof(cosFovBits));
@@ -5718,14 +5936,14 @@ static void maybeUploadSharedExtents(
         if (valW == 0u || valH == 0u) {
             LockGuard lk(gLock);
             for (uint32_t e = 0; e < kMaxSharedExtents; ++e) {
-                if ((activeMask & (1u << e)) && d.sharedExtents[e].allocated) {
+                if ((activeMask & (1ULL << e)) != 0ULL && d.sharedExtents[e].allocated) {
                     valW = d.sharedExtents[e].renderW;
                     valH = d.sharedExtents[e].renderH;
                     break;
                 }
             }
         }
-        validGazePkt = (activeMask != 0u &&
+        validGazePkt = (activeMask != 0ULL &&
                         cfg.mode == SF_FLAT_MODE_THEATER_VRS && cfg.eyetrack && gazeShm &&
                         sfReadTheaterGazePacket(gazeShm, pkt) &&
                         sfValidateTheaterGazePacket(pkt, nonce, appid, valW, valH, scGen, submitMonoNs));
@@ -5739,7 +5957,7 @@ static void maybeUploadSharedExtents(
                             ? static_cast<float>(static_cast<double>(submitMonoNs - pkt.sampleMonoNs) * 1e-6)
                             : 0.0f;
         }
-        usedFallBack = (activeMask != 0u && cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt);
+        usedFallBack = (activeMask != 0ULL && cfg.mode == SF_FLAT_MODE_THEATER_VRS && !validGazePkt);
     }
 
     DirtyExt dirty[kMaxSharedExtents]{};
@@ -5764,11 +5982,12 @@ static void maybeUploadSharedExtents(
     {
         LockGuard lk(gLock);
         for (uint32_t e = 0; e < kMaxSharedExtents; ++e) {
-            if ((combinedMask & (1u << e)) == 0u) continue;
+            if ((combinedMask & (1ULL << e)) == 0ULL) continue;
             SharedExtentRate& se = d.sharedExtents[e];
             if (!se.allocated) continue;
+            se.lastUsedSerial = d.submitSerial;
 
-            const bool isNeutralOnly = ((activeMask & (1u << e)) == 0u);
+            const bool isNeutralOnly = ((activeMask & (1ULL << e)) == 0ULL);
             CpuMapCacheKey ck{};
             ck.valid = true;
             ck.eyeSlot = se.eyeSlot;
@@ -6051,7 +6270,7 @@ static void maybeUploadSharedExtents(
         d.lastCov4x4 = static_cast<float>(lastActiveStats.tiles4x4) * invT;
         d.lastCpuMapUs = static_cast<float>(static_cast<double>(t1 - t0) * 1e-3);
         d.lastGazeAgeMs = gazeAgeMs;
-    } else if (activeMask == 0u) {
+    } else if (activeMask == 0ULL) {
         d.lastCov1x1 = 1.0f;
         d.lastCov2x2 = 0.0f;
         d.lastCov4x4 = 0.0f;
@@ -6102,7 +6321,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
     uint64_t nowNs = 0ULL;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
         nowNs = nowMonoNs();
-        uint32_t usedActiveMask = 0u, usedNeutralMask = 0u;
+        uint64_t usedActiveMask = 0ULL, usedNeutralMask = 0ULL;
         uint32_t totalCbs = 0u;
         for (uint32_t s = 0; s < submitCount; ++s) {
             totalCbs += pSubmits[s].commandBufferCount;
@@ -6111,7 +6330,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
                     *dPtr, pSubmits[s].pCommandBuffers[c], nowNs, subSerial, usedActiveMask, usedNeutralMask);
             }
         }
-        if ((usedActiveMask | usedNeutralMask) != 0u) {
+        if ((usedActiveMask | usedNeutralMask) != 0ULL) {
             maybeUploadSharedExtents(*dPtr, queue, usedActiveMask, usedNeutralMask, nowNs);
         }
         if (totalCbs > 0u) tSlot = maybeSubmitBatchTimerStart(*dPtr, queue);
@@ -6142,7 +6361,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
     uint64_t nowNs = 0ULL;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u) {
         nowNs = nowMonoNs();
-        uint32_t usedActiveMask = 0u, usedNeutralMask = 0u;
+        uint64_t usedActiveMask = 0ULL, usedNeutralMask = 0ULL;
         uint32_t totalCbs = 0u;
         for (uint32_t s = 0; s < submitCount; ++s) {
             totalCbs += pSubmits[s].commandBufferInfoCount;
@@ -6152,7 +6371,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
                     usedActiveMask, usedNeutralMask);
             }
         }
-        if ((usedActiveMask | usedNeutralMask) != 0u) {
+        if ((usedActiveMask | usedNeutralMask) != 0ULL) {
             maybeUploadSharedExtents(*dPtr, queue, usedActiveMask, usedNeutralMask, nowNs);
         }
         if (totalCbs > 0u) tSlot = maybeSubmitBatchTimerStart(*dPtr, queue);

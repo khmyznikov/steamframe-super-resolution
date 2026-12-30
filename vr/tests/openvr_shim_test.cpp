@@ -14,6 +14,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "sf_vr_shared_gaze.h"
@@ -1410,8 +1411,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
     {
         const char* gazeAddrStr = getenv("SF_VR_GAZE_ADDR");
         CHECK(gazeAddrStr != nullptr && gazeAddrStr[0] != '\0');
-        const auto* sharedGaze = reinterpret_cast<const SfVrSharedGazeState*>(
-            static_cast<uintptr_t>(std::strtoull(gazeAddrStr, nullptr, 0)));
+        const auto* sharedGaze = sfParseVrSharedGazeEnv(gazeAddrStr, static_cast<int>(getpid()));
         CHECK(sharedGaze != nullptr && sharedGaze->magic == kSfVrSharedGazeMagic);
 
         setMockGaze(true, 0.50f, 0.40f, 0.50f, 0.40f);

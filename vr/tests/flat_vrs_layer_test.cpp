@@ -181,15 +181,18 @@ int main(int argc, char** argv) {
             shGaze.eyeRenderH = 1728u;
             shGaze.frameIndex = 1u;
 
-            char addrBuf[32];
-            std::snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
-                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&shGaze)));
+            char addrBuf[48];
+            sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &shGaze);
+            // Start with an inherited foreign-PID unmapped address (`<pid+999>:0xdeadbeef0`) to prove the layer
+            // safely rejects it before dereferencing, then dynamically re-parses when updated to `<pid>:0x...`!
+            char foreignBuf[48];
+            std::snprintf(foreignBuf, sizeof(foreignBuf), "%d:0xdeadbeef0", static_cast<int>(getpid()) + 999);
             setenv("VK_ADD_IMPLICIT_LAYER_PATH", layerDir, 1);
             setenv("SF_VR_ENABLE_SCENE_VRS", "1", 1);
             setenv("SF_VR_ENABLE_OPENXR", "1", 1);
             setenv("SF_VR_FLAT_TEST_PROCESS", "1", 1);
             setenv("SF_VR_LIVE_FILE", vrLiveFile, 1);
-            setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+            setenv("SF_VR_GAZE_ADDR", foreignBuf, 1);
             setenv("SteamAppId", "629730", 1);
 
             const char* vsSrc = R"(#version 460
@@ -273,11 +276,13 @@ void main() {
             };
 
             const uint32_t EW = 1728u, EH = 1728u, SW = 3456u;
-            VkImage colL{}, colR{}, dpEye{}, colSbs{}, dpSbs{}, colMv{}, dpMv{}, colSpi{}, dpSpi{}, colPost{};
-            VkDeviceMemory mColL{}, mColR{}, mDpEye{}, mColSbs{}, mDpSbs{}, mColMv{}, mDpMv{}, mColSpi{}, mDpSpi{}, mColPost{};
-            VkImageView vColL{}, vColR{}, vDpEye{}, vColSbs{}, vDpSbs{}, vColMv{}, vDpMv{}, vColSpi{}, vDpSpi{}, vColPost{};
+            VkImage colL{}, colR{}, colGb0{}, colGb1{}, dpEye{}, colSbs{}, dpSbs{}, colMv{}, dpMv{}, colSpi{}, dpSpi{}, colPost{};
+            VkDeviceMemory mColL{}, mColR{}, mColGb0{}, mColGb1{}, mDpEye{}, mColSbs{}, mDpSbs{}, mColMv{}, mDpMv{}, mColSpi{}, mDpSpi{}, mColPost{};
+            VkImageView vColL{}, vColR{}, vColGb0{}, vColGb1{}, vDpEye{}, vColSbs{}, vDpSbs{}, vColMv{}, vDpMv{}, vColSpi{}, vDpSpi{}, vColPost{};
             if (!mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colL, mColL, vColL) ||
                 !mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colR, mColR, vColR) ||
+                !mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colGb0, mColGb0, vColGb0) ||
+                !mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colGb1, mColGb1, vColGb1) ||
                 !mkImg(EW, EH, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dpEye, mDpEye, vDpEye) ||
                 !mkImg(SW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colSbs, mColSbs, vColSbs) ||
                 !mkImg(SW, EH, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dpSbs, mDpSbs, vDpSbs) ||
@@ -291,11 +296,12 @@ void main() {
             shGaze.submitImg[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(colL));
             shGaze.submitImg[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(colR));
 
-            VkBuffer rbL{}, rbR{}, rbSbs{}, rbMv{}, rbSpi{}, rbPost{};
-            VkDeviceMemory mRbL{}, mRbR{}, mRbSbs{}, mRbMv{}, mRbSpi{}, mRbPost{};
-            void *pL = nullptr, *pR = nullptr, *pSbs = nullptr, *pMv = nullptr, *pSpi = nullptr, *pPost = nullptr;
+            VkBuffer rbL{}, rbR{}, rbGb1{}, rbSbs{}, rbMv{}, rbSpi{}, rbPost{};
+            VkDeviceMemory mRbL{}, mRbR{}, mRbGb1{}, mRbSbs{}, mRbMv{}, mRbSpi{}, mRbPost{};
+            void *pL = nullptr, *pR = nullptr, *pGb1 = nullptr, *pSbs = nullptr, *pMv = nullptr, *pSpi = nullptr, *pPost = nullptr;
             if (!mkRb(VkDeviceSize(EW) * EH * 4, rbL, mRbL, pL) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4, rbR, mRbR, pR) ||
+                !mkRb(VkDeviceSize(EW) * EH * 4, rbGb1, mRbGb1, pGb1) ||
                 !mkRb(VkDeviceSize(SW) * EH * 4, rbSbs, mRbSbs, pSbs) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4 * 2, rbMv, mRbMv, pMv) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4 * 2, rbSpi, mRbSpi, pSpi) ||
@@ -373,6 +379,8 @@ void main() {
                 };
                 trans(colL, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 trans(colR, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                trans(colGb0, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                trans(colGb1, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 trans(dpEye, 1, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 trans(colSbs, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 trans(dpSbs, 1, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -404,6 +412,9 @@ void main() {
                     vkCmdEndRendering(cb);
                 };
 
+                // Multi-target G-buffer passes (`colGb0`, `colGb1` NOT in `submitImg`) precede `colL`/`colR`!
+                drawPass(vColGb0, vDpEye, EW, EH, 1u, 0u, 1u, pipeEye);
+                drawPass(vColGb1, vDpEye, EW, EH, 1u, 0u, 1u, pipeEye);
                 drawPass(vColL, vDpEye, EW, EH, 1u, 0u, 1u, pipeEye);
                 drawPass(vColR, vDpEye, EW, EH, 1u, 0u, 1u, pipeEye);
                 drawPass(vColSbs, vDpSbs, SW, EH, 1u, 0u, 1u, pipeEye);
@@ -422,6 +433,7 @@ void main() {
                 };
                 copyOut(colL, EW, EH, 1, rbL);
                 copyOut(colR, EW, EH, 1, rbR);
+                copyOut(colGb1, EW, EH, 1, rbGb1);
                 copyOut(colSbs, SW, EH, 1, rbSbs);
                 copyOut(colMv, EW, EH, 2, rbMv);
                 copyOut(colSpi, EW, EH, 2, rbSpi);
@@ -433,13 +445,22 @@ void main() {
                 vkQueueWaitIdle(q);
             };
 
-            // Run 2 active stereo frames (> 350 ms apart so headless `vrvrs_*.json` publishes!)
+            // Frame 1 with foreign-PID `SF_VR_GAZE_ADDR` MUST NOT dereference `0xdeadbeef0`: it ignores `shGaze`'s
+            // `(0.25, 0.50)` offset (using centered `(0.5, 0.5)` where `(864,864)` is 1x1 and `(216,864)` is coarse),
+            // then updating `SF_VR_GAZE_ADDR` to `<getpid()>:0x...` dynamically re-parses and moves 1x1 to `(216,864)`!
             recordAndRun(1u, 0u);
-            usleep(360000);
+            if (static_cast<const uint8_t*>(pL)[(size_t(864) * EW + 864) * 4] != 0 ||
+                static_cast<const uint8_t*>(pL)[(size_t(864) * EW + 216) * 4] == 0) _exit(20);
+            setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+
+            // Run 2 active stereo frames (> 350 ms apart so headless `vrvrs_*.json` publishes!)
             recordAndRun(2u, 0u);
+            usleep(360000);
+            recordAndRun(3u, 0u);
 
             const auto* pxL   = static_cast<const uint8_t*>(pL);
             const auto* pxR   = static_cast<const uint8_t*>(pR);
+            const auto* pxGb1 = static_cast<const uint8_t*>(pGb1);
             const auto* pxSbs = static_cast<const uint8_t*>(pSbs);
             const auto* pxMv  = static_cast<const uint8_t*>(pMv);
             const auto* pxSpi = static_cast<const uint8_t*>(pSpi);
@@ -448,6 +469,11 @@ void main() {
             // (a) Independent Left/Right eyes: Left (432,864)=1x1 (0), (1296,864)=4x4 (10); Right inverted!
             if (pxL[(size_t(864) * EW + 432) * 4] != 0 || pxL[(size_t(864) * EW + 1296) * 4] != 10) _exit(10);
             if (pxR[(size_t(864) * EW + 1296) * 4] != 0 || pxR[(size_t(864) * EW + 432) * 4] != 10) _exit(11);
+
+            // (a2) Unverified G-buffer Pass #2 (`colGb1` NOT in `submitImg`) MUST use `SF_VR_VRS_EYE_UNION`:
+            //      BOTH Left fovea (432,864) AND Right fovea (1296,864) stay 1x1 (0), while outer corner (32,32) is 4x4 (10)!
+            if (pxGb1[(size_t(864) * EW + 432) * 4] != 0 || pxGb1[(size_t(864) * EW + 1296) * 4] != 0) _exit(21);
+            if (pxGb1[(size_t(32) * EW + 32) * 4] != 10) _exit(22);
 
             // (b) SBS (`3456x1728`) stereo atlas: both eyes foveated independently in their respective halves!
             if (pxSbs[(size_t(864) * SW + 432) * 4] != 0 || pxSbs[(size_t(864) * SW + 1296) * 4] != 10) _exit(12);
@@ -468,7 +494,7 @@ void main() {
             if (pxPost[(size_t(32) * EW + 32) * 4] != 0x0000u) _exit(16);
 
             // (e) FORCE_NEUTRAL must immediately restore 100% 1x1 (NEVER coarse 4x4 in VR!)
-            recordAndRun(3u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
+            recordAndRun(4u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
             if (pxL[(size_t(32) * EW + 32) * 4] != 0 || pxR[(size_t(32) * EW + 32) * 4] != 0) _exit(17);
 
             vkDestroyDevice(dev, nullptr);
@@ -1713,6 +1739,82 @@ void main() {
             vkDestroyRenderPass(dev8, rpMsaa8, nullptr);
             vkDestroyImageView(dev8, msDpView8, nullptr);  vkDestroyImage(dev8, msDp8, nullptr);  vkFreeMemory(dev8, msDpMem8, nullptr);
             vkDestroyImageView(dev8, msColView8, nullptr); vkDestroyImage(dev8, msCol8, nullptr); vkFreeMemory(dev8, msColMem8, nullptr);
+        }
+
+        // 8c. 6-layer cubemap `VkFramebuffer` (`layers = 6`) on patched `rpScene8` + 72-extent pool churn:
+        //     - `layers = 6` uses the dedicated neutral 1x1 fallback attachment (never an N-attachment FB mismatch!).
+        //     - Creating & destroying 72 distinct-size framebuffers (> 64 shared pool) reclaims unreferenced slots cleanly!
+        {
+            auto mkCube6 = [&](VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+                               VkImage& im, VkDeviceMemory& mm, VkImageView& iv) {
+                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                     {256, 256, 1}, 1, 6, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u,
+                                     VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                vkCreateImage(dev8, &ci, nullptr, &im);
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(dev8, im, &mr);
+                uint32_t mt = findMemType(mp8, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+                vkAllocateMemory(dev8, &ma, nullptr, &mm);
+                vkBindImageMemory(dev8, im, mm, 0);
+                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                          fmt, {}, {asp, 0, 1, 0, 6}};
+                vkCreateImageView(dev8, &vci, nullptr, &iv);
+            };
+            VkImage cbCol8{}, cbDp8{};
+            VkDeviceMemory cbColMem8{}, cbDpMem8{};
+            VkImageView cbColView8{}, cbDpView8{};
+            mkCube6(colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, cbCol8, cbColMem8, cbColView8);
+            mkCube6(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, cbDp8, cbDpMem8, cbDpView8);
+
+            VkImageView cubeViews8[2] = {cbColView8, cbDpView8};
+            VkFramebufferCreateInfo fbciCube8{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpScene8, 2, cubeViews8, 256, 256, 6};
+            VkFramebuffer fbCube8 = VK_NULL_HANDLE;
+            CHECK(vkCreateFramebuffer(dev8, &fbciCube8, nullptr, &fbCube8) == VK_SUCCESS && fbCube8 != VK_NULL_HANDLE,
+                  "6-layer cubemap VkFramebuffer on patched rpScene8");
+
+            VkCommandBufferBeginInfo bi8{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            vkBeginCommandBuffer(cb8, &bi8);
+            VkRenderPassBeginInfo rpbiCube{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rpScene8, fbCube8,
+                                           {{0, 0}, {256, 256}}, 2, clears8};
+            vkCmdBeginRenderPass(cb8, &rpbiCube, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb8, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeScene8);
+            VkViewport vpCb{0, 0, 256.0f, 256.0f, 0, 1};
+            VkRect2D scCb{{0, 0}, {256, 256}};
+            vkCmdSetViewport(cb8, 0, 1, &vpCb);
+            vkCmdSetScissor(cb8, 0, 1, &scCb);
+            vkCmdDraw(cb8, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb8);
+            vkEndCommandBuffer(cb8);
+            VkSubmitInfo siCb{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb8};
+            CHECK(vkQueueSubmit(q8, 1, &siCb, VK_NULL_HANDLE) == VK_SUCCESS, "6-layer cubemap fallback submit");
+            vkQueueWaitIdle(q8);
+            vkDestroyFramebuffer(dev8, fbCube8, nullptr);
+            vkDestroyImageView(dev8, cbDpView8, nullptr);  vkDestroyImage(dev8, cbDp8, nullptr);  vkFreeMemory(dev8, cbDpMem8, nullptr);
+            vkDestroyImageView(dev8, cbColView8, nullptr); vkDestroyImage(dev8, cbCol8, nullptr); vkFreeMemory(dev8, cbColMem8, nullptr);
+
+            // Create and destroy 72 distinct-extent framebuffers (> 64 pool size) to verify `fbRefCount` LRU reclamation!
+            for (uint32_t k = 0u; k < 72u; ++k) {
+                uint32_t tw = 128u + k * 8u;
+                uint32_t th = 128u + k * 8u;
+                VkImage tc{}, td{};
+                VkDeviceMemory mc{}, md{};
+                VkImageView vc{}, vd{};
+                mkImg8(tw, th, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, tc, mc, vc);
+                mkImg8(tw, th, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                       VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, td, md, vd);
+                VkImageView tvs[2] = {vc, vd};
+                VkFramebufferCreateInfo tfbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rpScene8, 2, tvs, tw, th, 1};
+                VkFramebuffer tfb = VK_NULL_HANDLE;
+                CHECK(vkCreateFramebuffer(dev8, &tfbci, nullptr, &tfb) == VK_SUCCESS && tfb != VK_NULL_HANDLE,
+                      "72-extent pool churn vkCreateFramebuffer");
+                vkDestroyFramebuffer(dev8, tfb, nullptr);
+                vkDestroyImageView(dev8, vd, nullptr); vkDestroyImage(dev8, td, nullptr); vkFreeMemory(dev8, md, nullptr);
+                vkDestroyImageView(dev8, vc, nullptr); vkDestroyImage(dev8, tc, nullptr); vkFreeMemory(dev8, mc, nullptr);
+            }
         }
 
         munmap(shm8, sizeof(SfTheaterGazePacket));

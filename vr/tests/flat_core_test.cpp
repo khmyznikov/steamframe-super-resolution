@@ -13,6 +13,7 @@
 #include "core/trusted_gaze.h"
 #include "core/vr_scene_vrs.h"
 #include "openvr_min.h"
+#include "sf_vr_shared_gaze.h"
 
 static int gFails = 0;
 #define CHECK(cond)                                                                      \
@@ -539,6 +540,17 @@ int main() {
         CHECK(mapUnion[108u * rtW + 162u] == 0x00u);  // Right eye fovea ALSO protected at 1x1!
         CHECK(mapUnion[4u * rtW + 4u] == 0x0Au);      // Far top-left corner outside both eyes -> 4x4!
         CHECK(stU.tiles1x1 > stR.tiles1x1);
+
+        // PID-guarded SF_VR_GAZE_ADDR formatting & parsing: rejects unprefixed or foreign-PID addresses BEFORE deref!
+        SfVrSharedGazeState sh{};
+        sh.magic = kSfVrSharedGazeMagic;
+        char envBuf[48] = {};
+        sfFormatVrSharedGazeEnv(envBuf, 4242, &sh);
+        CHECK(sfParseVrSharedGazeEnv(envBuf, 4242) == &sh);
+        CHECK(sfParseVrSharedGazeEnv(envBuf, 4243) == nullptr);
+        // Unmapped address `0xdeadbeef0` under a foreign PID MUST return nullptr without dereferencing `0xdeadbeef0`!
+        CHECK(sfParseVrSharedGazeEnv("999999:0xdeadbeef0", 4242) == nullptr);
+        CHECK(sfParseVrSharedGazeEnv("0xdeadbeef0", 4242) == nullptr);
     }
 
     if (gFails == 0) {

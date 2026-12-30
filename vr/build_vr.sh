@@ -59,7 +59,7 @@ if ! echo 'int main(){return 0;}' | "$CC" -x c - -lvulkan -o /dev/null 2>/dev/nu
 #define S(n) void n(void) {}
 S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
 S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRendering) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
-S(vkCmdBindPipeline) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
+S(vkCmdBindPipeline) S(vkCmdClearColorImage) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
 S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRendering) S(vkCmdEndRenderPass)
 S(vkCmdExecuteCommands) S(vkCmdPipelineBarrier) S(vkCmdPipelineBarrier2)
 S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor) S(vkCmdSetViewport) S(vkCmdWriteTimestamp)
@@ -141,7 +141,9 @@ for spv_name, hdr_name, sym in items:
 PY
 
 # 2. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
-"$CXX" -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
+#    Link with `-Wl,-z,nodelete` so `xrDestroyInstance` unloading the API layer cannot unmap `gOxrSharedGaze`
+#    while `VK_LAYER_SF_vr_scene_vrs` continues rendering in the same process.
+"$CXX" -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
   "${VK_LIB_FLAGS[@]}" -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
@@ -149,7 +151,7 @@ cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLay
 
 # 3b. Compile freestanding Host/Proton OpenVR Vulkan interceptor (zero libstdc++ / zero link-time libvulkan
 #     so pressure-vessel / SteamLinuxRuntime_4-arm64 loads it cleanly without container ABI clashes)
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
   -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"

@@ -257,8 +257,7 @@ int main(int argc, char** argv) {
     gaze.sampleMonoNs   = monoNowNs();
 
     char gazeAddrAddr[64] = {};
-    std::snprintf(gazeAddrAddr, sizeof(gazeAddrAddr), "0x%llx",
-                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gaze)));
+    sfFormatVrSharedGazeEnv(gazeAddrAddr, static_cast<int>(getpid()), &gaze);
 
     setenv(kSfEnvEngineProfile, "source_dxvk9", 1);
     setenv("SF_VR_LIVE_FILE", livePath, 1);

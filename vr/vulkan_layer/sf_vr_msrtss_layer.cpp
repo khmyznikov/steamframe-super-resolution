@@ -224,16 +224,21 @@ static int parseMsrtssSamples(int v) {
     return 0;
 }
 
+static char gLastSharedGazeEnv[64] = {};
+
 static void resolveSharedGazeLocked() {
-    if (gSharedGazePtr != nullptr) return;
     const char* s = getenv("SF_VR_GAZE_ADDR");
-    if (!s || !s[0]) return;
-    unsigned long long raw = strtoull(s, nullptr, 0);
-    if (raw == 0ull) return;
-    const auto* cand = reinterpret_cast<const SfVrSharedGazeState*>(static_cast<uintptr_t>(raw));
-    if (cand->magic == kSfVrSharedGazeMagic) {
-        gSharedGazePtr = cand;
+    if (!s || !s[0]) {
+        gSharedGazePtr = nullptr;
+        gLastSharedGazeEnv[0] = '\0';
+        return;
     }
+    if (gSharedGazePtr != nullptr && strncmp(s, gLastSharedGazeEnv, sizeof(gLastSharedGazeEnv) - 1) == 0) {
+        return;
+    }
+    strncpy(gLastSharedGazeEnv, s, sizeof(gLastSharedGazeEnv) - 1);
+    gLastSharedGazeEnv[sizeof(gLastSharedGazeEnv) - 1] = '\0';
+    gSharedGazePtr = sfParseVrSharedGazeEnv(s, static_cast<int>(getpid()));
 }
 
 static void refreshConfigLocked(double now) {

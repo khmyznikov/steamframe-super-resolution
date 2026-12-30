@@ -512,13 +512,28 @@ static SfVrSharedGazeState gOxrSharedGaze = {
 
 __attribute__((constructor))
 static void initOxrSharedGazeEnv() {
-    char addrBuf[32] = {};
-    snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gOxrSharedGaze)));
+    char addrBuf[48] = {};
+    sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &gOxrSharedGaze);
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
 }
 
-static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {
+// Updates ONLY recommended per-eye render dimensions (`eyeRenderW/H`) when changed (already holding `SpinGuard`),
+// without clobbering live `eyeTrackActive`, `srcUvX/Y`, `roiRadiusFrac`, or `flags` when UE4 polls `xrEnumerateViewConfigurationViews`!
+static void publishOxrRecommendedExtentLocked(uint32_t rw, uint32_t rh) {
+    uint16_t ew16 = (rw > 65535u) ? 65535u : static_cast<uint16_t>(rw);
+    uint16_t eh16 = (rh > 65535u) ? 65535u : static_cast<uint16_t>(rh);
+    if (gOxrSharedGaze.eyeRenderW == ew16 && gOxrSharedGaze.eyeRenderH == eh16 &&
+        gOxrSharedGaze.version == kSfVrSharedGazeVersion) {
+        return;
+    }
+    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+}
+
+static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {
     float uvX[2] = {0.5f, 0.5f};
     float uvY[2] = {0.5f, 0.5f};
     float radFrac = 0.28f;
@@ -539,6 +554,8 @@ static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, 
         etActive = sd->gaze.active ? 1u : 0u;
         etHw = sd->gaze.hwValid ? 1u : 0u;
         if (sd->gazeForceNeutral) flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
+    } else {
+        flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
     }
     uint32_t rw = id.scaledRecW > 0u ? id.scaledRecW : id.origRecW;
     uint32_t rh = id.scaledRecH > 0u ? id.scaledRecH : id.origRecH;
@@ -561,6 +578,11 @@ static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, 
     __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.frameIndex, frameIdx, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+}
+
+static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {
+    SpinGuard lk;
+    publishOxrSharedGazeLocked(id, sd, frameIdx);
 }
 #endif
 
@@ -2674,7 +2696,8 @@ static XrResult XRAPI_CALL layer_xrEnumerateViewConfigurationViews(
                 id->scaledRecW = views[0].recommendedImageRectWidth;
                 id->scaledRecH = views[0].recommendedImageRectHeight;
 #ifndef SF_ANDROID_BIONIC
-                publishOxrSharedGaze(*id, nullptr, 0u);
+                publishOxrRecommendedExtentLocked(id->scaledRecW > 0u ? id->scaledRecW : id->origRecW,
+                                                  id->scaledRecH > 0u ? id->scaledRecH : id->origRecH);
 #endif
             }
         }
@@ -3623,6 +3646,9 @@ static void updateSessionEyeGaze(const InstanceData& id, XrSession session, Sess
                 sd.gazeForceNeutral = true;
                 sd.gazeProtectTanBonus = 0.0f;
                 sd.gaze.invalidateImmediate();
+#ifndef SF_ANDROID_BIONIC
+                publishOxrSharedGaze(id, &sd, static_cast<uint32_t>(gStats.frames + 1u));
+#endif
                 return;
             }
         } else {
@@ -3938,6 +3964,9 @@ static XrResult XRAPI_CALL layer_xrDestroyInstance(XrInstance instance) {
         InstanceData* id = findInstance(instance);
         if (!id) return XR_ERROR_HANDLE_INVALID;
         nextFn = id->nextDestroyInstance;
+#ifndef SF_ANDROID_BIONIC
+        publishOxrSharedGazeLocked(*id, nullptr, 0u);
+#endif
         *id = InstanceData{};
     }
     return nextFn ? nextFn(instance) : XR_SUCCESS;
@@ -4000,6 +4029,9 @@ static XrResult XRAPI_CALL layer_xrGetInstanceProcAddr(
 static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* apiLayerInfo, XrInstance* instance
 ) {
+#ifndef SF_ANDROID_BIONIC
+    initOxrSharedGazeEnv();
+#endif
     if (!info || !apiLayerInfo || !apiLayerInfo->nextInfo ||
         apiLayerInfo->nextInfo->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO) {
         return XR_ERROR_VALIDATION_FAILURE;

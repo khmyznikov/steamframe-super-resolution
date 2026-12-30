@@ -639,9 +639,8 @@ static SfVrSharedGazeState gSharedGaze = {
 
 __attribute__((constructor))
 static void initSharedGazeEnv() {
-    char addrBuf[32] = {};
-    snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gSharedGaze)));
+    char addrBuf[48] = {};
+    sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &gSharedGaze);
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
 }
 
@@ -3627,6 +3626,7 @@ static int hook_CoreInit(void* self, int eAppType, const char* pStartupInfo) {
     bool enabled = enOk && !dis;
     // EVRApplicationType_VRApplication_Scene == 1
     gSt.sceneActive = (rc == 0 && enabled && eAppType == 1);
+    initSharedGazeEnv();
     logMsg("CoreInit appType=%d rc=%d sceneActive=%d", eAppType, rc, gSt.sceneActive ? 1 : 0);
     return rc;
 }
@@ -3643,7 +3643,9 @@ static void hook_CoreCleanup(void* self) {
         gSt.triedSys026 = false;
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = false;
+        gSt.gazeForceNeutral = true;
         gSt.eyeBlinkHoldFrames = 0;
+        publishSharedGazeLocked();
         gSt.compObj = nullptr;
         gSt.compVer = 0;
         gSt.comp029Obj = nullptr;

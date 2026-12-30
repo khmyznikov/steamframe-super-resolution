@@ -288,11 +288,28 @@ bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c
     return writeFileAtomic(paths.liveHost(0), body, 0644, err);
 }
 
+LiveConfig defaultGlobalLiveConfig() {
+    LiveConfig c;
+    c.mode = "passthru";
+    c.compare = "fgpu";
+    c.roi = 684;
+    c.hud = 0;
+    c.renderPx = 1728;
+    c.scale = 4.0 / 7.0;  // 1728 / 3024 = 0.5714
+    c.sharpness = 0.45;
+    c.setExtra("eyetrack", "1");
+    c.setExtra("zerocopy", "1");
+    c.setExtra("compfuse", "1");
+    c.setExtra("compalgo", "calm");
+    return c;
+}
+
 LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFile) {
     std::string text;
     bool own = appid && readFile(paths.liveHost(appid), text);
     if (!own) readFile(paths.liveHost(0), text);
     if (fromAppFile) *fromAppFile = own;
+    if (text.empty()) return defaultGlobalLiveConfig();
     return parseLiveIni(text);
 }
 

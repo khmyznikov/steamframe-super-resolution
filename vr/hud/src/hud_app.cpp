@@ -227,12 +227,7 @@ bool HudApp::isSelectedUpscalerOff() const {
 
 bool HudApp::requireUpscalerEnabled() {
     if (!isSelectedUpscalerOff()) return true;
-    const GameInfo* g = selectedGame();
-    if (g && usesFlatTheaterBroker(g->runtime)) {
-        setStatus(StatusLine::Info, "Turn Theater VRS ON first to adjust settings");
-    } else {
-        setStatus(StatusLine::Info, "Turn Upscaler ON first to apply settings, then reload the game");
-    }
+    setStatus(StatusLine::Info, "Turn 'Enable upscale' ON first to adjust settings");
     return false;
 }
 
@@ -2199,7 +2194,8 @@ bool isPerGameSettingWidget(const std::string& id) {
     if (startsWith(id, "next.")) return true;
     if (startsWith(id, "flat.")) return true;
     if (startsWith(id, "game.")) {
-        return id != "game.enable" && id != "game.launch" && id != "game.hybridmode" && id != "game.fav";
+        return id != "game.enable" && id != "game.enable.info" && id != "game.launch" &&
+               id != "game.hybridmode" && id != "game.fav";
     }
     return false;
 }
@@ -2356,10 +2352,12 @@ void HudApp::rowLabel(Ui& ui, const Rect& r, const std::string& text) {
 void HudApp::rowLabelInfo(Ui& ui, const std::string& id, const Rect& r, const std::string& text,
                           const std::string& tipTitle, const std::string& tipBody) {
     const Theme& t = ui.theme;
-    float tw = ui.font.measure(text, kBody);
-    Rect info{r.x + tw + 8.0f, r.cy() - 11.0f, 22.0f, 22.0f};
-    Ui::Hit ih = ui.interact(id, Rect{r.x, r.y + 4.0f, tw + 36.0f, r.h - 8.0f});
-    rowLabel(ui, r, text);
+    float maxTextW = std::max(24.0f, r.w - 30.0f);
+    float tw = std::min(maxTextW, ui.font.measure(text, kBody));
+    Rect textRect{r.x, r.y, maxTextW, r.h};
+    Rect info{r.x + tw + 6.0f, r.cy() - 10.5f, 21.0f, 21.0f};
+    Ui::Hit ih = ui.interact(id, Rect{r.x, r.y + 4.0f, std::min(r.w - 2.0f, tw + 30.0f), r.h - 8.0f});
+    ui.dl.textIn(ui.font, textRect, kBody, ui.theme.dim, text, Align::Left, 0.15f);
     ui.dl.circle(info.cx(), info.cy(), 10.5f, ih.hovered ? t.accent : t.well);
     ui.dl.stroke(info, 11.0f, 1.4f, ih.hovered ? t.accentHi : t.strokeHi);
     ui.dl.textIn(ui.font, info, 14.0f, ih.hovered ? rgb(0xFFFFFF) : t.dim, "i", Align::Center, 0.5f);
@@ -2589,9 +2587,11 @@ void HudApp::drawHeader(Ui& ui, const Rect& r) {
     // In-game Perf HUD toggle + (i) tooltip + App Settings button right in the header bar
     float pfX = r.x + 344.0f;
     rowLabelInfo(ui, "header.perfhud.info", Rect{pfX, r.y + 14, 122, 48}, "Perf HUD",
-                 "In-Game Performance & Graph Overlay",
-                 "Displays a compact translucent strip low in your peripheral view during gameplay with live FPS, "
-                 "reprojection %, GPU ms, wattage, and a color-coded 24-second GPU frame-time graph.");
+                 "In-Game Performance Bar",
+                 "Shows a small performance bar near the bottom of your view while playing, including FPS, frame drops, "
+                 "power use, and a live frame-time graph.\n---\n"
+                 "Updates passively in the background with near-zero overhead. Works in both 3D VR and Flat Theater games; "
+                 "applies instantly.");
     Rect pfSw{pfX + 124.0f, r.y + 22.0f, 60.0f, 32.0f};
     if (toggle(ui, "header.perfhud", pfSw, perfOverlay_)) {
         setPerfOverlay(!perfOverlay_);
@@ -2783,8 +2783,8 @@ void HudApp::drawLibrary(Ui& ui, const Rect& r) {
             }
         }
 
-        std::string name = g ? g->name : std::string("All games");
-        std::string sub = g ? std::string(runtimeLabel(g->runtime)) : std::string("global default \xC2\xB7 live.ini");
+        std::string name = g ? g->name : std::string("Global defaults");
+        std::string sub = g ? std::string(runtimeLabel(g->runtime)) : std::string("inherited by new games");
         if (g && g->lastPlayed > 0ULL) {
             std::string ago = formatRelativeLastPlayed(g->lastPlayed, nowEpoch);
             if (!ago.empty()) sub += " \xC2\xB7 " + ago;
@@ -2850,13 +2850,13 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     const GameInfo* g = selectedGame();
     bool isFlat = g && usesFlatTheaterBroker(g->runtime);
     bool isHybrid = g && g->supportsHybridFlat;
-    std::string name = g ? g->name : std::string("All games");
+    std::string name = g ? g->name : std::string("Global defaults");
     std::string sub = g ? (isFlat ? strfmt("%sFlat \xC2\xB7 SteamVR Theater \xC2\xB7 AppID %u",
                                            isHybrid ? "Hybrid \xC2\xB7 " : "", g->appid)
                                   : strfmt("%s%s \xC2\xB7 AppID %u",
                                            isHybrid ? "Hybrid \xC2\xB7 " : "", runtimeLabel(g->runtime), g->appid))
-                        : std::string("Default for games without their own profile");
-    float rightW = !g ? 270.0f : (isHybrid ? 608.0f : 466.0f);
+                        : std::string("Inherited automatically when you enable upscale on a new game");
+    float rightW = !g ? 270.0f : (isHybrid ? 618.0f : 476.0f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 8, r.w - rightW - 30, 34}, kName, t.text, name, Align::Left, 0.45f);
     ui.dl.textIn(ui.font, Rect{r.x + 24, r.y + 44, r.w - rightW - 30, 22}, kSmall, isFlat ? t.warn : t.dim, sub, Align::Left);
 
@@ -2870,18 +2870,20 @@ void HudApp::drawGameHeader(Ui& ui, const Rect& r) {
     }
     Rect sw{r.right() - 20 - 74, r.cy() - 20, 74, 40};
     if (toggle(ui, "game.enable", sw, g->enabled, !enableBusy_ && !launchBusy_)) setEnabled(!g->enabled);
-    std::string state = enableBusy_ ? "Applying\xE2\x80\xA6"
-                      : isFlat ? (g->enabled ? "Theater VRS ON" : "Theater VRS OFF")
-                               : (g->enabled ? "Upscaler ON" : "Upscaler OFF");
-    ui.dl.textIn(ui.font, Rect{sw.x - 178, r.y + 10, 166, 28}, kBody, g->enabled ? t.text : t.dim, state, Align::Right, 0.4f);
-    ui.dl.textIn(ui.font, Rect{sw.x - 178, r.y + 40, 166, 20}, kCaps, t.faint,
-                 g->launchOptionsKnown ? "via Launch Options" : "Launch Options (cached)", Align::Right);
+    rightLabelInfo(ui, "game.enable.info", Rect{sw.x - 190, r.y + 8, 178, 30}, "Enable upscale",
+                   g->enabled ? t.text : t.dim, "Enable Upscale & Optimizations",
+                   "Turns super-resolution and eye-tracked performance optimizations on or off for this game. "
+                   "Turning it off puts the game 100% back to its original stock settings.\n---\n"
+                   "Stages the upscaler layer into Steam Launch Options and manages per-game SteamVR video overrides. "
+                   "Toggle before launching the game.");
+    std::string subState = enableBusy_ ? "Applying\xE2\x80\xA6" : (g->enabled ? "Active \xC2\xB7 Ready" : "Off \xC2\xB7 Stock game");
+    ui.dl.textIn(ui.font, Rect{sw.x - 190, r.y + 42, 178, 20}, kCaps, g->enabled ? t.good : t.faint, subState, Align::Right);
 
     bool isRunning = (g->appid == activeAppId_) || (isFlat && g->appid == flatSessions_.activeFlatAppId());
     bool isLaunchLocked = launchBusy_ || (launchLockAppId_ != 0 && nowMs_ < launchLockUntilMs_ && !isRunning);
     bool showLaunchSpin = launchBusy_ || (launchLockAppId_ == g->appid && nowMs_ < launchLockUntilMs_ && !isRunning);
     std::string launchLbl = isLaunchLocked ? "Starting\xE2\x80\xA6" : (isRunning ? "Running" : "Launch");
-    Rect launchBtn{sw.x - 190 - 134, r.cy() - 21, 134, 42};
+    Rect launchBtn{sw.x - 200 - 134, r.cy() - 21, 134, 42};
     if (button(ui, "game.launch", launchBtn, launchLbl, /*primary=*/!isRunning && !isLaunchLocked,
                !enableBusy_ && !isLaunchLocked && !isRunning, showLaunchSpin)) {
         launchSelected();
@@ -2965,18 +2967,16 @@ float HudApp::liveCardHeight() const {
     const GameInfo* g = selectedGame();
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
-    bool inlineMode = (selected_ != 0 && curatedPresetsForApp(selected_).empty());
-    float h = 40.0f;
-    if (inlineMode) h += 50.0f;          // Mode row surfaced directly on uncurated titles
-    if (!isOnePassPassthru) h += 50.0f;  // Foveal ROI row (hidden when 1-Pass Fuse uses SteamVR's compositor mesh)
-    h += 44.0f;                          // Sharpness row
-    if (!advanced_) return h + 10.0f;
-    h += 18.0f;                          // Divider
-    if (!inlineMode) h += 52.0f;         // Mode row (inside Advanced when Curated Presets are present)
-    h += 50.0f;                          // Foveal HUD gaze-circle debug row
-    h += 50.0f;                          // Eye Track (+ Source Gaze AlphaSS) row
-    if (isOpenVr) h += 50.0f;            // Zero-Copy (OpenVR) row (1-Pass Fuse lives next to Display res!)
-    h += 30.0f;                          // Summary caption footer
+    float h = 38.0f;
+    h += 47.0f;                          // Upscale mode row (always surfaced on main card!)
+    if (!isOnePassPassthru) h += 47.0f;  // Foveal size row (hidden when 1-Pass Fuse uses SteamVR's lens mesh)
+    h += 42.0f;                          // Sharpness row
+    if (!advanced_) return h + 9.0f;
+    h += 17.0f;                          // Divider
+    h += 48.0f;                          // Eye track (+ Foliage AA on Source) row
+    h += 48.0f;                          // Eye-track debug row
+    if (isOpenVr) h += 48.0f;            // Zero-copy (OpenVR & Global defaults) row
+    h += 28.0f;                          // Summary caption footer
     return h;
 }
 
@@ -2985,34 +2985,34 @@ float HudApp::nextLaunchCardHeight() const {
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
     std::string algo = effectiveAlgoForLive(live_, isOpenVr);
     bool showFuseToggle = (algo != "fgpu");
-    float h = 38.0f + 42.0f;             // Render size row
+    float h = 36.0f + 40.0f;             // Render res row
     if (selected_ != 0) {
-        h += 48.0f;                      // Display res + 1-Pass Fuse row
-        h += 48.0f;                      // Refresh rate (Hz) row
+        h += 45.0f;                      // Display res + 1-Pass Fuse row
+        h += 45.0f;                      // Refresh rate (Hz) row
     } else if (showFuseToggle) {
-        h += 48.0f;                      // Global 1-Pass Fuse row
+        h += 45.0f;                      // Global 1-Pass Fuse row
     }
     if (g != nullptr && g->supported()) {
-        h += 55.0f;                      // Per-platform optimization row (FDM on Lepton / Affinity + Scene VRS or Boost on Host)
+        h += 51.0f;                      // Per-platform optimization row (Foveated shading / CPU affinity + Scene VRS or Boost)
         if (g->runtime != GameRuntime::LeptonAndroid && g->supportsBoostCfg) {
-            h += 48.0f;                  // Extra Scene VRS row beneath Affinity + Boost on Source titles
+            h += 45.0f;                  // Extra Scene VRS row beneath CPU affinity + Boost on Source titles
         }
     }
-    return h + 9.0f;
+    return h + 8.0f;
 }
 
 void HudApp::drawLive(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
-    card(ui, r, "LIVE \xC2\xB7 APPLIES INSTANTLY", "");
+    card(ui, r, "IMAGE & UPSCALING \xC2\xB7 LIVE", "");
     const GameInfo* g = selectedGame();
     bool enabled = !g || g->supported();
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
     bool isSourceEngine = g && (g->supportsBoostCfg || g->engineProfile == SF_ENGINE_SOURCE_DXVK9);
-    const float lw = 178, x0 = 22, rowH = 44;
+    const float lw = 192, x0 = 22, rowH = 42;
     float cw = r.w - x0 - lw - 22;
 
     // Advanced settings toggler (card header, right)
-    Rect advSw{r.right() - 22 - 60, r.y + 8, 60, 32};
+    Rect advSw{r.right() - 22 - 60, r.y + 7, 60, 30};
     ui.dl.textIn(ui.font, Rect{advSw.x - 170, advSw.y, 158, advSw.h}, kSmall, advanced_ ? t.text : t.dim, "Advanced settings",
                  Align::Right, 0.2f);
     if (toggle(ui, "live.advanced", advSw, advanced_)) {
@@ -3020,61 +3020,57 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         revealAdvanced_ = advanced_;
     }
 
-    float y = r.y + 40;
+    float y = r.y + 38;
     bool rel = false;
     float sw = cw - 110;
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
-    bool inlineMode = (selected_ != 0 && curatedPresetsForApp(selected_).empty());
     std::string algo = effectiveAlgoForLive(live_, isOpenVr);
     bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
 
-    auto drawModeRow = [&](float rowY) {
-        rowLabelInfo(ui, "live.mode.info", Rect{r.x + x0, rowY, lw, rowH}, "Mode", "Upscaling Algorithm",
-                     "SGSR 1: Qualcomm edge-directed spatial upscaler for natural 3D scenes & gradients.  "
-                     "Crisp: Anisotropic RGB vector reconstruction for clean geometry, cel-shading & sharp fonts (Pistol Whip, Synth Riders).  "
-                     "bRCAS: 5-tap Catmull-Rom bicubic + AMD RCAS local contrast sharpening." +
-                         std::string(isOpenVr ? "  SGSR 2: 3-pass temporal super-resolution using depth & motion." : ""));
-        const std::vector<std::string>& modeOpts = isOpenVr ? kModeOptsOpenVr : kModeOptsOpenXr;
-        int modeIdx = algo == "sgsr1" ? 0
-                    : algo == "crisp" ? 1
-                    : algo == "fgpu"  ? 2
-                    : (algo == "sgsr2" && isOpenVr) ? 3 : -1;
-        float modeBarW = std::min(isOpenVr ? 540.0f : 420.0f, cw);
-        int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, rowY + 2, modeBarW, rowH - 4}, modeOpts, modeIdx, enabled);
-        if (nm >= 0) {
-            LiveConfig c = live_;
-            std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "crisp" : nm == 2 ? "fgpu" : "sgsr2";
-            if (nb == "crisp") {
-                c.setExtra("compalgo", "crisp");
-            } else {
-                c.setExtra("compalgo", "calm");
-            }
-            if (nb == "fgpu") {
-                c.mode = "fgpu";
-                c.setExtra("compfuse", "0");
-            } else if (nb == "sgsr2") {
-                c.mode = "sgsr2";
-            } else if (compFuseOn) {
-                c.mode = "passthru";
-                c.setExtra("compfuse", "1");
-            } else {
-                c.mode = nb;
-            }
-            setLive(c, true);
+    // Upscale mode — always visible on the main card
+    rowLabelInfo(ui, "live.mode.info", Rect{r.x + x0, y, lw, rowH}, "Upscale mode", "Upscaling Filter",
+                 "Picks how lower-resolution frames are sharpened to look clear in the headset. Use SGSR 1 for "
+                 "realistic 3D worlds, Crisp for stylized art and sharp text, or SGSR 2 for extra motion stability.\n---\n"
+                 "SGSR 1: edge-directed spatial upscale. Crisp: vector edge reconstruction. bRCAS: 5-tap bicubic + "
+                 "contrast sharpening (2-pass only)." +
+                     std::string(isOpenVr ? " SGSR 2: temporal upscale using depth and motion (OpenVR)." : ""));
+    const std::vector<std::string>& modeOpts = isOpenVr ? kModeOptsOpenVr : kModeOptsOpenXr;
+    int modeIdx = algo == "sgsr1" ? 0
+                : algo == "crisp" ? 1
+                : algo == "fgpu"  ? 2
+                : (algo == "sgsr2" && isOpenVr) ? 3 : -1;
+    float modeBarW = std::min(isOpenVr ? 540.0f : 420.0f, cw);
+    int nm = segmented(ui, "live.mode", Rect{r.x + x0 + lw, y + 2, modeBarW, rowH - 4}, modeOpts, modeIdx, enabled);
+    if (nm >= 0) {
+        LiveConfig c = live_;
+        std::string nb = nm == 0 ? "sgsr1" : nm == 1 ? "crisp" : nm == 2 ? "fgpu" : "sgsr2";
+        if (nb == "crisp") {
+            c.setExtra("compalgo", "crisp");
+        } else {
+            c.setExtra("compalgo", "calm");
         }
-    };
-
-    if (inlineMode) {
-        drawModeRow(y);
-        y += rowH + 6;
+        if (nb == "fgpu") {
+            c.mode = "fgpu";
+            c.setExtra("compfuse", "0");
+        } else if (nb == "sgsr2") {
+            c.mode = "sgsr2";
+        } else if (compFuseOn) {
+            c.mode = "passthru";
+            c.setExtra("compfuse", "1");
+        } else {
+            c.mode = nb;
+        }
+        setLive(c, true);
     }
+    y += rowH + 5;
 
-    // Foveal ROI (shown when running 2-pass In-Layer upscale; hidden when 1-Pass Fuse uses SteamVR's compositor mesh)
+    // Foveal size (shown when running 2-pass In-Layer or SGSR 2; hidden when 1-Pass Fuse uses SteamVR's lens mesh)
     if (!isOnePassPassthru) {
-        rowLabelInfo(ui, "live.roi.info", Rect{r.x + x0, y, lw, rowH}, "Foveal ROI", "Foveal ROI",
-                     "Diameter (in game render pixels) of the eye-tracked central box that gets full super-resolution. "
-                     "Pixels outside it use a fast 4-GPR bilinear pass. Larger values sharpen wider into periphery "
-                     "at higher GPU cost (448\xE2\x80\x93" "684 px suits most titles).");
+        rowLabelInfo(ui, "live.roi.info", Rect{r.x + x0, y, lw, rowH}, "Foveal size", "Sharp Eye-Tracked Area Size",
+                     "Controls how wide the sharpest area around your gaze is. Raise it if edges near your peripheral "
+                     "vision look soft; lower it to gain extra FPS.\n---\n"
+                     "Diameter (in render pixels) of the full-quality upscale region in 2-pass and SGSR 2 modes. "
+                     "Pixels outside this circle use fast bilinear filtering; hidden when 1-Pass Fuse uses SteamVR's lens mesh.");
         double roi = live_.roi;
         if (slider(ui, "live.roi", Rect{r.x + x0 + lw, y, sw, rowH}, roi, 128, 1536, 4, enabled, rel) || rel) {
             LiveConfig c = live_;
@@ -3082,14 +3078,15 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
             setLive(c, rel);
         }
         ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + sw, y, 110, rowH}, 22, t.text, strfmt("%d px", live_.roi), Align::Right, 0.4f);
-        y += rowH + 6;
+        y += rowH + 5;
     }
 
     // Sharpness
     rowLabelInfo(ui, "live.sharpness.info", Rect{r.x + x0, y, lw, rowH}, "Sharpness", "Edge Sharpness",
-                 "Controls edge reconstruction & slope steepening (0.00\xE2\x80\x93" "1.50). In 2-pass In-Layer modes this "
-                 "drives continuous shader gain; in 1-Pass Fuse it selects Low (<0.28), Med (0.28\xE2\x80\x93" "0.62), or "
-                 "High (>0.62) compositor sharpness.");
+                 "Adjusts how crisp edges and fine textures look. Turn it down if you notice shimmering or halos; "
+                 "turn it up for sharper detail.\n---\n"
+                 "Controls edge-reconstruction gain (0.00\xE2\x80\x93" "1.50) in 2-pass modes, or selects Soft (<0.28), "
+                 "Medium (0.28\xE2\x80\x93" "0.62), or High (>0.62) in 1-Pass Fuse. Applies instantly.");
     double sh = live_.sharpness;
     if (slider(ui, "live.sharpness", Rect{r.x + x0 + lw, y, sw, rowH}, sh, 0.0, 1.5, 0.05, enabled, rel) || rel) {
         LiveConfig c = live_;
@@ -3101,34 +3098,14 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     if (!advanced_) return;
 
     // Advanced controls
-    y += rowH + 9;
+    y += rowH + 8;
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.8f));
-    y += 9;
+    y += 8;
 
-    if (!inlineMode) {
-        drawModeRow(y);
-        y += rowH + 8;
-    }
-
-    rowLabelInfo(ui, "live.hud.info", Rect{r.x + x0, y, lw, rowH}, "Foveal HUD", "Live Gaze Debug Circle",
-                 isOnePassPassthru
-                     ? "Draws a live cyan/magenta contour circle inside SteamVR's compositor showing the active "
-                       "1-Pass Fuse foveated sharpening boundary."
-                     : "Draws a live diagnostic boundary circle around your active eye-tracked foveal region.");
-    bool hudOn = live_.hud != 0;
-    Rect hudSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
-    if (toggle(ui, "live.hud", hudSw, hudOn, enabled)) {
-        LiveConfig c = live_;
-        c.hud = hudOn ? 0 : 1;
-        setLive(c, true);
-    }
-    ui.dl.textIn(ui.font, Rect{hudSw.right() + 12, y, 220, rowH}, kSmall, hudOn ? t.accentHi : t.dim,
-                 hudOn ? "Gaze Circle Visible" : "Hidden", Align::Left, 0.2f);
-
-    y += rowH + 6;
-    rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye Track", "Dynamic Eye-Tracked Foveation",
-                 "Steers the high-acuity super-resolution region to follow your real-time eye gaze at 100 Hz "
-                 "instead of keeping it fixed at the optical center.");
+    rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye track", "Eye-Tracked Foveation",
+                 "Keeps maximum sharpness right where your eyes are looking instead of only in the center of the lens.\n---\n"
+                 "Steers the upscaler's high-resolution region and Scene VRS using real-time eye gaze (on by default). "
+                 "When off, the sharp region stays locked to the optical center.");
     bool eyeTrackOn = live_.getExtraInt("eyetrack", 0) != 0;
     Rect etSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
     if (toggle(ui, "live.eyetrack", etSw, eyeTrackOn, enabled)) {
@@ -3142,10 +3119,12 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     if (isSourceEngine) {
         bool alphaGazeOn = live_.getExtraInt("alphagaze", 0) != 0;
         Rect agSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
-        rightLabelInfo(ui, "live.alphagaze.info", Rect{agSw.x - 196, y, 184, rowH}, "Gaze AlphaSS",
-                       alphaGazeOn ? t.good : t.dim, "Gaze Alpha Supersampling (Source)",
-                       "Upgrades alpha-tested chainlink fences, grates & foliage to smooth MSAA alpha-to-coverage "
-                       "inside your eye gaze while keeping peripheral alpha cheap.");
+        rightLabelInfo(ui, "live.alphagaze.info", Rect{agSw.x - 196, y, 184, rowH}, "Foliage AA",
+                       alphaGazeOn ? t.good : t.dim, "Gaze Foliage & Grate Smoothing",
+                       "Smooths out shimmery fences, grates, and tree leaves where you are looking without slowing down "
+                       "the rest of the screen.\n---\n"
+                       "Upgrades Source Engine alpha-tested surfaces to multi-sample alpha-to-coverage inside your gaze "
+                       "circle while keeping peripheral alpha single-sampled.");
         if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
             LiveConfig c = live_;
             c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
@@ -3153,11 +3132,28 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         }
     }
 
+    y += rowH + 6;
+    rowLabelInfo(ui, "live.hud.info", Rect{r.x + x0, y, lw, rowH}, "Eye-track debug", "Eye-Track Debug Circle",
+                 "Draws a visible circle around the area currently following your eyes so you can confirm eye tracking "
+                 "is active and centered.\n---\n"
+                 "Renders a live diagnostic ring along the active foveal boundary inside the upscaler or compositor "
+                 "lens pass. Applies instantly.");
+    bool hudOn = live_.hud != 0;
+    Rect hudSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+    if (toggle(ui, "live.hud", hudSw, hudOn, enabled)) {
+        LiveConfig c = live_;
+        c.hud = hudOn ? 0 : 1;
+        setLive(c, true);
+    }
+    ui.dl.textIn(ui.font, Rect{hudSw.right() + 12, y, 220, rowH}, kSmall, hudOn ? t.accentHi : t.dim,
+                 hudOn ? "Gaze Circle Visible" : "Hidden", Align::Left, 0.2f);
+
     if (isOpenVr) {
         y += rowH + 6;
-        rowLabelInfo(ui, "live.zerocopy.info", Rect{r.x + x0, y, lw, rowH}, "Zero-Copy", "Direct Compositor Zero-Copy",
-                     "Renders upscaled frames straight into SteamVR's shared compositor ring texture "
-                     "(GetSubmitTexture), eliminating an extra full-resolution GPU image copy.");
+        rowLabelInfo(ui, "live.zerocopy.info", Rect{r.x + x0, y, lw, rowH}, "Zero-copy", "Direct Frame Submission",
+                     "Sends finished frames straight to SteamVR without an extra memory copy, saving GPU time and battery.\n---\n"
+                     "Writes upscaled eye textures directly into SteamVR's shared submission ring instead of an "
+                     "intermediate copy buffer (on by default; turn off only if an older OpenVR mod flickers).");
         bool zeroCopyOn = live_.getExtraInt("zerocopy", 0) != 0;
         Rect zcSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
         if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, enabled)) {
@@ -3185,8 +3181,8 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
 
 void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     const Theme& t = ui.theme;
-    card(ui, r, "RESOLUTION & OPTIMIZATIONS",
-         selected_ ? "Render/Display/Hz on next launch \xC2\xB7 1-Pass live" : "global default render size");
+    card(ui, r, "RESOLUTION & PERFORMANCE",
+         selected_ ? "Resolutions & Hz on next launch \xC2\xB7 1-Pass live" : "default settings inherited by new games");
     const GameInfo* g = selectedGame();
     bool enabled = !g || g->supported();
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
@@ -3194,7 +3190,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
     bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
     bool showFuseToggle = (algo != "fgpu");
-    const float lw = 178, x0 = 22, rowH = 42;
+    const float lw = 192, x0 = 22, rowH = 40;
     float cw = r.w - x0 - lw - 22;
 
     auto handleFuseClick = [&]() {
@@ -3210,16 +3206,17 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
 
     static const char* kFuseTipTitle = "1-Pass Compositor Fuse";
     static const char* kFuseTipBody =
-        "Runs upscaling directly inside SteamVR's final lens-distortion pass (vrcompositor). "
-        "For SGSR 1 & Crisp, turning this ON skips the intermediate Display res render target completely "
-        "(1 pass total \xE2\x80\x94 saves ~2\xE2\x80\x93" "3 ms of GPU time & ~30% GPU power for 120 Hz, and disables Display res). "
-        "For SGSR 2, Display res stays active for temporal history while Calm replaces SteamVR's lens sharpen.";
+        "Combines upscaling into SteamVR's final lens step to save significant GPU power and unlock higher frame "
+        "rates like 90\xE2\x80\x93" "120 Hz.\n---\n"
+        "For SGSR 1 and Crisp, skips the intermediate Display res buffer completely and upscales in a single "
+        "compositor pass (on by default). For SGSR 2, replaces SteamVR's default lens sharpen with a clean filter.";
 
-    float y = r.y + 38;
-    rowLabelInfo(ui, "next.render.info", Rect{r.x + x0, y, lw, rowH}, "Render size", "Internal Game Render Size",
-                 "Per-eye resolution (in pixels) that the game renders internally before super-resolution "
-                 "(takes effect on next game launch). Lower values reduce GPU load; higher values feed finer "
-                 "native geometry & MSAA coverage into the upscaler.");
+    float y = r.y + 36;
+    rowLabelInfo(ui, "next.render.info", Rect{r.x + x0, y, lw, rowH}, "Render res", "Internal Game Render Resolution",
+                 "Sets the internal resolution the game renders at before upscaling. Lower numbers boost FPS and "
+                 "battery life; higher numbers give cleaner fine detail.\n---\n"
+                 "Overrides the per-eye render target size reported to the game on launch (1728 is the default "
+                 "sweet spot for standalone titles). Takes effect on next game launch.");
     std::vector<std::string> rp;
     for (int px : kRenderPxOptions) rp.push_back(std::to_string(px));
     float segW = cw - 112;
@@ -3245,14 +3242,15 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     if (selected_ != 0) {
         bool vrOk = enabled;
         bool targetOverriddenByFuse = !isSelectedUpscalerOff() && isOnePassPassthru;
-        y += rowH + 6;
-        rowLabelInfo(ui, "next.target.info", Rect{r.x + x0, y, lw, rowH}, "Display res", "2-Pass Compositor Target Resolution",
-                     "Intermediate per-eye upscale target resolution stored in SteamVR per-game settings and applied "
-                     "on next launch. Disabled automatically when 1-Pass Fuse is ON for SGSR 1 / Crisp, since "
-                     "vrcompositor warps Render size directly to the physical 2160\xC2\xB2 panel with no intermediate buffer.");
+        y += rowH + 5;
+        rowLabelInfo(ui, "next.target.info", Rect{r.x + x0, y, lw, rowH}, "Display res", "2-Pass Output Resolution",
+                     "Sets the output resolution when using 2-pass upscaling. Automatically disabled when 1-Pass Fuse "
+                     "is on, since 1-Pass outputs straight to the headset lenses.\n---\n"
+                     "Sets SteamVR's per-game resolutionOverride for the intermediate upscale buffer (used by 2-pass "
+                     "modes and SGSR 2). Takes effect on next game launch.");
         std::vector<std::string> tp;
         for (int px : kTargetPxOptions) tp.push_back(std::to_string(px));
-        float tW = showFuseToggle ? 360.0f : cw;
+        float tW = showFuseToggle ? 352.0f : cw;
         int ti = segmented(ui, "next.target", Rect{r.x + x0 + lw, y + 2, tW, rowH - 4}, tp,
                            (vrOk && hasResOverride_ && !targetOverriddenByFuse) ? indexOf(kTargetPxOptions, targetPx_) : -1,
                            vrOk && !targetOverriddenByFuse);
@@ -3267,68 +3265,78 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
             if (toggle(ui, "live.compfuse", cfSw, compFuseOn, enabled)) handleFuseClick();
         }
 
-        y += rowH + 6;
+        y += rowH + 5;
         rowLabelInfo(ui, "next.hz.info", Rect{r.x + x0, y, lw, rowH}, "Refresh rate", "Headset Display Refresh Rate",
-                     "Per-game SteamVR display refresh rate (72 / 80 / 90 / 120 Hz), applied on next game launch. "
-                     "Remains active in both 1-Pass Fuse and 2-Pass In-Layer modes.");
+                     "Sets how many frames per second the headset displays. Pick a rate the game can hold steadily "
+                     "without stuttering (80\xE2\x80\x93" "90 Hz suits heavier games; 120 Hz suits lighter ones).\n---\n"
+                     "Writes per-game preferredRefreshRate in SteamVR settings and restores your original value when "
+                     "upscale is disabled. Takes effect on next game launch.");
         float hW = 360.0f;
         int hi = segmented(ui, "next.hz", Rect{r.x + x0 + lw, y + 2, hW, rowH - 4}, kHzOpts,
                            vrOk ? indexOf(kHzOptions, hz_) : -1, vrOk);
         if (hi >= 0) setHz(kHzOptions[hi]);
         ui.dl.textIn(ui.font, Rect{r.x + x0 + lw + hW + 16, y, cw - hW - 16, rowH}, kSmall, t.faint,
-                     targetOverriddenByFuse ? "1-Pass Direct \xE2\x86\x92 2160\xC2\xB2 panel" : "2-Pass In-Layer target",
+                     targetOverriddenByFuse ? "1-Pass Direct \xE2\x86\x92 Lenses" : "2-Pass In-Layer target",
                      Align::Left, 0.15f);
     } else if (showFuseToggle) {
-        y += rowH + 6;
+        y += rowH + 5;
         rowLabelInfo(ui, "live.compfuse.info", Rect{r.x + x0, y, lw, rowH}, "1-Pass Fuse", kFuseTipTitle, kFuseTipBody);
         Rect cfSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
         if (toggle(ui, "live.compfuse", cfSw, compFuseOn, enabled)) handleFuseClick();
         ui.dl.textIn(ui.font, Rect{cfSw.right() + 12, y, 280, rowH}, kSmall, compFuseOn ? t.good : t.dim,
-                     compFuseOn ? "Compositor 1-Pass (Fastest)" : "2-Pass In-Layer", Align::Left, 0.2f);
+                     compFuseOn ? "Compositor 1-Pass (Default)" : "2-Pass In-Layer", Align::Left, 0.2f);
     }
 
     if (!g || !g->supported()) return;
 
     // Only show hardware/engine optimizations supported by this title's runtime!
-    y += rowH + 6;
+    y += rowH + 5;
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.7f));
-    y += 6;
-    const float optH = 42;
+    y += 5;
+    const float optH = 40;
     float innerW = r.w - 2 * x0;
 
     if (g->runtime == GameRuntime::LeptonAndroid) {
-        rowLabelInfo(ui, "game.fdm.info", Rect{r.x + x0, y, lw, optH}, "Hardware FDM",
-                     "Adreno Hardware Eye-Tracked FDM",
-                     "Enables Qualcomm Adreno 750 hardware Fragment Density Map injection driven by real-time eye "
-                     "tracking \xE2\x80\x94 shades peripheral tiles at 1/2x\xE2\x80\x93" "1/4x rate while keeping 1:1 native "
-                     "shading at your gaze. Pairs with 1-Pass Fuse for locked 120 Hz.");
+        rowLabelInfo(ui, "game.fdm.info", Rect{r.x + x0, y, lw, optH}, "Foveated shading",
+                     "Eye-Tracked Foveated Shading",
+                     "Renders full detail where your eyes look and lighter detail in peripheral vision to boost FPS "
+                     "and reduce heat.\n---\n"
+                     "Enables eye-tracked hardware Fragment Density Map shading in the Vulkan pipeline. Pairs well "
+                     "with 1-Pass Fuse; takes effect on next game launch.");
         bool fdmOn = g->fdm || live_.getExtraInt("fdm", 0) != 0;
         Rect fdmSw{r.x + x0 + lw, y + (optH - 34) * 0.5f, 62, 34};
         if (toggle(ui, "game.fdm", fdmSw, fdmOn, !enableBusy_ && !launchBusy_)) {
             setFdm(!fdmOn);
         }
         ui.dl.textIn(ui.font, Rect{fdmSw.right() + 12, y, 280, optH}, kSmall, fdmOn ? t.good : t.dim,
-                     fdmOn ? "Eye-Tracked Adreno FDM" : "Off (Full Peripheral Rate)", Align::Left, 0.2f);
+                     fdmOn ? "Eye-Tracked Foveation ON" : "Off (Full Peripheral Shading)", Align::Left, 0.2f);
         return;
     }
 
-    static const char* kSceneVrsTipTitle = "Stereo Eye-Tracked Scene VRS";
+    static const char* kSceneVrsTipTitle = "Eye-Tracked Scene VRS";
     static const char* kSceneVrsTipBody =
-        "Injects Adreno 750 8x8 hardware Fragment Shading Rate maps into 3D VR eye passes driven by real-time "
-        "stereo eye tracking. Keeps your fovea at 1x1 native shading while shading peripheral 3D geometry at "
-        "2x1/2x2 (Bal) or 2x2/4x4 (Perf). Pairs with 1-Pass Fuse for higher render_px clarity or lower GPU power.";
+        "Lowers shading cost outside your gaze during 3D scene rendering to boost FPS while keeping where you "
+        "look at full detail.\n---\n"
+        "Injects eye-tracked variable-rate shading (2x2 Balanced or 4x4 Performance in periphery, 1x1 at gaze) "
+        "into 3D depth passes. Automatically steps aside if the game already uses built-in VRS.";
     int sceneVrsSel = std::max(0, std::min(2, live_.getExtraInt("scenevrs", 0)));
+
+    static const char* kAffinityTipTitle = "Game Thread CPU Priority";
+    static const char* kAffinityTipBody =
+        "Keeps the game's main threads on fast CPU cores away from background wireless tasks to reduce frame-time "
+        "stutters.\n---\n"
+        "Applies a launch-time CPU core mask (cores 2\xE2\x80\x93" "7) and balances main/render worker threads away "
+        "from background system daemons. Takes effect on next game launch.";
 
     if (!g->supportsBoostCfg) {
         float leftW = 282.0f;
         float ax = r.x + x0;
-        rowLabelInfo(ui, "game.affinity.info", Rect{ax, y, leftW - 70.0f, optH}, "CPU Affinity", "CPU Affinity Fix",
-                     "Pins the game main thread to Cortex-X4 Prime (CPU 7) and balances critical render & DXVK "
-                     "threads across Cortex-A720 cores (CPU 2\xE2\x80\x93" "6) while steering around softapmanager.");
+        rowLabelInfo(ui, "game.affinity.info", Rect{ax, y, leftW - 70.0f, optH}, "CPU affinity",
+                     kAffinityTipTitle, kAffinityTipBody);
         bool affOn = g->cpuAffinity;
         Rect affSw{ax + leftW - 62, y + (optH - 34) * 0.5f, 62, 34};
         ui.dl.textIn(ui.font, Rect{ax + 150, y, affSw.x - (ax + 150) - 8, optH}, kSmall,
-                     affOn ? t.good : t.faint, affOn ? "A720" : "Off", Align::Right, 0.2f);
+                     affOn ? t.good : t.faint, affOn ? "On" : "Off", Align::Right, 0.2f);
         if (toggle(ui, "game.affinity", affSw, affOn, !enableBusy_ && !launchBusy_)) {
             setCpuAffinity(!affOn);
         }
@@ -3351,13 +3359,12 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
 
     float leftW = 282.0f;
     float ax = r.x + x0;
-    rowLabelInfo(ui, "game.affinity.info", Rect{ax, y, leftW - 70.0f, optH}, "CPU Affinity", "CPU Affinity Fix",
-                 "Pins the game main thread to Cortex-X4 Prime (CPU 7) and balances critical render & DXVK "
-                 "threads across Cortex-A720 cores (CPU 2\xE2\x80\x93" "6) while steering around softapmanager.");
+    rowLabelInfo(ui, "game.affinity.info", Rect{ax, y, leftW - 70.0f, optH}, "CPU affinity",
+                 kAffinityTipTitle, kAffinityTipBody);
     bool affOn = g->cpuAffinity;
     Rect affSw{ax + leftW - 62, y + (optH - 34) * 0.5f, 62, 34};
     ui.dl.textIn(ui.font, Rect{ax + 150, y, affSw.x - (ax + 150) - 8, optH}, kSmall,
-                 affOn ? t.good : t.faint, affOn ? "A720" : "Off", Align::Right, 0.2f);
+                 affOn ? t.good : t.faint, affOn ? "On" : "Off", Align::Right, 0.2f);
     if (toggle(ui, "game.affinity", affSw, affOn, !enableBusy_ && !launchBusy_)) {
         setCpuAffinity(!affOn);
     }
@@ -3367,10 +3374,11 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
 
     float bx = divX + 12;
     float rightW = (r.x + x0 + innerW) - bx;
-    rowLabelInfo(ui, "game.boost.info", Rect{bx, y, 100.0f, optH}, "Boost", "Source .cfg Boost (sf_vr_boost.cfg)",
-                 "Optional game .cfg overrides (flashlight preserved; reverted automatically on Off, Upscaler OFF, or Uninstall).  "
-                 "Off: untouched stock game cfgs (pure upscaler only).  Perf: fast cubemap water + grass off.  "
-                 "Bal: shoreline water refraction (~6-14 m) + 800u grass + 6x aniso.  Qual: full stereo water + 1200u grass + 8x aniso.");
+    rowLabelInfo(ui, "game.boost.info", Rect{bx, y, 100.0f, optH}, "Boost", "Source Engine Graphics Boost",
+                 "Optional graphics presets for Source VR mods that trim heavy water reflections and distant clutter "
+                 "for smoother FPS.\n---\n"
+                 "Writes reversible cvars via sf_vr_boost.cfg (Off leaves game files untouched; Perf/Bal/Qual scale "
+                 "water reflections and detail distance). Automatically restored when turned off.");
     float bstTw = ui.font.measure("Boost", kBody);
     int bstSel = static_cast<int>(g->boostPreset);
     float segX = bx + bstTw + 42.0f;
@@ -3380,7 +3388,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         setGameBoostPreset(static_cast<GameBoostPreset>(bi));
     }
 
-    y += optH + 6.0f;
+    y += optH + 5.0f;
     rowLabelInfo(ui, "game.scenevrs.info", Rect{r.x + x0, y, lw, optH}, "Scene VRS",
                  kSceneVrsTipTitle, kSceneVrsTipBody);
     Rect vrsSeg{r.x + x0 + lw, y + 3, std::min(380.0f, cw), optH - 6};
@@ -3409,19 +3417,39 @@ void HudApp::drawTooltip(Ui& ui) {
     if (!tooltip_.show) return;
     const Theme& t = ui.theme;
     float W = ui.dl.width();
-    const float w = 500, pad = 20, lineH = 24;
-    float textH = ui.dl.textWrapped(ui.font, Rect{0, 0, w - 2 * pad, 0}, 17, t.text, tooltip_.text, lineH, false);
-    float h = pad + 26 + 8 + textH + pad;
-    float x = std::max(16.0f, std::min(W - w - 16, tooltip_.anchor.x));
-    float y = tooltip_.anchor.y - h - 10;
-    if (y < 16) y = tooltip_.anchor.bottom() + 10;
+    const float w = 516.0f, pad = 20.0f, topLineH = 23.0f, techLineH = 21.0f;
+    const std::string sep = "\n---\n";
+    size_t sp = tooltip_.text.find(sep);
+    std::string plainPart = (sp == std::string::npos) ? tooltip_.text : tooltip_.text.substr(0, sp);
+    std::string techPart  = (sp == std::string::npos) ? std::string() : tooltip_.text.substr(sp + sep.size());
+
+    float plainH = ui.dl.textWrapped(ui.font, Rect{0, 0, w - 2 * pad, 0}, 17.5f, t.text, plainPart, topLineH, false);
+    float techH  = techPart.empty()
+                       ? 0.0f
+                       : ui.dl.textWrapped(ui.font, Rect{0, 0, w - 2 * pad, 0}, 15.5f, t.dim, techPart, techLineH, false);
+    float divBlockH = techPart.empty() ? 0.0f : 21.0f;
+    float h = pad + 26.0f + 8.0f + plainH + divBlockH + techH + pad;
+
+    float x = std::max(16.0f, std::min(W - w - 16.0f, tooltip_.anchor.x));
+    float y = tooltip_.anchor.y - h - 10.0f;
+    if (y < 16.0f) y = tooltip_.anchor.bottom() + 10.0f;
+    if (y + h > ui.dl.height() - 12.0f) y = std::max(12.0f, ui.dl.height() - 12.0f - h);
+
     Rect box{x, y, w, h};
-    ui.dl.shadow(Rect{box.x, box.y + 8, box.w, box.h}, 16, 22, rgb(0x000000, 0.6f));
-    ui.dl.rrect(box, 16, rgb(0x223142), rgb(0x18232F));
+    ui.dl.shadow(Rect{box.x, box.y + 8, box.w, box.h}, 16, 22, rgb(0x000000, 0.62f));
+    ui.dl.rrect(box, 16, rgb(0x223142), rgb(0x17222E));
     ui.dl.stroke(box, 16, 1.5f, withAlpha(t.accentHi, 0.7f));
     ui.dl.textIn(ui.font, Rect{box.x + pad, box.y + pad - 2, w - 2 * pad, 26}, kBody, t.text, tooltip_.title, Align::Left, 0.4f);
-    ui.dl.textWrapped(ui.font, Rect{box.x + pad, box.y + pad + 34, w - 2 * pad, textH}, 17, withAlpha(t.text, 0.88f),
-                      tooltip_.text, lineH);
+    float curY = box.y + pad + 34.0f;
+    ui.dl.textWrapped(ui.font, Rect{box.x + pad, curY, w - 2 * pad, plainH}, 17.5f, withAlpha(t.text, 0.94f),
+                      plainPart, topLineH);
+    if (!techPart.empty()) {
+        curY += plainH + 10.0f;
+        ui.dl.rrect(Rect{box.x + pad, curY, w - 2 * pad, 1.0f}, 0.5f, withAlpha(t.strokeHi, 0.85f));
+        curY += 11.0f;
+        ui.dl.textWrapped(ui.font, Rect{box.x + pad, curY, w - 2 * pad, techH}, 15.5f, withAlpha(t.dim, 0.96f),
+                          techPart, techLineH);
+    }
 }
 
 void HudApp::drawFlatPresets(Ui& ui, const Rect& r) {
@@ -3550,15 +3578,16 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     Rect ctrlCard{r.x, statusCard.bottom() + gap, r.w, ctrlH};
     card(ui, ctrlCard, "THEATER VRS & UPSCALER", "720p Perf + Foveated Upscale or 1080p/1440p Cinema + VRS & FPS cap");
 
-    const float lw = 178.0f, x0 = 22.0f, rowH = 36.0f, rowGap = 5.0f;
+    const float lw = 192.0f, x0 = 22.0f, rowH = 36.0f, rowGap = 5.0f;
     float cw = ctrlCard.w - x0 - lw - 22.0f;
     float y = ctrlCard.y + 40.0f;
 
     rowLabelInfo(ui, "flat.res.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Window res",
-                 "Gamescope Virtual Display Resolution",
-                 "720p (Perf): Cuts full-frame post-FX & bandwidth by 56% \xE2\x80\x94 pair with SGSR 1 or Crisp Upscaler below "
-                 "while VRS shades peripheral 3D geometry at 2x1/2x2!  1080p (Cinema) / 1440p (SSAA): Native sharp 2D UI "
-                 "+ eye-tracked 3D VRS (applies on next game launch; automatically restored to Stock when disabled).");
+                 "Theater Game Window Resolution",
+                 "Sets the resolution the flat game renders its window at. Pick 720p + an Upscaler below for much "
+                 "higher FPS, or 1080p / 1440p for native-sharp menus and text.\n---\n"
+                 "Sets Steam's per-game display resolution override (720p Default, 1920x1080, or 2560x1440) and "
+                 "restores your original setting when upscale is turned off. Takes effect on next game launch.");
     static const std::vector<std::string> kFlatResLabels = {"720p (Perf)", "1080p (Cinema)", "1440p (SSAA)"};
     static const char* const kFlatResValues[] = {"Default", "1920x1080", "2560x1440"};
     int resIdx = (g->flatRes == "Default") ? 0 : (g->flatRes == "2560x1440" ? 2 : 1);
@@ -3569,14 +3598,15 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.upscale.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Upscaler",
-                 "1-Pass Theater Foveated Upscaler (vrcompositor)",
-                 "Reconstructs sub-texel edges directly inside SteamVR's 120 Hz Theater lens-overlay pass with zero "
-                 "extra game render targets or mouse-scaling bugs.  Stock: Valve default.  SGSR 1: Calm edge-directed "
-                 "reconstruction + Ridge FXAA for realistic 3D worlds.  Crisp: RGB vector reconstruction for sharp UI & text.");
+    rowLabelInfo(ui, "flat.upscale.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Upscale mode",
+                 "Theater Screen Upscaler",
+                 "Sharpens the virtual cinema screen where your eyes are looking, especially helpful when running "
+                 "the game at 720p.\n---\n"
+                 "Runs inside SteamVR's Theater lens pass with zero extra render targets. Stock: SteamVR default. "
+                 "SGSR 1: smooth edge-directed upscale for 3D games. Crisp: sharp vector reconstruction for UI and text.");
     static const std::vector<std::string> kFlatUpOpts = {"Stock", "SGSR 1", "Crisp"};
     int upIdx = (flatLive_.upscale <= 2u) ? static_cast<int>(flatLive_.upscale) : 0;
-    float upSegW = 292.0f;
+    float upSegW = 248.0f;
     int nu = segmented(ui, "flat.upscale", Rect{ctrlCard.x + x0 + lw, y + 2, upSegW, rowH - 4},
                        kFlatUpOpts, upIdx, true);
     if (nu >= 0) {
@@ -3584,10 +3614,12 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         c.upscale = static_cast<uint8_t>(nu);
         setFlatConfig(c);
     }
-    float shSegW = 246.0f;
+    float shSegW = 224.0f;
     Rect shSeg{ctrlCard.right() - 22.0f - shSegW, y + 2, shSegW, rowH - 4};
-    ui.dl.textIn(ui.font, Rect{ctrlCard.x + x0 + lw + upSegW + 10.0f, y, shSeg.x - (ctrlCard.x + x0 + lw + upSegW + 18.0f), rowH},
-                 kSmall, flatLive_.upscale != 0u ? t.dim : t.faint, "Sharp", Align::Right, 0.2f);
+    rightLabelInfo(ui, "flat.sharp.info", Rect{shSeg.x - 138.0f, y, 128.0f, rowH}, "Sharp",
+                   flatLive_.upscale != 0u ? t.dim : t.faint, "Theater Upscaler Sharpness",
+                   "Picks how strongly the SGSR 1 or Crisp Theater upscaler sharpens edges inside your gaze.\n---\n"
+                   "Selects Soft, Medium, or High edge gain inside the compositor pass. Disabled when Upscale mode is Stock.");
     int shIdx = (flatLive_.sharpTier <= 2u) ? static_cast<int>(flatLive_.sharpTier) : 1;
     int ns = segmented(ui, "flat.sharp", shSeg, {"Soft", "Med", "High"}, shIdx, flatLive_.upscale != 0u);
     if (ns >= 0) {
@@ -3597,11 +3629,11 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.quality.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Quality",
-                 "Peripheral Shading Rate Tier",
-                 "Balanced (2x2): Keeps 1x1 native game shading inside your gaze, 2x1 parafoveal ring, and 2x2 outside.  "
-                 "Perf (4x4 Exp): Uses 2x2 mid-ring + 4x4 outer corners on huge cinema screens.  "
-                 "Observe: Collects DXVK pass telemetry with zero rendering changes.");
+    rowLabelInfo(ui, "flat.quality.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Scene VRS",
+                 "Peripheral Shading Quality",
+                 "Lowers 3D shading work outside where your eyes look on the Theater screen to boost FPS and save battery.\n---\n"
+                 "Balanced (2x2) shades peripheral geometry at 2x2 while keeping 1x1 at your gaze. Perf (4x4) uses "
+                 "coarser outer corners for maximum savings. Observe Only records pass stats without changing rendering.");
     static const std::vector<std::string> kFlatQualOpts = {"Balanced (2x2)", "Perf (4x4 Exp)", "Observe Only"};
     int qIdx = (flatLive_.mode == SF_FLAT_MODE_OBSERVE) ? 2 : (flatLive_.maxFragment >= 4u ? 1 : 0);
     int nq = segmented(ui, "flat.quality", Rect{ctrlCard.x + x0 + lw, y + 2, std::min(500.0f, cw), rowH - 4},
@@ -3619,11 +3651,12 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.fps_limit.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "FPS Limit",
-                 "Independent Theater Game Frame Limiter (30-120 + Off)",
-                 "Caps the flat game's Vulkan swapchain rate (e.g. 60, 40, or 30 FPS to save battery & heat) while "
-                 "SteamVR keeps tracking your head and hands at full 120 Hz. Drag all the way right for Off (Unlimited). "
-                 "Applies live in <= 200 ms with zero game restart.");
+    rowLabelInfo(ui, "flat.fps_limit.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "FPS limit",
+                 "Theater Game Frame Rate Cap",
+                 "Caps the game's frame rate (for example 60 or 40 FPS) to save battery and fan noise while head "
+                 "tracking stays completely smooth. Drag all the way right for Off.\n---\n"
+                 "Paces Vulkan frame presentation independently of the headset's 120 Hz Theater refresh rate. "
+                 "Applies instantly without restarting the game.");
     double fpsSliderVal = (flatLive_.fpsLimit >= 30u && flatLive_.fpsLimit <= 120u)
                               ? static_cast<double>(((flatLive_.fpsLimit + 5u) / 10u) * 10u)
                               : 130.0;
@@ -3643,10 +3676,12 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
                  fpsCapLbl, Align::Right, 0.35f);
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal angle",
-                 "1x1 Native Foveal Half-Angle",
-                 "Angular radius (in degrees from your gaze ray) rendered at 100% native 1x1 pixel shading. "
-                 "13\xC2\xB0 radius (~26\xC2\xB0 cone) + 2x1 parafoveal cushion gives seamless motion on cinema screens.");
+    rowLabelInfo(ui, "flat.fovea.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal size",
+                 "Sharp Eye-Tracked Area Size",
+                 "Controls how wide the full-detail circle around your gaze is on the Theater screen. Raise it if "
+                 "nearby edges look soft; lower it for extra FPS.\n---\n"
+                 "Half-angle radius (in degrees from your gaze ray) kept at full 1x1 shading and sharp upscaling "
+                 "(13\xC2\xB0 suits most games). Applies instantly.");
     double fovDeg = flatLive_.foveaDeg;
     bool rel = false;
     if (slider(ui, "flat.fovea", Rect{ctrlCard.x + x0 + lw, y, sw, rowH}, fovDeg, 4.0, 22.0, 1.0, true, rel) || rel) {
@@ -3660,10 +3695,11 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
                  strfmt("%.0f\xC2\xB0", static_cast<double>(flatLive_.foveaDeg)), Align::Right, 0.4f);
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.eyetrack.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye Track",
-                 "Live Theater Gaze Intersection",
-                 "Projects your 3D eye gaze onto the SteamVR Theater screen. Smoothly tapers to 0% 1x1 coarse VRS "
-                 "when you glance off the TV screen or when eye tracking is unavailable.");
+    rowLabelInfo(ui, "flat.eyetrack.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye track",
+                 "Eye-Tracked Screen Focus",
+                 "Moves the sharpest area across the virtual TV screen to follow where your eyes look.\n---\n"
+                 "Maps 3D eye gaze onto the Theater screen in real time, and automatically lowers screen shading "
+                 "when you glance away from the TV.");
     bool etOn = flatLive_.eyetrack;
     Rect etSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
     if (toggle(ui, "flat.eyetrack", etSw, etOn, true)) {
@@ -3677,21 +3713,21 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 226.0f, rowH}, kSmall, etOn ? t.good : t.warn,
                  etOn ? "Dynamic Gaze (0% off-screen)" : "Fixed Screen Center (Test)", Align::Left, 0.2f);
 
-    // Launch-time CPU affinity on the right side of the same row (default OFF per Astra 8.4)
     Rect affSw{ctrlCard.right() - 22.0f - 60.0f, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
-    rightLabelInfo(ui, "game.affinity.info", Rect{affSw.x - 176.0f, y, 164.0f, rowH}, "CPU Affinity",
-                   g->cpuAffinity ? t.good : t.dim, "Launch CPU Affinity (Cores 2-7)",
-                   "Applies taskset -c 2-7 on next game launch to keep FEX/Proton threads off housekeeping cores 0-1.");
+    rightLabelInfo(ui, "game.affinity.info", Rect{affSw.x - 176.0f, y, 164.0f, rowH}, "CPU affinity",
+                   g->cpuAffinity ? t.good : t.dim, "Game Thread CPU Priority",
+                   "Keeps the game's threads off background housekeeping CPU cores if you notice audio or frame hitches.\n---\n"
+                   "Applies a launch-time CPU core mask (cores 2\xE2\x80\x93" "7) on next game launch (off by default for flat games).");
     if (toggle(ui, "game.affinity", affSw, g->cpuAffinity, !enableBusy_ && !launchBusy_)) {
         setCpuAffinity(!g->cpuAffinity);
     }
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.debug.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Foveal HUD",
-                 "Live Eye-Sight Debug Circle",
-                 "Draws a crisp anti-aliased cyan boundary circle + pupil reticle directly on the Theater game screen "
-                 "showing your exact 1x1 foveal zone in real time (turns dashed amber if eye tracking is unavailable). "
-                 "Visible both in-headset and in sf_vr_record captures.");
+    rowLabelInfo(ui, "flat.debug.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye-track debug",
+                 "Eye-Track Debug Circle",
+                 "Draws a visible ring on the Theater screen showing the exact spot following your eyes.\n---\n"
+                 "Renders a live cyan circle (amber if eye tracking is unavailable) over the presented game frame. "
+                 "Applies instantly.");
     bool dbgOn = flatLive_.debug;
     Rect dbgSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
     if (toggle(ui, "flat.debug", dbgSw, dbgOn, true)) {
@@ -3739,9 +3775,9 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
     float y = daemonCard.y + 44.0f;
 
     rowLabelInfo(ui, "settings.autostart.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Start on boot",
-                 "Start Automatically on System Boot",
-                 "Controls whether SRL's dashboard overlay & background broker start automatically when SteamOS "
-                 "and SteamVR boot (updates both sf-vr-hud.service and SteamVR's auto-launch setting).");
+                 "Start Automatically on Boot",
+                 "Starts the Upscaler dashboard icon and eye-tracking helper automatically whenever your headset turns on.\n---\n"
+                 "Enables or disables the user systemd service (sf-vr-hud.service) and SteamVR's dashboard auto-launch flag.");
     Rect autoSw{daemonCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
     if (toggle(ui, "settings.autostart", autoSw, autoStart_, !autoStartBusy_)) {
         setAutoStart(!autoStart_);
@@ -3757,10 +3793,11 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
     y += 14.0f;
 
     rowLabelInfo(ui, "settings.unload.info", Rect{daemonCard.x + x0, y, lw, rowH}, "Unload app",
-                 "Stop & Unload SRL Daemon",
-                 "Closes the Upscaler dashboard overlay and stops the background sf_vr_hud daemon immediately "
-                 "without reverting any per-game settings. Launch 'SteamFrame Super Resolution (SRL)' from the "
-                 "Desktop Application Launcher anytime to start it again.");
+                 "Close & Pause Background Helper",
+                 "Closes this dashboard window and pauses the background helper right now without changing any of your "
+                 "saved game settings.\n---\n"
+                 "Stops sf_vr_hud cleanly while leaving per-game profiles intact. Launch 'SRL' from the Desktop Apps "
+                 "menu anytime to reopen it.");
     ui.dl.textIn(ui.font, Rect{daemonCard.x + x0 + lw, y + 2.0f, daemonCard.w - x0 - lw - 210.0f, 44.0f}, kSmall, t.dim,
                  "Stops daemon now (settings kept). Start again via 'SRL' in Apps.", Align::Left);
     Rect unloadBtn{daemonCard.right() - 190.0f, y + 2.0f, 168.0f, 44.0f};
@@ -3818,9 +3855,10 @@ void HudApp::drawSettingsPage(Ui& ui, const Rect& r) {
 
     uy += 40.0f;
     rowLabelInfo(ui, "settings.autoupdate.info", Rect{updCard.x + x0, uy, lw, rowH}, "Auto-update",
-                 "Automatic Startup Updates (GitHub Releases)",
-                 "When installed from a GitHub Release, SRL checks GitHub on startup. Turning this ON automatically "
-                 "downloads, verifies SHA-256 checksums, stages new binaries, and restarts when idle.");
+                 "Automatic Updates",
+                 "Automatically installs new verified releases on startup when no game is running.\n---\n"
+                 "Checks GitHub Releases on startup, verifies SHA-256 checksums, stages updated binaries atomically, "
+                 "and restarts the HUD when idle.");
     Rect auSw{updCard.x + x0 + lw, uy + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
     if (toggle(ui, "settings.autoupdate", auSw, autoUpdate_)) {
         setAutoUpdate(!autoUpdate_);
@@ -3883,7 +3921,7 @@ void HudApp::build(Ui& ui) {
     }
 
     // Right column scrolls when Advanced settings are expanded.
-    const float presetsH = (selected_ != 0 && curatedPresetsForApp(selected_).empty()) ? 54.0f : 112.0f;
+    const float presetsH = (selected_ != 0 && curatedPresetsForApp(selected_).empty()) ? 54.0f : 108.0f;
     float nextH = nextLaunchCardHeight();
     float liveH = liveCardHeight();
     float contentH = presetsH + gap + liveH + gap + nextH;

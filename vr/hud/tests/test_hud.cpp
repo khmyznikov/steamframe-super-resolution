@@ -843,7 +843,8 @@ static void testHudApp() {
     CHECK(d.click("preset.0"));
     CHECK(!fileExists(p.liveHost(885000)));
     CHECK(vr.settings.empty());
-    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
+    CHECK(findWidget(ui, "game.enable.info").w > 0);
     CHECK(d.click("next.target.1"));
     CHECK(vr.settings.empty());
     CHECK(d.click("next.hz.0"));
@@ -875,9 +876,10 @@ static void testHudApp() {
     resetLive.setExtra("eyetrack", "0");
     app.setLive(resetLive, true);
 
-    // Mode & Foveal HUD gaze-circle toggle live under Advanced settings on curated titles (A/B split removed).
+    // Upscale mode is surfaced directly on the main card even on curated titles; Eye track & Eye-track debug live under Advanced.
     d.frame();
-    CHECK(findWidget(ui, "live.mode.1").w <= 0);
+    CHECK(findWidget(ui, "live.mode.1").w > 0);
+    CHECK(findWidget(ui, "live.hud").w <= 0);
     CHECK(d.click("live.advanced"));
     CHECK(app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
@@ -895,7 +897,7 @@ static void testHudApp() {
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
     CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0)
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
-    // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Gaze AlphaSS, Zero-Copy, CPU Affinity, and Boost!
+    // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Foliage AA, Zero-copy, CPU affinity, and Boost!
     d.frame();
     CHECK(findWidget(ui, "live.mode.3").w <= 0);
     CHECK(findWidget(ui, "live.mode.4").w <= 0);
@@ -908,7 +910,7 @@ static void testHudApp() {
     CHECK(findWidget(ui, "live.hud.info").w > 0);
     CHECK(d.click("live.mode.1"));  // Crisp
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
-    CHECK(d.click("live.hud"));     // Toggle Foveal HUD gaze circle back OFF
+    CHECK(d.click("live.hud"));     // Toggle Eye-track debug circle back OFF
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).hud, 0);
     CHECK(d.click("live.eyetrack"));
     // Scroll down (+scroll) while Advanced is open so the grouped Display res + 1-Pass Fuse row is visible
@@ -925,8 +927,8 @@ static void testHudApp() {
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 1);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 1);
     d.frame();
-    CHECK(findWidget(ui, "live.roi").w <= 0);  // ROI hidden while 1-Pass Fuse uses SteamVR's compositor mesh!
-    CHECK(findWidget(ui, "live.hud").w > 0);   // Gaze debug circle toggle stays cleanly accessible in 1-Pass Fuse too!
+    CHECK(findWidget(ui, "live.roi").w <= 0);  // Foveal size hidden while 1-Pass Fuse uses SteamVR's lens mesh!
+    CHECK(findWidget(ui, "live.hud").w > 0);   // Eye-track debug toggle stays cleanly accessible in 1-Pass Fuse too!
     // While 1-Pass Fuse (`passthru`) overrides Display res, `next.target` ignores clicks while `next.hz` stays active!
     const int prevRes885 = vr.settings["steam.app.885000/resolutionOverride"];
     CHECK(d.click("next.target.3"));
@@ -1038,10 +1040,10 @@ static void testHudApp() {
     d.frame();
     CHECK(findWidget(ui, "preset.0").w <= 0);
     CHECK(findWidget(ui, "live.mode.1").w > 0);  // Mode surfaced without Advanced on uncurated titles!
-    CHECK(d.click("live.mode.1"));               // Blocked while Upscaler OFF!
+    CHECK(d.click("live.mode.1"));               // Blocked while Enable upscale is OFF!
     CHECK(!fileExists(p.liveHost(450390)));
-    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
-    CHECK(d.click("next.target.3"));             // Blocked while Upscaler OFF!
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
+    CHECK(d.click("next.target.3"));             // Blocked while Enable upscale is OFF!
     CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
 
     CHECK(d.click("game.enable"));
@@ -1058,7 +1060,18 @@ static void testHudApp() {
     CHECK(lo.opts[450390].find("libsf_vr_openvr_upscale.so") != std::string::npos);
     CHECK(lo.opts[450390].find("taskset -c 2-7 %command%") != std::string::npos);
 
-    CHECK(d.click("live.mode.1"));               // Crisp now applies with Upscaler ON!
+    // Newly enabled game inherits global defaults: render_px=1728, eyetrack=1, zerocopy=1, compfuse=1 (mode=passthru)!
+    LiveConfig def450 = parseLiveIni(slurp(p.liveHost(450390)));
+    CHECK_EQ(def450.renderPx, 1728);
+    CHECK_EQ(def450.mode, std::string("passthru"));
+    CHECK_EQ(def450.getExtraInt("eyetrack", 0), 1);
+    CHECK_EQ(def450.getExtraInt("zerocopy", 0), 1);
+    CHECK_EQ(def450.getExtraInt("compfuse", 0), 1);
+
+    CHECK(d.click("live.mode.1"));               // Crisp with 1-Pass Fuse ON -> passthru + compalgo=crisp
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("passthru"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).getExtraStr("compalgo"), std::string("crisp"));
+    CHECK(d.click("live.compfuse"));             // Turn 1-Pass Fuse OFF -> 2-Pass crisp & Display res unlocked!
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("crisp"));
     CHECK(d.click("next.target.0"));
     CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
@@ -1088,12 +1101,14 @@ static void testHudApp() {
     CHECK(d.click("library.refresh"));
     app.waitJobs();
     d.frame();
-    // On OpenVR + Source (450390 with hlvr/cfg), SGSR 2 (index 3), Gaze AlphaSS, and Zero-Copy ARE enabled!
+    // On OpenVR + Source (450390 with hlvr/cfg), SGSR 2 (index 3), Foliage AA, and Zero-copy ARE enabled!
+    CHECK(d.click("live.mode.3"));  // Surfaced right on main card!
     CHECK(d.click("live.advanced"));
     for (int i = 0; i < 60; ++i) d.frame();
-    CHECK(d.click("live.mode.3"));
     CHECK(d.click("live.alphagaze"));
-    CHECK(d.click("live.zerocopy"));
+    CHECK(d.click("live.zerocopy"));  // Default ON (1) -> OFF (0)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).getExtraInt("zerocopy", 1), 0);
+    CHECK(d.click("live.zerocopy"));  // OFF (0) -> ON (1)
     LiveConfig ovrLive = parseLiveIni(slurp(p.liveHost(450390)));
     CHECK_EQ(ovrLive.mode, std::string("sgsr2"));
     CHECK_EQ(ovrLive.getExtraInt("alphagaze", 0), 1);
@@ -1988,9 +2003,10 @@ static void testFlatTheaterSessionAndUi() {
         CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
     }
 
-    // Locked while OFF: clicking flat.eyetrack shows toast without enabling
+    // Locked while OFF: clicking flat.eyetrack shows toast without enabling, and flat.sharp.info tooltip exists
+    CHECK(findWidget(ui, "flat.sharp.info").w > 0);
     CHECK(d.click("flat.eyetrack"));
-    CHECK(app.status().text.find("Turn Theater VRS ON") != std::string::npos);
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
 
     // Enable Theater VRS -> stages VkLayer_SF_vr_flat_vrs.json, sets SF_VR_ENABLE_FLAT_VRS=1, never touches SteamVR video!
     int prevVrSets = vr.setCalls;
@@ -2237,7 +2253,7 @@ static void testFlatTheaterSessionAndUi() {
     // Locked while OFF: clicking flat.preset.0 mutates nothing and shows toast
     CHECK(d.click("flat.preset.0"));
     CHECK(!fileExists(p.flatLiveHost(1003590)));
-    CHECK(app.status().text.find("Turn Theater VRS ON") != std::string::npos);
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
 
     // Enable Theater VRS (defaults to 1920x1080 + Stock upscaler -> preset not yet matched)
     CHECK(d.click("game.enable"));

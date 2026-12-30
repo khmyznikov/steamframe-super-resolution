@@ -85,6 +85,7 @@ struct LiveConfig {
 };
 
 // Same validation ranges as scripts/sf_vr_lepton.py::write_live_config.
+LiveConfig defaultGlobalLiveConfig();
 bool validateLiveConfig(const LiveConfig& c, std::string* err);
 std::string formatLiveIni(const LiveConfig& c);
 LiveConfig parseLiveIni(const std::string& text, const LiveConfig& defaults = LiveConfig());

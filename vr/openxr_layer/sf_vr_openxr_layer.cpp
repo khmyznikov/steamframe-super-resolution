@@ -522,15 +522,16 @@ static void initOxrSharedGazeEnv() {
 static void publishOxrRecommendedExtentLocked(uint32_t rw, uint32_t rh) {
     uint16_t ew16 = (rw > 65535u) ? 65535u : static_cast<uint16_t>(rw);
     uint16_t eh16 = (rh > 65535u) ? 65535u : static_cast<uint16_t>(rh);
-    if (gOxrSharedGaze.eyeRenderW == ew16 && gOxrSharedGaze.eyeRenderH == eh16 &&
-        gOxrSharedGaze.version == kSfVrSharedGazeVersion) {
+    if (__atomic_load_n(&gOxrSharedGaze.eyeRenderW, __ATOMIC_RELAXED) == ew16 &&
+        __atomic_load_n(&gOxrSharedGaze.eyeRenderH, __ATOMIC_RELAXED) == eh16 &&
+        __atomic_load_n(&gOxrSharedGaze.version, __ATOMIC_RELAXED) == kSfVrSharedGazeVersion) {
         return;
     }
-    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    sfBeginVrSharedGazeWrite(gOxrSharedGaze);
     __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+    sfEndVrSharedGazeWrite(gOxrSharedGaze);
 }
 
 static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {
@@ -563,7 +564,7 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     uint16_t eh16 = (rh > 65535u) ? 65535u : static_cast<uint16_t>(rh);
     uint64_t tsNs = nowMonoNs();
 
-    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    sfBeginVrSharedGazeWrite(gOxrSharedGaze);
     __atomic_store(&gOxrSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
     __atomic_store(&gOxrSharedGaze.srcUvX[1], &uvX[1], __ATOMIC_RELAXED);
     __atomic_store(&gOxrSharedGaze.srcUvY[0], &uvY[0], __ATOMIC_RELAXED);
@@ -577,7 +578,7 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     __atomic_store_n(&gOxrSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.frameIndex, frameIdx, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&gOxrSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+    sfEndVrSharedGazeWrite(gOxrSharedGaze);
 }
 
 static void publishOxrSharedGaze(const InstanceData& id, const SessionData* sd, uint32_t frameIdx) {

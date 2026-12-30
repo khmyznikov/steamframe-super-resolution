@@ -295,7 +295,7 @@ fi
 "$CXX" -std=c++17 -O2 \
   -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/tests/flat_core_test.cpp" \
-  -lm -o "$OUT_DIR/flat_core_test"
+  -pthread -lm -o "$OUT_DIR/flat_core_test"
 
 "$CXX" -std=c++17 -O2 \
   "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \

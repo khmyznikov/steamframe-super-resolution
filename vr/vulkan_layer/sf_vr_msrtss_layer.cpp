@@ -512,7 +512,8 @@ static void snapshotPassGazeLocked(CbEntry& cbe) {
         if (ver >= kSfVrSharedGazeVersion) {
             __atomic_load(&gSharedGazePtr->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
         }
-        uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_ACQUIRE);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s1 = __atomic_load_n(&gSharedGazePtr->seq, __ATOMIC_RELAXED);
         if (s0 == s1 && s0 != 0u) {
             bool fresh = (ver < kSfVrSharedGazeVersion) ||
                          (sampleNs != 0u && curMonoNs + 50000000ULL >= sampleNs &&

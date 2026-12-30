@@ -1761,7 +1761,8 @@ static void readVrSceneGazeSnapshotUnlocked(
             ver   = __atomic_load_n(&sh->version, __ATOMIC_RELAXED);
             flg   = __atomic_load_n(&sh->flags, __ATOMIC_RELAXED);
             if (ver >= 2u) __atomic_load(&sh->sampleMonoNs, &sampleNs, __ATOMIC_RELAXED);
-            uint32_t s1 = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint32_t s1 = __atomic_load_n(&sh->seq, __ATOMIC_RELAXED);
             if (s0 == s1 && s0 != 0u) {
                 bool fresh = (sampleNs != 0ULL && nowNs + 50000000ULL >= sampleNs &&
                               (nowNs <= sampleNs || (nowNs - sampleNs) <= kSfVrSharedGazeMaxStaleNs));
@@ -1867,15 +1868,13 @@ static bool classifyVrSceneExtentAndSlotLocked(
     const SfVrSharedGazeState* sh = resolveVrSharedGazeLocked();
     uint32_t shEyeW = 0u, shEyeH = 0u, shFrame = 0u;
     uint64_t subImg0 = 0ULL, subImg1 = 0ULL;
-    if (sh != nullptr) {
-        uint8_t ver = __atomic_load_n(&sh->version, __ATOMIC_RELAXED);
-        if (ver >= 3u) {
-            shEyeW  = __atomic_load_n(&sh->eyeRenderW, __ATOMIC_RELAXED);
-            shEyeH  = __atomic_load_n(&sh->eyeRenderH, __ATOMIC_RELAXED);
-            shFrame = __atomic_load_n(&sh->frameIndex, __ATOMIC_RELAXED);
-            subImg0 = __atomic_load_n(&sh->submitImg[0], __ATOMIC_RELAXED);
-            subImg1 = __atomic_load_n(&sh->submitImg[1], __ATOMIC_RELAXED);
-        }
+    SfVrSharedGazeMetaSnapshot shMeta{};
+    if (sfReadVrSharedGazeMeta(sh, shMeta)) {
+        shEyeW  = shMeta.eyeRenderW;
+        shEyeH  = shMeta.eyeRenderH;
+        shFrame = shMeta.frameIndex;
+        subImg0 = shMeta.submitImg[0];
+        subImg1 = shMeta.submitImg[1];
     }
 
     if (shFrame != 0u && shFrame != d.vrLastFrameIndex) {
@@ -3360,11 +3359,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(
                                 if (pCreateInfo->pAttachments && rpm->color0AttIdx < pCreateInfo->attachmentCount) {
                                     const ViewMeta* c0m = findViewLocked(*d, pCreateInfo->pAttachments[rpm->color0AttIdx]);
                                     const SfVrSharedGazeState* sh = resolveVrSharedGazeLocked();
-                                    if (c0m && sh && sh->version >= 3u && sh->submitImg[0] != 0ULL &&
-                                        sh->submitImg[1] != 0ULL && sh->submitImg[0] != sh->submitImg[1]) {
+                                    SfVrSharedGazeMetaSnapshot shMeta{};
+                                    if (c0m && sfReadVrSharedGazeMeta(sh, shMeta) &&
+                                        shMeta.submitImg[0] != 0ULL && shMeta.submitImg[1] != 0ULL &&
+                                        shMeta.submitImg[0] != shMeta.submitImg[1]) {
                                         const uint64_t ch = handleKey64(c0m->image);
-                                        if (ch == sh->submitImg[0]) fbEyeSlot = SF_VR_VRS_EYE_LEFT;
-                                        else if (ch == sh->submitImg[1]) fbEyeSlot = SF_VR_VRS_EYE_RIGHT;
+                                        if (ch == shMeta.submitImg[0]) fbEyeSlot = SF_VR_VRS_EYE_LEFT;
+                                        else if (ch == shMeta.submitImg[1]) fbEyeSlot = SF_VR_VRS_EYE_RIGHT;
                                     }
                                 }
                             }

@@ -2008,6 +2008,8 @@ static void testFlatTheaterSessionAndUi() {
     // Locked while OFF: clicking flat.eyetrack shows toast at TOP of window without enabling, and flat.sharp.info tooltip exists
     CHECK(findWidget(ui, "flat.sharp.info").w > 0);
     CHECK(std::fabs(findWidget(ui, "flat.eyetrack").cy() - findWidget(ui, "flat.debug").cy()) < 4.0f);
+    // Verify two separate Theater cards: Window res lives in the lower WINDOW & PERFORMANCE card well below Eye track!
+    CHECK(findWidget(ui, "flat.res.0").y > findWidget(ui, "flat.eyetrack").bottom() + 40.0f);
     CHECK(d.click("flat.eyetrack"));
     CHECK(app.status().text.find("Enable upscale") != std::string::npos);
 

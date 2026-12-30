@@ -575,6 +575,10 @@ struct OpenVrState {
     VkRenderPass          rpSgsr2Conv = VK_NULL_HANDLE;
     VkRenderPass          rpSgsr2Hist = VK_NULL_HANDLE;
     VkPipeline            pipeline = VK_NULL_HANDLE;
+    VkPipeline            pipePeriphBilinear = VK_NULL_HANDLE;
+    VkPipeline            pipeFoveaSgsr1 = VK_NULL_HANDLE;
+    VkPipeline            pipeFoveaCrisp = VK_NULL_HANDLE;
+    VkPipeline            pipeFoveaCatmull = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Conv = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Up = VK_NULL_HANDLE;
     VkPipeline            pipeSgsr2Periph = VK_NULL_HANDLE;
@@ -1125,34 +1129,41 @@ static void destroyVulkanState() {
     }
     if (gSt.cmdPool)         v.DestroyCommandPool(gSt.vkDevice, gSt.cmdPool, nullptr);
     if (gSt.descPool)        v.DestroyDescriptorPool(gSt.vkDevice, gSt.descPool, nullptr);
-    if (gSt.pipeSgsr2Fovea)  v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Fovea, nullptr);
-    if (gSt.pipeSgsr2Periph) v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Periph, nullptr);
-    if (gSt.pipeSgsr2Up)     v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
-    if (gSt.pipeSgsr2Conv)   v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
-    if (gSt.pipeline)        v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
-    if (gSt.rpSgsr2Hist)     v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Hist, nullptr);
-    if (gSt.rpSgsr2Conv)     v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
-    if (gSt.zcRenderPass)    v.DestroyRenderPass(gSt.vkDevice, gSt.zcRenderPass, nullptr);
-    if (gSt.renderPass)      v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
-    if (gSt.plSgsr2Comp)     v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Comp, nullptr);
-    if (gSt.plSgsr2Up)       v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Up, nullptr);
-    if (gSt.plSgsr2Conv)     v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Conv, nullptr);
-    if (gSt.plGfx)           v.DestroyPipelineLayout(gSt.vkDevice, gSt.plGfx, nullptr);
-    if (gSt.dslSgsr2Comp)    v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Comp, nullptr);
-    if (gSt.dslSgsr2Up)      v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Up, nullptr);
-    if (gSt.dslSgsr2Conv)    v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Conv, nullptr);
-    if (gSt.dslGfx)          v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslGfx, nullptr);
-    if (gSt.modSgsr2Comp)    v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Comp, nullptr);
-    if (gSt.modSgsr2Up)      v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Up, nullptr);
-    if (gSt.modSgsr2Conv)    v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Conv, nullptr);
-    if (gSt.modVert)         v.DestroyShaderModule(gSt.vkDevice, gSt.modVert, nullptr);
-    if (gSt.modFrag)         v.DestroyShaderModule(gSt.vkDevice, gSt.modFrag, nullptr);
-    if (gSt.nearestSampler)  v.DestroySampler(gSt.vkDevice, gSt.nearestSampler, nullptr);
-    if (gSt.linearSampler)   v.DestroySampler(gSt.vkDevice, gSt.linearSampler, nullptr);
+    if (gSt.pipeSgsr2Fovea)     v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Fovea, nullptr);
+    if (gSt.pipeSgsr2Periph)    v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Periph, nullptr);
+    if (gSt.pipeSgsr2Up)        v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Up, nullptr);
+    if (gSt.pipeSgsr2Conv)      v.DestroyPipeline(gSt.vkDevice, gSt.pipeSgsr2Conv, nullptr);
+    if (gSt.pipeFoveaCatmull)   v.DestroyPipeline(gSt.vkDevice, gSt.pipeFoveaCatmull, nullptr);
+    if (gSt.pipeFoveaCrisp)     v.DestroyPipeline(gSt.vkDevice, gSt.pipeFoveaCrisp, nullptr);
+    if (gSt.pipeFoveaSgsr1)     v.DestroyPipeline(gSt.vkDevice, gSt.pipeFoveaSgsr1, nullptr);
+    if (gSt.pipePeriphBilinear) v.DestroyPipeline(gSt.vkDevice, gSt.pipePeriphBilinear, nullptr);
+    if (gSt.pipeline)           v.DestroyPipeline(gSt.vkDevice, gSt.pipeline, nullptr);
+    if (gSt.rpSgsr2Hist)        v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Hist, nullptr);
+    if (gSt.rpSgsr2Conv)        v.DestroyRenderPass(gSt.vkDevice, gSt.rpSgsr2Conv, nullptr);
+    if (gSt.zcRenderPass)       v.DestroyRenderPass(gSt.vkDevice, gSt.zcRenderPass, nullptr);
+    if (gSt.renderPass)         v.DestroyRenderPass(gSt.vkDevice, gSt.renderPass, nullptr);
+    if (gSt.plSgsr2Comp)        v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Comp, nullptr);
+    if (gSt.plSgsr2Up)          v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Up, nullptr);
+    if (gSt.plSgsr2Conv)        v.DestroyPipelineLayout(gSt.vkDevice, gSt.plSgsr2Conv, nullptr);
+    if (gSt.plGfx)              v.DestroyPipelineLayout(gSt.vkDevice, gSt.plGfx, nullptr);
+    if (gSt.dslSgsr2Comp)       v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Comp, nullptr);
+    if (gSt.dslSgsr2Up)         v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Up, nullptr);
+    if (gSt.dslSgsr2Conv)       v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslSgsr2Conv, nullptr);
+    if (gSt.dslGfx)             v.DestroyDescriptorSetLayout(gSt.vkDevice, gSt.dslGfx, nullptr);
+    if (gSt.modSgsr2Comp)       v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Comp, nullptr);
+    if (gSt.modSgsr2Up)         v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Up, nullptr);
+    if (gSt.modSgsr2Conv)       v.DestroyShaderModule(gSt.vkDevice, gSt.modSgsr2Conv, nullptr);
+    if (gSt.modVert)            v.DestroyShaderModule(gSt.vkDevice, gSt.modVert, nullptr);
+    if (gSt.modFrag)            v.DestroyShaderModule(gSt.vkDevice, gSt.modFrag, nullptr);
+    if (gSt.nearestSampler)     v.DestroySampler(gSt.vkDevice, gSt.nearestSampler, nullptr);
+    if (gSt.linearSampler)      v.DestroySampler(gSt.vkDevice, gSt.linearSampler, nullptr);
 
     gSt.cmdPool = VK_NULL_HANDLE;
     gSt.descPool = VK_NULL_HANDLE;
-    gSt.pipeSgsr2Fovea = gSt.pipeSgsr2Periph = gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = gSt.pipeline = VK_NULL_HANDLE;
+    gSt.pipeSgsr2Fovea = gSt.pipeSgsr2Periph = gSt.pipeSgsr2Up = gSt.pipeSgsr2Conv = VK_NULL_HANDLE;
+    gSt.pipeFoveaCatmull = gSt.pipeFoveaCrisp = gSt.pipeFoveaSgsr1 = gSt.pipePeriphBilinear = gSt.pipeline = VK_NULL_HANDLE;
+    gSt.sgsr2PipesReady = false;
+    gSt.sgsr2PipesFailed = false;
     gSt.rpSgsr2Hist = gSt.rpSgsr2Conv = gSt.zcRenderPass = gSt.renderPass = VK_NULL_HANDLE;
     gSt.plSgsr2Comp = gSt.plSgsr2Up = gSt.plSgsr2Conv = gSt.plGfx = VK_NULL_HANDLE;
     gSt.dslSgsr2Comp = gSt.dslSgsr2Up = gSt.dslSgsr2Conv = gSt.dslGfx = VK_NULL_HANDLE;
@@ -1166,7 +1177,8 @@ static bool ensureVulkanPipeline(
 ) {
     if (gSt.vkDevice == vd.m_pDevice && gSt.outAppFmt == appFmt &&
         gSt.outW == outW && gSt.outH == outH &&
-        gSt.pipeline != VK_NULL_HANDLE && gSt.pipeSgsr2Fovea != VK_NULL_HANDLE &&
+        gSt.pipeline != VK_NULL_HANDLE &&
+        (gSt.sgsr2PipesReady || gSt.sgsr2PipesFailed) &&
         gSt.fences[1][kRing - 1] != VK_NULL_HANDLE) {
         return true;
     }
@@ -1300,6 +1312,38 @@ static bool ensureVulkanPipeline(
     gpCi.renderPass = gSt.renderPass;
     gpCi.subpass = 0;
     if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 1, &gpCi, nullptr, &gSt.pipeline) != VK_SUCCESS) return false;
+
+    // Specialized 5-scissor spatial pipelines (non-fatal fallback to dynamic uber-shader `gSt.pipeline`):
+    //   kSpecMode = 0 -> 4-GPR 1-tap peripheral bilinear (zero 3x3 matrix / upscaler ALU)
+    //   kSpecMode = 1 -> foveal SGSR 1
+    //   kSpecMode = 2 -> foveal Crisp Vector
+    //   kSpecMode = 3 -> foveal Catmull-Rom + RCAS
+    {
+        int32_t specModes[4] = {0, 1, 2, 3};
+        VkSpecializationMapEntry specSpatialEntry = {0u, 0u, sizeof(int32_t)};
+        VkSpecializationInfo specSpatialInfos[4] = {};
+        VkPipelineShaderStageCreateInfo specSpatialStages[4][2] = {};
+        VkGraphicsPipelineCreateInfo specSpatialCis[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            specSpatialInfos[i] = {1u, &specSpatialEntry, sizeof(int32_t), &specModes[i]};
+            specSpatialStages[i][0] = stages[0];
+            specSpatialStages[i][1] = stages[1];
+            specSpatialStages[i][1].pSpecializationInfo = &specSpatialInfos[i];
+            specSpatialCis[i] = gpCi;
+            specSpatialCis[i].pStages = specSpatialStages[i];
+        }
+        VkPipeline specPipes[4] = {};
+        if (v.CreateGraphicsPipelines(gSt.vkDevice, VK_NULL_HANDLE, 4, specSpatialCis, nullptr, specPipes) == VK_SUCCESS) {
+            gSt.pipePeriphBilinear = specPipes[0];
+            gSt.pipeFoveaSgsr1     = specPipes[1];
+            gSt.pipeFoveaCrisp     = specPipes[2];
+            gSt.pipeFoveaCatmull   = specPipes[3];
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (specPipes[i]) v.DestroyPipeline(gSt.vkDevice, specPipes[i], nullptr);
+            }
+        }
+    }
 
     // --- SGSR v2 (2-pass-fs) layouts, render passes & pipelines (non-fatal: spatial SGSR1/FGPU still work if SGSR2 fails) ---
     bool sgsr2Ok = true;
@@ -2792,6 +2836,53 @@ static bool computeRoiTileRect(
     return true;
 }
 
+// Emits zero-overdraw 5-scissor GMEM partition draws over [0..outW) x [0..outH):
+// up to 4 disjoint outer peripheral strips (`periphPipe`) + 1 inner foveal box (`foveaPipe`).
+static void emitFiveScissorDraws(
+    const VkDispatch& v, VkCommandBuffer cb,
+    uint32_t outW, uint32_t outH,
+    const VkRect2D& fovRect, bool hasFoveaRect,
+    VkPipeline periphPipe, VkPipeline foveaPipe
+) {
+    const int32_t dW = static_cast<int32_t>(outW);
+    const int32_t dH = static_cast<int32_t>(outH);
+    const int32_t fX0 = fovRect.offset.x;
+    const int32_t fY0 = fovRect.offset.y;
+    const int32_t fX1 = fX0 + static_cast<int32_t>(fovRect.extent.width);
+    const int32_t fY1 = fY0 + static_cast<int32_t>(fovRect.extent.height);
+
+    v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, periphPipe);
+    if (!hasFoveaRect || fX1 <= fX0 || fY1 <= fY0) {
+        VkRect2D fullSc = {{0, 0}, {outW, outH}};
+        v.CmdSetScissor(cb, 0, 1, &fullSc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+        return;
+    }
+    if (fY0 > 0) {
+        VkRect2D topSc = {{0, 0}, {outW, static_cast<uint32_t>(fY0)}};
+        v.CmdSetScissor(cb, 0, 1, &topSc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+    }
+    if (fY1 < dH) {
+        VkRect2D botSc = {{0, fY1}, {outW, static_cast<uint32_t>(dH - fY1)}};
+        v.CmdSetScissor(cb, 0, 1, &botSc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+    }
+    if (fX0 > 0) {
+        VkRect2D leftSc = {{0, fY0}, {static_cast<uint32_t>(fX0), static_cast<uint32_t>(fY1 - fY0)}};
+        v.CmdSetScissor(cb, 0, 1, &leftSc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+    }
+    if (fX1 < dW) {
+        VkRect2D rightSc = {{fX1, fY0}, {static_cast<uint32_t>(dW - fX1), static_cast<uint32_t>(fY1 - fY0)}};
+        v.CmdSetScissor(cb, 0, 1, &rightSc);
+        v.CmdDraw(cb, 3, 1, 0, 0);
+    }
+    v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, foveaPipe);
+    v.CmdSetScissor(cb, 0, 1, &fovRect);
+    v.CmdDraw(cb, 3, 1, 0, 0);
+}
+
 static int hook_CompositorSubmit(
     void* self, int eEye, const Texture_t* pTexture, const VRTextureBounds_t* pBounds, int nSubmitFlags
 ) {
@@ -3494,16 +3585,7 @@ static int hook_CompositorSubmit(
             eyeGazeTanX, eyeGazeTanY
         };
         v.CmdPushConstants(cb, gSt.plSgsr2Comp, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcComp), &pcComp);
-
-        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Periph);
-        v.CmdSetScissor(cb, 0, 1, &scFull);
-        v.CmdDraw(cb, 3, 1, 0, 0);
-
-        if (hasFoveaRect) {
-            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeSgsr2Fovea);
-            v.CmdSetScissor(cb, 0, 1, &scFovea);
-            v.CmdDraw(cb, 3, 1, 0, 0);
-        }
+        emitFiveScissorDraws(v, cb, outW, outH, scFovea, hasFoveaRect, gSt.pipeSgsr2Periph, gSt.pipeSgsr2Fovea);
         v.CmdEndRenderPass(cb);
 
         VkImageMemoryBarrier postDepth = preBarriers[0];
@@ -3524,13 +3606,10 @@ static int hook_CompositorSubmit(
             activeRp, activeFbo, {{0, 0}, {outW, outH}}, 0, nullptr
         };
         v.CmdBeginRenderPass(cb, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
-        v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeline);
         v.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.plGfx, 0, 1, &srcDs, 0, nullptr);
 
         VkViewport vp = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f};
-        VkRect2D scis = {{0, 0}, {outW, outH}};
         v.CmdSetViewport(cb, 0, 1, &vp);
-        v.CmdSetScissor(cb, 0, 1, &scis);
 
         bool shaderSubrect = hasSubrect && !isMsaa;
         int32_t shaderInW = isMsaa ? static_cast<int32_t>(eyeInW) : static_cast<int32_t>(vd->m_nWidth);
@@ -3557,7 +3636,31 @@ static int hook_CompositorSubmit(
             roiHalfTan, snapSharpness
         };
         v.CmdPushConstants(cb, gSt.plGfx, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        v.CmdDraw(cb, 3, 1, 0, 0);
+
+        VkPipeline foveaPipe = (effMode == DISP_CRISP) ? gSt.pipeFoveaCrisp
+                             : (effMode == DISP_SGSR1) ? gSt.pipeFoveaSgsr1
+                             : (effMode == DISP_FGPU)  ? gSt.pipeFoveaCatmull
+                                                       : VK_NULL_HANDLE;
+        if (!snapHudOn && gSt.pipePeriphBilinear != VK_NULL_HANDLE && foveaPipe != VK_NULL_HANDLE) {
+            SfScissorRect2D fovSc = sfComputeFovealScissorRect(
+                0, 0, static_cast<int32_t>(outW), static_cast<int32_t>(outH),
+                eyeGazeTanX, eyeGazeTanY, roiHalfTan, tanX0, tanX1, tanY0, tanY1, eg.R);
+            VkRect2D vkFovSc = {
+                {fovSc.x, fovSc.y},
+                {static_cast<uint32_t>(fovSc.w > 0 ? fovSc.w : 0), static_cast<uint32_t>(fovSc.h > 0 ? fovSc.h : 0)}
+            };
+            emitFiveScissorDraws(v, cb, outW, outH, vkFovSc, (fovSc.w > 0 && fovSc.h > 0), gSt.pipePeriphBilinear, foveaPipe);
+        } else if (!snapHudOn && effMode == DISP_BILINEAR && gSt.pipePeriphBilinear != VK_NULL_HANDLE) {
+            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipePeriphBilinear);
+            VkRect2D scis = {{0, 0}, {outW, outH}};
+            v.CmdSetScissor(cb, 0, 1, &scis);
+            v.CmdDraw(cb, 3, 1, 0, 0);
+        } else {
+            v.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gSt.pipeline);
+            VkRect2D scis = {{0, 0}, {outW, outH}};
+            v.CmdSetScissor(cb, 0, 1, &scis);
+            v.CmdDraw(cb, 3, 1, 0, 0);
+        }
         v.CmdEndRenderPass(cb);
     }
 

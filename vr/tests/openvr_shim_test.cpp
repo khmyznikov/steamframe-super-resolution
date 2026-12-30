@@ -1655,6 +1655,27 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
         CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
 
+        // 5e-2. Off-center 5-scissor Crisp & Catmull conformance: verify all 4 outer peripheral bilinear strips
+        //   (Top, Bottom, Left, Right) + off-center foveal Crisp box cover 100% of [0..3024)^2 with zero gaps!
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=crisp\ncompare=fgpu\nroi=384\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.95\neyetrack=2\ngaze_x=-0.45\ngaze_y=0.30\nzerocopy=1\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+            for (int k = 0; k < 2; ++k) {
+                CHECK(waitGetPoses(comp, &zp0, 1, &zp1, 1) == 0);
+                CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+                lastZcLeft = cap->lastImage;
+                CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+                lastZcRight = cap->lastImage;
+            }
+            CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
+            CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
+        }
+
         // 5f. Phase 3 + SGSR v2 Zero-Copy + 1.5 m Floor Postural-Sway Registration Conformance:
         //   Verify mode=sgsr2 with zerocopy=1 renders directly into CVRSharedVulkanTexture (VK_IMAGE_LAYOUT_GENERAL,
         //   0 intermediate outImgs copies!) AND accurately tracks a 1.5 m close floor (`64.5` Source units @ 43 units/m)

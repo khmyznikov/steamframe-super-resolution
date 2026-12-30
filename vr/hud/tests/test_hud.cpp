@@ -908,6 +908,8 @@ static void testHudApp() {
     CHECK(findWidget(ui, "live.sharpness.info").w > 0);
     CHECK(findWidget(ui, "live.mode.info").w > 0);
     CHECK(findWidget(ui, "live.hud.info").w > 0);
+    // Eye track & Eye-track debug sit side by side on the exact same horizontal lane!
+    CHECK(std::fabs(findWidget(ui, "live.eyetrack").cy() - findWidget(ui, "live.hud").cy()) < 4.0f);
     CHECK(d.click("live.mode.1"));  // Crisp
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
     CHECK(d.click("live.hud"));     // Toggle Eye-track debug circle back OFF
@@ -2003,8 +2005,9 @@ static void testFlatTheaterSessionAndUi() {
         CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
     }
 
-    // Locked while OFF: clicking flat.eyetrack shows toast without enabling, and flat.sharp.info tooltip exists
+    // Locked while OFF: clicking flat.eyetrack shows toast at TOP of window without enabling, and flat.sharp.info tooltip exists
     CHECK(findWidget(ui, "flat.sharp.info").w > 0);
+    CHECK(std::fabs(findWidget(ui, "flat.eyetrack").cy() - findWidget(ui, "flat.debug").cy()) < 4.0f);
     CHECK(d.click("flat.eyetrack"));
     CHECK(app.status().text.find("Enable upscale") != std::string::npos);
 

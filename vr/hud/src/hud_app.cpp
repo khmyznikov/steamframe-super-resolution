@@ -2966,6 +2966,7 @@ void HudApp::drawPresets(Ui& ui, const Rect& r) {
 float HudApp::liveCardHeight() const {
     const GameInfo* g = selectedGame();
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
+    bool isSourceEngine = g && (g->supportsBoostCfg || g->engineProfile == SF_ENGINE_SOURCE_DXVK9);
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
     float h = 38.0f;
     h += 47.0f;                          // Upscale mode row (always surfaced on main card!)
@@ -2973,9 +2974,8 @@ float HudApp::liveCardHeight() const {
     h += 42.0f;                          // Sharpness row
     if (!advanced_) return h + 9.0f;
     h += 17.0f;                          // Divider
-    h += 48.0f;                          // Eye track (+ Foliage AA on Source) row
-    h += 48.0f;                          // Eye-track debug row
-    if (isOpenVr) h += 48.0f;            // Zero-copy (OpenVR & Global defaults) row
+    h += 48.0f;                          // Eye track + Eye-track debug row (same lane!)
+    if (isOpenVr || isSourceEngine) h += 48.0f; // Zero-copy (+ Foliage AA on Source) row
     h += 28.0f;                          // Summary caption footer
     return h;
 }
@@ -3102,6 +3102,7 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     ui.dl.rrect(Rect{r.x + x0, y, r.w - 2 * x0, 1}, 0.5f, withAlpha(t.strokeHi, 0.8f));
     y += 8;
 
+    // Lane 1: Eye track (left) + Eye-track debug (right)
     rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye track", "Eye-Tracked Foveation",
                  "Keeps maximum sharpness right where your eyes are looking instead of only in the center of the lens.\n---\n"
                  "Steers the upscaler's high-resolution region and Scene VRS using real-time eye gaze (on by default). "
@@ -3113,56 +3114,73 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         c.setExtra("eyetrack", eyeTrackOn ? "0" : "1");
         setLive(c, true);
     }
-    ui.dl.textIn(ui.font, Rect{etSw.right() + 12, y, 180, rowH}, kSmall, eyeTrackOn ? t.good : t.dim,
+    ui.dl.textIn(ui.font, Rect{etSw.right() + 12, y, 150, rowH}, kSmall, eyeTrackOn ? t.good : t.dim,
                  eyeTrackOn ? "Dynamic Gaze" : "Fixed Center", Align::Left, 0.2f);
 
-    if (isSourceEngine) {
-        bool alphaGazeOn = live_.getExtraInt("alphagaze", 0) != 0;
-        Rect agSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
-        rightLabelInfo(ui, "live.alphagaze.info", Rect{agSw.x - 196, y, 184, rowH}, "Foliage AA",
-                       alphaGazeOn ? t.good : t.dim, "Gaze Foliage & Grate Smoothing",
-                       "Smooths out shimmery fences, grates, and tree leaves where you are looking without slowing down "
-                       "the rest of the screen.\n---\n"
-                       "Upgrades Source Engine alpha-tested surfaces to multi-sample alpha-to-coverage inside your gaze "
-                       "circle while keeping peripheral alpha single-sampled.");
-        if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
-            LiveConfig c = live_;
-            c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
-            setLive(c, true);
-        }
-    }
+    float etDivX = etSw.right() + 170.0f;
+    ui.dl.rrect(Rect{etDivX - 0.5f, y + 8, 1, rowH - 16}, 0.5f, withAlpha(t.stroke, 0.8f));
 
-    y += rowH + 6;
-    rowLabelInfo(ui, "live.hud.info", Rect{r.x + x0, y, lw, rowH}, "Eye-track debug", "Eye-Track Debug Circle",
-                 "Draws a visible circle around the area currently following your eyes so you can confirm eye tracking "
-                 "is active and centered.\n---\n"
-                 "Renders a live diagnostic ring along the active foveal boundary inside the upscaler or compositor "
-                 "lens pass. Applies instantly.");
     bool hudOn = live_.hud != 0;
-    Rect hudSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+    Rect hudSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
+    rightLabelInfo(ui, "live.hud.info", Rect{hudSw.x - 210, y, 198, rowH}, "Eye-track debug",
+                   hudOn ? t.accentHi : t.dim, "Eye-Track Debug Circle",
+                   "Draws a visible circle around the area currently following your eyes so you can confirm eye tracking "
+                   "is active and centered.\n---\n"
+                   "Renders a live diagnostic ring along the active foveal boundary inside the upscaler or compositor "
+                   "lens pass. Applies instantly.");
     if (toggle(ui, "live.hud", hudSw, hudOn, enabled)) {
         LiveConfig c = live_;
         c.hud = hudOn ? 0 : 1;
         setLive(c, true);
     }
-    ui.dl.textIn(ui.font, Rect{hudSw.right() + 12, y, 220, rowH}, kSmall, hudOn ? t.accentHi : t.dim,
-                 hudOn ? "Gaze Circle Visible" : "Hidden", Align::Left, 0.2f);
 
-    if (isOpenVr) {
+    if (isOpenVr || isSourceEngine) {
         y += rowH + 6;
-        rowLabelInfo(ui, "live.zerocopy.info", Rect{r.x + x0, y, lw, rowH}, "Zero-copy", "Direct Frame Submission",
-                     "Sends finished frames straight to SteamVR without an extra memory copy, saving GPU time and battery.\n---\n"
-                     "Writes upscaled eye textures directly into SteamVR's shared submission ring instead of an "
-                     "intermediate copy buffer (on by default; turn off only if an older OpenVR mod flickers).");
-        bool zeroCopyOn = live_.getExtraInt("zerocopy", 0) != 0;
-        Rect zcSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
-        if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, enabled)) {
-            LiveConfig c = live_;
-            c.setExtra("zerocopy", zeroCopyOn ? "0" : "1");
-            setLive(c, true);
+        if (isOpenVr) {
+            rowLabelInfo(ui, "live.zerocopy.info", Rect{r.x + x0, y, lw, rowH}, "Zero-copy", "Direct Frame Submission",
+                         "Sends finished frames straight to SteamVR without an extra memory copy, saving GPU time and battery.\n---\n"
+                         "Writes upscaled eye textures directly into SteamVR's shared submission ring instead of an "
+                         "intermediate copy buffer (on by default; turn off only if an older OpenVR mod flickers).");
+            bool zeroCopyOn = live_.getExtraInt("zerocopy", 0) != 0;
+            Rect zcSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+            if (toggle(ui, "live.zerocopy", zcSw, zeroCopyOn, enabled)) {
+                LiveConfig c = live_;
+                c.setExtra("zerocopy", zeroCopyOn ? "0" : "1");
+                setLive(c, true);
+            }
+            ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 150, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
+                         zeroCopyOn ? "Direct Submit" : "Ring + Copy", Align::Left, 0.2f);
         }
-        ui.dl.textIn(ui.font, Rect{zcSw.right() + 12, y, 220, rowH}, kSmall, zeroCopyOn ? t.good : t.dim,
-                     zeroCopyOn ? "Direct Submit" : "Ring + Copy", Align::Left, 0.2f);
+
+        if (isSourceEngine) {
+            bool alphaGazeOn = live_.getExtraInt("alphagaze", 0) != 0;
+            static const char* kAlphaTipTitle = "Gaze Foliage & Grate Smoothing";
+            static const char* kAlphaTipBody =
+                "Smooths out shimmery fences, grates, and tree leaves where you are looking without slowing down "
+                "the rest of the screen.\n---\n"
+                "Upgrades Source Engine alpha-tested surfaces to multi-sample alpha-to-coverage inside your gaze "
+                "circle while keeping peripheral alpha single-sampled.";
+            if (isOpenVr) {
+                ui.dl.rrect(Rect{etDivX - 0.5f, y + 8, 1, rowH - 16}, 0.5f, withAlpha(t.stroke, 0.8f));
+                Rect agSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
+                rightLabelInfo(ui, "live.alphagaze.info", Rect{agSw.x - 196, y, 184, rowH}, "Foliage AA",
+                               alphaGazeOn ? t.good : t.dim, kAlphaTipTitle, kAlphaTipBody);
+                if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
+                    LiveConfig c = live_;
+                    c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
+                    setLive(c, true);
+                }
+            } else {
+                rowLabelInfo(ui, "live.alphagaze.info", Rect{r.x + x0, y, lw, rowH}, "Foliage AA",
+                             kAlphaTipTitle, kAlphaTipBody);
+                Rect agSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+                if (toggle(ui, "live.alphagaze", agSw, alphaGazeOn, enabled)) {
+                    LiveConfig c = live_;
+                    c.setExtra("alphagaze", alphaGazeOn ? "0" : "1");
+                    setLive(c, true);
+                }
+            }
+        }
     }
 
     y += rowH + 6;
@@ -3402,13 +3420,13 @@ void HudApp::drawToast(Ui& ui) {
     double age = nowMs_ - status_.atMs;
     if (status_.text.empty() || age >= 6500.0) return;
     float alpha = age < 6000.0 ? 1.0f : 1.0f - static_cast<float>((age - 6000.0) / 500.0);
-    float W = ui.dl.width(), H = ui.dl.height();
+    float W = ui.dl.width();
     float tw = std::min(W - 200, ui.font.measure(status_.text, 18));
-    Rect box{(W - tw - 64) * 0.5f, H - 22 - 52, tw + 64, 52};
+    Rect box{(W - tw - 64) * 0.5f, 18.0f, tw + 64, 48};
     Color c = status_.kind == StatusLine::Error ? t.bad : status_.kind == StatusLine::Ok ? t.good : t.accentHi;
-    ui.dl.shadow(Rect{box.x, box.y + 6, box.w, box.h}, 26, 16, rgb(0x000000, 0.55f * alpha));
-    ui.dl.rrect(box, 26, rgb(0x1C2733, 0.97f * alpha), rgb(0x141C25, 0.97f * alpha));
-    ui.dl.stroke(box, 26, 1.5f, withAlpha(c, 0.7f * alpha));
+    ui.dl.shadow(Rect{box.x, box.y + 6, box.w, box.h}, 24, 18, rgb(0x000000, 0.62f * alpha));
+    ui.dl.rrect(box, 24, rgb(0x1C2733, 0.98f * alpha), rgb(0x141C25, 0.98f * alpha));
+    ui.dl.stroke(box, 24, 1.5f, withAlpha(c, 0.75f * alpha));
     ui.dl.circle(box.x + 28, box.cy(), 6, withAlpha(c, alpha));
     ui.dl.textIn(ui.font, Rect{box.x + 44, box.y, tw + 4, box.h}, 18, withAlpha(t.text, alpha), status_.text, Align::Left, 0.1f);
 }
@@ -3710,33 +3728,36 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
         }
         setFlatConfig(c);
     }
-    ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 226.0f, rowH}, kSmall, etOn ? t.good : t.warn,
-                 etOn ? "Dynamic Gaze (0% off-screen)" : "Fixed Screen Center (Test)", Align::Left, 0.2f);
+    ui.dl.textIn(ui.font, Rect{etSw.right() + 12.0f, y, 164.0f, rowH}, kSmall, etOn ? t.good : t.warn,
+                 etOn ? "Dynamic Gaze" : "Fixed Center", Align::Left, 0.2f);
 
-    Rect affSw{ctrlCard.right() - 22.0f - 60.0f, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
-    rightLabelInfo(ui, "game.affinity.info", Rect{affSw.x - 176.0f, y, 164.0f, rowH}, "CPU affinity",
-                   g->cpuAffinity ? t.good : t.dim, "Game Thread CPU Priority",
-                   "Keeps the game's threads off background housekeeping CPU cores if you notice audio or frame hitches.\n---\n"
-                   "Applies a launch-time CPU core mask (cores 2\xE2\x80\x93" "7) on next game launch (off by default for flat games).");
-    if (toggle(ui, "game.affinity", affSw, g->cpuAffinity, !enableBusy_ && !launchBusy_)) {
-        setCpuAffinity(!g->cpuAffinity);
-    }
+    float flatEtDivX = etSw.right() + 184.0f;
+    ui.dl.rrect(Rect{flatEtDivX - 0.5f, y + 6.0f, 1.0f, rowH - 12.0f}, 0.5f, withAlpha(t.stroke, 0.8f));
 
-    y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.debug.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "Eye-track debug",
-                 "Eye-Track Debug Circle",
-                 "Draws a visible ring on the Theater screen showing the exact spot following your eyes.\n---\n"
-                 "Renders a live cyan circle (amber if eye tracking is unavailable) over the presented game frame. "
-                 "Applies instantly.");
     bool dbgOn = flatLive_.debug;
-    Rect dbgSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    Rect dbgSw{ctrlCard.right() - 22.0f - 60.0f, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    rightLabelInfo(ui, "flat.debug.info", Rect{dbgSw.x - 210.0f, y, 198.0f, rowH}, "Eye-track debug",
+                   dbgOn ? t.accentHi : t.dim, "Eye-Track Debug Circle",
+                   "Draws a visible ring on the Theater screen showing the exact spot following your eyes.\n---\n"
+                   "Renders a live cyan circle (amber if eye tracking is unavailable) over the presented game frame. "
+                   "Applies instantly.");
     if (toggle(ui, "flat.debug", dbgSw, dbgOn, true)) {
         SfFlatConfig c = flatLive_;
         c.debug = !dbgOn;
         setFlatConfig(c);
     }
-    ui.dl.textIn(ui.font, Rect{dbgSw.right() + 12.0f, y, 360.0f, rowH}, kSmall, dbgOn ? t.accentHi : t.dim,
-                 dbgOn ? "Eye-Sight Ring ON (Cyan = Gaze, Amber = Fallback)" : "Hidden", Align::Left, 0.2f);
+
+    y += rowH + rowGap;
+    rowLabelInfo(ui, "game.affinity.info", Rect{ctrlCard.x + x0, y, lw, rowH}, "CPU affinity",
+                 "Game Thread CPU Priority",
+                 "Keeps the game's threads off background housekeeping CPU cores if you notice audio or frame hitches.\n---\n"
+                 "Applies a launch-time CPU core mask (cores 2\xE2\x80\x93" "7) on next game launch (off by default for flat games).");
+    Rect affSw{ctrlCard.x + x0 + lw, y + (rowH - 32.0f) * 0.5f, 60.0f, 32.0f};
+    if (toggle(ui, "game.affinity", affSw, g->cpuAffinity, !enableBusy_ && !launchBusy_)) {
+        setCpuAffinity(!g->cpuAffinity);
+    }
+    ui.dl.textIn(ui.font, Rect{affSw.right() + 12.0f, y, 280.0f, rowH}, kSmall, g->cpuAffinity ? t.good : t.dim,
+                 g->cpuAffinity ? "On (Cores 2\xE2\x80\x93" "7 on launch)" : "Off (Default)", Align::Left, 0.2f);
 
     if (hasPresets) {
         ui.popClip();

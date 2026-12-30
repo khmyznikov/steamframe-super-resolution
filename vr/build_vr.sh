@@ -59,7 +59,7 @@ if ! echo 'int main(){return 0;}' | "$CC" -x c - -lvulkan -o /dev/null 2>/dev/nu
 #define S(n) void n(void) {}
 S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
 S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRendering) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
-S(vkCmdBindPipeline) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
+S(vkCmdBindPipeline) S(vkCmdClearColorImage) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
 S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRendering) S(vkCmdEndRenderPass)
 S(vkCmdExecuteCommands) S(vkCmdPipelineBarrier) S(vkCmdPipelineBarrier2)
 S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor) S(vkCmdSetViewport) S(vkCmdWriteTimestamp)
@@ -105,8 +105,11 @@ glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_upscale.frag"     
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/sgsr2_composite.frag"          -o "$OUT_DIR/spv/sgsr2_composite.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_calm.frag"           -o "$OUT_DIR/spv/fsharp_vr_calm.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_vr_crisp.frag"          -o "$OUT_DIR/spv/fsharp_vr_crisp.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_2d_calm.frag"           -o "$OUT_DIR/spv/fsharp_2d_calm.spv"
+glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/fsharp_2d_crisp.frag"          -o "$OUT_DIR/spv/fsharp_2d_crisp.spv"
 glslc -fshader-stage=fragment -O "$REPO_ROOT/vr/shaders/flat_debug_ring.frag"          -o "$OUT_DIR/spv/flat_debug_ring.spv"
 glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_test.vert"              -o "$OUT_DIR/spv/fsharp_test_vert.spv"
+glslc -fshader-stage=vertex   -O "$REPO_ROOT/vr/shaders/fsharp_2d_test.vert"           -o "$OUT_DIR/spv/fsharp_2d_test_vert.spv"
 
 python3 -B - "$OUT_DIR/spv" <<'PY'
 import struct, sys
@@ -121,6 +124,8 @@ items = [
     ("sgsr2_composite.spv", "sgsr2_composite_frag_spv.h",     "kSgsr2CompositeSpv"),
     ("fsharp_vr_calm.spv",   "fsharp_vr_calm_spv.h",           "kFsharpVrCalmSpv"),
     ("fsharp_vr_crisp.spv",  "fsharp_vr_crisp_spv.h",          "kFsharpVrCrispSpv"),
+    ("fsharp_2d_calm.spv",   "fsharp_2d_calm_spv.h",           "kFsharp2dCalmSpv"),
+    ("fsharp_2d_crisp.spv",  "fsharp_2d_crisp_spv.h",          "kFsharp2dCrispSpv"),
     ("flat_debug_ring.spv",  "flat_debug_ring_frag_spv.h",     "kFlatDebugRingFragSpv"),
 ]
 if (spv_dir / "pack.spv").is_file() and (spv_dir / "unpack.spv").is_file():
@@ -136,7 +141,9 @@ for spv_name, hdr_name, sym in items:
 PY
 
 # 2. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
-"$CXX" -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
+#    Link with `-Wl,-z,nodelete` so `xrDestroyInstance` unloading the API layer cannot unmap `gOxrSharedGaze`
+#    while `VK_LAYER_SF_vr_scene_vrs` continues rendering in the same process.
+"$CXX" -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
   "${VK_LIB_FLAGS[@]}" -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
@@ -144,7 +151,7 @@ cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLay
 
 # 3b. Compile freestanding Host/Proton OpenVR Vulkan interceptor (zero libstdc++ / zero link-time libvulkan
 #     so pressure-vessel / SteamLinuxRuntime_4-arm64 loads it cleanly without container ABI clashes)
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
   -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"
@@ -163,12 +170,13 @@ cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_v
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
 
-# 3e. Compile freestanding SteamVR Theater Eye-Tracked Attachment VRS Vulkan layer for flat games
+# 3e. Compile freestanding SteamVR Theater & Stereo VR Scene Eye-Tracked Attachment VRS Vulkan layer
 "$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_flat_vrs_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_flat_vrs.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_flat_vrs.json" "$OUT_DIR/VkLayer_SF_vr_flat_vrs.json"
+cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_scene_vrs.json" "$OUT_DIR/VkLayer_SF_vr_scene_vrs.json"
 
 # 4. Compile Lepton Android Bionic (arm64-v8a) OpenXR API layer (against Lepton rootfs on-device,
 #    or exact Bionic ELF64 versioned stubs when building release bundles in CI)

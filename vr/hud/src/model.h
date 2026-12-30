@@ -13,6 +13,7 @@
 
 #include "core/compositor_lease.h"
 #include "core/config_schema.h"
+#include "core/flat_config.h"
 #include "core/gaze_filter.h"
 #include "core/version.h"
 #include "json.h"
@@ -84,6 +85,7 @@ struct LiveConfig {
 };
 
 // Same validation ranges as scripts/sf_vr_lepton.py::write_live_config.
+LiveConfig defaultGlobalLiveConfig();
 bool validateLiveConfig(const LiveConfig& c, std::string* err);
 std::string formatLiveIni(const LiveConfig& c);
 LiveConfig parseLiveIni(const std::string& text, const LiveConfig& defaults = LiveConfig());
@@ -114,6 +116,7 @@ struct Preset {
     int alphass;          // -1 = leave untouched, 0 = off, 1 = on (Source AlphaSS)
     int alphagaze;        // -1 = leave untouched, 0 = off, 1 = on
     int affinity;         // -1 = leave untouched, 0 = off, 1 = on
+    int scenevrs;         // -1 = leave untouched, 0 = Off, 1 = 2x2 Bal, 2 = 4x4 Perf
     bool hasBoostPreset;
     GameBoostPreset boostPreset;
 };
@@ -123,30 +126,67 @@ inline constexpr Preset kCuratedPresets[] = {
     // Half-Life 2: VR Mod (658920)
     {658920u, "hl2vr_perf", "HL2VR 90 Hz Performance", "90 Hz \xC2\xB7 PERF", "Performance",
      "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Cfg Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
-     1, 1, 0, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Perf},
+     1, 1, 0, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Perf},
     {658920u, "hl2vr_bal", "HL2VR 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
      "1600 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Bal", "sgsr2", "fgpu", 400, 1.50, 0, 1600, 2880, 80,
-     1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Balanced},
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Balanced},
     {658920u, "hl2vr_qual", "HL2VR 72 Hz Quality", "72 Hz \xC2\xB7 QUAL", "Quality",
      "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Qual", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,
-     1, 1, 1, "calm", -1, 1, 1, 1, 1, true, GameBoostPreset::Quality},
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Quality},
 
     // Pistol Whip (1079800)
     {1079800u, "pw_perf", "Pistol Whip 120 Hz Performance", "120 Hz \xC2\xB7 PERF", "Performance",
      "1728 \xC2\xB7 1-Pass Crisp + FDM", "passthru", "catmull", 512, 1.00, 0, 1728, 2880, 120,
-     1, 0, 1, "crisp", 1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 1, "crisp", 1, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
     {1079800u, "pw_bal", "Pistol Whip 90 Hz Balanced", "90 Hz \xC2\xB7 BAL", "Balanced",
      "1728 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "catmull", 512, 1.00, 0, 1728, 3024, 90,
-     1, 0, 0, "crisp", 0, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
 
     // Synth Riders (885000)
     {885000u, "sr_bal", "Synth Riders 120 Hz Balanced", "120 Hz \xC2\xB7 BAL", "Balanced",
      "1920 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "bilinear", 384, 0.45, 0, 1920, 3024, 120,
-     1, 0, 0, "crisp", 0, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+
+    // Tetris Effect: Connected (1003590) — 3D VR mode
+    {1003590u, "tetris_vr_bal", "Tetris Effect 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
+     "1440 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + 4x4 VRS", "sgsr1", "fgpu", 384, 0.45, 0, 1440, 2880, 80,
+     1, 1, 0, "calm", -1, 1, -1, -1, 1, 2, false, GameBoostPreset::Off},
 };
 inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
 std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);
 LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base);
+
+struct FlatPreset {
+    uint32_t appid;       // Steam AppID this curated flat/Theater preset was hardware-validated on
+    const char* id;
+    const char* title;
+    const char* caption;  // short tile caption, e.g. "90 FPS · BAL"
+    const char* name;     // tile name, e.g. "Balanced"
+    const char* detail;
+    const char* flatRes;  // "Default" (720p), "1920x1080", or "2560x1440"
+    SfFlatMode mode;      // SF_FLAT_MODE_THEATER_VRS, SF_FLAT_MODE_FIXED, or SF_FLAT_MODE_OBSERVE
+    bool eyetrack;
+    float foveaDeg;
+    float midDeg;
+    uint8_t maxFragment;  // 2 = Balanced (2x2), 4 = Perf (4x4)
+    uint32_t fpsLimit;    // 0 = Off, or 30..120
+    uint8_t upscale;      // SF_THEATER_UPSCALE_STOCK / CALM (SGSR 1) / CRISP
+    uint8_t sharpTier;    // 0 = Soft, 1 = Med, 2 = High
+    bool upscaleFxaa;     // Ridge FXAA inside Calm SGSR 1
+    int affinity;         // -1 = leave untouched, 0 = off, 1 = on
+};
+
+// Hardware-validated per-title curated presets for Flat / SteamVR Theater mode.
+inline constexpr FlatPreset kCuratedFlatPresets[] = {
+    // Tetris Effect: Connected (1003590) — Flat / SteamVR Theater mode
+    {1003590u, "tetris_flat_bal", "Tetris Effect 90 FPS Balanced", "90 FPS \xC2\xB7 BAL", "Balanced",
+     "720p \xC2\xB7 SGSR 1 + 2x2 VRS @ 90 FPS", "Default", SF_FLAT_MODE_THEATER_VRS, true, 13.0f, 24.0f,
+     2u, 90u, SF_THEATER_UPSCALE_CALM, 1u, true, -1},
+};
+inline constexpr int kCuratedFlatPresetCount =
+    static_cast<int>(sizeof(kCuratedFlatPresets) / sizeof(kCuratedFlatPresets[0]));
+std::vector<const FlatPreset*> curatedFlatPresetsForApp(uint32_t appid);
+SfFlatConfig flatPresetLiveConfig(const FlatPreset& p, const SfFlatConfig& base);
 
 struct HudPaths {
     std::string steamRoot = "/home/steamos/.local/share/Steam";
@@ -166,6 +206,7 @@ struct HudPaths {
     std::string telemetryContainer(uint32_t appid) const;
     std::string profilesJson() const;
     std::string compositorLeaseHost() const;
+    std::string theaterCompositorLeaseHost() const;
     std::string gazeBrokerHost() const;
     std::string gazeBrokerContainer() const;
     std::string sockHost() const;
@@ -180,6 +221,7 @@ struct HudPaths {
     std::string hostVulkanImplicitManifest() const;
     std::string hostVulkanCompositorManifest() const;
     std::string hostVulkanFlatManifest() const;
+    std::string hostVulkanSceneVrsManifest() const;
     std::vector<std::string> steamvrSettingsCandidates() const;
 };
 
@@ -212,6 +254,11 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
                           uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs,
                           uint8_t compAlgo = SF_COMP_ALGO_CALM);
 bool revokeCompositorLease(const HudPaths& paths);
+bool writeTheaterCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t gamePid,
+                                 uint64_t sessionNonce, uint16_t expectedTexW, uint16_t expectedTexH,
+                                 uint8_t upscaleMode, uint8_t sharpTier, bool overlayVisible,
+                                 bool fxaa, bool hud, uint64_t ttlNs = kSfCompositorLeaseDefaultTtlNs);
+bool revokeTheaterCompositorLease(const HudPaths& paths);
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
                            const float leftNdc[2], const float rightNdc[2]);
 bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const TrustedGazeObservation& obs);
@@ -344,7 +391,8 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime);
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost);
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
-                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false);
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm = false,
+                               bool enableSceneVrs = false);
 bool launchOptionsEnabled(const std::string& opts);
 bool hasAnySrlLaunchMarker(const std::string& opts);
 std::string stripSrlLaunchOptions(const std::string& opts);

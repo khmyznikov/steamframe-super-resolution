@@ -124,6 +124,7 @@ public:
     void setEnabled(bool enable);
     void setCpuAffinity(bool enable);
     void setFdm(bool enable);
+    void setSceneVrs(int mode);
     void setPerfOverlay(bool enable);
     bool perfOverlayEnabled() const { return perfOverlay_; }
     // Samples telemetry at 4 Hz (250 ms) for the in-game bottom-center perf bar; returns true when redrawn needed.
@@ -132,6 +133,7 @@ public:
     void setGameBoostPreset(GameBoostPreset preset);
     void setFlatConfig(const SfFlatConfig& c);
     void setFlatResolution(const std::string& res);
+    void applyFlatPreset(int index);
     void setHybridFlatMode(bool wantFlat);
     void setFavorite(uint32_t appid, bool fav);
     void toggleFavorite(uint32_t appid);
@@ -171,6 +173,7 @@ public:
     int hz() const { return hz_; }
     const StatusLine& status() const { return status_; }
     int matchingPreset() const;
+    int matchingFlatPreset() const;
     bool advancedOpen() const { return advanced_; }
     bool isSelectedUpscalerOff() const;
     std::string appVersion = buildVersion();  // e.g. "v0.1.0" (GH release tag) or "local · Dec 25, 2026 02:05"
@@ -204,6 +207,7 @@ private:
     float nextLaunchCardHeight() const;
     void drawLive(Ui& ui, const Rect& r);
     void drawNextLaunch(Ui& ui, const Rect& r);
+    void drawFlatPresets(Ui& ui, const Rect& r);
     void drawFlatTheaterPanel(Ui& ui, const Rect& r);
     void drawSettingsPage(Ui& ui, const Rect& r);
     void drawToast(Ui& ui);
@@ -215,7 +219,8 @@ private:
     bool toggle(Ui& ui, const std::string& id, const Rect& r, bool on, bool enabled = true);
     bool slider(Ui& ui, const std::string& id, const Rect& r, double& value, double lo, double hi, double step,
                 bool enabled, bool& released);
-    bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true);
+    bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true,
+                bool spinning = false);
     void card(Ui& ui, const Rect& r, const std::string& title, const std::string& hint);
     void rowLabel(Ui& ui, const Rect& r, const std::string& text);
     void rowLabelInfo(Ui& ui, const std::string& id, const Rect& r, const std::string& text,
@@ -259,6 +264,13 @@ private:
     bool hasResOverride_ = false;
     bool enableBusy_ = false;
     bool launchBusy_ = false;
+    uint32_t launchLockAppId_ = 0;
+    double launchLockUntilMs_ = -1e9;
+    bool launchSawRunning_ = false;
+    bool launchMinimizePending_ = false;
+    uint32_t launchMinimizeAppId_ = 0;
+    bool launchMinimizeFlat_ = false;
+    double launchMinimizeAtMs_ = -1e9;
     bool liveDirty_ = false;
     double lastLiveWriteMs_ = -1e9;
     double nowMs_ = 0.0;

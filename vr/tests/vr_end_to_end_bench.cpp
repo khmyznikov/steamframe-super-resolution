@@ -10,6 +10,7 @@
 #endif
 
 #include "../include/openxr_min.h"
+#include "../include/sf_vr_shared_gaze.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <dlfcn.h>
 #include <string>
 #include <unordered_map>
+#include <unistd.h>
 #include <vector>
 #include <time.h>
 
@@ -809,6 +811,13 @@ int main(int argc, char** argv) {
             CONF_CHECK(gRt.lastSubmittedX[0] == 0 && gRt.lastSubmittedW[0] == gRt.recEyeW);
             CONF_CHECK(gRt.lastSubmittedX[1] == static_cast<int32_t>(gRt.recEyeW) && gRt.lastSubmittedW[1] == gRt.recEyeW);
 
+            // E. Verify PID-prefixed `SF_VR_GAZE_ADDR` & that mid-session `xrEnumerateViewConfigurationViews`
+            //    NEVER clobbers `eyeTrackActive == 1`!
+            const SfVrSharedGazeState* oxrSh = sfParseVrSharedGazeEnv(getenv("SF_VR_GAZE_ADDR"), static_cast<int>(getpid()));
+            CONF_CHECK(oxrSh != nullptr && oxrSh->eyeTrackActive == 1u);
+            pfnEnumViews(xrInst, 1, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &vCount, views);
+            CONF_CHECK(oxrSh->eyeTrackActive == 1u);
+
             pfnDestroySc(atlasSc);
             pfnDestroySc(quadSc);
             pfnDestroySc(projSc);
@@ -817,10 +826,25 @@ int main(int argc, char** argv) {
         #undef CONF_CHECK
     }
 
+    const SfVrSharedGazeState* oxrAfter = runConformance
+        ? sfParseVrSharedGazeEnv(getenv("SF_VR_GAZE_ADDR"), static_cast<int>(getpid()))
+        : nullptr;
+
     pfnDestroySession(xrSess);
     pfnDestroyInst(xrInst);
     vkDestroyDevice(vkDev, nullptr);
     vkDestroyInstance(vkInst, nullptr);
     dlclose(dl);
+
+    if (runConformance) {
+        // Verify `-Wl,-z,nodelete` kept `gOxrSharedGaze` mapped across `dlclose` and `xrDestroyInstance`
+        // published `eyeTrackActive = 0` + `SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL`!
+        if (!oxrAfter || oxrAfter->magic != kSfVrSharedGazeMagic ||
+            oxrAfter->eyeTrackActive != 0u ||
+            (oxrAfter->flags & SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL) == 0u) {
+            std::fprintf(stderr, "CONFORMANCE FAIL: gOxrSharedGaze invalid or unneutralized after xrDestroyInstance + dlclose!\n");
+            return 1;
+        }
+    }
     return 0;
 }

@@ -11,8 +11,9 @@ All measurements below were captured directly on physical **Valve Steam Frame** 
 | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | `XR_KHR_vulkan_enable2` (`RGBA8_SRGB` multiview) | **`120.0 FPS / 0.1% reproj`** (`1728²` `1-Pass Fuse Crisp` + Hardware FDM, `5.80 ms` GPU, `3.27 W` GPU) & **`90.0 FPS / 0.0% reproj`** (`1728² → 3024²` In-Layer `Crisp`, `8.62 ms` GPU) |
 | `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `350u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
 | `885000` | ***Synth Riders*** | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `SRGB8_ALPHA8`) | **`120.1 FPS / 0 drops`** (`1920² → 3024²` Direct GLES `SGSR 1`) & **`90.1 FPS`** (`-2.54 W` / `-14%` headset power vs stock) |
-| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`) |
+| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`; `2160²` `1-Pass Fuse` + `Scene VRS 2×2` **`0.0% reproj`**, `-18.6%` GPU W) |
 | `846470` | ***Moss*** | Lepton Android (`arm64`) / Unreal Engine 4 | `VulkanRHI` + `XR_KHR_vulkan_enable` | **`90 FPS / 0 drops`** (`1920²/2160² → 3024² @ 90 Hz` vs `2160²` stock) |
+| `1003590` | ***Tetris Effect: Connected*** | Proton 11.0 (`ARM64` + FEX) / Unreal Engine 4.26 | Hybrid D3D11 $\to$ DXVK (`IVRCompositor_029` VR & SteamVR Theater) | **Theater `Balanced`:** `720p` + `SGSR 1` + `2×2` VRS @ **`90.0 FPS`** (`6.9–10.4 ms` GPU) · **VR `Balanced`:** `1440² → 2880² @ 80 Hz` Zero-Copy `SGSR 1` + `Scene VRS 4×4` |
 
 ---
 
@@ -67,3 +68,48 @@ Stock *Pistol Whip* on Steam Frame caps at `90 Hz`. Clearing `preferredRefreshRa
 | **Direct GLES `bRCAS` (`120 Hz`)** | **`1920² → 3024²` (`9.14 MP`)** | **`120 Hz`** | **`119.9 FPS` (`0`)** | **`4.97–5.16 W`** | **`17.59–18.33 W`** | **`-0.40 to -1.14 W`** |
 | **Battery Saver (`90 Hz` `SGSR 1`)** | **`1920² → 3024²` (`9.14 MP`)** | **`90 Hz`** | **`90.1 FPS` (`0`)** | **`4.45 W`** | **`16.19 W`** | **`-2.54 W` (`-14%`)** |
 | **Max Clarity `3408²` (`90 Hz`)** | **`1920² → 3408²` (`11.61 MP`)** | **`90 Hz`** | **`89.7 FPS` (`0`)** | **`4.92 W`** | **`17.07 W`** | **`-1.66 W` (`-9%`)** |
+
+---
+
+### D. Stereo Eye-Tracked VR Scene VRS (`VK_LAYER_SF_vr_scene_vrs`) — Proton OpenVR & Host OpenXR
+
+On Proton/Host OpenVR and Host OpenXR titles—where Valve's Lepton-only `Hardware FDM` layer is inert—**`Scene VRS`** (`Off` / `2×2 Bal` / `4×4 Perf`) injects Adreno 750 `8×8` `VK_KHR_fragment_shading_rate` maps directly into depth-backed 3D stereo eye passes (supporting separate per-eye passes, `2×W × H` Unreal Side-by-Side atlases with `r.ScreenPercentage` scaling, `VK_KHR_multiview` `0x3`, and Unity/DXVK D3D11 Single-Pass Instanced `layerCount=2` stereo arrays, with automatic `2×2` capping on `2×`/`4×` MSAA and fail-closed `app_owned_vrs` passthrough on titles like *Half-Life 2: VR Mod* whose `mobile.cfg` already enables native `hlvr_enable_foveated_rendering 1`).
+
+#### 1. High-Res `120 Hz` Ultra Clarity — *Beat Saber* (`620980`, Host OpenXR Unity `4× MSAA`)
+
+Stepping `render_px` up to **`2160²`** (`2592²` internal `4× MSAA` per eye = `13.44 MP` stereo at `120 Hz`, `+56%` pixel density over `1728²`) exceeds the `120 Hz` VSync deadline without Scene VRS (`32.47%` reprojection), while **`Scene VRS 2×2 Bal`** locks **`0.00%` reprojection** and cuts GPU power by **`-18.6%`**:
+
+| Configuration | Internal Stereo Target | Refresh | Real App FPS | Reprojection | `app_gpu` / True Busy | P95 Frame | GPU Power | Total `VPH` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2160²` `1-Pass Fuse Crisp`, `Scene VRS Off` | `2 × 2592²` (`4× MSAA`) | `120 Hz` | `120.8 FPS` | `32.47%` | `5.99 ms` / `3.91 ms` | `8.49 ms` | `3.11 W` | `18.28 W` |
+| **`2160²` `1-Pass Fuse Crisp` + `Scene VRS 2×2 Bal`** | **`2 × 2592²` (`4× MSAA`)** | **`120 Hz`** | **`120.8 FPS`** | **`0.00%`** | **`4.33 ms` / `3.22 ms`** | **`5.34 ms`** | **`2.53 W` (`-18.6%`)** | **`16.86 W` (`-1.42 W`)** |
+| `2496²` `1-Pass Fuse Crisp`, `Scene VRS Off` | `2 × 2996²` (`4× MSAA`) | `120 Hz` | `120.9 FPS` | `100.0%` | `8.05 ms` / `4.96 ms` | `8.86 ms` | `3.74 W` | `19.02 W` |
+| `2496²` `1-Pass Fuse Crisp` + `Scene VRS 2×2` | `2 × 2996²` (`4× MSAA`) | `120 Hz` | `120.9 FPS` | `90.13%` | `7.89 ms` / `4.12 ms` | `8.74 ms` | `3.01 W` (`-19.5%`) | `17.95 W` (`-1.07 W`) |
+
+#### 2. Fragment-Heavy Unreal Engine SBS & Unity URP — *Kayak VR: Mirage* (`1683340`) & *BONELAB* (`1592190`)
+
+| Title & Stereo Topology | Configuration | Real App FPS | `app_gpu` / True Busy | P50 Frame | $\Delta$ vs `Scene VRS Off` (`1-Pass Fuse`) |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| ***Kayak VR: Mirage* (`1683340`)** — UE4 Deferred `2663×1331` SBS Atlas (`OpenVR`) | Stock (`native`) | `27.81 FPS` | `34.08 ms` / `31.90 ms` | `36.30 ms` | *stock baseline* |
+| | `1728²` `1-Pass Fuse`, `Scene VRS Off` | `30.50 FPS` | `31.17 ms` / `28.94 ms` | `32.65 ms` | *`1-Pass Fuse` baseline* |
+| | `1728²` `1-Pass Fuse` + **`Scene VRS 2×2 Bal`** | **`37.78 FPS`** | **`25.45 ms` / `23.35 ms`** | **`26.61 ms`** | **`+23.9%` FPS, `-5.72 ms` (`-18.4%`) GPU** |
+| | `1728²` `1-Pass Fuse` + **`Scene VRS 4×4 Perf`** | **`41.01 FPS`** | **`23.48 ms` / `21.49 ms`** | **`24.68 ms`** | **`+34.5%` FPS (`+47.5%` vs Stock), `-7.69 ms` (`-24.7%`) GPU** |
+| ***BONELAB* (`1592190`)** — Unity URP `2 × 1902²` `4× MSAA` `layerCount=2` (`OpenXR`) | `1728²` `1-Pass Fuse`, `Scene VRS Off` *(3D cave)* | `18.98 FPS` | `52.40 ms` / `45.41 ms` | `55.49 ms` | *`1-Pass Fuse` baseline* |
+| | `1728²` `1-Pass Fuse` + **`Scene VRS 2×2`** *(auto-capped)* | **`21.29 FPS`** | **`46.36 ms` / `40.66 ms`** | **`44.35 ms`** | **`+12.2%` FPS, `-11.14 ms` (`-20.1%`) P50 GPU** |
+| ***Half-Life 2: VR Mod* (`658920`)** — Source `d1_canals_01` (`OpenVR`) | `1728²` `1-Pass Fuse` + `AlphaSS` + `watervrs` | **`90.25 FPS`** (`0.0%` reproj) | **`4.20 ms` / `3.69 ms`** | **`4.52 ms`** | Auto-detects `mobile.cfg` `hlvr_enable_foveated_rendering 1` (`app_owned_vrs`) & passes through cleanly (`1.20 W` GPU, `9.50 W` `VPH`) |
+
+---
+
+### E. Flat Theater `720p` Base + Eye-Tracked VRS + 1-Pass `fsharp_2d` Foveated Upscaling
+
+For flat desktop games played on SteamVR's virtual Theater screen (`valve.steam.desktopgame.<appid>[.layer1]`), `VK_LAYER_SF_vr_compositor` fuses **`Calm SGSR 1`** (+ Ridge FXAA) or **`Crisp`** RGB vector reconstruction directly into `vrcompositor`'s `120 Hz` `DrawOverlays` foveal pass (`fsharp_2d_*.spv`, gated by an independent fail-closed `theater_compositor_lease.bin` that revokes immediately when the SteamVR Dashboard opens) while `VK_LAYER_SF_vr_flat_vrs` shades peripheral 3D passes at `2×1`/`2×2`:
+
+| *Portal 2* (`620`, `sp_a2_bridge_intro`, `4× MSAA`) | Swapchain | Present FPS | Game GPU | `1×1` / `2×2` VRS | GPU Power | Total `VPH` |
+| :--- | :---: | ---: | ---: | :---: | ---: | ---: |
+| `1080p` Cinema + Foveated VRS (`Stock` overlay filter) | `1920 × 1080` | `120.0 FPS` | `4.68 ms` | `10.2%` / `89.8%` | `3.79 W` | `17.00 W` |
+| `720p` Unfoveated (`Observe`, `100% 1×1`) | `1280 × 720` | `120.0 FPS` | `2.89 ms` | `100%` / `0%` | `3.08 W` | `15.50 W` |
+| **`720p` Perf + Foveated VRS + 1-Pass `Crisp` Upscaler** | **`1280 × 720`** | **`120.1 FPS`** | **`2.41 ms` (`-48.5%` vs `1080p`)** | **`10.2%` / `89.8%`** | **`2.64 W` (`-30.3%`)** | **`14.49 W` (`-2.51 W`)** |
+
+*Curated Theater Preset (`1003590` **Tetris Effect: Connected** — `tetris_flat_bal`):* For titles without an in-game resolution dropdown (only an internal UE4 `Render Size` slider that pre-stretches into the window swapchain), setting SRL `Window res = 720p (Perf)` (`1280 × 720`) + `100%` in-game Render Size + `1-Pass SGSR 1 (Med)` + `2×2` VRS @ `90 FPS` feeds raw un-blurred `720p` texels directly into `vrcompositor`'s `120 Hz` `fsharp_2d` reconstruction pass (`89.94–90.06 FPS`, `6.92–10.41 ms` GPU).
+
+

@@ -4,13 +4,16 @@
 #include <cstring>
 #include <vector>
 
+#include "core/config_schema.h"
 #include "core/flat_config.h"
 #include "core/flat_vrs.h"
 #include "core/gaze_filter.h"
 #include "core/theater_geometry.h"
 #include "core/theater_session.h"
 #include "core/trusted_gaze.h"
+#include "core/vr_scene_vrs.h"
 #include "openvr_min.h"
+#include "sf_vr_shared_gaze.h"
 
 static int gFails = 0;
 #define CHECK(cond)                                                                      \
@@ -484,6 +487,70 @@ int main() {
         CHECK(gf.active && gf.blinkHoldFrames == 18);
         gf.invalidateImmediate();
         CHECK(!gf.active && !gf.hwValid && gf.blinkHoldFrames == 0);
+    }
+
+    // 9. Stereo VR Scene VRS tile generation (Per-Eye, Side-by-Side Atlas, Multiview Union) & `scenevrs=` schema
+    {
+        SfLiveConfig lcfg{};
+        sfParseLiveIniBuffer("scenevrs=2\n", lcfg, false, true);
+        CHECK(lcfg.sceneVrs == 2 && (lcfg.seenMask & SF_SEEN_SCENEVRS) != 0u);
+        sfParseLiveIniBuffer("scenevrs=99\n", lcfg, false, true);
+        CHECK(lcfg.sceneVrs == 2);
+        sfParseLiveIniBuffer("scenevrs=-3\n", lcfg, false, true);
+        CHECK(lcfg.sceneVrs == 0);
+
+        const uint32_t eyeW = 1728u, eyeH = 1728u;
+        const uint32_t rtW = eyeW / 8u, rtH = eyeH / 8u;  // 216 x 216 tiles
+        std::vector<uint8_t> mapL(rtW * rtH, 0xFFu);
+        std::vector<uint8_t> mapR(rtW * rtH, 0xFFu);
+        SfFlatVrsMapStats stL{}, stR{};
+        sfVrSceneVrsGenerateEyeMap(mapL.data(), eyeW, eyeH, 0.25f, 0.50f, 0.20f, 0.36f, 4u, true, &stL);
+        sfVrSceneVrsGenerateEyeMap(mapR.data(), eyeW, eyeH, 0.75f, 0.50f, 0.20f, 0.36f, 4u, true, &stR);
+        CHECK(stL.tiles1x1 > 0u && stL.tiles2x2 > 0u && stL.tiles4x4 > 0u);
+        CHECK(stL.tiles1x1 == stR.tiles1x1 && stL.tiles4x4 == stR.tiles4x4);
+        CHECK(mapL[108u * rtW + 54u] == 0x00u);   // Left gaze (0.25, 0.50) -> 1x1
+        CHECK(mapL[108u * rtW + 162u] == 0x0Au);  // Left periphery (0.75, 0.50) -> 4x4
+        CHECK(mapR[108u * rtW + 162u] == 0x00u);  // Right gaze (0.75, 0.50) -> 1x1
+        CHECK(mapR[108u * rtW + 54u] == 0x0Au);   // Right periphery (0.25, 0.50) -> 4x4
+
+        // 2x2 Balanced mode (`maxFrag = 2`) emits directional 2x1 / 1x2 mid-band and 2x2 outer (zero 4x4)
+        SfFlatVrsMapStats stBal{};
+        sfVrSceneVrsGenerateEyeMap(mapL.data(), eyeW, eyeH, 0.50f, 0.50f, 0.20f, 0.36f, 2u, true, &stBal);
+        CHECK(stBal.tiles1x1 > 0u && stBal.tiles2x2 > 0u && stBal.tiles4x4 == 0u);
+        CHECK(mapL[108u * rtW + (108u + 60u)] == 0x04u);  // Horizontal mid-band -> 2x1 (`0x04`)
+        CHECK(mapL[(108u + 60u) * rtW + 108u] == 0x01u);  // Vertical mid-band   -> 1x2 (`0x01`)
+
+        // Side-by-Side (`3456 x 1728`) stereo atlas
+        const uint32_t sbsW = eyeW * 2u;
+        const uint32_t sbsRtW = sbsW / 8u;  // 432 tiles wide
+        std::vector<uint8_t> mapSbs(sbsRtW * rtH, 0xFFu);
+        SfFlatVrsMapStats stSbs{};
+        sfVrSceneVrsGenerateSbsMap(mapSbs.data(), sbsW, eyeH, 0.25f, 0.50f, 0.75f, 0.50f, 0.20f, 0.36f, 4u, true, &stSbs);
+        CHECK(mapSbs[108u * sbsRtW + 54u] == 0x00u);            // Left half gaze -> 1x1
+        CHECK(mapSbs[108u * sbsRtW + 162u] == 0x0Au);           // Left half periphery -> 4x4
+        CHECK(mapSbs[108u * sbsRtW + (216u + 162u)] == 0x00u);  // Right half gaze -> 1x1
+        CHECK(mapSbs[108u * sbsRtW + (216u + 54u)] == 0x0Au);   // Right half periphery -> 4x4
+        CHECK(stSbs.tiles1x1 == stR.tiles1x1 * 2u);
+
+        // Multiview (`viewMask = 0x3`) conservative stereo union `min(rateL, rateR)`
+        std::vector<uint8_t> mapUnion(rtW * rtH, 0xFFu);
+        SfFlatVrsMapStats stU{};
+        sfVrSceneVrsGenerateStereoUnionMap(mapUnion.data(), eyeW, eyeH, 0.25f, 0.50f, 0.75f, 0.50f, 0.20f, 0.36f, 4u, true, &stU);
+        CHECK(mapUnion[108u * rtW + 54u] == 0x00u);   // Left eye fovea protected at 1x1!
+        CHECK(mapUnion[108u * rtW + 162u] == 0x00u);  // Right eye fovea ALSO protected at 1x1!
+        CHECK(mapUnion[4u * rtW + 4u] == 0x0Au);      // Far top-left corner outside both eyes -> 4x4!
+        CHECK(stU.tiles1x1 > stR.tiles1x1);
+
+        // PID-guarded SF_VR_GAZE_ADDR formatting & parsing: rejects unprefixed or foreign-PID addresses BEFORE deref!
+        SfVrSharedGazeState sh{};
+        sh.magic = kSfVrSharedGazeMagic;
+        char envBuf[48] = {};
+        sfFormatVrSharedGazeEnv(envBuf, 4242, &sh);
+        CHECK(sfParseVrSharedGazeEnv(envBuf, 4242) == &sh);
+        CHECK(sfParseVrSharedGazeEnv(envBuf, 4243) == nullptr);
+        // Unmapped address `0xdeadbeef0` under a foreign PID MUST return nullptr without dereferencing `0xdeadbeef0`!
+        CHECK(sfParseVrSharedGazeEnv("999999:0xdeadbeef0", 4242) == nullptr);
+        CHECK(sfParseVrSharedGazeEnv("0xdeadbeef0", 4242) == nullptr);
     }
 
     if (gFails == 0) {

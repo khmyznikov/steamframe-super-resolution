@@ -45,6 +45,7 @@ REQ_FILES=(
   "$BUILD_DIR/VkLayer_SF_vr_compositor.json"
   "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so"
   "$BUILD_DIR/VkLayer_SF_vr_flat_vrs.json"
+  "$BUILD_DIR/VkLayer_SF_vr_scene_vrs.json"
 )
 for f in "${REQ_FILES[@]}"; do
   if [ ! -f "$f" ]; then
@@ -114,6 +115,7 @@ install -m 0755 "$BUILD_DIR/libVkLayer_SF_vr_compositor.so" "$PKG_DIR/layers/lib
 install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_compositor.json" "$PKG_DIR/layers/VkLayer_SF_vr_compositor.json"
 install -m 0755 "$BUILD_DIR/libVkLayer_SF_vr_flat_vrs.so" "$PKG_DIR/layers/libVkLayer_SF_vr_flat_vrs.so"
 install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_flat_vrs.json" "$PKG_DIR/layers/VkLayer_SF_vr_flat_vrs.json"
+install -m 0644 "$BUILD_DIR/VkLayer_SF_vr_scene_vrs.json" "$PKG_DIR/layers/VkLayer_SF_vr_scene_vrs.json"
 
 # Strip debug symbol tables if llvm-strip / aarch64 strip is available (keeps dynamic .dynsym intact)
 STRIP_TOOL=""
@@ -219,6 +221,7 @@ rm -f \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_msrtss.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_compositor.json" \
   "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_flat_vrs.json" \
+  "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_scene_vrs.json" \
   "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
   "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
   "$APP_DIR/start-srl.desktop" \
@@ -384,6 +387,7 @@ atomic_install "\$SRC_ROOT/layers/libVkLayer_SF_vr_compositor.so" "\$PREFIX/laye
 atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_compositor.json" "\$PREFIX/layers/VkLayer_SF_vr_compositor.json" 0644
 atomic_install "\$SRC_ROOT/layers/libVkLayer_SF_vr_flat_vrs.so" "\$PREFIX/layers/libVkLayer_SF_vr_flat_vrs.so" 0755
 atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_flat_vrs.json" "\$PREFIX/layers/VkLayer_SF_vr_flat_vrs.json" 0644
+atomic_install "\$SRC_ROOT/layers/VkLayer_SF_vr_scene_vrs.json" "\$PREFIX/layers/VkLayer_SF_vr_scene_vrs.json" 0644
 
 # Pre-stage shared runtime copies immediately
 atomic_install "\$PREFIX/layers/libsf_vr_openvr_upscale.so" "\$SHARED_DIR/libsf_vr_openvr_upscale.so" 0755

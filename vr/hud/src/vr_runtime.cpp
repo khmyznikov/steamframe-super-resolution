@@ -246,6 +246,7 @@ bool OpenVrRuntime::init(ovr::EVRApplicationType type, std::string& err) {
     SLOT(overlay, kIVROverlayMethods, ShowOverlay);
     SLOT(overlay, kIVROverlayMethods, HideOverlay);
     SLOT(overlay, kIVROverlayMethods, IsOverlayVisible);
+    SLOT(overlay, kIVROverlayMethods, IsDashboardVisible);
     SLOT(overlay, kIVROverlayMethods, PollNextOverlayEvent);
     SLOT(overlay, kIVROverlayMethods, GetOverlayErrorNameFromEnum);
     SLOT(apps, kIVRApplicationsMethods, AddApplicationManifest);
@@ -530,14 +531,17 @@ bool OpenVrRuntime::syncEyeTrackingLog(uint64_t nowMonoNs) {
 }
 
 bool OpenVrRuntime::sampleTrustedEyeGaze(TrustedGazeObservation& out) {
-    return sampleTrustedEyeGazeInternal(out, /*allowLearning=*/true);
+    return sampleTrustedEyeGazeInternal(out, /*forTheaterScreen=*/false, /*allowLearning=*/false);
 }
 
-bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool allowLearning) {
+bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool forTheaterScreen, bool allowLearning) {
     out = TrustedGazeObservation{};
     if (!initialized_) {
         out.forceNeutral = true;
         return false;
+    }
+    if (!forTheaterScreen || hudTabVisible_) {
+        allowLearning = false;
     }
 
     const uint64_t nowNs    = rtMonoNs();
@@ -566,7 +570,7 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
     // Primary Trusted Authority path: `/dev/shm/eye-server.mmap` + exact closed-form `ApplyUsercal` inversion!
     if (haveTransforms && ensureEyeServerMmap(nowNs)) {
         out.independentRaw = true;
-        out.calibEpoch = passiveEyeCalib_.calibEpoch;
+        out.calibEpoch = forTheaterScreen ? passiveEyeCalib_.calibEpoch : 1u;
 
         SfRawEyeServerSample raw{};
         uint64_t sensorAgeNs = 0ULL;
@@ -614,14 +618,17 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
         std::memcpy(out.usercalRotL, eyeLogState_.live.eye[0].rotDeg, sizeof(out.usercalRotL));
         std::memcpy(out.usercalRotR, eyeLogState_.live.eye[1].rotDeg, sizeof(out.usercalRotR));
 
+        TrustedGazeObservation& heldObs = forTheaterScreen ? lastValidTrustedObs_ : lastValidVrObs_;
+        uint64_t& heldBlinkNs = forTheaterScreen ? lastValidBlinkHoldNs_ : lastValidVrBlinkHoldNs_;
+
         // Hold output across 2 sensor exposures right after a >1 deg Usercal solve jump so any 1-frame async
         // thread handoff inside `eyetracking` (`0x10dec8`) never causes a transient twitch!
         if (isNewSeq && eyeLogState_.solveHoldFrames > 0u) {
             --eyeLogState_.solveHoldFrames;
-            if (lastValidTrustedObs_.valid) {
-                out = lastValidTrustedObs_;
+            if (heldObs.valid) {
+                out = heldObs;
                 out.sampleMonoNs = raw.sampleMonoNs;
-                out.calibEpoch = passiveEyeCalib_.calibEpoch;
+                out.calibEpoch = forTheaterScreen ? passiveEyeCalib_.calibEpoch : 1u;
                 out.usercalSolves = eyeLogState_.live.solveCount;
                 out.usercalClickRmsDeg = eyeLogState_.live.clickRmsDeg;
                 std::memcpy(out.usercalRotL, eyeLogState_.live.eye[0].rotDeg, sizeof(out.usercalRotL));
@@ -652,12 +659,13 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
                 : 0.006f;
         }
 
-        const float knownDepthM = (allowLearning && lastTheaterDistNs_ != 0ULL && nowNs >= lastTheaterDistNs_ &&
-                                   (nowNs - lastTheaterDistNs_) <= 250000000ULL)
+        const float knownDepthM = (forTheaterScreen && allowLearning && lastTheaterDistNs_ != 0ULL &&
+                                   nowNs >= lastTheaterDistNs_ && (nowNs - lastTheaterDistNs_) <= 250000000ULL)
                                       ? lastTheaterDistM_
                                       : 0.0f;
-        passiveEyeCalib_.ingestSample(raw, poseAtExp, cachedIpdM_, knownDepthM, timingSkewSec, allowLearning);
-        out.calibEpoch = passiveEyeCalib_.calibEpoch;
+        passiveEyeCalib_.ingestSample(raw, poseAtExp, cachedIpdM_, knownDepthM, timingSkewSec,
+                                      forTheaterScreen && allowLearning);
+        out.calibEpoch = forTheaterScreen ? passiveEyeCalib_.calibEpoch : 1u;
         out.sampleMonoNs = raw.sampleMonoNs;
 
         const bool leftOk  = (raw.validWeight[0] >= 0.55f);
@@ -665,10 +673,10 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
         if (!leftOk && !rightOk) {
             // Natural human blink hold (~160 ms) ONLY while `/dev/shm/eye-server.mmap` is actively streaming (`snapOk`):
             // keeps foveal ring steady across brief blinks without lingering when HMD comes off!
-            if (lastValidTrustedObs_.valid && lastValidBlinkHoldNs_ != 0ULL &&
-                nowNs >= lastValidBlinkHoldNs_ && (nowNs - lastValidBlinkHoldNs_) <= 160000000ULL) {
-                out = lastValidTrustedObs_;
-                out.calibEpoch = passiveEyeCalib_.calibEpoch;
+            if (heldObs.valid && heldBlinkNs != 0ULL &&
+                nowNs >= heldBlinkNs && (nowNs - heldBlinkNs) <= 160000000ULL) {
+                out = heldObs;
+                out.calibEpoch = forTheaterScreen ? passiveEyeCalib_.calibEpoch : 1u;
                 return true;
             }
             out.valid = false;
@@ -678,26 +686,55 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
             return false;
         }
 
-        // Evaluate calibrated per-eye rays (preserving exact per-eye vergence depth at [0.25m..inf))
-        if (leftOk && rightOk) {
-            passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
-            passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
-        } else if (leftOk && passiveEyeCalib_.diffInitialized) {
-            passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
-            std::memcpy(out.headDir[1], out.headDir[0], sizeof(out.headDir[1]));
-            out.headDir[1][0] -= (cachedIpdM_ / 2.5f);
-            (void)sfNormalize3(out.headDir[1]);
-        } else if (rightOk && passiveEyeCalib_.diffInitialized) {
-            passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
-            std::memcpy(out.headDir[0], out.headDir[1], sizeof(out.headDir[0]));
-            out.headDir[0][0] += (cachedIpdM_ / 2.5f);
-            (void)sfNormalize3(out.headDir[0]);
+        if (forTheaterScreen) {
+            // Evaluate Theater screen calibrated per-eye rays (with passive VOR + known-depth kappa refinement)
+            if (leftOk && rightOk) {
+                passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
+                passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
+            } else if (leftOk && passiveEyeCalib_.diffInitialized) {
+                passiveEyeCalib_.transformEyeRay(0, raw.rawDir[0], out.headDir[0]);
+                std::memcpy(out.headDir[1], out.headDir[0], sizeof(out.headDir[1]));
+                out.headDir[1][0] -= (cachedIpdM_ / 2.5f);
+                (void)sfNormalize3(out.headDir[1]);
+            } else if (rightOk && passiveEyeCalib_.diffInitialized) {
+                passiveEyeCalib_.transformEyeRay(1, raw.rawDir[1], out.headDir[1]);
+                std::memcpy(out.headDir[0], out.headDir[1], sizeof(out.headDir[0]));
+                out.headDir[0][0] += (cachedIpdM_ / 2.5f);
+                (void)sfNormalize3(out.headDir[0]);
+            } else {
+                out.valid = false;
+                out.forceNeutral = true;
+                out.confidencePct = 0u;
+                out.protectionMarginDeg = 12.0f;
+                return false;
+            }
         } else {
-            out.valid = false;
-            out.forceNeutral = true;
-            out.confidencePct = 0u;
-            out.protectionMarginDeg = 12.0f;
-            return false;
+            // 3D VR Scene path: strictly decoupled from Theater `passiveEyeCalib_.x[0..3]` so neither 3D near/far
+            // vergence nor Dashboard HUD clicks can ever drift VR gaze or inflate VR ROI margins!
+            float vrPrior[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (eyeLogState_.hasCleanMedian) {
+                vrPrior[0] = eyeLogState_.medianAlphaRad;
+                vrPrior[1] = eyeLogState_.medianBetaRad;
+            }
+            auto evalVrRay = [&](const float rDir[3], float outDir[3]) {
+                const float invNegZ = (-rDir[2] > 0.10f) ? (1.0f / (-rDir[2])) : 1.0f;
+                SfPassiveEyeCalibrator::evalForwardRay(vrPrior, 0.0f, 0.0f, 0.0f,
+                                                       rDir[0] * invNegZ, rDir[1] * invNegZ, outDir);
+            };
+            if (leftOk && rightOk) {
+                evalVrRay(raw.rawDir[0], out.headDir[0]);
+                evalVrRay(raw.rawDir[1], out.headDir[1]);
+            } else if (leftOk) {
+                evalVrRay(raw.rawDir[0], out.headDir[0]);
+                std::memcpy(out.headDir[1], out.headDir[0], sizeof(out.headDir[1]));
+                out.headDir[1][0] -= (cachedIpdM_ / 2.5f);
+                (void)sfNormalize3(out.headDir[1]);
+            } else {
+                evalVrRay(raw.rawDir[1], out.headDir[1]);
+                std::memcpy(out.headDir[0], out.headDir[1], sizeof(out.headDir[0]));
+                out.headDir[0][0] += (cachedIpdM_ / 2.5f);
+                (void)sfNormalize3(out.headDir[0]);
+            }
         }
 
         float ndc[2][2]{};
@@ -737,11 +774,16 @@ bool OpenVrRuntime::sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bo
 
         out.leftNdc[0]  = ndc[0][0]; out.leftNdc[1]  = ndc[0][1];
         out.rightNdc[0] = ndc[1][0]; out.rightNdc[1] = ndc[1][1];
-        out.protectionMarginDeg = passiveEyeCalib_.protectionMarginDeg() + ((leftOk && rightOk) ? 0.0f : 1.5f);
-        out.confidencePct = passiveEyeCalib_.confidencePercent();
+        if (forTheaterScreen) {
+            out.protectionMarginDeg = passiveEyeCalib_.protectionMarginDeg() + ((leftOk && rightOk) ? 0.0f : 1.5f);
+            out.confidencePct = passiveEyeCalib_.confidencePercent();
+        } else {
+            out.protectionMarginDeg = (leftOk && rightOk) ? 1.0f : 2.5f;
+            out.confidencePct = (leftOk && rightOk) ? 95u : 75u;
+        }
         out.valid = true;
-        lastValidTrustedObs_ = out;
-        lastValidBlinkHoldNs_ = nowNs;
+        heldObs = out;
+        heldBlinkNs = nowNs;
         return true;
     }
 
@@ -849,7 +891,7 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
         // toggling settings on the SRL Dashboard tab (`allowLearning = false`), so returning to the game
         // resumes immediately with ZERO spurious `calib_epoch` / `protection_margin` resets!
         TrustedGazeObservation warmObs{};
-        (void)sampleTrustedEyeGazeInternal(warmObs, /*allowLearning=*/false);
+        (void)sampleTrustedEyeGazeInternal(warmObs, /*forTheaterScreen=*/true, /*allowLearning=*/false);
         if (cachedTheaterHandle_ != 0 || basisValid_) {
             invalidateTheaterCalibration();
         }
@@ -858,6 +900,27 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     out.overlayVisible = true;
     out.overlayAppId = appid;
     out.overlayKey = chosenKey;
+    if (fn.GetOverlayTextureSize) {
+        uint32_t tw = 0u, th = 0u;
+        if (fn.GetOverlayTextureSize(ov, &tw, &th) == ovr::VROverlayError_None) {
+            out.overlayTexW = tw;
+            out.overlayTexH = th;
+        }
+    }
+    ovr::VROverlayHandle_t ovLayer1 = 0;
+    {
+        std::string l1Key = chosenKey + ".layer1";
+        if (fn.FindOverlay(l1Key.c_str(), &ovLayer1) == ovr::VROverlayError_None && ovLayer1 != 0) {
+            out.layer1Visible = fn.IsOverlayVisible(ovLayer1);
+            if (fn.GetOverlayTextureSize) {
+                uint32_t lw = 0u, lh = 0u;
+                if (fn.GetOverlayTextureSize(ovLayer1, &lw, &lh) == ovr::VROverlayError_None) {
+                    out.layer1TexW = lw;
+                    out.layer1TexH = lh;
+                }
+            }
+        }
+    }
 
     const bool handleChanged = (ov != cachedTheaterHandle_ || chosenKey != cachedTheaterKey_);
     if (handleChanged) {
@@ -871,7 +934,7 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     // 2. Sample Trusted Gaze Authority (`PROT_READ` `/dev/shm/eye-server.mmap` + `sfUndoValveUsercal` + passive calibrator),
     //    which also records the current HMD standing pose into `poseRing_`.
     TrustedGazeObservation obs{};
-    const bool gazeOk = sampleTrustedEyeGazeInternal(obs, /*allowLearning=*/true);
+    const bool gazeOk = sampleTrustedEyeGazeInternal(obs, /*forTheaterScreen=*/true, /*allowLearning=*/true);
     out.independentRaw      = obs.independentRaw;
     out.calibEpoch          = obs.calibEpoch;
     out.usercalSolves       = obs.usercalSolves;
@@ -1231,18 +1294,30 @@ bool OpenVrRuntime::sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& o
     out.contentRect[3] = 1.0f;
     if (fn.GetOverlayTextureBounds) {
         ovr::VRTextureBounds_t b{};
+        bool haveSubrect = false;
         if (fn.GetOverlayTextureBounds(ov, &b) == ovr::VROverlayError_None) {
             float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
             float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
-            if (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
-                (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
-                 std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f)) {
-                if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
-                                             out.gazeGameUV[0], out.gazeGameUV[1],
-                                             out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
-                    out.mappingValid = false;
-                    return false;
-                }
+            haveSubrect = (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                           (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                            std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f));
+        }
+        if (!haveSubrect && out.layer1Visible && ovLayer1 != 0 &&
+            fn.GetOverlayTextureBounds(ovLayer1, &b) == ovr::VROverlayError_None) {
+            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+            haveSubrect = (u1 - u0 > 0.05f && v1 - v0 > 0.05f &&
+                           (std::fabs(u0) > 1e-3f || std::fabs(v0) > 1e-3f ||
+                            std::fabs(u1 - 1.0f) > 1e-3f || std::fabs(v1 - 1.0f) > 1e-3f));
+        }
+        if (haveSubrect) {
+            float u0 = std::min(b.uMin, b.uMax), u1 = std::max(b.uMin, b.uMax);
+            float v0 = std::min(b.vMin, b.vMax), v1 = std::max(b.vMin, b.vMax);
+            if (!sfMapSubrectScreenBasis(u0, v0, u1, v1,
+                                         out.gazeGameUV[0], out.gazeGameUV[1],
+                                         out.screenOrigin, out.screenAxisU, out.screenAxisV)) {
+                out.mappingValid = false;
+                return false;
             }
         }
     }

@@ -187,13 +187,20 @@ static void testLiveConfig() {
     CHECK_EQ(reloaded.extra.size(), 6u);
     CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n") != std::string::npos);
 
-    CHECK_EQ(kCuratedPresetCount, 6);
+    CHECK_EQ(kCuratedPresetCount, 7);
     for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
     CHECK(curatedPresetsForApp(0).empty());
     CHECK(curatedPresetsForApp(438100).empty());
     CHECK_EQ(curatedPresetsForApp(658920).size(), size_t(3));
     CHECK_EQ(curatedPresetsForApp(1079800).size(), size_t(2));
     CHECK_EQ(curatedPresetsForApp(885000).size(), size_t(1));
+    CHECK_EQ(curatedPresetsForApp(1003590).size(), size_t(1));
+    CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->id), std::string("tetris_vr_bal"));
+    CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->mode), std::string("sgsr1"));
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->renderPx, 1440);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->targetPx, 2880);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->hz, 80);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->scenevrs, 2);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->hz, 120);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->renderPx, 1920);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->targetPx, 3024);
@@ -202,6 +209,19 @@ static void testLiveConfig() {
     CHECK_EQ(curatedPresetsForApp(1079800)[0]->fdm, 1);
     CHECK_EQ(curatedPresetsForApp(1079800)[1]->hz, 90);
     CHECK_EQ(curatedPresetsForApp(1079800)[1]->fdm, 0);
+
+    CHECK_EQ(kCuratedFlatPresetCount, 1);
+    CHECK(curatedFlatPresetsForApp(0).empty());
+    CHECK(curatedFlatPresetsForApp(1544360).empty());
+    CHECK_EQ(curatedFlatPresetsForApp(1003590).size(), size_t(1));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->id), std::string("tetris_flat_bal"));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->name), std::string("Balanced"));
+    CHECK_EQ(std::string(curatedFlatPresetsForApp(1003590)[0]->flatRes), std::string("Default"));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->fpsLimit, 90u);
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->upscale, uint8_t(SF_THEATER_UPSCALE_CALM));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->sharpTier, uint8_t(1));
+    CHECK_EQ(curatedFlatPresetsForApp(1003590)[0]->maxFragment, uint8_t(2));
+    CHECK_NEAR(curatedFlatPresetsForApp(1003590)[0]->foveaDeg, 13.0f, 1e-4);
 }
 
 static void testDiscovery() {
@@ -726,6 +746,15 @@ struct FakeLaunchOptions : LaunchOptionsClient {
         verified = r;
         return true;
     }
+    int minimizedCount = 0;
+    uint32_t lastMinimizedAppId = 0;
+    bool lastMinimizedFlat = false;
+    bool minimizeDashboard(uint32_t appid, bool isFlatTheater, std::string&) override {
+        ++minimizedCount;
+        lastMinimizedAppId = appid;
+        lastMinimizedFlat = isFlatTheater;
+        return true;
+    }
 };
 
 static Rect findWidget(const Ui& ui, const std::string& id) {
@@ -814,7 +843,8 @@ static void testHudApp() {
     CHECK(d.click("preset.0"));
     CHECK(!fileExists(p.liveHost(885000)));
     CHECK(vr.settings.empty());
-    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
+    CHECK(findWidget(ui, "game.enable.info").w > 0);
     CHECK(d.click("next.target.1"));
     CHECK(vr.settings.empty());
     CHECK(d.click("next.hz.0"));
@@ -846,28 +876,28 @@ static void testHudApp() {
     resetLive.setExtra("eyetrack", "0");
     app.setLive(resetLive, true);
 
-    // Mode / A/B / Split HUD live under the Advanced settings toggle on curated titles.
+    // Upscale mode is surfaced directly on the main card even on curated titles; Eye track & Eye-track debug live under Advanced.
     d.frame();
-    CHECK(findWidget(ui, "live.mode.1").w <= 0);
+    CHECK(findWidget(ui, "live.mode.1").w > 0);
+    CHECK(findWidget(ui, "live.hud").w <= 0);
     CHECK(d.click("live.advanced"));
     CHECK(app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
+    CHECK(findWidget(ui, "live.ab.0").w <= 0);  // Historical A/B compare removed!
     CHECK(d.click("live.mode.2"));  // bRCAS (index 2)
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("fgpu"));
     d.frame();
     CHECK(findWidget(ui, "live.compfuse").w <= 0);  // bRCAS runs in-layer only -> 1-Pass Fuse hidden!
-    CHECK(d.click("live.ab.1"));
     CHECK(d.click("live.hud"));
     live = parseLiveIni(slurp(p.liveHost(885000)));
-    CHECK_EQ(live.mode, std::string("fgpu_split"));
-    CHECK_EQ(live.compare, std::string("catmull"));
+    CHECK_EQ(live.mode, std::string("fgpu"));
     CHECK_EQ(live.hud, 1);
     CHECK_EQ(app.matchingPreset(), -1);
-    CHECK(d.click("live.mode.1"));  // Crisp (index 1) keeps the A/B split -> crisp_split!
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
-    CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0) keeps the A/B split -> sgsr1_split
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
-    // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Gaze AlphaSS, Zero-Copy, CPU Affinity, and Boost!
+    CHECK(d.click("live.mode.1"));  // Crisp (index 1)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
+    CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
+    // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Foliage AA, Zero-copy, CPU affinity, and Boost!
     d.frame();
     CHECK(findWidget(ui, "live.mode.3").w <= 0);
     CHECK(findWidget(ui, "live.mode.4").w <= 0);
@@ -877,12 +907,21 @@ static void testHudApp() {
     CHECK(findWidget(ui, "game.boost.0").w <= 0);
     CHECK(findWidget(ui, "live.sharpness.info").w > 0);
     CHECK(findWidget(ui, "live.mode.info").w > 0);
-    CHECK(findWidget(ui, "live.compfuse.info").w > 0);
-    CHECK(d.click("live.mode.1"));  // switch back to crisp_split, then turn A/B off -> crisp!
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
-    CHECK(d.click("live.ab.0"));
+    CHECK(findWidget(ui, "live.hud.info").w > 0);
+    // Eye track & Eye-track debug sit side by side on the exact same horizontal lane!
+    CHECK(std::fabs(findWidget(ui, "live.eyetrack").cy() - findWidget(ui, "live.hud").cy()) < 4.0f);
+    CHECK(d.click("live.mode.1"));  // Crisp
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
+    CHECK(d.click("live.hud"));     // Toggle Eye-track debug circle back OFF
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).hud, 0);
     CHECK(d.click("live.eyetrack"));
+    // Scroll down (+scroll) while Advanced is open so the grouped Display res + 1-Pass Fuse row is visible
+    d.in.x = 800.0f;
+    d.in.y = 500.0f;
+    d.in.inside = true;
+    d.in.scroll = 180.0f;
+    for (int i = 0; i < 30; ++i) d.frame();
+    CHECK(findWidget(ui, "live.compfuse.info").w > 0);
     CHECK(d.click("live.compfuse"));  // 1-Pass Fuse ON on Crisp -> passthru + compfuse=1 + compalgo=crisp!
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.mode, std::string("passthru"));
@@ -890,14 +929,26 @@ static void testHudApp() {
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 1);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 1);
     d.frame();
-    CHECK(findWidget(ui, "live.roi").w <= 0);  // ROI hidden while 1-Pass Fuse uses SteamVR's compositor mesh!
-    CHECK(findWidget(ui, "live.ab.0").w <= 0); // A/B hidden in 1-Pass Fuse!
+    CHECK(findWidget(ui, "live.roi").w <= 0);  // Foveal size hidden while 1-Pass Fuse uses SteamVR's lens mesh!
+    CHECK(findWidget(ui, "live.hud").w > 0);   // Eye-track debug toggle stays cleanly accessible in 1-Pass Fuse too!
+    // While 1-Pass Fuse (`passthru`) overrides Display res, `next.target` ignores clicks while `next.hz` stays active!
+    const int prevRes885 = vr.settings["steam.app.885000/resolutionOverride"];
+    CHECK(d.click("next.target.3"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], prevRes885);
+    CHECK(d.click("next.hz.3"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse OFF -> back to 2-Pass In-Layer crisp!
+    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse OFF -> back to 2-Pass In-Layer crisp & Display res re-enabled!
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.mode, std::string("crisp"));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 0);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 0);
+    d.in.x = 800.0f;
+    d.in.y = 500.0f;
+    d.in.inside = true;
+    d.in.scroll = -260.0f;
+    for (int i = 0; i < 30; ++i) d.frame();
     CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.advanced"));
@@ -907,6 +958,10 @@ static void testHudApp() {
     d.frame();
     CHECK(findWidget(ui, "next.render.info").w > 0);
     CHECK(findWidget(ui, "next.target.info").w > 0);
+    CHECK(findWidget(ui, "next.hz.info").w > 0);
+    // 1-Pass Fuse is always visible on the exact same row as Display res even when Advanced is closed!
+    CHECK(findWidget(ui, "live.compfuse").w > 0);
+    CHECK(std::fabs(findWidget(ui, "live.compfuse").cy() - findWidget(ui, "next.target.0").cy()) < 4.0f);
     CHECK(findWidget(ui, "game.fdm").w > 0);
     CHECK(findWidget(ui, "game.fdm.info").w > 0);
     CHECK(findWidget(ui, "game.affinity").w <= 0);
@@ -987,10 +1042,10 @@ static void testHudApp() {
     d.frame();
     CHECK(findWidget(ui, "preset.0").w <= 0);
     CHECK(findWidget(ui, "live.mode.1").w > 0);  // Mode surfaced without Advanced on uncurated titles!
-    CHECK(d.click("live.mode.1"));               // Blocked while Upscaler OFF!
+    CHECK(d.click("live.mode.1"));               // Blocked while Enable upscale is OFF!
     CHECK(!fileExists(p.liveHost(450390)));
-    CHECK(app.status().text.find("Turn Upscaler ON first") != std::string::npos);
-    CHECK(d.click("next.target.3"));             // Blocked while Upscaler OFF!
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
+    CHECK(d.click("next.target.3"));             // Blocked while Enable upscale is OFF!
     CHECK(vr.settings.find("steam.app.450390/resolutionOverride") == vr.settings.end());
 
     CHECK(d.click("game.enable"));
@@ -1007,7 +1062,18 @@ static void testHudApp() {
     CHECK(lo.opts[450390].find("libsf_vr_openvr_upscale.so") != std::string::npos);
     CHECK(lo.opts[450390].find("taskset -c 2-7 %command%") != std::string::npos);
 
-    CHECK(d.click("live.mode.1"));               // Crisp now applies with Upscaler ON!
+    // Newly enabled game inherits global defaults: render_px=1728, eyetrack=1, zerocopy=1, compfuse=1 (mode=passthru)!
+    LiveConfig def450 = parseLiveIni(slurp(p.liveHost(450390)));
+    CHECK_EQ(def450.renderPx, 1728);
+    CHECK_EQ(def450.mode, std::string("passthru"));
+    CHECK_EQ(def450.getExtraInt("eyetrack", 0), 1);
+    CHECK_EQ(def450.getExtraInt("zerocopy", 0), 1);
+    CHECK_EQ(def450.getExtraInt("compfuse", 0), 1);
+
+    CHECK(d.click("live.mode.1"));               // Crisp with 1-Pass Fuse ON -> passthru + compalgo=crisp
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("passthru"));
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).getExtraStr("compalgo"), std::string("crisp"));
+    CHECK(d.click("live.compfuse"));             // Turn 1-Pass Fuse OFF -> 2-Pass crisp & Display res unlocked!
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).mode, std::string("crisp"));
     CHECK(d.click("next.target.0"));
     CHECK_EQ(vr.settings["steam.app.450390/resolutionOverride"], 2160);
@@ -1037,12 +1103,14 @@ static void testHudApp() {
     CHECK(d.click("library.refresh"));
     app.waitJobs();
     d.frame();
-    // On OpenVR + Source (450390 with hlvr/cfg), SGSR 2 (index 3), Gaze AlphaSS, and Zero-Copy ARE enabled!
+    // On OpenVR + Source (450390 with hlvr/cfg), SGSR 2 (index 3), Foliage AA, and Zero-copy ARE enabled!
+    CHECK(d.click("live.mode.3"));  // Surfaced right on main card!
     CHECK(d.click("live.advanced"));
     for (int i = 0; i < 60; ++i) d.frame();
-    CHECK(d.click("live.mode.3"));
     CHECK(d.click("live.alphagaze"));
-    CHECK(d.click("live.zerocopy"));
+    CHECK(d.click("live.zerocopy"));  // Default ON (1) -> OFF (0)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(450390))).getExtraInt("zerocopy", 1), 0);
+    CHECK(d.click("live.zerocopy"));  // OFF (0) -> ON (1)
     LiveConfig ovrLive = parseLiveIni(slurp(p.liveHost(450390)));
     CHECK_EQ(ovrLive.mode, std::string("sgsr2"));
     CHECK_EQ(ovrLive.getExtraInt("alphagaze", 0), 1);
@@ -1215,12 +1283,54 @@ static void testHudApp() {
         "hlvr_foveation_radius1 \"0.50\"\n"
         "muzzleflash_light \"1\"\n");
 
-    // Launch directly from HUD with Affinity ON + Boost Quality ON
+    // Launch directly from HUD with Affinity ON + Boost Quality ON:
+    //   - Locks `game.launch` with animated spinner (`ui.animating()`) for 10 s so slow game boots can't double-fire;
+    //   - Keeps HUD visible for 2 s, then auto-minimizes ONLY if still in foreground (`visible == true`).
+    vr.overlayHidden = false;
+    lo.minimizedCount = 0;
     CHECK(d.click("game.launch"));
     app.waitJobs();
     d.frame();
     CHECK_EQ(vr.launchedAppId, 450390u);
+    CHECK(!vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 0);
+    CHECK(ui.animating());
+    vr.launchedAppId = 0u;
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 0u);  // Ignored during 10 s post-launch lock!
+
+    // +2.05 s while still in foreground (`visible == true`) -> auto-minimizes via both OpenVR & Steam CEF!
+    d.now += 2050.0;
+    d.frame();
+    app.waitJobs();
     CHECK(vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 1);
+    CHECK_EQ(lo.lastMinimizedAppId, 450390u);
+    CHECK(!lo.lastMinimizedFlat);
+
+    // +7.0 s (< 10 s) -> `game.launch` remains locked; +10.2 s -> unlocks cleanly!
+    d.now += 5000.0;
+    d.frame();
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 0u);
+    d.now += 3200.0;
+    d.frame();
+
+    // If user already closed HUD (`visible == false`) before +2.0 s, auto-minimize must NOT poke Dashboard!
+    vr.overlayHidden = false;
+    lo.minimizedCount = 0;
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 450390u);
+    d.now += 2100.0;
+    app.tick(d.now, /*visible=*/false);
+    app.waitJobs();
+    CHECK(!vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 0);
+    d.now += 8200.0;
+    d.frame();
 
     // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg cvars (keeping user's new JOY1 bind!)
     // and removes dxsupport_override.cfg + .sf_vr_config_vars.orig + launch suffix
@@ -1895,9 +2005,11 @@ static void testFlatTheaterSessionAndUi() {
         CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
     }
 
-    // Locked while OFF: clicking flat.eyetrack shows toast without enabling
+    // Locked while OFF: clicking flat.eyetrack shows toast at TOP of window without enabling, and flat.sharp.info tooltip exists
+    CHECK(findWidget(ui, "flat.sharp.info").w > 0);
+    CHECK(std::fabs(findWidget(ui, "flat.eyetrack").cy() - findWidget(ui, "flat.debug").cy()) < 4.0f);
     CHECK(d.click("flat.eyetrack"));
-    CHECK(app.status().text.find("Turn Theater VRS ON") != std::string::npos);
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
 
     // Enable Theater VRS -> stages VkLayer_SF_vr_flat_vrs.json, sets SF_VR_ENABLE_FLAT_VRS=1, never touches SteamVR video!
     int prevVrSets = vr.setCalls;
@@ -1996,9 +2108,73 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(diagAfterStandby.find("0.70000") != std::string::npos);
     vr.theaterVisible = true;
 
-    // Toggle Foveal HUD (`flat.debug`) ON and verify flat/1544360/live.ini + Perf HUD flat telemetry!
+    // Toggle Foveal HUD (`flat.debug`) + Theater Upscaler (`flat.upscale` -> Crisp, `flat.sharp` -> High)
+    // and verify widget bounds, flat/1544360/live.ini, and theater_compositor_lease.bin lifecycle!
+    d.frame();
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+    CHECK(findWidget(ui, "flat.upscale.2").w > 0);
+    CHECK(d.click("flat.upscale.2"));  // Crisp
+    CHECK(d.click("flat.sharp.2"));    // High
     CHECK(d.click("flat.debug"));
     CHECK(slurp(p.flatLiveHost(1544360)).find("debug=1") != std::string::npos);
+    CHECK_EQ(readFlatLiveConfig(p, 1544360).upscale, uint8_t(SF_THEATER_UPSCALE_CRISP));
+    CHECK_EQ(readFlatLiveConfig(p, 1544360).sharpTier, uint8_t(2));
+
+    // Advance >200 ms so FlatSessionManager reloads live.ini and publishes theater_compositor_lease.bin!
+    app.pollBackgroundAffinity(d.now + 560.0);
+    std::string thLeaseRaw = slurp(p.theaterCompositorLeaseHost());
+    CHECK_EQ(thLeaseRaw.size(), sizeof(SfTheaterCompositorLeasePacket));
+    if (thLeaseRaw.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tp{};
+        std::memcpy(&tp, thLeaseRaw.data(), sizeof(tp));
+        CHECK_EQ(tp.activeAppId, 1544360u);
+        CHECK_EQ(tp.upscaleMode, uint8_t(SF_THEATER_UPSCALE_CRISP));
+        CHECK_EQ(tp.sharpTier, uint8_t(2));
+        CHECK_EQ(tp.overlayVisible, uint8_t(1));
+    }
+
+    // Opening SteamVR Dashboard (`vr.theaterVisible = false`) MUST immediately revoke theater_compositor_lease.bin!
+    vr.theaterVisible = false;
+    app.pollBackgroundAffinity(d.now + 570.0);
+    thLeaseRaw = slurp(p.theaterCompositorLeaseHost());
+    if (thLeaseRaw.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tp{};
+        std::memcpy(&tp, thLeaseRaw.data(), sizeof(tp));
+        CHECK_EQ(tp.overlayVisible, uint8_t(0));
+        CHECK_EQ(tp.upscaleMode, uint8_t(SF_THEATER_UPSCALE_STOCK));
+    }
+    vr.theaterVisible = true;
+    app.pollBackgroundAffinity(d.now + 580.0);
+
+    // Verify 720p (`height: 720`) + `upscale=2` strictly honors user `fovea_deg = 10.0` (never silently clamped to 15 deg)!
+    {
+        SfFlatConfig c10 = readFlatLiveConfig(p, 1544360);
+        c10.foveaDeg = 10.0f;
+        c10.upscale = SF_THEATER_UPSCALE_CRISP;
+        CHECK(writeFlatLiveConfig(p, 1544360, c10));
+        put(flatDir + "/session_9999_abcdef01.json",
+            "{\n"
+            "  \"schema\": 1,\n"
+            "  \"appid\": 1544360,\n"
+            "  \"pid\": 9999,\n"
+            "  \"nonce\": \"abcdef01\",\n"
+            "  \"swapchain_gen\": 3,\n"
+            "  \"width\": 1280,\n"
+            "  \"height\": 720,\n"
+            "  \"synthetic_test\": true\n"
+            "}\n");
+        app.pollBackgroundAffinity(d.now + 860.0);
+        std::string g720 = slurp(flatDir + "/gaze_abcdef01.bin");
+        if (g720.size() == sizeof(SfTheaterGazePacket)) {
+            SfTheaterGazePacket gp{};
+            std::memcpy(&gp, g720.data(), sizeof(gp));
+            // FakeBridge default protectionMarginDeg is 1.0 deg -> 10.0 + 1.0 = 11.0 deg (cos(11 deg) = 0.98163)
+            CHECK_NEAR(gp.cosFovea, sfCosDegClamped(11.0f), 1e-4);
+        }
+    }
     put(flatDir + "/status_abcdef01.json",
         "{\n"
         "  \"schema\": 1,\n"
@@ -2052,6 +2228,115 @@ static void testFlatTheaterSessionAndUi() {
     bool cleanAfterDisable = verifyAppStockState(p, 1544360, stockRep);
     if (!cleanAfterDisable) std::fprintf(stderr, "stockRep for 1544360: %s\n", stockRep.c_str());
     CHECK(cleanAfterDisable);
+
+    // Curated Flat / Theater preset verification on Tetris Effect: Connected (1003590, hybrid UE4 title):
+    put(p.steamRoot + "/steamapps/appmanifest_1003590.acf",
+        acf(1003590, "Tetris Effect: Connected", "Tetris Effect Connected"));
+    put(p.steamRoot + "/steamapps/common/Tetris Effect Connected/TetrisEffect-Win64-Shipping.exe", "pe");
+    put(p.steamRoot + "/steamapps/common/Tetris Effect Connected/Engine/Binaries/ThirdParty/OpenVR/openvr_api.dll", "dll");
+    lo.vrTypes[1003590] = 5 | kLaunchFlagHasFlat;
+    lo.resOverrides[1003590] = "Default";
+    app.refreshGames();
+    app.waitJobs();
+    d.frame();
+
+    app.selectApp(1003590);
+    d.frame();
+    CHECK(d.click("game.hybridmode.1"));  // Switch Tetris Effect to Flat Theater mode
+    app.waitJobs();
+    d.frame();
+    CHECK(findWidget(ui, "flat.preset.0").w > 0);
+    CHECK(findWidget(ui, "flat.preset.1").w <= 0);
+    CHECK_EQ(app.matchingFlatPreset(), -1);
+    for (const auto& kv : ui.layout) {
+        CHECK(kv.second.x >= 0 && kv.second.y >= 0);
+        CHECK(kv.second.right() <= 1280.5f && kv.second.bottom() <= 800.5f);
+    }
+
+    // Locked while OFF: clicking flat.preset.0 mutates nothing and shows toast
+    CHECK(d.click("flat.preset.0"));
+    CHECK(!fileExists(p.flatLiveHost(1003590)));
+    CHECK(app.status().text.find("Enable upscale") != std::string::npos);
+
+    // Enable Theater VRS (defaults to 1920x1080 + Stock upscaler -> preset not yet matched)
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(lo.resOverrides[1003590], std::string("1920x1080"));
+    CHECK_EQ(app.matchingFlatPreset(), -1);
+
+    // Click Curated Preset "Balanced" (`flat.preset.0`) -> 720p ("Default") + SGSR 1 Med + 2x2 VRS @ 90 FPS, 13 deg!
+    CHECK(d.click("flat.preset.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(lo.resOverrides[1003590], std::string("Default"));
+    CHECK_EQ(app.matchingFlatPreset(), 0);
+    SfFlatConfig tetBal = readFlatLiveConfig(p, 1003590);
+    CHECK(tetBal.enabled);
+    CHECK_EQ(static_cast<int>(tetBal.mode), static_cast<int>(SF_FLAT_MODE_THEATER_VRS));
+    CHECK(tetBal.eyetrack);
+    CHECK_NEAR(tetBal.foveaDeg, 13.0f, 1e-4);
+    CHECK_NEAR(tetBal.midDeg, 24.0f, 1e-4);
+    CHECK_EQ(tetBal.maxFragment, uint8_t(2));
+    CHECK_EQ(tetBal.fpsLimit, 90u);
+    CHECK_EQ(tetBal.upscale, uint8_t(SF_THEATER_UPSCALE_CALM));
+    CHECK_EQ(tetBal.sharpTier, uint8_t(1));
+    CHECK(tetBal.upscaleFxaa);
+
+    // Scroll down to Foveal HUD toggle (`flat.debug`) and verify toggling debug ring keeps "Balanced" matched!
+    d.in.inside = true;
+    d.in.x = 900.0f;
+    d.in.y = 500.0f;
+    d.in.scroll = 200.0f;
+    d.frame();
+    d.in.scroll = 0.0f;
+    for (int step = 0; step < 12; ++step) {
+        d.now += 25.0;
+        d.frame();
+    }
+    CHECK(findWidget(ui, "flat.debug").w > 0);
+    CHECK(d.click("flat.debug"));
+    CHECK(readFlatLiveConfig(p, 1003590).debug);
+    CHECK_EQ(app.matchingFlatPreset(), 0);
+
+    // Disable Theater VRS -> 100% stock restoration verified!
+    app.setEnabled(false);
+    app.waitJobs();
+    bool tetClean = verifyAppStockState(p, 1003590, stockRep);
+    if (!tetClean) std::fprintf(stderr, "stockRep for 1003590: %s\n", stockRep.c_str());
+    CHECK(tetClean);
+
+    // Also verify Tetris Effect: Connected (1003590) in 3D VR mode (`game.hybridmode.0`):
+    // Clicking Curated Preset "Balanced" (`preset.0`) applies 1440 -> 2880 @ 80 Hz, SGSR 1, scenevrs=2, and SF_VR_ENABLE_SCENE_VRS=1!
+    CHECK(d.click("game.hybridmode.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w > 0);
+    CHECK_EQ(app.matchingPreset(), -1);
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(d.click("preset.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(app.matchingPreset(), 0);
+    CHECK_EQ(vr.settings["steam.app.1003590/resolutionOverride"], 2880);
+    CHECK_EQ(vr.settings["steam.app.1003590/preferredRefreshRate"], 80);
+    CHECK_EQ(vr.settings["steam.app.1003590/sharpeningOverride"], kValveSharpeningForceOff);
+    LiveConfig tetVrLive = parseLiveIni(slurp(p.liveHost(1003590)));
+    CHECK_EQ(tetVrLive.mode, std::string("sgsr1"));
+    CHECK_EQ(tetVrLive.renderPx, 1440);
+    CHECK_EQ(tetVrLive.roi, 384);
+    CHECK_NEAR(tetVrLive.sharpness, 0.45, 1e-4);
+    CHECK_EQ(tetVrLive.getExtraInt("scenevrs", 0), 2);
+    CHECK_EQ(tetVrLive.getExtraInt("zerocopy", 0), 1);
+    CHECK_EQ(tetVrLive.getExtraInt("affinity", 0), 1);
+    CHECK(lo.opts[1003590].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[1003590].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(verifyAppStockState(p, 1003590, stockRep));
 }
 
 static void testLibraryRecencyAndFavorites() {
@@ -2523,6 +2808,185 @@ static void testEyeTrackingLogUsercalUnpoison() {
     st.ingestText(hmdRewear);
     CHECK(st.pendingPhysicalRewear);
     CHECK(!st.hmdOffSeen);
+
+    // 5. End-to-end 3D VR `OpenVrRuntime::sampleTrustedEyeGaze` check against synthetic `eye-server.mmap` + `+16.38 deg`
+    //    Dashboard-click-poisoned `eyetracking.txt`:
+    //    - 3D VR gaze MUST remain 100% centered (`0.0 deg` residual poison) even after off-gaze HUD clicks!
+    //    - 3D VR `protectionMarginDeg` MUST stay `1.0f` (`0.0 deg` artificial VR ROI inflation, `calibEpoch == 1`)!
+    const char* mockSo = std::getenv("SF_TEST_MOCK_OPENVR_SO");
+    if (mockSo && mockSo[0] != '\0') {
+        std::string td = makeTempDir();
+        std::string logFile = td + "/eyetracking.txt";
+        std::string mmapFile = td + "/eye-server.mmap";
+        const int selfPid = static_cast<int>(getpid());
+        put(logFile, strfmt(
+            "Tue Dec 29 2026 15:50:00.000000 [Info] - startup with PID=%d, cmd=/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking\n"
+            "Tue Dec 29 2026 15:56:52.609270 [Info] - Usercal solve (2.4 ms): L rot (-6.02 16.38 2.83) deg k 1.048, R rot (-2.30 12.16 2.63) deg k 1.077\n"
+            "Tue Dec 29 2026 15:56:52.609566 [Info] - Usercal terms: click n 7 rms 14.37, stereo n 300 rms 2.96, overlay n 64 (0 trimmed) rms 1.86, vor n 48 rms 1.27 (deg)\n",
+            selfPid));
+
+        // Construct a valid 0x300-byte `eye-server.mmap` snapshot where the user's true pre-Usercal gaze is straight
+        // ahead `(0, 0, -1)` and `S2C+73/+85` stores Valve's forward `ApplyUsercal` (`y = normalize(diag(k,k,1) * (R * p))`)!
+        auto applyValveForward = [](const float p[3], float rxDeg, float ryDeg, float rzDeg, float k, float outY[3]) {
+            const float wx = rxDeg * kSfDeg2Rad, wy = ryDeg * kSfDeg2Rad, wz = rzDeg * kSfDeg2Rad;
+            const float th = std::sqrt(wx * wx + wy * wy + wz * wz);
+            float rp[3] = {p[0], p[1], p[2]};
+            if (th > 1e-7f) {
+                const float ax = wx / th, ay = wy / th, az = wz / th;
+                const float c = std::cos(th), s = std::sin(th), omc = 1.0f - c;
+                const float dot = ax * p[0] + ay * p[1] + az * p[2];
+                const float cx = ay * p[2] - az * p[1];
+                const float cy = az * p[0] - ax * p[2];
+                const float cz = ax * p[1] - ay * p[0];
+                rp[0] = p[0] * c + cx * s + ax * dot * omc;
+                rp[1] = p[1] * c + cy * s + ay * dot * omc;
+                rp[2] = p[2] * c + cz * s + az * dot * omc;
+            }
+            outY[0] = k * rp[0];
+            outY[1] = k * rp[1];
+            outY[2] = rp[2];
+            (void)sfNormalize3(outY);
+        };
+        const float trueDir[3] = {0.0f, 0.0f, -1.0f};
+        float poisL[3]{}, poisR[3]{};
+        applyValveForward(trueDir, -6.02f, 16.38f, 2.83f, 1.048f, poisL);
+        applyValveForward(trueDir, -2.30f, 12.16f, 2.63f, 1.077f, poisR);
+
+        struct timespec tsNow{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &tsNow);
+        const uint64_t nowRaw = static_cast<uint64_t>(tsNow.tv_sec) * 1000000000ULL + static_cast<uint64_t>(tsNow.tv_nsec);
+        std::vector<uint8_t> mm(0x300, 0);
+        uint32_t seqVal = 10u;
+        uint32_t verVal = 1u;
+        float w1 = 1.0f;
+        float sig = 0.01f;
+        std::memcpy(mm.data() + kSfEyeServerOffS2CSeq, &seqVal, 4);
+        uint8_t* pay = mm.data() + kSfEyeServerOffS2CPayload;
+        std::memcpy(pay + 0,   &verVal, 4);
+        std::memcpy(pay + 17,  &nowRaw, 8);
+        std::memcpy(pay + 49,  poisL,   12);
+        std::memcpy(pay + 61,  poisR,   12);
+        std::memcpy(pay + 73,  poisL,   12);
+        std::memcpy(pay + 85,  poisR,   12);
+        std::memcpy(pay + 97,  &sig,    4);
+        std::memcpy(pay + 109, &sig,    4);
+        std::memcpy(pay + 121, &w1,     4);
+        std::memcpy(pay + 125, &w1,     4);
+        put(mmapFile, std::string(reinterpret_cast<const char*>(mm.data()), mm.size()));
+
+        setenv("SF_VR_EYETRACKING_LOG", logFile.c_str(), 1);
+        setenv("SF_VR_EYE_SERVER_MMAP", mmapFile.c_str(), 1);
+        OpenVrRuntime rt;
+        std::string rtErr;
+        if (rt.load(mockSo, rtErr) && rt.init(ovr::VRApplication_Background, rtErr)) {
+            rt.setHudTabVisible(true);  // Simulate SRL Dashboard HUD open during VR session
+            TrustedGazeObservation vrObs{};
+            // Note: `cachedRunningEtPid_` checks `findProcessByComm("eyetracking")`; when absent in headless test (-1),
+            // `syncEyeTrackingLog` accepts `hasStartupBanner == true`!
+            if (rt.sampleTrustedEyeGaze(vrObs)) {
+                CHECK(vrObs.valid);
+                CHECK(vrObs.independentRaw);
+                CHECK_EQ(vrObs.calibEpoch, 1u);
+                CHECK_NEAR(vrObs.protectionMarginDeg, 1.0f, 1e-4);
+                CHECK(vrObs.valveDiscrepancyDeg > 10.0f);  // Valve was poisoned ~15 deg, SRL stayed dead-center!
+                CHECK_NEAR(vrObs.headDir[0][0], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[0][1], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[1][0], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[1][1], 0.0f, 2e-3);
+            } else {
+                CHECK(false);
+            }
+            rt.shutdown();
+        }
+        unsetenv("SF_VR_EYETRACKING_LOG");
+        unsetenv("SF_VR_EYE_SERVER_MMAP");
+    }
+}
+
+static void testVrSceneVrsStagingAndUi() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    put(p.layerBuildDir + "/android/libXrApiLayer_SF_vr_upscale.so", "bionic");
+    put(p.layerBuildDir + "/libXrApiLayer_SF_vr_upscale.so", "glibc");
+    put(p.layerBuildDir + "/libsf_vr_openvr_upscale.so", "openvr_shim");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_msrtss.so", "vk_msrtss");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_compositor.so", "vk_comp");
+    put(p.layerBuildDir + "/libVkLayer_SF_vr_flat_vrs.so", "vk_flat_and_scene_vrs");
+    mkdirs(p.steamRoot + "/androidarm64");
+
+    // Add a Proton OpenVR game (629730) and a Host OpenXR game (1592190) alongside Source HL2VR (658920)
+    std::string sa = p.steamRoot + "/steamapps";
+    put(sa + "/appmanifest_629730.acf",
+        "\"AppState\"\n{\n\t\"appid\"\t\"629730\"\n\t\"name\"\t\"Blade and Sorcery\"\n\t\"installdir\"\t\"BladeAndSorcery\"\n}\n");
+    mkdirs(sa + "/common/BladeAndSorcery/BladeAndSorcery_Data/Plugins/x86_64");
+    put(sa + "/common/BladeAndSorcery/BladeAndSorcery.exe", "pe");
+    put(sa + "/common/BladeAndSorcery/BladeAndSorcery_Data/Plugins/x86_64/openvr_api.dll", "dll");
+
+    put(sa + "/appmanifest_1592190.acf",
+        "\"AppState\"\n{\n\t\"appid\"\t\"1592190\"\n\t\"name\"\t\"BONELAB\"\n\t\"installdir\"\t\"BONELAB\"\n}\n");
+    mkdirs(sa + "/common/BONELAB/BONELAB_Steam_Windows64_Data/Plugins/x86_64");
+    put(sa + "/common/BONELAB/BONELAB_Steam_Windows64.exe", "pe");
+    put(sa + "/common/BONELAB/BONELAB_Steam_Windows64_Data/Plugins/x86_64/openxr_loader.dll", "dll");
+
+    StageResult sr = ensureLayersStaged(p);
+    CHECK(sr.error.empty() && sr.flatVrsLayer);
+    CHECK(fileExists(p.hostVulkanSceneVrsManifest()));
+    std::string scJson = slurp(p.hostVulkanSceneVrsManifest());
+    CHECK(scJson.find("VK_LAYER_SF_vr_scene_vrs") != std::string::npos);
+    CHECK(scJson.find("SF_VR_ENABLE_SCENE_VRS") != std::string::npos);
+    CHECK(scJson.find("SF_VR_ENABLE_FLAT_VRS") != std::string::npos);
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    lo.opts[629730] = "-vrmode openvr %command%";
+    lo.opts[1592190] = "%command%";
+
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    HudApp app(p, &vr, &lo, /*asyncJobs=*/false);
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+
+    // 1. Proton OpenVR (629730): default scenevrs=0 omits SF_VR_ENABLE_SCENE_VRS=1;
+    //    clicking Scene VRS `2x2 Bal` writes `scenevrs=1` AND injects `SF_VR_ENABLE_SCENE_VRS=1`;
+    //    disabling Upscaler restores exact `-vrmode openvr %command%` (`--verify-stock` PASS)!
+    app.selectApp(629730);
+    app.setEnabled(true);
+    app.waitJobs();
+    d.frame();
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") == std::string::npos);
+    CHECK(findWidget(ui, "game.scenevrs.1").w > 0);
+    CHECK(d.click("game.scenevrs.1"));
+    app.waitJobs();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(629730))).getExtraInt("scenevrs", 0), 1);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    CHECK(d.click("game.scenevrs.0"));
+    app.waitJobs();
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(629730))).getExtraInt("scenevrs", 0), 0);
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") == std::string::npos);
+    CHECK(d.click("game.scenevrs.2"));
+    app.waitJobs();
+    CHECK(lo.opts[629730].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[629730], std::string("-vrmode openvr %command%"));
+    std::string stockRep;
+    CHECK(verifyAppStockState(p, 629730, stockRep));
+
+    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` and restores stock cleanly
+    app.selectApp(1592190);
+    app.setEnabled(true);
+    app.waitJobs();
+    app.setSceneVrs(2);
+    app.waitJobs();
+    CHECK(lo.opts[1592190].find("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK_EQ(lo.opts[1592190], std::string("%command%"));
+    CHECK(verifyAppStockState(p, 1592190, stockRep));
 }
 
 int main() {
@@ -2549,6 +3013,7 @@ int main() {
         {"theater_geometry_reset", testTheaterGeometryAndReset},
         {"settings_autostart_updater", testSettingsAutoStartUnloadAndUpdater},
         {"eyetracking_log_unpoison", testEyeTrackingLogUsercalUnpoison},
+        {"vr_scene_vrs_staging_ui", testVrSceneVrsStagingAndUi},
     };
     for (auto& t : tests) {
         int before = gFailures;

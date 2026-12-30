@@ -347,6 +347,7 @@ int runVr(const Options& o, char** argv) {
     }
 
     std::string dataDir = defaultDataDir();
+    (void)ensureLayersStaged(o.paths);
     std::string manifest = o.manifest.empty() ? joinPath(dataDir, "sf_vr_hud.vrmanifest") : o.manifest;
     std::string iconPath = o.iconPath.empty() ? joinPath(dataDir, "icon.png") : o.iconPath;
     ProfilesDb bootDb(o.paths.profilesJson());
@@ -579,6 +580,7 @@ int runVr(const Options& o, char** argv) {
                     }
                 }
                 bool visible = vr.fn.IsOverlayVisible(main);
+                vr.setHudTabVisible(visible);
                 if (!visible) {
                     if (wasVisible) {
                         app.flushLive();

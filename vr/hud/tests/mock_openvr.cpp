@@ -168,6 +168,10 @@ bool IsOverlayVisible(VROverlayHandle_t) {
     if (!gVisible && gEverShown) ++gHiddenVisibleCalls;
     return gVisible;
 }
+bool IsDashboardVisible() {
+    if (const char* d = getenv("SF_MOCK_DASHBOARD_VISIBLE")) return atoi(d) != 0;
+    return gVisible;
+}
 bool PollNextOverlayEvent(VROverlayHandle_t, VREvent_t* e, uint32_t size) {
     advanceScript();
     if (gEvents.empty()) return false;
@@ -262,6 +266,31 @@ uint32_t GetVulkanDeviceExtensionsRequired(VkPhysicalDevice_T*, char* buf, uint3
 }
 
 // ---- IVRSystem
+HmdMatrix44_t GetProjectionMatrix(EVREye, float zNear, float zFar) {
+    HmdMatrix44_t p{};
+    p.m[0][0] = 1.0f;
+    p.m[1][1] = 1.0f;
+    p.m[2][2] = -zFar / (zFar - zNear);
+    p.m[2][3] = -(zFar * zNear) / (zFar - zNear);
+    p.m[3][2] = -1.0f;
+    return p;
+}
+HmdMatrix34_t GetEyeToHeadTransform(EVREye eye) {
+    HmdMatrix34_t m{};
+    m.m[0][0] = 1.0f; m.m[1][1] = 1.0f; m.m[2][2] = 1.0f;
+    m.m[0][3] = (eye == Eye_Left) ? -0.0315f : 0.0315f;
+    return m;
+}
+void GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin, float, TrackedDevicePose_t* poses, uint32_t count) {
+    if (!poses || count == 0) return;
+    std::memset(poses, 0, sizeof(TrackedDevicePose_t) * count);
+    poses[0].bDeviceIsConnected = true;
+    poses[0].bPoseIsValid = true;
+    poses[0].mDeviceToAbsoluteTracking.m[0][0] = 1.0f;
+    poses[0].mDeviceToAbsoluteTracking.m[1][1] = 1.0f;
+    poses[0].mDeviceToAbsoluteTracking.m[2][2] = 1.0f;
+    poses[0].mDeviceToAbsoluteTracking.m[1][3] = gHeight;
+}
 void GetOutputDevice(uint64_t* dev, ETextureType type, VkInstance_T* inst) {
     logf("outputdevice type=%d instance=%d", type, inst ? 1 : 0);
     *dev = 0;
@@ -338,6 +367,7 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     gOverlay.set("SetOverlayWidthInMeters", &SetOverlayWidthInMeters);
     gOverlay.set("HideOverlay", &HideOverlay);
     gOverlay.set("IsOverlayVisible", &IsOverlayVisible);
+    gOverlay.set("IsDashboardVisible", &IsDashboardVisible);
     gOverlay.set("PollNextOverlayEvent", &PollNextOverlayEvent);
     gOverlay.set("GetOverlayErrorNameFromEnum", &GetOverlayErrorNameFromEnum);
     gApps.set("AddApplicationManifest", &AddApplicationManifest);
@@ -355,6 +385,9 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     gCompositor.set("GetFrameTiming", &GetFrameTiming);
     gCompositor.set("GetVulkanInstanceExtensionsRequired", &GetVulkanInstanceExtensionsRequired);
     gCompositor.set("GetVulkanDeviceExtensionsRequired", &GetVulkanDeviceExtensionsRequired);
+    gSystem.set("GetProjectionMatrix", &GetProjectionMatrix);
+    gSystem.set("GetEyeToHeadTransform", &GetEyeToHeadTransform);
+    gSystem.set("GetDeviceToAbsoluteTrackingPose", &GetDeviceToAbsoluteTrackingPose);
     gSystem.set("GetOutputDevice", &GetOutputDevice);
     gSystem.set("GetFloatTrackedDeviceProperty", &GetFloatTrackedDeviceProperty);
     gSystem.set("PollNextEvent", &PollNextEvent);

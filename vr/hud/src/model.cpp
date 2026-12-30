@@ -56,7 +56,7 @@ static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
            k == "zerocopy" || k == "compfuse" || k == "compalgo" || k == "fxaa" || k == "affinity" || k == "fdm" ||
            k == "engine" || k == "msrtss" || k == "conserv" || k == "uclamp" || k == "watervrs" ||
-           k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+           k == "scenevrs" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
 std::string formatLiveIni(const LiveConfig& c) {
@@ -136,6 +136,32 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     if (p.alphass >= 0)   c.setExtra("alphass",   p.alphass   ? "1" : "0");
     if (p.alphagaze >= 0) c.setExtra("alphagaze", p.alphagaze ? "1" : "0");
     if (p.affinity >= 0)  c.setExtra("affinity",  p.affinity  ? "1" : "0");
+    if (p.scenevrs >= 0)  c.setExtra("scenevrs",  std::to_string(p.scenevrs));
+    return c;
+}
+
+std::vector<const FlatPreset*> curatedFlatPresetsForApp(uint32_t appid) {
+    std::vector<const FlatPreset*> out;
+    if (!appid) return out;
+    for (const FlatPreset& p : kCuratedFlatPresets) {
+        if (p.appid == appid) out.push_back(&p);
+    }
+    return out;
+}
+
+SfFlatConfig flatPresetLiveConfig(const FlatPreset& p, const SfFlatConfig& base) {
+    SfFlatConfig c = base;
+    c.enabled = true;
+    c.mode = p.mode;
+    c.eyetrack = p.eyetrack;
+    c.foveaDeg = p.foveaDeg;
+    c.midDeg = p.midDeg;
+    c.maxFragment = p.maxFragment;
+    c.fpsLimit = p.fpsLimit;
+    c.upscale = p.upscale;
+    c.sharpTier = p.sharpTier;
+    c.upscaleFxaa = p.upscaleFxaa;
+    sfClampFlatConfig(c);
     return c;
 }
 
@@ -169,6 +195,10 @@ std::string HudPaths::profilesJson() const { return joinPath(sharedHost(), "tool
 std::string HudPaths::compositorLeaseHost() const {
     if (const char* envP = getenv(kSfEnvCompositorLeaseFile); envP && envP[0]) return envP;
     return joinPath(sharedHost(), "compositor_lease.bin");
+}
+std::string HudPaths::theaterCompositorLeaseHost() const {
+    if (const char* envP = getenv(kSfEnvTheaterCompLeaseFile); envP && envP[0]) return envP;
+    return joinPath(sharedHost(), "theater_compositor_lease.bin");
 }
 std::string HudPaths::gazeBrokerHost() const {
     if (const char* envP = getenv(kSfEnvGazeBrokerFile); envP && envP[0]) return envP;
@@ -214,6 +244,12 @@ std::string HudPaths::hostVulkanFlatManifest() const {
                                               : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
     return joinPath(dir, "VkLayer_SF_vr_flat_vrs.json");
 }
+std::string HudPaths::hostVulkanSceneVrsManifest() const {
+    std::string dir = !hostVulkanDir.empty() ? hostVulkanDir
+                    : (!hostOpenxrDir.empty() ? joinPath(hostOpenxrDir, "../vulkan_implicit.d")
+                                              : joinPath(homeDir(), ".local/share/vulkan/implicit_layer.d"));
+    return joinPath(dir, "VkLayer_SF_vr_scene_vrs.json");
+}
 std::vector<std::string> HudPaths::steamvrSettingsCandidates() const {
     std::vector<std::string> out;
     if (const char* cfg = getenv("OPENVR_CONFIG_PATH"); cfg && cfg[0]) out.push_back(joinPath(cfg, "steamvr.vrsettings"));
@@ -252,11 +288,28 @@ bool writeLiveConfigs(const HudPaths& paths, uint32_t appid, const LiveConfig& c
     return writeFileAtomic(paths.liveHost(0), body, 0644, err);
 }
 
+LiveConfig defaultGlobalLiveConfig() {
+    LiveConfig c;
+    c.mode = "passthru";
+    c.compare = "fgpu";
+    c.roi = 684;
+    c.hud = 0;
+    c.renderPx = 1728;
+    c.scale = 4.0 / 7.0;  // 1728 / 3024 = 0.5714
+    c.sharpness = 0.45;
+    c.setExtra("eyetrack", "1");
+    c.setExtra("zerocopy", "1");
+    c.setExtra("compfuse", "1");
+    c.setExtra("compalgo", "calm");
+    return c;
+}
+
 LiveConfig readLiveConfig(const HudPaths& paths, uint32_t appid, bool* fromAppFile) {
     std::string text;
     bool own = appid && readFile(paths.liveHost(appid), text);
     if (!own) readFile(paths.liveHost(0), text);
     if (fromAppFile) *fromAppFile = own;
+    if (text.empty()) return defaultGlobalLiveConfig();
     return parseLiveIni(text);
 }
 
@@ -311,6 +364,37 @@ bool writeCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t 
 
 bool revokeCompositorLease(const HudPaths& paths) {
     return writeCompositorLease(paths, 0u, 0u, false, false, false, false, 0.45, 0u);
+}
+
+bool writeTheaterCompositorLease(const HudPaths& paths, uint32_t activeAppId, uint32_t gamePid,
+                                 uint64_t sessionNonce, uint16_t expectedTexW, uint16_t expectedTexH,
+                                 uint8_t upscaleMode, uint8_t sharpTier, bool overlayVisible,
+                                 bool fxaa, bool hud, uint64_t ttlNs) {
+    static uint64_t sThLeaseSeq = 1u;
+    const bool en = overlayVisible && activeAppId != 0u &&
+                    (upscaleMode == SF_THEATER_UPSCALE_CALM || upscaleMode == SF_THEATER_UPSCALE_CRISP);
+    SfTheaterCompositorLeasePacket pkt = {};
+    pkt.magic           = kSfTheaterCompLeaseMagic;
+    pkt.version         = kSfTheaterCompLeaseVersion;
+    pkt.seq             = sThLeaseSeq++;
+    pkt.heartbeatMonoNs = hudMonoNs();
+    pkt.ttlNs           = ttlNs;
+    pkt.sessionNonce    = en ? sessionNonce : 0ULL;
+    pkt.activeAppId     = en ? activeAppId : 0u;
+    pkt.gamePid         = en ? gamePid : 0u;
+    pkt.expectedTexW    = en ? expectedTexW : 0u;
+    pkt.expectedTexH    = en ? expectedTexH : 0u;
+    pkt.upscaleMode     = en ? upscaleMode : static_cast<uint8_t>(SF_THEATER_UPSCALE_STOCK);
+    pkt.sharpTier       = (sharpTier <= 2u) ? sharpTier : 1u;
+    pkt.overlayVisible  = en ? 1u : 0u;
+    pkt.fxaa            = fxaa ? 1u : 0u;
+    pkt.hud             = hud ? 1u : 0u;
+    return writeBinaryPacketAtomic(paths.theaterCompositorLeaseHost(), &pkt, sizeof(pkt), 0644);
+}
+
+bool revokeTheaterCompositorLease(const HudPaths& paths) {
+    return writeTheaterCompositorLease(paths, 0u, 0u, 0ULL, 0u, 0u,
+                                       SF_THEATER_UPSCALE_STOCK, 1u, false, false, false, 0u);
 }
 
 bool writeGazeBrokerPacket(const HudPaths& paths, uint64_t seq, bool hwValid,
@@ -611,7 +695,7 @@ SfEngineProfile detectEngineProfile(uint32_t appid, const std::string& installDi
             appid == 1079800u || appid == 885000u || appid == 620980u) {
             return SF_ENGINE_UNITY;
         }
-        if (isDir(joinPath(installDir, "Engine/Binaries")) || appid == 846470u) {
+        if (isDir(joinPath(installDir, "Engine/Binaries")) || appid == 846470u || appid == 1003590u) {
             return SF_ENGINE_UNREAL;
         }
     }
@@ -1196,7 +1280,7 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost,
-                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm) {
+                               bool enableVkOpt, SfEngineProfile engineProfile, bool enableFdm, bool enableSceneVrs) {
     if (runtime == GameRuntime::LeptonAndroid) {
         const char* fdmPrefix = enableFdm
             ? "ENABLE_VULKAN_FDM_INJECTION_LAYER=1 LEPTON_ENV_ENABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -1219,6 +1303,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
+    const char* sceneVrsPart = enableSceneVrs ? " SF_VR_ENABLE_SCENE_VRS=1" : "";
     if (runtime == GameRuntime::OpenVrLegacy) {
         std::string vkOptPart = enableVkOpt ? " SF_VR_ENABLE_VK_OPT=1" : "";
         std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
@@ -1228,16 +1313,16 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                     ? "FEX_PROFILESTATS=0 "
                                     : "";
         return strfmt(
-            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
             "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
-            paths.openvrShimHost().c_str(), vkOptPart.c_str(), engPart.c_str(), paths.sockHost().c_str(),
+            paths.openvrShimHost().c_str(), vkOptPart.c_str(), sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(),
             paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
             tasksetPrefix, boostSuffix);
     }
     return strfmt(
-        "SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
+        "SF_VR_ENABLE_OPENXR=1%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s "
         "SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
-        paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
+        sceneVrsPart, paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
         boostSuffix);
 }
 
@@ -1518,13 +1603,22 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
         }
     }
 
-    // Check compositor_lease.bin is not actively targeting this appid
+    // Check compositor_lease.bin and theater_compositor_lease.bin are not actively targeting this appid
     std::string leaseBytes;
     if (readFile(paths.compositorLeaseHost(), leaseBytes, 256) && leaseBytes.size() == sizeof(SfCompositorLeasePacket)) {
         SfCompositorLeasePacket pkt = {};
         std::memcpy(&pkt, leaseBytes.data(), sizeof(pkt));
         if (sfEvaluateCompositorLease(pkt, hudMonoNs()) != 0u && pkt.activeAppId == appid) {
             issues.push_back("compositor_lease.bin is still active for this AppID");
+        }
+    }
+    std::string thLeaseBytes;
+    if (readFile(paths.theaterCompositorLeaseHost(), thLeaseBytes, 256) &&
+        thLeaseBytes.size() == sizeof(SfTheaterCompositorLeasePacket)) {
+        SfTheaterCompositorLeasePacket tpkt = {};
+        std::memcpy(&tpkt, thLeaseBytes.data(), sizeof(tpkt));
+        if (sfEvaluateTheaterCompositorLease(tpkt, hudMonoNs()) != 0u && tpkt.activeAppId == appid) {
+            issues.push_back("theater_compositor_lease.bin is still active for this AppID");
         }
     }
 
@@ -1750,6 +1844,28 @@ StageResult ensureLayersStaged(const HudPaths& paths) {
         vkManifest.set("file_format_version", Json::string("1.0.0"));
         vkManifest.set("layer", vkLayer);
         if (!writeFileAtomic(paths.hostVulkanFlatManifest(), vkManifest.dump(2) + "\n", 0644, &err)) {
+            r.error = err;
+            return r;
+        }
+        Json scDisEnv = Json::object();
+        scDisEnv.set("SF_VR_DISABLE_SCENE_VRS", Json::string("1"));
+        scDisEnv.set("SF_VR_ENABLE_FLAT_VRS", Json::string("1"));
+        Json scEnEnv = Json::object();
+        scEnEnv.set("SF_VR_ENABLE_SCENE_VRS", Json::string("1"));
+        Json scLayer = Json::object();
+        scLayer.set("name", Json::string("VK_LAYER_SF_vr_scene_vrs"));
+        scLayer.set("type", Json::string("GLOBAL"));
+        scLayer.set("library_path", Json::string(paths.vkFlatVrsSoHost()));
+        scLayer.set("api_version", Json::string("1.3.268"));
+        scLayer.set("implementation_version", Json::string("1"));
+        scLayer.set("description", Json::string("Steam Frame Stereo VR Eye-Tracked Scene Variable Rate Shading Layer"));
+        scLayer.set("enable_environment", scEnEnv);
+        scLayer.set("disable_environment", scDisEnv);
+        scLayer.set("functions", funcs);
+        Json scManifest = Json::object();
+        scManifest.set("file_format_version", Json::string("1.0.0"));
+        scManifest.set("layer", scLayer);
+        if (!writeFileAtomic(paths.hostVulkanSceneVrsManifest(), scManifest.dump(2) + "\n", 0644, &err)) {
             r.error = err;
             return r;
         }

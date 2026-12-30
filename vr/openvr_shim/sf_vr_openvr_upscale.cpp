@@ -624,6 +624,8 @@ struct OpenVrState {
     ZcTargetEntry         zcCache[kMaxZcCache] = {};
     uint32_t              zcCacheNext = 0;
     uint64_t              lastEyeZcImg[2] = {0, 0};
+    uint64_t              lastAppSubmitImg[2] = {0, 0};
+    bool                  lastSubmitIsSbs = false;
     bool                  zcIsStereoArray = false;
     uint32_t              zcWarmupFrames = 4;
     bool                  internalOutReady = false;
@@ -631,14 +633,14 @@ struct OpenVrState {
 
 static OpenVrState gSt = {};
 static SfVrSharedGazeState gSharedGaze = {
-    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f, 0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull
+    kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f,
+    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}
 };
 
 __attribute__((constructor))
 static void initSharedGazeEnv() {
-    char addrBuf[32] = {};
-    snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&gSharedGaze)));
+    char addrBuf[48] = {};
+    sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &gSharedGaze);
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
 }
 
@@ -1875,6 +1877,7 @@ static void pollEyeGazeLocked(bool haveBroker, const SfGazeBrokerPacket& brokerP
     if (haveBroker && (brokerPkt.brokerFlags & SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY) != 0u) {
         if (gSt.hasBrokerEpoch && brokerPkt.calibEpochLo != gSt.lastBrokerEpochLo) {
             gSt.hasFiltGaze = false;
+            gSt.eyeBlinkHoldFrames = 0;
         }
         gSt.lastBrokerEpochLo = brokerPkt.calibEpochLo;
         gSt.hasBrokerEpoch = true;
@@ -1896,13 +1899,15 @@ static void pollEyeGazeLocked(bool haveBroker, const SfGazeBrokerPacket& brokerP
             return;
         }
 
-        // Authoritative invalidation (`FORCE_NEUTRAL`): expand to full-frame upscale without falling back to Valve!
+        // Eyes closed (>160 ms) / beyond IR tracker cone / uncalibrated while broker is authoritative:
+        // Never fall back to Valve's `IVRSystem_026` slot 35, and NEVER expand `roiHalfTan` to full-frame
+        // (which explodes `2880^2 x 2` SGSR 2 temporal upscale ~9x to ~25 ms!). Freeze `curGazeHeadTanX/Y`
+        // in place (or `(0,0)` sweet-spot if never seen) at the configured angular ROI.
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = false;
-        gSt.gazeForceNeutral = true;
+        gSt.gazeForceNeutral = false;
         gSt.gazeProtectTanBonus = 0.0f;
         gSt.eyeBlinkHoldFrames = 0;
-        gSt.hasFiltGaze = false;
         return;
     }
 
@@ -1998,6 +2003,15 @@ static void publishSharedGazeLocked() {
                     + ((gSt.eyeTrackMode == 1) ? (0.5f * gSt.gazeProtectTanBonus) : 0.0f);
     radFrac = fmaxf(0.12f, fminf(0.75f, radFrac));
 
+    uint8_t gazeFlags = 0u;
+    if (gSt.gazeForceNeutral) gazeFlags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
+    if (gSt.lastSubmitIsSbs)  gazeFlags |= SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS;
+    uint32_t recW = (gSt.inW > 0u) ? gSt.inW : gSt.scaledRecW;
+    uint32_t recH = (gSt.inH > 0u) ? gSt.inH : gSt.scaledRecH;
+    uint16_t ew16 = (recW > 65535u) ? 65535u : static_cast<uint16_t>(recW);
+    uint16_t eh16 = (recH > 65535u) ? 65535u : static_cast<uint16_t>(recH);
+    uint32_t fIdx = static_cast<uint32_t>(gSt.waitPoseCalls > 0u ? gSt.waitPoseCalls : gSt.totalStereoSubmits);
+
     uint64_t tsNs = nowMonoNs();
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_store(&gSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
@@ -2008,7 +2022,13 @@ static void publishSharedGazeLocked() {
     __atomic_store_n(&gSharedGaze.eyeTrackActive, gSt.eyeTrackActive ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.eyeTrackHwValid, gSt.eyeTrackHwValid ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.flags, gazeFlags, __ATOMIC_RELAXED);
     __atomic_store(&gSharedGaze.sampleMonoNs, &tsNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.frameIndex, fIdx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.submitImg[0], gSt.lastAppSubmitImg[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&gSharedGaze.submitImg[1], gSt.lastAppSubmitImg[1], __ATOMIC_RELAXED);
     __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
 }
 
@@ -2260,6 +2280,7 @@ static void hook_SysGetRecommendedRenderTargetSize(void* self, uint32_t* pnWidth
     gSt.origRecH = oh;
     gSt.scaledRecW = sw;
     gSt.scaledRecH = sh;
+    publishSharedGazeLocked();
     *pnWidth = sw;
     *pnHeight = sh;
 }
@@ -2885,15 +2906,24 @@ static int hook_CompositorSubmit(
         popStereoJitterSlotLocked(eEye);
         affPlan = planThreadAffinitySyncLocked(tCall0);
         refreshEyeGeometryIfNeeded(eEye);
-        bool flipChanged = (gSt.lastEyeUFlip[eEye] != uFlipped) || (gSt.lastEyeVFlip[eEye] != vFlipped);
+        bool isSbsThisSubmit = hasSubrect && ((uHi - uLo) >= 0.40f && (uHi - uLo) <= 0.55f);
+        bool metaChanged = (gSt.lastEyeUFlip[eEye] != uFlipped) ||
+                           (gSt.lastEyeVFlip[eEye] != vFlipped) ||
+                           (gSt.lastAppSubmitImg[eEye] != vd->m_nImage) ||
+                           (gSt.lastSubmitIsSbs != isSbsThisSubmit) ||
+                           (gSt.inW != eyeInW) || (gSt.inH != eyeInH);
         gSt.lastEyeUFlip[eEye] = uFlipped;
         gSt.lastEyeVFlip[eEye] = vFlipped;
+        gSt.lastAppSubmitImg[eEye] = vd->m_nImage;
+        gSt.lastSubmitIsSbs = isSbsThisSubmit;
+        gSt.inW = eyeInW;
+        gSt.inH = eyeInH;
         if (eEye == 0 && (gSt.waitPoseCalls == 0 || gSt.lastGazeWaitSeq != gSt.waitPoseCalls)) {
             refreshEyeGeometryIfNeeded(1);
             pollEyeGazeLocked(haveFreshBroker, brokerPkt);
             filterStereoGazeAndPublishLocked();
             gSt.lastGazeWaitSeq = gSt.waitPoseCalls;
-        } else if (flipChanged) {
+        } else if (metaChanged) {
             publishSharedGazeLocked();
         }
         eyeGazeTanX = gSt.curGazeHeadTanX[eEye];
@@ -3136,11 +3166,11 @@ static int hook_CompositorSubmit(
     // VkImage row 0 (eyeUV.y=0) is bottom (eg.tanD) and row H-1 (eyeUV.y=1) is top (eg.tanU).
     float tanY0 = vFlipped ? eg.tanD : eg.tanU;
     float tanY1 = vFlipped ? eg.tanU : eg.tanD;
-    // Angularly constant foveal ROI radius across all render_px choices (1344..2160)
+    // Angularly constant foveal ROI radius across all render_px choices (1344..2160);
+    // never expand to full-frame (`4.0f`) on eye dropout so `2880^2 x 2` SGSR 2 never spikes GPU time!
     float roiNorm = fminf(static_cast<float>((snapRoiLowPx / 4) * 4) / 1536.0f, 1.0f);
-    float roiHalfTan = (snapEyeTrackMode == 1 && snapGazeForceNeutral)
-        ? 4.0f
-        : (0.42f * roiNorm * (eg.tanR - eg.tanL) + ((snapEyeTrackMode == 1) ? snapGazeProtectTanBonus : 0.0f));
+    float roiHalfTan = 0.42f * roiNorm * (eg.tanR - eg.tanL) +
+                       ((snapEyeTrackMode == 1) ? snapGazeProtectTanBonus : 0.0f);
 
     float jx = 0.0f, jy = 0.0f;
     float prevGazeTanX = eyeGazeTanX, prevGazeTanY = eyeGazeTanY;
@@ -3599,6 +3629,7 @@ static int hook_CoreInit(void* self, int eAppType, const char* pStartupInfo) {
     bool enabled = enOk && !dis;
     // EVRApplicationType_VRApplication_Scene == 1
     gSt.sceneActive = (rc == 0 && enabled && eAppType == 1);
+    initSharedGazeEnv();
     logMsg("CoreInit appType=%d rc=%d sceneActive=%d", eAppType, rc, gSt.sceneActive ? 1 : 0);
     return rc;
 }
@@ -3615,7 +3646,9 @@ static void hook_CoreCleanup(void* self) {
         gSt.triedSys026 = false;
         gSt.eyeTrackHwValid = false;
         gSt.eyeTrackActive = false;
+        gSt.gazeForceNeutral = true;
         gSt.eyeBlinkHoldFrames = 0;
+        publishSharedGazeLocked();
         gSt.compObj = nullptr;
         gSt.compVer = 0;
         gSt.comp029Obj = nullptr;

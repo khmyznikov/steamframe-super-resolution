@@ -22,6 +22,9 @@ struct SfFlatConfig {
     float      midDeg      = 24.0f;
     uint32_t   maxFragment = 2u;   // 2 = Balanced (1x1 -> 2x1 -> 2x2), 4 = Experimental Perf (1x1 -> 2x2 -> 4x4)
     uint32_t   fpsLimit    = 0u;   // 0 = Off/Unlimited (headset VSync), or 30..120 FPS Theater swapchain cap
+    uint8_t    upscale     = 0u;   // 0 = Valve Stock fsharp_2d, 1 = Calm SGSR 1, 2 = Crisp RGB vector
+    uint8_t    sharpTier   = 1u;   // 0 = Soft (0.65x), 1 = Med (1.00x), 2 = High (1.40x)
+    bool       upscaleFxaa = true; // Ridge FXAA pre-filter in Calm mode
     bool       debug       = false;
 };
 
@@ -97,6 +100,8 @@ static inline void sfClampFlatConfig(SfFlatConfig& c) {
         if (c.fpsLimit < 15u) c.fpsLimit = 15u;
         if (c.fpsLimit > 240u) c.fpsLimit = 240u;
     }
+    if (c.upscale > 2u) c.upscale = 0u;
+    if (c.sharpTier > 2u) c.sharpTier = 1u;
 }
 
 static inline void sfParseFlatConfigIni(const char* buf, size_t len, SfFlatConfig& cfg) {
@@ -137,6 +142,14 @@ static inline void sfParseFlatConfigIni(const char* buf, size_t len, SfFlatConfi
                     cfg.maxFragment = uv;
                 } else if (sfFlatStrEq(k, kn, "fps_limit") && sfFlatParseUint(v, vn, uv)) {
                     cfg.fpsLimit = uv;
+                } else if (sfFlatStrEq(k, kn, "upscale")) {
+                    if (sfFlatStrEq(v, vn, "stock") || sfFlatStrEq(v, vn, "0"))      cfg.upscale = 0u;
+                    else if (sfFlatStrEq(v, vn, "calm") || sfFlatStrEq(v, vn, "sgsr1") || sfFlatStrEq(v, vn, "1")) cfg.upscale = 1u;
+                    else if (sfFlatStrEq(v, vn, "crisp") || sfFlatStrEq(v, vn, "2")) cfg.upscale = 2u;
+                } else if (sfFlatStrEq(k, kn, "sharp_tier") && sfFlatParseUint(v, vn, uv)) {
+                    cfg.sharpTier = static_cast<uint8_t>(uv <= 2u ? uv : 1u);
+                } else if (sfFlatStrEq(k, kn, "upscale_fxaa") && sfFlatParseUint(v, vn, uv)) {
+                    cfg.upscaleFxaa = (uv != 0u);
                 } else if (sfFlatStrEq(k, kn, "fovea_deg") && sfFlatParseFloat(v, vn, fv)) {
                     cfg.foveaDeg = fv;
                 } else if (sfFlatStrEq(k, kn, "mid_deg") && sfFlatParseFloat(v, vn, fv)) {

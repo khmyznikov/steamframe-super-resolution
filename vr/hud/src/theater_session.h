@@ -19,9 +19,12 @@ struct TheaterOverlaySample {
     bool poseValid = false;
     bool gazeValid = false;
     bool overlayVisible = false;
+    bool layer1Visible = false;
     bool mappingValid = false;
     bool independentRaw = false;
     uint32_t overlayAppId = 0u;
+    uint32_t overlayTexW = 0u, overlayTexH = 0u;
+    uint32_t layer1TexW = 0u, layer1TexH = 0u;
     uint32_t calibEpoch = 1u;
     uint32_t usercalSolves = 0u;
     uint8_t confidencePct = 90u;
@@ -56,6 +59,7 @@ struct FlatLayerTelemetry {
     bool applicationVrs = false;
     bool gpl = false;
     uint32_t swapW = 0u, swapH = 0u;
+    uint32_t sceneW = 0u, sceneH = 0u;
     uint32_t rateW = 0u, rateH = 0u;
     uint32_t fpsLimit = 0u;
     double presentFps = 0.0;
@@ -96,7 +100,10 @@ public:
     void closeAll();
 
     bool hasActiveSession() const { return active_.valid; }
-    bool needsFastPoll() const { return active_.valid && active_.cfg.enabled && active_.cfg.mode == SF_FLAT_MODE_THEATER_VRS; }
+    bool needsFastPoll() const {
+        return active_.valid && active_.cfg.enabled &&
+               (active_.cfg.mode == SF_FLAT_MODE_THEATER_VRS || active_.cfg.upscale != 0u);
+    }
     uint32_t activeFlatAppId() const { return active_.valid ? active_.appid : 0u; }
     uint32_t activeFlatPid() const { return active_.valid ? active_.pid : 0u; }
     const TheaterOverlaySample& lastOverlaySample() const { return lastSample_; }
@@ -133,10 +140,19 @@ private:
 
     void closeActive();
     void discoverActiveSession(const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr);
-    void publishGazeTick(double nowMs, SteamVrBridge* vr);
+    void publishGazeTick(double nowMs, const HudPaths& paths, SteamVrBridge* vr);
+    void syncTheaterCompositorLease(double nowMs, const HudPaths& paths, bool overlayVisible);
 
     ActiveMapping active_{};
     TheaterOverlaySample lastSample_{};
+    HudPaths lastPaths_{};
+    bool hasLastPaths_ = false;
+    bool theaterLeaseActive_ = false;
+    uint8_t lastThUpscale_ = 0u;
+    uint8_t lastThSharp_ = 1u;
+    bool lastThFxaa_ = true;
+    bool lastThHud_ = false;
+    double lastThLeaseWriteMs_ = -1e9;
     double lastDiscoveryMs_ = -1e9;
     double lastGazePublishMs_ = -1e9;
     double lastCfgReloadMs_ = -1e9;

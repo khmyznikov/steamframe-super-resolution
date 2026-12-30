@@ -36,6 +36,7 @@ KNOWN_EXTRA_KEYS = (
     "conserv",
     "uclamp",
     "watervrs",
+    "scenevrs",
     "jitter_sx",
     "jitter_sy",
     "jitter_ring_off",

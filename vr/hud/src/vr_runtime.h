@@ -85,6 +85,7 @@ public:
     float displayHz() override;
 
     void setMainOverlayHandle(ovr::VROverlayHandle_t h) { mainOverlay_ = h; }
+    void setHudTabVisible(bool v) { hudTabVisible_ = v; }
     std::vector<std::string> vulkanInstanceExtensions();
     std::vector<std::string> vulkanDeviceExtensions(VkPhysicalDevice phys);
     VkPhysicalDevice outputDevice(VkInstance instance);
@@ -117,6 +118,7 @@ public:
         ovr::fn::ShowOverlay ShowOverlay = nullptr;
         ovr::fn::HideOverlay HideOverlay = nullptr;
         ovr::fn::IsOverlayVisible IsOverlayVisible = nullptr;
+        ovr::fn::IsDashboardVisible IsDashboardVisible = nullptr;
         ovr::fn::PollNextOverlayEvent PollNextOverlayEvent = nullptr;
         ovr::fn::GetOverlayErrorNameFromEnum GetOverlayErrorNameFromEnum = nullptr;
         ovr::fn::AddApplicationManifest AddApplicationManifest = nullptr;
@@ -145,7 +147,7 @@ public:
     } fn;
 
 private:
-    bool sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool allowLearning);
+    bool sampleTrustedEyeGazeInternal(TrustedGazeObservation& out, bool forTheaterScreen, bool allowLearning);
     bool syncEyeTrackingLog(uint64_t nowMonoNs);
     bool ensureEyeTransformsCached();
     bool ensureEyeServerMmap(uint64_t nowMonoNs);
@@ -159,6 +161,7 @@ private:
     ovr::fn::VR_GetGenericInterface getGenericInterface_ = nullptr;
     ovr::fn::VR_IsInterfaceVersionValid isInterfaceVersionValid_ = nullptr;
     ovr::VROverlayHandle_t mainOverlay_ = 0;
+    bool hudTabVisible_ = false;
     bool initialized_ = false;
     bool triedSys026_ = false;
     bool eyeCalibCached_ = false;
@@ -171,8 +174,10 @@ private:
     uint64_t lastEyeMmapProbeNs_ = 0;
     uint64_t lastFreshEyeSampleNs_ = 0;
     uint64_t lastValidBlinkHoldNs_ = 0;
+    uint64_t lastValidVrBlinkHoldNs_ = 0;
     uint32_t lastUnpoisonedSeq_ = 0;
     TrustedGazeObservation lastValidTrustedObs_{};
+    TrustedGazeObservation lastValidVrObs_{};
     EyeTrackingLogState eyeLogState_{};
     std::string eyeLogPath_;
     uint64_t eyeLogIno_ = 0;

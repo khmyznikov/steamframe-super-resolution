@@ -94,6 +94,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_msrtss.json" \
     "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_compositor.json" \
     "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_flat_vrs.json" \
+    "$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_SF_vr_scene_vrs.json" \
     "$STEAM_ROOT/steamapps/common/Lepton/images/rootfs_overlay/vendor/etc/openxr/1/api_layers/implicit.d/XrApiLayer_SF_vr_upscale.json" \
     "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
     "$APP_DIR/start-srl.desktop" \

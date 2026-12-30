@@ -40,6 +40,9 @@ std::string formatFlatLiveIni(const SfFlatConfig& c) {
         "mid_deg=%.1f\n"
         "max_fragment=%u\n"
         "fps_limit=%u\n"
+        "upscale=%u\n"
+        "sharp_tier=%u\n"
+        "upscale_fxaa=%d\n"
         "debug=%d\n",
         c.version,
         c.enabled ? 1 : 0,
@@ -49,6 +52,9 @@ std::string formatFlatLiveIni(const SfFlatConfig& c) {
         static_cast<double>(c.midDeg),
         c.maxFragment >= 4u ? 4u : 2u,
         c.fpsLimit,
+        static_cast<unsigned>(c.upscale <= 2u ? c.upscale : 0u),
+        static_cast<unsigned>(c.sharpTier <= 2u ? c.sharpTier : 1u),
+        c.upscaleFxaa ? 1 : 0,
         c.debug ? 1 : 0);
 }
 
@@ -120,6 +126,11 @@ FlatLayerTelemetry readFlatLayerTelemetry(const HudPaths& paths, uint32_t appid)
         out.swapW = static_cast<uint32_t>(sw.at(0).asNumber(0));
         out.swapH = static_cast<uint32_t>(sw.at(1).asNumber(0));
     }
+    const Json& se = j.get("scene_extent");
+    if (se.size() >= 2) {
+        out.sceneW = static_cast<uint32_t>(se.at(0).asNumber(0));
+        out.sceneH = static_cast<uint32_t>(se.at(1).asNumber(0));
+    }
     const Json& ri = j.get("rate_image");
     if (ri.size() >= 2) {
         out.rateW = static_cast<uint32_t>(ri.at(0).asNumber(0));
@@ -160,6 +171,10 @@ FlatLayerTelemetry readNewestFlatLayerTelemetry(const HudPaths& paths, double ma
 FlatSessionManager::~FlatSessionManager() { closeAll(); }
 
 void FlatSessionManager::closeActive() {
+    if (theaterLeaseActive_ && hasLastPaths_) {
+        revokeTheaterCompositorLease(lastPaths_);
+        theaterLeaseActive_ = false;
+    }
     if (active_.shmPtr) {
         SfTheaterGazePacket zero{};
         zero.magic = kSfTheaterGazeMagic;
@@ -188,9 +203,13 @@ void FlatSessionManager::resetTrackingState() {
 }
 
 void FlatSessionManager::revokeApp(const HudPaths& paths, uint32_t appid) {
+    lastPaths_ = paths;
+    hasLastPaths_ = true;
     if (active_.valid && active_.appid == appid) {
         closeActive();
     }
+    revokeTheaterCompositorLease(paths);
+    theaterLeaseActive_ = false;
     std::string dir = paths.flatAppDirHost(appid);
     if (!isDir(dir)) return;
     for (const std::string& f : listDir(dir)) {
@@ -319,7 +338,49 @@ void FlatSessionManager::discoverActiveSession(const HudPaths& paths, const Prof
     }
 }
 
-void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
+void FlatSessionManager::syncTheaterCompositorLease(double nowMs, const HudPaths& paths, bool overlayVisible) {
+    const bool wantActive = active_.valid && active_.cfg.enabled &&
+                            (active_.cfg.upscale == SF_THEATER_UPSCALE_CALM ||
+                             active_.cfg.upscale == SF_THEATER_UPSCALE_CRISP) &&
+                            overlayVisible;
+    if (!wantActive) {
+        if (theaterLeaseActive_) {
+            revokeTheaterCompositorLease(paths);
+            theaterLeaseActive_ = false;
+            lastThLeaseWriteMs_ = nowMs;
+        }
+        return;
+    }
+
+    const uint8_t upMode = active_.cfg.upscale;
+    const uint8_t sTier  = (active_.cfg.sharpTier <= 2u) ? active_.cfg.sharpTier : 1u;
+    const bool fxaa      = active_.cfg.upscaleFxaa;
+    const bool hud       = active_.cfg.debug;
+    if (theaterLeaseActive_ && upMode == lastThUpscale_ && sTier == lastThSharp_ &&
+        fxaa == lastThFxaa_ && hud == lastThHud_ && (nowMs - lastThLeaseWriteMs_) < 420.0) {
+        return;
+    }
+
+    uint32_t expW = (lastSample_.layer1Visible && lastSample_.layer1TexW > 0u)
+                        ? lastSample_.layer1TexW
+                        : (lastSample_.overlayTexW > 0u ? lastSample_.overlayTexW : active_.width);
+    uint32_t expH = (lastSample_.layer1Visible && lastSample_.layer1TexH > 0u)
+                        ? lastSample_.layer1TexH
+                        : (lastSample_.overlayTexH > 0u ? lastSample_.overlayTexH : active_.height);
+    uint16_t w16 = static_cast<uint16_t>(expW > 65535u ? 65535u : expW);
+    uint16_t h16 = static_cast<uint16_t>(expH > 65535u ? 65535u : expH);
+
+    lastThUpscale_ = upMode;
+    lastThSharp_   = sTier;
+    lastThFxaa_    = fxaa;
+    lastThHud_     = hud;
+    lastThLeaseWriteMs_ = nowMs;
+    theaterLeaseActive_ = writeTheaterCompositorLease(
+        paths, active_.appid, active_.syntheticTest ? 0u : active_.pid, active_.nonce,
+        w16, h16, upMode, sTier, true, fxaa, hud);
+}
+
+void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, SteamVrBridge* vr) {
     if (!active_.valid || !active_.shmPtr) return;
 
     const uint64_t sampleMonoNs = monoNowNs();
@@ -460,6 +521,7 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
     pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + marginDeg);
 
     sfWriteTheaterGazePacket(active_.shmPtr, pkt);
+    syncTheaterCompositorLease(nowMs, paths, samp.overlayVisible);
 
     // Persist a 1 Hz on-head diagnostic snapshot ONLY while valid on-head (never overwritten during standby)
     // so live eye NDC, world ray, and screen basis remain inspectable after taking the headset off.
@@ -484,6 +546,9 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
             "  \"usercal_rot_l_deg\": [%.2f, %.2f, %.2f],\n"
             "  \"usercal_rot_r_deg\": [%.2f, %.2f, %.2f],\n"
             "  \"overlay_key\": %s,\n"
+            "  \"overlay_tex\": [%u, %u],\n"
+            "  \"layer1_visible\": %s,\n"
+            "  \"layer1_tex\": [%u, %u],\n"
             "  \"raw_left_ndc\": [%.5f, %.5f],\n"
             "  \"raw_right_ndc\": [%.5f, %.5f],\n"
             "  \"gaze_uv\": [%.5f, %.5f],\n"
@@ -506,6 +571,9 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
             static_cast<double>(samp.usercalRotL[0]), static_cast<double>(samp.usercalRotL[1]), static_cast<double>(samp.usercalRotL[2]),
             static_cast<double>(samp.usercalRotR[0]), static_cast<double>(samp.usercalRotR[1]), static_cast<double>(samp.usercalRotR[2]),
             jsonEscape(samp.overlayKey).c_str(),
+            samp.overlayTexW, samp.overlayTexH,
+            samp.layer1Visible ? "true" : "false",
+            samp.layer1TexW, samp.layer1TexH,
             static_cast<double>(samp.rawLeftNdc[0]), static_cast<double>(samp.rawLeftNdc[1]),
             static_cast<double>(samp.rawRightNdc[0]), static_cast<double>(samp.rawRightNdc[1]),
             static_cast<double>(pkt.gazeUV[0]), static_cast<double>(pkt.gazeUV[1]),
@@ -519,6 +587,8 @@ void FlatSessionManager::publishGazeTick(double nowMs, SteamVrBridge* vr) {
 }
 
 void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const ProfilesDb& db, SteamVrBridge* vr) {
+    lastPaths_ = paths;
+    hasLastPaths_ = true;
     // Never publish theater foveation while a real SteamVR Scene VR game is running!
     if (vr && vr->connected() && vr->activeSceneAppId() != 0u) {
         if (active_.valid) closeActive();
@@ -536,6 +606,8 @@ void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const Profile
         SfFlatConfig latest = readFlatLiveConfig(paths, active_.appid);
         if (latest.enabled != active_.cfg.enabled || latest.mode != active_.cfg.mode ||
             latest.eyetrack != active_.cfg.eyetrack || latest.maxFragment != active_.cfg.maxFragment ||
+            latest.upscale != active_.cfg.upscale || latest.sharpTier != active_.cfg.sharpTier ||
+            latest.upscaleFxaa != active_.cfg.upscaleFxaa || latest.debug != active_.cfg.debug ||
             std::fabs(latest.foveaDeg - active_.cfg.foveaDeg) > 0.05f ||
             std::fabs(latest.midDeg - active_.cfg.midDeg) > 0.05f) {
             active_.cfg = latest;
@@ -546,7 +618,7 @@ void FlatSessionManager::tick(double nowMs, const HudPaths& paths, const Profile
     // 250 Hz (~3.5 ms) gaze broker cadence keeps broker sampling lag under 2 ms average
     if ((nowMs - lastGazePublishMs_) >= 3.3) {
         lastGazePublishMs_ = nowMs;
-        publishGazeTick(nowMs, vr);
+        publishGazeTick(nowMs, paths, vr);
     }
 }
 

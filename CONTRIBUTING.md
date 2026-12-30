@@ -16,6 +16,7 @@ This repository is designed from the ground up so you can either tune a game man
    - [`.github/skills/build-and-deploy-headset/SKILL.md`](./.github/skills/build-and-deploy-headset/SKILL.md)
    - [`.github/skills/capture-vr-telemetry-and-pipeline/SKILL.md`](./.github/skills/capture-vr-telemetry-and-pipeline/SKILL.md)
    - [`.github/skills/optimize-new-vr-game/SKILL.md`](./.github/skills/optimize-new-vr-game/SKILL.md)
+   - [`.github/skills/investigate-bug-report/SKILL.md`](./.github/skills/investigate-bug-report/SKILL.md)
 3. Give your agent a prompt like:
 
 ```text

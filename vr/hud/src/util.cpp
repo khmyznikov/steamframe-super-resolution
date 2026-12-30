@@ -1,6 +1,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdarg>
@@ -50,9 +51,11 @@ static bool writeAll(int fd, const char* p, size_t n) {
 }
 
 bool writeFileAtomic(const std::string& path, const std::string& data, unsigned mode, std::string* err) {
+    static std::atomic<uint64_t> sTmpSeq{0};
     std::string dir = dirName(path);
     if (!dir.empty() && !isDir(dir)) mkdirs(dir);
-    std::string tmp = path + ".tmp";
+    std::string tmp = strfmt("%s.tmp.%d.%llu", path.c_str(), static_cast<int>(getpid()),
+                             static_cast<unsigned long long>(sTmpSeq.fetch_add(1, std::memory_order_relaxed)));
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0) {
         if (err) *err = strfmt("open %s: %s", tmp.c_str(), std::strerror(errno));

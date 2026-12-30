@@ -301,7 +301,7 @@ static void testLaunchOptionsAndProfiles() {
                          "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_1079800.ini "
                          "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
     CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
-             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
@@ -663,7 +663,9 @@ struct FakeBridge : SteamVrBridge {
     int theaterInvalidations = 0;
     float theaterUV[2] = {0.5f, 0.5f};
     void invalidateTheaterCalibration() override { ++theaterInvalidations; }
+    uint32_t activePid = 0;
     uint32_t activeSceneAppId() override { return active; }
+    uint32_t activeScenePid() override { return activePid; }
     bool sampleTheaterOverlay(uint32_t appid, TheaterOverlaySample& out) override {
         out = TheaterOverlaySample{};
         if (!theaterVisible) return false;
@@ -695,10 +697,16 @@ struct FakeBridge : SteamVrBridge {
         ++autoLaunchCalls;
         return true;
     }
+    uint32_t simPresents = 0;
+    uint32_t simReprojected = 0;
+    float simGpuMs = 0.0f;
     void hideDashboardOverlay() override { overlayHidden = true; }
     bool sampleCompositor(CompositorSample& s) override {
         s.valid = true;
         s.pid = 99;
+        s.presents = simPresents;
+        s.reprojected = simReprojected;
+        s.gpuMs = simGpuMs;
         return true;
     }
     float displayHz() override { return 120.0f; }
@@ -708,7 +716,13 @@ struct FakeLaunchOptions : LaunchOptionsClient {
     std::map<uint32_t, std::string> opts;
     uint32_t launchedFlatAppId = 0;
     uint32_t launchedVrCefAppId = 0;
-    bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string&) override {
+    bool failGetBatch = false;
+    int setCalls = 0;
+    bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string& err) override {
+        if (failGetBatch) {
+            err = "CEF offline";
+            return false;
+        }
         for (uint32_t id : ids)
             if (opts.count(id)) out[id] = opts[id];
         return true;
@@ -718,6 +732,7 @@ struct FakeLaunchOptions : LaunchOptionsClient {
         return true;
     }
     bool set(uint32_t id, const std::string& o, std::string& verified, std::string&) override {
+        ++setCalls;
         opts[id] = o;
         verified = o;
         return true;
@@ -2978,17 +2993,321 @@ static void testVrSceneVrsStagingAndUi() {
     std::string stockRep;
     CHECK(verifyAppStockState(p, 629730, stockRep));
 
-    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` and restores stock cleanly
+    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` + `STEAM_LAUNCH_WRAPPER_RPO=0` and restores stock cleanly
     app.selectApp(1592190);
     app.setEnabled(true);
     app.waitJobs();
     app.setSceneVrs(2);
     app.waitJobs();
     CHECK(lo.opts[1592190].find("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
     app.setEnabled(false);
     app.waitJobs();
     CHECK_EQ(lo.opts[1592190], std::string("%command%"));
     CHECK(verifyAppStockState(p, 1592190, stockRep));
+
+    // 3. User-provided stock `STEAM_LAUNCH_WRAPPER_RPO=0` and `STEAM_LAUNCH_WRAPPER_RPO=1` MUST NOT be
+    //    misclassified as SRL markers: verifyAppStockState passes, disabled launches leave them untouched,
+    //    and enabling + disabling SRL restores them 100% verbatim!
+    for (const char* userRpo : {"STEAM_LAUNCH_WRAPPER_RPO=0 %command% -u0", "STEAM_LAUNCH_WRAPPER_RPO=1 %command% -u1"}) {
+        CHECK(!hasAnySrlLaunchMarker(userRpo));
+        lo.opts[1592190] = userRpo;
+        mkdirs(p.steamRoot + "/userdata/12345/config");
+        put(p.steamRoot + "/userdata/12345/config/localconfig.vdf",
+            strfmt("\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
+                   "\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1592190\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"%s\"\n"
+                   "\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n",
+                   userRpo));
+        CHECK(verifyAppStockState(p, 1592190, stockRep));
+
+        app.refreshGames();
+        app.waitJobs();
+        app.selectApp(1592190);
+        d.now += 11000.0;
+        d.frame();
+        CHECK(d.click("game.launch"));
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string(userRpo));
+
+        app.setEnabled(true);
+        app.waitJobs();
+        CHECK(launchOptionsEnabled(lo.opts[1592190]));
+        app.setEnabled(false);
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string(userRpo));
+        CHECK(verifyAppStockState(p, 1592190, stockRep));
+    }
+
+    // 4. Legacy already-enabled HostProton profile lacking `STEAM_LAUNCH_WRAPPER_RPO=0`:
+    //    - MUST NOT write stale DB LaunchOptions to Steam when CEF batch retrieval fails (`failGetBatch = true`),
+    //    - Automatically retries on `onShown` once CEF recovers, migrates in-place without clobbering concurrent
+    //      UI DB settings (`setPerfOverlay`), and restores exact original stock LaunchOptions on disable!
+    {
+        ProfilesDb seedDb(p.profilesJson());
+        seedDb.load();
+        const std::string legacyLo =
+            "SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "SF_VR_DAEMON_SOCK=" + p.sockHost() + " SF_VR_LIVE_FILE=" + p.liveHost(1592190) +
+            " SF_VR_TELEMETRY_FILE=" + p.telemetryHost(1592190) + " taskset -c 2-7 %command% -fpfc";
+        seedDb.recordEnabled(1592190, "%command% -fpfc", legacyLo);
+        CHECK(seedDb.save(nullptr));
+
+        // User cleared LaunchOptions in Steam while CEF is temporarily offline on startup: MUST NOT overwrite!
+        lo.opts[1592190] = "%command% -user-edited-while-offline";
+        lo.failGetBatch = true;
+        lo.setCalls = 0;
+        HudApp migApp(p, &vr, &lo, /*asyncJobs=*/false);
+        migApp.refreshGames();
+        migApp.waitJobs();
+        CHECK_EQ(lo.setCalls, 0);
+        CHECK_EQ(lo.opts[1592190], std::string("%command% -user-edited-while-offline"));
+
+        // Now CEF comes online with legacy SRL options, and UI also toggles perfOverlay before onShown retry:
+        lo.opts[1592190] = legacyLo;
+        lo.failGetBatch = false;
+        migApp.setPerfOverlay(true);
+        migApp.onShown(2500.0);
+        migApp.waitJobs();
+        CHECK(migApp.perfOverlayEnabled());
+        CHECK(lo.opts[1592190].find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
+        CHECK(lo.opts[1592190].find("%command% -fpfc") != std::string::npos);
+
+        ProfilesDb afterMig(p.profilesJson());
+        afterMig.load();
+        CHECK(afterMig.perfOverlay(false));
+
+        migApp.selectApp(1592190);
+        migApp.setEnabled(false);
+        migApp.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string("%command% -fpfc"));
+    }
+}
+
+static void testBugReportPrivacyAndRecovery() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    p.downloadsDir = root + "/Downloads";
+
+    // Seed synthetic sensitive user data across Steam config, userdata, and logs
+    mkdirs(p.steamRoot + "/config");
+    put(p.steamRoot + "/config/loginusers.vdf",
+        "\"users\"\n{\n\t\"76561198098765432\"\n\t{\n"
+        "\t\t\"AccountName\"\t\t\"secret_steam_login\"\n"
+        "\t\t\"PersonaName\"\t\t\"GlebSecretProfile\"\n"
+        "\t}\n}\n");
+    mkdirs(p.steamRoot + "/userdata/138500004/config");
+    put(p.steamRoot + "/userdata/138500004/config/localconfig.vdf",
+        "\"UserLocalConfigStore\"\n{\n\t\"apps\"\n\t{\n\t\t\"438100\"\n\t\t{\n"
+        "\t\t\t\"LaunchOptions\"\t\t\"SF_VR_ENABLE_OPENXR=1 %command%\"\n"
+        "\t\t}\n\t}\n}\n");
+    mkdirs(p.steamRoot + "/logs");
+    put(p.steamRoot + "/config/steamvr.vrsettings",
+        "{\n  \"HMDSerialNumber\" : \"FPRAH63400608\",\n"
+        "  \"steam.app.885000\" : {\n    \"resolutionOverride\" : 3408,\n    \"preferredRefreshRate\" : 120.0\n  }\n}\n");
+    put(p.steamRoot + "/logs/vrcompositor.txt",
+        "HMD Serial: LHR-9A8B7C6D deckard=FPRAH63400608 connected for user 76561198098765432 ([U:1:138500004]) STEAM_0:0:69250002\n"
+        "Machine ID: 85f298965c214c0fa9a59c662e026910\n"
+        "Client path /home/alice_private/.local/share/Steam/userdata/138500004/config\n"
+        "AccountName: john smith PersonaName=\"GlebSecretProfile\" backup=GlebSecretProfile_backup email=secret.user@example.com\n"
+        "WiFi: starting connection 'Smith Family WiFi' added 'ssid' value 'Smith Family WiFi' (SSID='Smith Family WiFi' freq=5180)\n"
+        "Peer IP 192.168.50.77 with address 192.168.1.23. IPv6 [2602:801:f007:100::a2fe:c108]:80 local 127.0.0.1:8080\n"
+        "MAC aa:bb:cc:11:22:33 BlueZ /org/bluez/hci0/dev_DE_AD_BE_EF_12_34\n"
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret\n"
+        "Authorization: Basic dXNlcjpzZWNyZXRwYXNz https://api.steampowered.com/x?access_token=tok_998877&appid=438100\n"
+        "Unit systemd-coredump@1-15065-0.service Vulkan 1.4.303 finished for AppID 438100\n");
+    // Forbidden files that MUST NEVER be included in the zip
+    put(p.steamRoot + "/logs/remote_connections.txt", "198.51.100.9");
+    put(p.steamRoot + "/logs/steamui_login.txt", "login_secret");
+
+    // 1. Explicit startup check: even if toolkit_profiles.json was tampered with `bug_report_active: true`,
+    //    HudApp startup MUST force it OFF both in memory and on disk!
+    {
+        ProfilesDb seed(p.profilesJson());
+        seed.load();
+        seed.setBugReportActive(true);
+        CHECK(seed.save(nullptr));
+    }
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
+    setenv("SF_VR_HUD_SKIP_SYS_CMDS", "1", 1);
+
+    HudApp app(p, &vr, &lo, /*asyncJobs=*/false);
+    app.setBugReportSkipSystemCommandsForTest(true);
+    CHECK(app.startupBugReportVerifiedOff());
+    CHECK(!app.bugReportActive());
+    {
+        ProfilesDb checkOff(p.profilesJson());
+        checkOff.load();
+        CHECK(!checkOff.bugReportActive(false));
+    }
+
+    // 2. Settings UI layout + click Start -> 1 Hz telemetry sampling -> click Stop & Save -> scrubbed .zip in Downloads!
+    UiDriver d{ui, app};
+    app.refreshGames();
+    app.waitJobs();
+    app.selectApp(438100);
+    app.setSettingsOpen(true);
+    d.frame();
+    Rect bugBtn = findWidget(ui, "settings.bugreport");
+    Rect bugInfo = findWidget(ui, "settings.bugreport.info");
+    Rect updBtn = findWidget(ui, "settings.check_update");
+    CHECK(bugBtn.w > 120.0f && bugBtn.h >= 40.0f);
+    CHECK(bugInfo.w > 150.0f);
+    CHECK(updBtn.bottom() <= 800.0f);  // Fits cleanly inside 1280x800 without clipping!
+
+    CHECK(d.click("settings.bugreport"));  // Start!
+    CHECK(app.bugReportActive());
+    CHECK(fileExists(p.bugReportSessionJson()));
+    CHECK_NEAR(app.bugReportRemainingSec(d.now), 300.0, 1.0);
+
+    vr.active = 438100;
+    vr.activePid = static_cast<uint32_t>(getpid());
+    vr.simPresents += 110;
+    vr.simReprojected += 22;  // 20.0% reprojection rate!
+    vr.simGpuMs = 6.25f;
+    d.now += 1100.0;
+    app.pollBackgroundAffinity(d.now);
+    vr.simPresents += 110;
+    vr.simReprojected += 22;
+    d.now += 1100.0;
+    app.pollBackgroundAffinity(d.now);
+    app.waitJobs();
+    d.frame();
+
+    // Concurrent CLI --bugreport using per-PID bugReportStagingOverride MUST NOT touch HUD's active staging!
+    {
+        HudPaths cliPaths = p;
+        cliPaths.bugReportStagingOverride = p.sharedHost() + "/bugreport_cli_77777";
+        cliPaths.downloadsDir = root + "/CliDownloads";
+        BugReportBuildOptions cliOpts{};
+        cliOpts.paths = cliPaths;
+        cliOpts.reason = "cli_snapshot";
+        cliOpts.selectedAppId = 438100;
+        cliOpts.skipSystemCommands = true;
+        BugReportResult cliRes = finalizeBugReportZip(cliOpts);
+        CHECK(cliRes.ok);
+        CHECK(fileExists(p.bugReportSessionJson()));  // HUD session.json untouched!
+    }
+
+    CHECK(d.click("settings.bugreport"));  // Stop & Save!
+    app.waitJobs();
+    CHECK(!app.bugReportActive());
+    CHECK(!isDir(p.bugReportStagingDir()));
+    CHECK(!app.lastBugReportZip().empty());
+    CHECK(startsWith(app.lastBugReportZip(), p.downloadsDir));
+    CHECK(fileExists(app.lastBugReportZip()));
+
+    std::map<std::string, std::string> zfiles;
+    std::string zerr;
+    CHECK(readZipArchiveEntries(app.lastBugReportZip(), zfiles, &zerr));
+    CHECK(zfiles.count("manifest.json") == 1);
+    CHECK(zfiles.count("README_REPORT.txt") == 1);
+    CHECK(zfiles.count("telemetry/telemetry_timeseries.jsonl") == 1);
+    CHECK(zfiles.count("telemetry/telemetry_summary.json") == 1);
+    CHECK(zfiles.count("steamvr_and_steam_logs/vrcompositor.txt") == 1);
+    // Forbidden auth/network logs & loginusers.vdf MUST NEVER appear in the archive!
+    for (const auto& kv : zfiles) {
+        CHECK(kv.first.find("loginusers.vdf") == std::string::npos);
+        CHECK(kv.first.find("remote_connections.txt") == std::string::npos);
+        CHECK(kv.first.find("steamui_login.txt") == std::string::npos);
+        // Zero raw PII anywhere in any archived file!
+        CHECK(kv.second.find("76561198098765432") == std::string::npos);
+        CHECK(kv.second.find("138500004") == std::string::npos);
+        CHECK(kv.second.find("69250002") == std::string::npos);
+        CHECK(kv.second.find("secret_steam_login") == std::string::npos);
+        CHECK(kv.second.find("john smith") == std::string::npos);
+        CHECK(kv.second.find("GlebSecretProfile") == std::string::npos);
+        CHECK(kv.second.find("Smith Family WiFi") == std::string::npos);
+        CHECK(kv.second.find("LHR-9A8B7C6D") == std::string::npos);
+        CHECK(kv.second.find("FPRAH63400608") == std::string::npos);
+        CHECK(kv.second.find("85f298965c214c0fa9a59c662e026910") == std::string::npos);
+        CHECK(kv.second.find("alice_private") == std::string::npos);
+        CHECK(kv.second.find("secret.user@example.com") == std::string::npos);
+        CHECK(kv.second.find("192.168.50.77") == std::string::npos);
+        CHECK(kv.second.find("192.168.1.23") == std::string::npos);
+        CHECK(kv.second.find("2602:801:f007:100::a2fe:c108") == std::string::npos);
+        CHECK(kv.second.find("aa:bb:cc:11:22:33") == std::string::npos);
+        CHECK(kv.second.find("DE_AD_BE_EF_12_34") == std::string::npos);
+        CHECK(kv.second.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
+        CHECK(kv.second.find("dXNlcjpzZWNyZXRwYXNz") == std::string::npos);
+        CHECK(kv.second.find("tok_998877") == std::string::npos);
+    }
+    // Verify technical identifiers (systemd @instance.service, 127.0.0.1, Vulkan 1.4.303, AppID 438100)
+    // AND non-zero reprojection rate (20.0%) stayed intact!
+    const std::string& scrubbedComp = zfiles["steamvr_and_steam_logs/vrcompositor.txt"];
+    CHECK(scrubbedComp.find("systemd-coredump@1-15065-0.service") != std::string::npos);
+    CHECK(scrubbedComp.find("127.0.0.1:8080") != std::string::npos);
+    CHECK(scrubbedComp.find("1.4.303") != std::string::npos);
+    CHECK(scrubbedComp.find("AppID 438100") != std::string::npos);
+    Json telemSum;
+    CHECK(Json::parse(zfiles["telemetry/telemetry_summary.json"], telemSum));
+    CHECK_NEAR(telemSum.get("fps").get("median").asNumber(0.0), 100.0, 2.0);
+    CHECK_NEAR(telemSum.get("reproj_pct").get("median").asNumber(0.0), 20.0, 1.0);
+
+    // 3. Hard 5-minute (300 s) background auto-stop limit!
+    d.frame();
+    CHECK(d.click("settings.bugreport"));  // Start again
+    CHECK(app.bugReportActive());
+    d.now += 299000.0;  // 299s -> still active
+    app.pollBackgroundAffinity(d.now);
+    CHECK(app.bugReportActive());
+    d.now += 1500.0;    // 300.5s -> auto-stops even while HUD is hidden!
+    app.pollBackgroundAffinity(d.now);
+    app.waitJobs();
+    CHECK(!app.bugReportActive());
+    CHECK(!isDir(p.bugReportStagingDir()));
+    std::map<std::string, std::string> autoFiles;
+    CHECK(readZipArchiveEntries(app.lastBugReportZip(), autoFiles, &zerr));
+    Json autoManifest;
+    CHECK(Json::parse(autoFiles["manifest.json"], autoManifest));
+    CHECK_EQ(autoManifest.get("reason").asString(), std::string("auto_5min_limit"));
+
+    // 4. Crash / OS-reboot self-healing recovery on next startup (while keeping bugReportActive OFF!):
+    BugReportSessionMeta simCrash{};
+    CHECK(startBugReportSession(p, 438100, 438100, "v0.1.0-test", simCrash));
+    // Simulate a different OS boot_id from before a hard crash/reboot
+    put(p.bugReportSessionJson(),
+        "{\n"
+        "  \"schema\": 1,\n"
+        "  \"started_epoch\": 1798650000,\n"
+        "  \"deadline_epoch\": 1798650300,\n"
+        "  \"owner_pid\": 999999,\n"
+        "  \"boot_id\": \"00000000-1111-2222-3333-crashedbootid\",\n"
+        "  \"selected_appid\": 438100,\n"
+        "  \"initial_active_appid\": 438100,\n"
+        "  \"app_version\": \"v0.1.0-test\"\n"
+        "}\n");
+    BugReportSamplePoint preCrashPt{};
+    preCrashPt.tElapsedSec = 4.0;
+    preCrashPt.wallEpoch = 1798650004ULL;
+    preCrashPt.activeAppId = 438100;
+    preCrashPt.fps = 120.0;
+    CHECK(appendBugReportSample(p, preCrashPt));
+    put(p.bugReportStagingDir() + "/proc_438100_14865.txt", "pre-crash maps for user 76561198098765432\n");
+
+    HudApp rebootedApp(p, &vr, &lo, /*asyncJobs=*/false);
+    CHECK(rebootedApp.startupBugReportVerifiedOff());
+    CHECK(!rebootedApp.bugReportActive());  // Explicitly OFF on startup even during crash recovery!
+    rebootedApp.waitJobs();
+    CHECK(rebootedApp.lastBugReportRecovered());
+    CHECK(!isDir(p.bugReportStagingDir()));
+    CHECK(endsWith(rebootedApp.lastBugReportZip(), "-recovered.zip"));
+    std::map<std::string, std::string> recFiles;
+    CHECK(readZipArchiveEntries(rebootedApp.lastBugReportZip(), recFiles, &zerr));
+    Json recManifest;
+    CHECK(Json::parse(recFiles["manifest.json"], recManifest));
+    CHECK_EQ(recManifest.get("reason").asString(), std::string("crash_recovered"));
+    CHECK(recManifest.get("recovered_after_crash").asBool());
+    CHECK(recManifest.get("os_boot_id_changed").asBool());
+    CHECK(recFiles.count("telemetry/telemetry_timeseries.jsonl") == 1);
+    CHECK(recFiles.count("game_diagnostics/proc_438100_14865.txt") == 1);
+    CHECK(recFiles["game_diagnostics/proc_438100_14865.txt"].find("76561198098765432") == std::string::npos);
+
+    unsetenv("SF_VR_HUD_SKIP_SYS_CMDS");
 }
 
 int main() {
@@ -3016,6 +3335,7 @@ int main() {
         {"settings_autostart_updater", testSettingsAutoStartUnloadAndUpdater},
         {"eyetracking_log_unpoison", testEyeTrackingLogUsercalUnpoison},
         {"vr_scene_vrs_staging_ui", testVrSceneVrsStagingAndUi},
+        {"bugreport_privacy_recovery", testBugReportPrivacyAndRecovery},
     };
     for (auto& t : tests) {
         int before = gFailures;

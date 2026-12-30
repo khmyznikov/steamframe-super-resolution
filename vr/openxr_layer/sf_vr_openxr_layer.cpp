@@ -74,6 +74,11 @@ struct cmsghdr {
 #define O_CREAT          0x40
 #define O_TRUNC          0x200
 #define O_CLOEXEC        0x80000
+#define SEEK_SET         0
+#define SEEK_END         2
+#define PROT_READ        1
+#define MAP_SHARED       1
+#define MAP_FAILED       (reinterpret_cast<void*>(-1))
 #define CLOCK_MONOTONIC  1
 #define ANDROID_LOG_INFO 4
 
@@ -91,6 +96,9 @@ int     snprintf(char* str, size_t size, const char* fmt, ...);
 int     open(const char* path, int flags, ...);
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
+long    lseek(int fd, long offset, int whence);
+void*   mmap(void* addr, size_t length, int prot, int flags, int fd, long offset);
+int     munmap(void* addr, size_t length);
 int     close(int fd);
 int     dup(int oldfd);
 int     unlink(const char* path);
@@ -115,6 +123,7 @@ int     __android_log_print(int prio, const char* tag, const char* fmt, ...);
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -3394,27 +3403,10 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 }
             }
         }
-
-        // Transition appSwapchain VkImages from UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL so OpenXR spec & mock runtimes agree
-        vkResetCommandBuffer(sd.cmdBuf, 0);
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        vkBeginCommandBuffer(sd.cmdBuf, &bi);
-        VkImageMemoryBarrier initBarriers[kMaxScImages] = {};
-        for (uint32_t i = 0; i < appImgCount; i++) {
-            initBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            initBarriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            initBarriers[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            initBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            initBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            initBarriers[i].image = sc.lowImages[i];
-            initBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, sc.arraySize};
-        }
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, appImgCount, initBarriers);
-        vkEndCommandBuffer(sd.cmdBuf);
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
-        vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(sd.vkQueue);
+        // Per XR_KHR_vulkan_enable, the OpenXR runtime owns transitioning appSc images to
+        // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL on xrWaitSwapchainImage; do not submit on
+        // sd.vkQueue from xrCreateSwapchain (which violates VkQueue external sync with DXVK
+        // and triggers VK_LAYER_VALVE_rpo's NULL read_uses barrier-elimination crash).
     }
 
     *swapchain = appSc;
@@ -3599,16 +3591,72 @@ static XrResult XRAPI_CALL layer_xrReleaseSwapchainImage(
 
 static bool readFreshGazeBrokerPacket(const char* brokerPath, SfGazeBrokerPacket& outPkt) {
     if (!brokerPath || !brokerPath[0]) return false;
+    const uint64_t nowNs = nowMonoNs();
+
+    static volatile int sOxrBrokerLock = 0;
+    auto lockB = []() {
+        while (__atomic_test_and_set(&sOxrBrokerLock, __ATOMIC_ACQUIRE)) {}
+    };
+    auto unlockB = []() {
+        __atomic_clear(&sOxrBrokerLock, __ATOMIC_RELEASE);
+    };
+    static const SfGazeBrokerPacket* sBrokerShm = nullptr;
+    static char sBrokerMappedPath[280] = {};
+    static uint64_t sLastOpenAttemptNs = 0ULL;
+
+    SfGazeBrokerPacket pkt = {};
+    bool haveCached = false;
+    lockB();
+    if (sBrokerShm != nullptr && strcmp(sBrokerMappedPath, brokerPath) == 0) {
+        haveCached = (sfReadGazeBrokerPacket(sBrokerShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs));
+    }
+    unlockB();
+    if (haveCached) {
+        outPkt = pkt;
+        return true;
+    }
+
+    bool canTryOpen = false;
+    lockB();
+    if (sLastOpenAttemptNs == 0ULL || nowNs < sLastOpenAttemptNs ||
+        (nowNs - sLastOpenAttemptNs) >= 200000000ULL || strcmp(sBrokerMappedPath, brokerPath) != 0) {
+        sLastOpenAttemptNs = nowNs;
+        canTryOpen = true;
+    }
+    unlockB();
+    if (!canTryOpen) return false;
+
     int fd = open(brokerPath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    SfGazeBrokerPacket pkt = {};
+    long fsz = static_cast<long>(lseek(fd, 0, SEEK_END));
+    if (fsz >= static_cast<long>(sizeof(SfGazeBrokerPacket))) {
+        void* mp = mmap(nullptr, sizeof(SfGazeBrokerPacket), PROT_READ, MAP_SHARED, fd, 0);
+        if (mp != MAP_FAILED && mp != nullptr) {
+            close(fd);
+            auto* newShm = static_cast<const SfGazeBrokerPacket*>(mp);
+            bool freshNew = false;
+            lockB();
+            const SfGazeBrokerPacket* oldShm = sBrokerShm;
+            sBrokerShm = newShm;
+            strncpy(sBrokerMappedPath, brokerPath, sizeof(sBrokerMappedPath) - 1);
+            sBrokerMappedPath[sizeof(sBrokerMappedPath) - 1] = '\0';
+            freshNew = (sfReadGazeBrokerPacket(newShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs));
+            unlockB();
+            if (oldShm != nullptr) {
+                munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
+            }
+            if (freshNew) {
+                outPkt = pkt;
+                return true;
+            }
+            return false;
+        }
+    }
+    (void)lseek(fd, 0, SEEK_SET);
     ssize_t n = read(fd, &pkt, sizeof(pkt));
     close(fd);
     if (n != static_cast<ssize_t>(sizeof(pkt))) return false;
-    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
-    uint64_t nowNs = nowMonoNs();
-    if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
-    if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > kSfGazeBrokerMaxStaleNs) return false;
+    if (!sfIsGazeBrokerPacketFresh(pkt, nowNs)) return false;
     outPkt = pkt;
     return true;
 }
@@ -4048,6 +4096,51 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
 #else
     bool active = !isDisabled;
     (void)isEnabled;
+    if (active) {
+        const char* keepRpo = getenv("SF_VR_KEEP_VALVE_RPO");
+        const char* wrapRpo = getenv("STEAM_LAUNCH_WRAPPER_RPO");
+        const bool explicitKeep = (keepRpo && strcmp(keepRpo, "1") == 0) ||
+                                  (wrapRpo && strcmp(wrapRpo, "1") == 0);
+        if (!explicitKeep) {
+            const char* vkLayers = getenv("VK_INSTANCE_LAYERS");
+            if (vkLayers && vkLayers[0] != '\0') {
+                char cleaned[2048] = {};
+                size_t outLen = 0;
+                bool removedAny = false;
+                bool overflow = false;
+                const char* p = vkLayers;
+                while (*p) {
+                    while (*p == ':' || *p == ';' || *p == ' ' || *p == '\t') ++p;
+                    if (!*p) break;
+                    const char* start = p;
+                    while (*p && *p != ':' && *p != ';') ++p;
+                    size_t tokLen = static_cast<size_t>(p - start);
+                    while (tokLen > 0 && (start[tokLen - 1] == ' ' || start[tokLen - 1] == '\t')) --tokLen;
+                    if (tokLen == 0) continue;
+                    if (tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0) {
+                        removedAny = true;
+                    } else {
+                        size_t need = (outLen > 0 ? 1u : 0u) + tokLen;
+                        if (outLen + need >= sizeof(cleaned)) {
+                            overflow = true;
+                            break;
+                        }
+                        if (outLen > 0) cleaned[outLen++] = ':';
+                        memcpy(cleaned + outLen, start, tokLen);
+                        outLen += tokLen;
+                    }
+                }
+                if (removedAny && !overflow) {
+                    cleaned[outLen] = '\0';
+                    if (outLen == 0) {
+                        unsetenv("VK_INSTANCE_LAYERS");
+                    } else {
+                        setenv("VK_INSTANCE_LAYERS", cleaned, 1);
+                    }
+                }
+            }
+        }
+    }
 #endif
 
     // Append XR_FB_swapchain_update_state + XR_FB_foveation + XR_META_foveation_eye_tracked when active

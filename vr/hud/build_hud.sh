@@ -24,7 +24,17 @@ done
 OUT_DIR="${OUT_ARG:-${OUT_DIR:-/tmp/sf-vr-build/hud}}"
 CXX="${CXX:-g++}"
 GLSLC="${GLSLC:-glslc}"
-CXXFLAGS="${CXXFLAGS:--O2}"
+if [ -z "${CXXFLAGS:-}" ]; then
+  CXXFLAGS="-O3 -fno-math-errno -fno-trapping-math"
+  if echo '' | "$CXX" -march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics -E - >/dev/null 2>&1; then
+    CXXFLAGS="$CXXFLAGS -march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics"
+    if echo '' | "$CXX" -mtune=cortex-a720 -E - >/dev/null 2>&1; then
+      CXXFLAGS="$CXXFLAGS -mtune=cortex-a720"
+    elif echo '' | "$CXX" -mtune=cortex-a715 -E - >/dev/null 2>&1; then
+      CXXFLAGS="$CXXFLAGS -mtune=cortex-a715"
+    fi
+  fi
+fi
 GEN="$OUT_DIR/gen"
 OBJ="$OUT_DIR/obj"
 mkdir -p "$GEN" "$OBJ"
@@ -78,7 +88,7 @@ spv_header "$GEN/hud_ui_frag.spv" kHudUiFragSpv "$GEN/hud_ui_frag_spv.h"
 INCLUDES=(-I"$GEN" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" -I"$REPO_ROOT/vr/engines/source" -I"$HUD_DIR/src")
 if [ -n "${VULKAN_INCLUDE:-}" ]; then INCLUDES+=(-I"$VULKAN_INCLUDE"); fi
 FLAGS=(-std=c++17 $CXXFLAGS -Wall -Wextra -Wno-missing-field-initializers -fno-strict-aliasing -pthread "${INCLUDES[@]}")
-CORE=(json util model steam_cdp vk_loader font draw renderer ui theater_session updater hud_app vr_runtime)
+CORE=(json util model bugreport steam_cdp vk_loader font draw renderer ui theater_session updater hud_app vr_runtime)
 pids=()
 for src in "${CORE[@]}" main; do
   "$CXX" "${FLAGS[@]}" -c "$HUD_DIR/src/$src.cpp" -o "$OBJ/$src.o" &

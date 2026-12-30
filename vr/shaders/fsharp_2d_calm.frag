@@ -1,4 +1,6 @@
 #version 450
+precision highp float;
+precision highp int;
 // Steam Frame Theater 2D Overlay Foveated Calm SGSR v1 + Texel-Snapped Ridge FXAA (fsharp_2d_calm.frag)
 // Drop-in ABI-identical replacement for SteamVR vrcompositor's 4 DrawOverlays foveal shaders:
 //   - fsharp_2d_ps.spv                  (kApplyGamma = 0, kDrawRegion = 0)
@@ -54,83 +56,84 @@ vec3 srgbToLinear3(vec3 c) {
     return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
 }
 
-vec3 toPercep(vec3 c) {
-    return (kApplyGamma != 0) ? clamp(c, 0.0, 1.0) : sqrt(max(c, vec3(0.0)));
+mediump vec3 toPercep(mediump vec3 c) {
+    return (kApplyGamma != 0) ? clamp(c, vec3(0.0), vec3(1.0)) : sqrt(max(c, vec3(0.0)));
 }
 
-vec4 toPercep4(vec4 c) {
-    return (kApplyGamma != 0) ? clamp(c, 0.0, 1.0) : sqrt(max(c, vec4(0.0)));
+mediump vec4 toPercep4(mediump vec4 c) {
+    return (kApplyGamma != 0) ? clamp(c, vec4(0.0), vec4(1.0)) : sqrt(max(c, vec4(0.0)));
 }
 
-vec3 percepToLinear(vec3 p) {
-    p = clamp(p, 0.0, 1.0);
-    return (kApplyGamma != 0) ? srgbToLinear3(p) : (p * p);
+vec3 percepToLinear(mediump vec3 p) {
+    vec3 pf = clamp(vec3(p), 0.0, 1.0);
+    return (kApplyGamma != 0) ? srgbToLinear3(pf) : (pf * pf);
 }
 
-vec4 sampleRaw(vec2 uv) {
+mediump vec4 sampleRaw(vec2 uv) {
     return textureLod(sampler2D(uOverlayTex, uLinearSampler), uv, 0.0);
 }
 
-vec4 gatherGreenPercep(vec2 uv) {
+mediump vec4 gatherGreenPercep(vec2 uv) {
     return toPercep4(textureGather(sampler2D(uOverlayTex, uLinearSampler), uv, 1));
 }
 
-float sgsr1FastLanczos2(float x) {
-    float wA = x - 4.0;
-    float wB = x * wA - wA;
+mediump float sgsr1FastLanczos2(mediump float x) {
+    mediump float wA = x - 4.0;
+    mediump float wB = x * wA - wA;
     wA *= wA;
     return wB * wA;
 }
 
-vec2 sgsr1WeightY(float dx, float dy, float c, vec3 data) {
+mediump vec2 sgsr1WeightY(mediump float dx, mediump float dy, mediump float c, vec3 data) {
     float std = data.x;
-    vec2 dir  = data.yz;
-    float edgeDis = dx * dir.y + dy * dir.x;
-    float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (clamp(c * c * std, 0.0, 1.0) * 0.7 - 1.0);
-    float w = sgsr1FastLanczos2(x);
+    mediump vec2 dir = data.yz;
+    mediump float edgeDis = dx * dir.y + dy * dir.x;
+    mediump float cClamp = clamp(c * c * std, 0.0, 1.0);
+    mediump float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (cClamp * 0.7 - 1.0);
+    mediump float w = sgsr1FastLanczos2(x);
     return vec2(w, w * c);
 }
 
-vec2 sgsr1EdgeDirection(vec4 left, vec4 right) {
+vec2 sgsr1EdgeDirection(mediump vec4 left, mediump vec4 right) {
     float RxLz = right.x - left.z;
     float RwLy = right.w - left.y;
     vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);
     return delta * inversesqrt(delta.x * delta.x + delta.y * delta.y + 3.0757401e-05);
 }
 
-vec3 sampleCalmSgsr1Percep(vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 uvHi, float baseGain, vec3 basePercep) {
+mediump vec3 sampleCalmSgsr1Percep(vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 uvHi, float baseGain, mediump vec3 basePercep) {
     vec2 uv = clamp(rawUv, uvLo, uvHi);
     vec2 imgCoord = uv * texSize + vec2(-0.5, 0.5);
     vec2 imgCoordPixel = floor(imgCoord);
     vec2 coord = clamp(imgCoordPixel * invSize, uvLo, uvHi);
-    vec2 pl = imgCoord - imgCoordPixel;
+    mediump vec2 pl = imgCoord - imgCoordPixel;
 
-    vec4 left = gatherGreenPercep(coord);
-    float edgeVote = abs(left.z - left.y) + abs(basePercep.g - left.y) + abs(basePercep.g - left.z);
-    float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
+    mediump vec4 left = gatherGreenPercep(coord);
+    mediump float edgeVote = abs(left.z - left.y) + abs(basePercep.g - left.y) + abs(basePercep.g - left.z);
+    mediump float edgeFade = smoothstep(3.0 / 255.0, 14.0 / 255.0, edgeVote);
     if (edgeFade <= 0.0001) {
         return basePercep;
     }
 
     vec2 coordR = clamp(vec2(coord.x + invSize.x, coord.y), uvLo, uvHi);
-    vec4 right  = gatherGreenPercep(clamp(coordR + vec2(invSize.x, 0.0), uvLo, uvHi));
-    vec4 upDown;
+    mediump vec4 right  = gatherGreenPercep(clamp(coordR + vec2(invSize.x, 0.0), uvLo, uvHi));
+    mediump vec4 upDown;
     upDown.xy = gatherGreenPercep(clamp(coordR + vec2(0.0, -invSize.y), uvLo, uvHi)).wz;
     upDown.zw = gatherGreenPercep(clamp(coordR + vec2(0.0,  invSize.y), uvLo, uvHi)).yx;
 
-    float mean = (left.y + left.z + right.x + right.w) * 0.25;
+    mediump float mean = (left.y + left.z + right.x + right.w) * 0.25;
     left   -= vec4(mean);
     right  -= vec4(mean);
     upDown -= vec4(mean);
-    float cw = basePercep.g - mean;
+    mediump float cw = basePercep.g - mean;
 
-    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
-                abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
-                abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
-    float sumMean = min(10.1418505 / max(sum, 1e-5), 120.0);
+    mediump float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
+                        abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
+                        abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+    float sumMean = min(10.1418505 / max(float(sum), 1e-5), 120.0);
     vec3 data = vec3(sumMean * sumMean, sgsr1EdgeDirection(left, right));
 
-    vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
+    mediump vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
     aWY += sgsr1WeightY(pl.x,       pl.y - 2.0, upDown.w, data);
@@ -143,35 +146,37 @@ vec3 sampleCalmSgsr1Percep(vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, ve
     aWY += sgsr1WeightY(pl.x - 2.0, pl.y,       right.z,  data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y,       right.w,  data);
 
-    float finalY = aWY.y / max(aWY.x, 1e-5);
-    float maxY = max(max(left.y, left.z), max(right.x, right.w));
-    float minY = min(min(left.y, left.z), min(right.x, right.w));
+    mediump float finalY = float(aWY.y) / max(float(aWY.x), 1e-5);
+    mediump float maxY = max(max(left.y, left.z), max(right.x, right.w));
+    mediump float minY = min(min(left.y, left.z), min(right.x, right.w));
 
-    float span = maxY - minY;
-    float highContrast = smoothstep(0.12, 0.38, span);
-    float gain = mix(baseGain, min(baseGain, 1.04), highContrast);
-    float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
-    float limit = mix(14.0 / 255.0, 6.0 / 255.0, highContrast);
+    mediump float span = maxY - minY;
+    mediump float highContrast = smoothstep(0.12, 0.38, span);
+    mediump float gainBase = baseGain;
+    mediump float gainCap  = min(baseGain, 1.04);
+    mediump float gain = mix(gainBase, gainCap, highContrast);
+    mediump float deltaY = (clamp(gain * finalY, minY, maxY) - cw) * edgeFade;
+    mediump float limit = mix(14.0 / 255.0, 6.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
 
-    return clamp(basePercep + vec3(deltaY), 0.0, 1.0);
+    return clamp(basePercep + vec3(deltaY), vec3(0.0), vec3(1.0));
 }
 
-vec3 applyRidgeFxaaPercep(vec3 fovPercep, vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 uvHi) {
+mediump vec3 applyRidgeFxaaPercep(mediump vec3 fovPercep, vec2 rawUv, vec2 texSize, vec2 invSize, vec2 uvLo, vec2 uvHi) {
     vec2 uv = clamp(rawUv, uvLo, uvHi);
     vec2 tc = clamp((floor(uv * texSize) + vec2(0.5)) * invSize, uvLo, uvHi);
     vec2 h  = 0.5 * invSize;
 
-    vec3 pM  = toPercep(sampleRaw(tc).rgb);
-    vec3 pNW = toPercep(sampleRaw(clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi)).rgb);
-    vec3 pNE = toPercep(sampleRaw(clamp(tc + vec2( h.x, -h.y), uvLo, uvHi)).rgb);
-    vec3 pSW = toPercep(sampleRaw(clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi)).rgb);
-    vec3 pSE = toPercep(sampleRaw(clamp(tc + vec2( h.x,  h.y), uvLo, uvHi)).rgb);
+    mediump vec3 pM  = toPercep(sampleRaw(tc).rgb);
+    mediump vec3 pNW = toPercep(sampleRaw(clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi)).rgb);
+    mediump vec3 pNE = toPercep(sampleRaw(clamp(tc + vec2( h.x, -h.y), uvLo, uvHi)).rgb);
+    mediump vec3 pSW = toPercep(sampleRaw(clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi)).rgb);
+    mediump vec3 pSE = toPercep(sampleRaw(clamp(tc + vec2( h.x,  h.y), uvLo, uvHi)).rgb);
 
-    float lumaMin = min(pM.g, min(min(pNW.g, pNE.g), min(pSW.g, pSE.g)));
-    float lumaMax = max(pM.g, max(max(pNW.g, pNE.g), max(pSW.g, pSE.g)));
-    float range = lumaMax - lumaMin;
-    float edgeMask = smoothstep(0.08, 0.24, range);
+    mediump float lumaMin = min(pM.g, min(min(pNW.g, pNE.g), min(pSW.g, pSE.g)));
+    mediump float lumaMax = max(pM.g, max(max(pNW.g, pNE.g), max(pSW.g, pSE.g)));
+    mediump float range = lumaMax - lumaMin;
+    mediump float edgeMask = smoothstep(0.08, 0.24, range);
     if (edgeMask <= 0.001) {
         return fovPercep;
     }
@@ -179,28 +184,28 @@ vec3 applyRidgeFxaaPercep(vec3 fovPercep, vec2 rawUv, vec2 texSize, vec2 invSize
     vec2 dir;
     dir.x = -((pNW.g + pNE.g) - (pSW.g + pSE.g));
     dir.y =  ((pNW.g + pSW.g) - (pNE.g + pSE.g));
-    float dirReduce = max((pNW.g + pNE.g + pSW.g + pSE.g) * (0.25 * 0.125), 1.0 / 128.0);
+    float dirReduce = max(float(pNW.g + pNE.g + pSW.g + pSE.g) * (0.25 * 0.125), 1.0 / 128.0);
     float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
     dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * invSize;
 
-    vec3 pA = 0.5 * (
+    mediump vec3 pA = 0.5 * (
         toPercep(sampleRaw(clamp(uv + dir * (1.0 / 3.0 - 0.5), uvLo, uvHi)).rgb) +
         toPercep(sampleRaw(clamp(uv + dir * (2.0 / 3.0 - 0.5), uvLo, uvHi)).rgb));
-    vec3 pB = pA * 0.5 + 0.25 * (
+    mediump vec3 pB = pA * 0.5 + 0.25 * (
         toPercep(sampleRaw(clamp(uv - dir * 0.5, uvLo, uvHi)).rgb) +
         toPercep(sampleRaw(clamp(uv + dir * 0.5, uvLo, uvHi)).rgb));
 
-    vec3 fxaaEdge = (pB.g < lumaMin || pB.g > lumaMax) ? pA : pB;
+    mediump vec3 fxaaEdge = (pB.g < lumaMin || pB.g > lumaMax) ? pA : pB;
 
-    float rangeInv = 1.0 / max(range, 1e-4);
-    vec3 pAvg4 = 0.25 * (pNW + pNE + pSW + pSE);
-    float curvature = clamp(abs(pAvg4.g - pM.g) * rangeInv, 0.0, 1.0);
-    float gx = 0.5 * ((pNE.g + pSE.g) - (pNW.g + pSW.g));
-    float gy = 0.5 * ((pSW.g + pSE.g) - (pNW.g + pNE.g));
-    float gradient = clamp(max(abs(gx), abs(gy)) * rangeInv, 0.0, 1.0);
-    float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
-    float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
-    vec3 fxaaPercep = mix(fxaaEdge, pAvg4, subpix);
+    float rangeInv = 1.0 / max(float(range), 1e-4);
+    mediump vec3 pAvg4 = 0.25 * (pNW + pNE + pSW + pSE);
+    mediump float curvature = clamp(abs(float(pAvg4.g - pM.g)) * rangeInv, 0.0, 1.0);
+    mediump float gx = 0.5 * ((pNE.g + pSE.g) - (pNW.g + pSW.g));
+    mediump float gy = 0.5 * ((pSW.g + pSE.g) - (pNW.g + pNE.g));
+    mediump float gradient = clamp(max(abs(float(gx)), abs(float(gy))) * rangeInv, 0.0, 1.0);
+    mediump float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
+    mediump float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
+    mediump vec3 fxaaPercep = mix(fxaaEdge, pAvg4, subpix);
 
     return mix(fovPercep, fxaaPercep, 0.85 * edgeMask);
 }
@@ -227,7 +232,7 @@ void main() {
     float distPx = distance(gl_FragCoord.xy, vec2(fb.centerX, fb.centerY));
     float foveaAlpha = smoothstep(fb.radius, fb.radius * 0.9, distPx);
 
-    vec4 baseRaw = sampleRaw(inUv);
+    mediump vec4 baseRaw = sampleRaw(inUv);
     if (cb.ignoreAlpha == 0u && baseRaw.a < 1.0) {
         discard;
     }
@@ -249,17 +254,17 @@ void main() {
         return;
     }
 
-    vec3 basePercep = toPercep(baseRaw.rgb);
-    vec3 finalPercep = basePercep;
+    mediump vec3 basePercep = toPercep(baseRaw.rgb);
+    mediump vec3 finalPercep = basePercep;
 
-    float activeBlend = magWeight * smoothstep(0.01, 0.08, foveaAlpha);
+    mediump float activeBlend = magWeight * smoothstep(0.01, 0.08, foveaAlpha);
     if (activeBlend > 0.001) {
         vec2 uvLo = 1.5 * invSize;
         vec2 uvHi = max(uvLo, vec2(1.0) - 1.5 * invSize);
         float valveBase = (fb.edgeSharpness > 0.05) ? min(fb.edgeSharpness, 2.0) : 2.0;
         float baseGain  = clamp(0.58 * valveBase * kSharpMult, 1.00, 1.48);
 
-        vec3 reconPercep = sampleCalmSgsr1Percep(inUv, texSize, invSize, uvLo, uvHi, baseGain, basePercep);
+        mediump vec3 reconPercep = sampleCalmSgsr1Percep(inUv, texSize, invSize, uvLo, uvHi, baseGain, basePercep);
         if (kEnableFxaa != 0 && texSize.y <= 1500.0) {
             reconPercep = applyRidgeFxaaPercep(reconPercep, inUv, texSize, invSize, uvLo, uvHi);
         }

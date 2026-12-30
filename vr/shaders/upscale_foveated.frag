@@ -1,5 +1,7 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+precision highp float;
+precision highp int;
 // Adreno 750 Turnip zero-copy VkRenderPass 1-pass circular foveated upscaler (GMEM + UBWC).
 // Supports Qualcomm SGSR v1 12-tap anisotropic edge-directed Lanczos (sgsr1 / sgsr1_split),
 // 5-tap anti-ringing Catmull-Rom + zero-fetch FP16 RCAS (fgpu / fgpu_split / gpu),
@@ -116,23 +118,24 @@ vec3 sampleNearest(int ox, int oy, ivec2 subOrigin, ivec2 subSize) {
 // Adapted from Snapdragon Game Super Resolution v1 (sgsr1_shader_mobile_edge_direction.frag)
 // Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
-float sgsr1FastLanczos2(float x) {
-    float wA = x - 4.0;
-    float wB = x * wA - wA;
+mediump float sgsr1FastLanczos2(mediump float x) {
+    mediump float wA = x - 4.0;
+    mediump float wB = x * wA - wA;
     wA *= wA;
     return wB * wA;
 }
 
-vec2 sgsr1WeightY(float dx, float dy, float c, vec3 data) {
+mediump vec2 sgsr1WeightY(mediump float dx, mediump float dy, mediump float c, vec3 data) {
     float std = data.x;
-    vec2 dir = data.yz;
-    float edgeDis = dx * dir.y + dy * dir.x;
-    float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (clamp(c * c * std, 0.0, 1.0) * 0.7 - 1.0);
-    float w = sgsr1FastLanczos2(x);
+    mediump vec2 dir = data.yz;
+    mediump float edgeDis = dx * dir.y + dy * dir.x;
+    mediump float cClamp = clamp(c * c * std, 0.0, 1.0);
+    mediump float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (cClamp * 0.7 - 1.0);
+    mediump float w = sgsr1FastLanczos2(x);
     return vec2(w, w * c);
 }
 
-vec2 sgsr1EdgeDirection(vec4 left, vec4 right) {
+vec2 sgsr1EdgeDirection(mediump vec4 left, mediump vec4 right) {
     float RxLz = right.x - left.z;
     float RwLy = right.w - left.y;
     vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);
@@ -144,37 +147,37 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     vec2 invSize = 1.0 / texSize;
     // 2.0-texel margin (uvLo already has +0.5 -> +2.0 total) keeps right-hand +2 gather strictly inside eye sub-rect
     uv = clamp(uv, uvLo + 1.5 * invSize, max(uvLo + 1.5 * invSize, uvHi - 1.5 * invSize));
-    vec3 baseLin = textureLod(uLowResEye, uv, 0.0).rgb;
-    vec3 color = toPercep(baseLin);
+    mediump vec3 baseLin = textureLod(uLowResEye, uv, 0.0).rgb;
+    mediump vec3 color = toPercep(vec3(baseLin));
     vec2 imgCoord = uv * texSize + vec2(-0.5, 0.5);
     vec2 imgCoordPixel = floor(imgCoord);
     vec2 coord = imgCoordPixel * invSize;
-    vec2 pl = imgCoord - imgCoordPixel;
-    vec4 left = toPercep4(textureGather(uLowResEye, coord, 1));
+    mediump vec2 pl = imgCoord - imgCoordPixel;
+    mediump vec4 left = toPercep4(textureGather(uLowResEye, coord, 1));
 
-    float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
+    mediump float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
     if (edgeVote <= (4.0 / 255.0)) {
-        return baseLin;
+        return vec3(baseLin);
     }
     coord.x += invSize.x;
-    vec4 right = toPercep4(textureGather(uLowResEye, coord + vec2(invSize.x, 0.0), 1));
-    vec4 upDown;
+    mediump vec4 right = toPercep4(textureGather(uLowResEye, coord + vec2(invSize.x, 0.0), 1));
+    mediump vec4 upDown;
     upDown.xy = toPercep4(textureGather(uLowResEye, coord + vec2(0.0, -invSize.y), 1)).wz;
     upDown.zw = toPercep4(textureGather(uLowResEye, coord + vec2(0.0,  invSize.y), 1)).yx;
 
-    float mean = (left.y + left.z + right.x + right.w) * 0.25;
+    mediump float mean = (left.y + left.z + right.x + right.w) * 0.25;
     left -= vec4(mean);
     right -= vec4(mean);
     upDown -= vec4(mean);
-    float cw = color.g - mean;
+    mediump float cw = color.g - mean;
 
-    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
-                abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
-                abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
-    float sumMean = min(10.14185 / max(sum, 1e-5), 120.0);
+    mediump float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) +
+                        abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w) +
+                        abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+    float sumMean = min(10.14185 / max(float(sum), 1e-5), 120.0);
     vec3 data = vec3(sumMean * sumMean, sgsr1EdgeDirection(left, right));
 
-    vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
+    mediump vec2 aWY = sgsr1WeightY(pl.x,       pl.y + 1.0, upDown.x, data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
     aWY += sgsr1WeightY(pl.x,       pl.y - 2.0, upDown.w, data);
@@ -187,18 +190,20 @@ vec3 sampleSgsr1Edge(vec2 uv, float edgeSharpness, vec2 uvLo, vec2 uvHi) {
     aWY += sgsr1WeightY(pl.x - 2.0, pl.y,       right.z,  data);
     aWY += sgsr1WeightY(pl.x - 1.0, pl.y,       right.w,  data);
 
-    float finalY = aWY.y / aWY.x;
-    float maxY = max(max(left.y, left.z), max(right.x, right.w));
-    float minY = min(min(left.y, left.z), min(right.x, right.w));
+    mediump float finalY = float(aWY.y) / max(float(aWY.x), 1e-5);
+    mediump float maxY = max(max(left.y, left.z), max(right.x, right.w));
+    mediump float minY = min(min(left.y, left.z), min(right.x, right.w));
     // Monotonic C0-continuous sharpness curve: 1.0 at sharpness=0.0, 2.0 (Qualcomm stock) at sharpness=0.45
     float baseGain = 1.0 + clamp(edgeSharpness, 0.0, 1.5) * (1.0 / 0.45);
-    float span = maxY - minY;
-    float highContrast = smoothstep(0.14, 0.42, span);
-    float gain = mix(baseGain, min(baseGain, 1.05), highContrast);
-    float deltaY = clamp(gain * finalY, minY, maxY) - cw;
-    float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
+    mediump float span = maxY - minY;
+    mediump float highContrast = smoothstep(0.14, 0.42, span);
+    mediump float gainBase = baseGain;
+    mediump float gainCap  = min(baseGain, 1.05);
+    mediump float gain = mix(gainBase, gainCap, highContrast);
+    mediump float deltaY = clamp(gain * finalY, minY, maxY) - cw;
+    mediump float limit = mix(23.0 / 255.0, 7.0 / 255.0, highContrast);
     deltaY = clamp(deltaY, -limit, limit);
-    return fromPercep(clamp(color + vec3(deltaY), 0.0, 1.0));
+    return fromPercep(vec3(clamp(color + vec3(deltaY), vec3(0.0), vec3(1.0))));
 }
 
 // Crisp / Vector spatial upscaler (SF_DISP_CRISP = 13 / SF_DISP_CRISP_SPLIT = 14)
@@ -319,61 +324,62 @@ vec3 sampleCrispVector(vec2 uv, float sharpness, ivec2 subOrigin, ivec2 subSize)
 // Fast 1-pass FXAA 3.11 Console/Mobile directional + ridge-aware sub-pixel anti-aliasing on low-res eye input:
 // - Snaps neighborhood luma probes to exact input texel centers (preventing 8:13 upscaling phase shimmer)
 // - Uses curvature vs net-gradient ridge detection to soften 1-px bold $alphatest bars without blurring wall textures
-vec3 applyFxaaEdges(vec3 fovCol, vec2 uv, vec2 uvLo, vec2 uvHi) {
+vec3 applyFxaaEdges(vec3 fovColIn, vec2 uv, vec2 uvLo, vec2 uvHi) {
+    mediump vec3 fovCol = fovColIn;
     vec2 texSize = vec2(float(pc.inW), float(pc.inH));
     vec2 invSize = 1.0 / texSize;
     vec2 tc = clamp((floor(uv * texSize) + vec2(0.5)) * invSize, uvLo, uvHi);
     vec2 h = 0.5 * invSize;
-    vec3 rgbM  = textureLod(uLowResEye, tc, 0.0).rgb;
-    vec3 rgbNW = textureLod(uLowResEye, clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi), 0.0).rgb;
-    vec3 rgbNE = textureLod(uLowResEye, clamp(tc + vec2( h.x, -h.y), uvLo, uvHi), 0.0).rgb;
-    vec3 rgbSW = textureLod(uLowResEye, clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi), 0.0).rgb;
-    vec3 rgbSE = textureLod(uLowResEye, clamp(tc + vec2( h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+    mediump vec3 rgbM  = textureLod(uLowResEye, tc, 0.0).rgb;
+    mediump vec3 rgbNW = textureLod(uLowResEye, clamp(tc + vec2(-h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    mediump vec3 rgbNE = textureLod(uLowResEye, clamp(tc + vec2( h.x, -h.y), uvLo, uvHi), 0.0).rgb;
+    mediump vec3 rgbSW = textureLod(uLowResEye, clamp(tc + vec2(-h.x,  h.y), uvLo, uvHi), 0.0).rgb;
+    mediump vec3 rgbSE = textureLod(uLowResEye, clamp(tc + vec2( h.x,  h.y), uvLo, uvHi), 0.0).rgb;
 
-    float lumaM  = toPercep(rgbM).g;
-    float lumaNW = toPercep(rgbNW).g;
-    float lumaNE = toPercep(rgbNE).g;
-    float lumaSW = toPercep(rgbSW).g;
-    float lumaSE = toPercep(rgbSE).g;
+    mediump float lumaM  = toPercep(vec3(rgbM)).g;
+    mediump float lumaNW = toPercep(vec3(rgbNW)).g;
+    mediump float lumaNE = toPercep(vec3(rgbNE)).g;
+    mediump float lumaSW = toPercep(vec3(rgbSW)).g;
+    mediump float lumaSE = toPercep(vec3(rgbSE)).g;
 
-    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-    float range = lumaMax - lumaMin;
-    float edgeMask = smoothstep(0.08, 0.24, range);
+    mediump float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    mediump float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    mediump float range = lumaMax - lumaMin;
+    mediump float edgeMask = smoothstep(0.08, 0.24, range);
     if (edgeMask <= 0.001) {
-        return fovCol;
+        return vec3(fovCol);
     }
 
     vec2 dir;
     dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
     dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
-    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+    float dirReduce = max(float(lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
     float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
     dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * invSize;
 
-    vec3 rgbA = 0.5 * (
+    mediump vec3 rgbA = 0.5 * (
         textureLod(uLowResEye, clamp(uv + dir * (1.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb +
         textureLod(uLowResEye, clamp(uv + dir * (2.0 / 3.0 - 0.5), uvLo, uvHi), 0.0).rgb);
-    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+    mediump vec3 rgbB = rgbA * 0.5 + 0.25 * (
         textureLod(uLowResEye, clamp(uv - dir * 0.5, uvLo, uvHi), 0.0).rgb +
         textureLod(uLowResEye, clamp(uv + dir * 0.5, uvLo, uvHi), 0.0).rgb);
 
-    float lumaB = toPercep(rgbB).g;
-    vec3 fxaaEdge = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    mediump float lumaB = toPercep(vec3(rgbB)).g;
+    mediump vec3 fxaaEdge = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
 
     // Ridge-aware thin-bar detector: isolated 1-px bars have high symmetric curvature and cancelling net gradient
-    float rangeInv = 1.0 / max(range, 1e-4);
-    vec3 rgbAvg4 = 0.25 * (rgbNW + rgbNE + rgbSW + rgbSE);
-    float avg4 = 0.25 * (lumaNW + lumaNE + lumaSW + lumaSE);
-    float curvature = clamp(abs(avg4 - lumaM) * rangeInv, 0.0, 1.0);
-    float gx = 0.5 * ((lumaNE + lumaSE) - (lumaNW + lumaSW));
-    float gy = 0.5 * ((lumaSW + lumaSE) - (lumaNW + lumaNE));
-    float gradient = clamp(max(abs(gx), abs(gy)) * rangeInv, 0.0, 1.0);
-    float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
-    float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
-    vec3 fxaaCol = mix(fxaaEdge, rgbAvg4, subpix);
+    float rangeInv = 1.0 / max(float(range), 1e-4);
+    mediump vec3 rgbAvg4 = 0.25 * (rgbNW + rgbNE + rgbSW + rgbSE);
+    mediump float avg4 = 0.25 * (lumaNW + lumaNE + lumaSW + lumaSE);
+    mediump float curvature = clamp(abs(float(avg4 - lumaM)) * rangeInv, 0.0, 1.0);
+    mediump float gx = 0.5 * ((lumaNE + lumaSE) - (lumaNW + lumaSW));
+    mediump float gy = 0.5 * ((lumaSW + lumaSE) - (lumaNW + lumaNE));
+    mediump float gradient = clamp(max(abs(float(gx)), abs(float(gy))) * rangeInv, 0.0, 1.0);
+    mediump float ridge = smoothstep(0.20, 0.75, curvature) * (1.0 - smoothstep(0.20, 0.80, gradient));
+    mediump float subpix = mix(0.20 * smoothstep(0.20, 0.85, curvature), 0.62, ridge);
+    mediump vec3 fxaaCol = mix(fxaaEdge, rgbAvg4, subpix);
 
-    return mix(fovCol, fxaaCol, 0.90 * edgeMask);
+    return vec3(mix(fovCol, fxaaCol, 0.90 * edgeMask));
 }
 
 vec3 sampleCompareBaseline(int compareMode, int ox, int oy, vec2 srcUv, vec2 uvLo, vec2 uvHi, ivec2 subOrigin, ivec2 subSize, float r, float rOuter) {

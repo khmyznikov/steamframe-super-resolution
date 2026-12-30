@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "bugreport.h"
 #include "model.h"
 #include "steam_cdp.h"
 #include "theater_session.h"
@@ -145,6 +146,17 @@ public:
     bool autoUpdateEnabled() const { return autoUpdate_; }
     void unloadApp();
     bool shouldUnload() const { return unloadRequested_; }
+    void startBugReport();
+    void stopBugReport(const std::string& reason = "manual_stop");
+    bool bugReportActive() const { return bugReportActive_; }
+    bool bugReportBusy() const { return bugReportBusy_; }
+    bool startupBugReportVerifiedOff() const { return startupBugReportVerifiedOff_; }
+    double bugReportRemainingSec(double nowMs) const;
+    const std::string& lastBugReportZip() const { return lastBugReportZip_; }
+    size_t lastBugReportBytes() const { return lastBugReportBytes_; }
+    bool lastBugReportRecovered() const { return lastBugReportRecovered_; }
+    const std::string& bugReportError() const { return bugReportError_; }
+    void setBugReportSkipSystemCommandsForTest(bool skip) { bugReportSkipSysCmds_ = skip; }
     void checkForUpdates(bool startupAuto = false);
     void installAvailableUpdate();
     UpdateState updateState() const { return updateState_; }
@@ -196,6 +208,8 @@ private:
     void restoreStockVideoIfRecorded(ProfilesDb& db, uint32_t appid);
     void syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const LiveConfig& live);
     void noteAppLaunched(uint32_t appid, uint64_t epochSec = 0ULL);
+    void tickBugReport(double nowMs);
+    void finalizeBugReportSyncOnExit();
 
     // Panel sections
     void drawBackground(Ui& ui);
@@ -249,6 +263,20 @@ private:
     UpdateState updateState_ = UpdateState::Idle;
     GithubReleaseInfo latestRelease_{};
     std::string updateError_;
+
+    bool startupBugReportVerifiedOff_ = false;
+    bool bugReportActive_ = false;
+    bool bugReportBusy_ = false;
+    bool bugReportSkipSysCmds_ = false;
+    double bugReportStartMs_ = -1e9;
+    double bugReportLastSampleMs_ = -1e9;
+    CompositorSample bugReportCompPrev_{};
+    BugReportSessionMeta bugReportMeta_{};
+    std::vector<uint32_t> bugReportSeenPids_;
+    std::string lastBugReportZip_;
+    size_t lastBugReportBytes_ = 0;
+    bool lastBugReportRecovered_ = false;
+    std::string bugReportError_;
 
     std::vector<GameInfo> games_;
     bool discovering_ = false;

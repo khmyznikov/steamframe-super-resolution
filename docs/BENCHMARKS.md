@@ -112,4 +112,33 @@ For flat desktop games played on SteamVR's virtual Theater screen (`valve.steam.
 
 *Curated Theater Preset (`1003590` **Tetris Effect: Connected** — `tetris_flat_bal`):* For titles without an in-game resolution dropdown (only an internal UE4 `Render Size` slider that pre-stretches into the window swapchain), setting SRL `Window res = 720p (Perf)` (`1280 × 720`) + `100%` in-game Render Size + `1-Pass SGSR 1 (Med)` + `2×2` VRS @ `90 FPS` feeds raw un-blurred `720p` texels directly into `vrcompositor`'s `120 Hz` `fsharp_2d` reconstruction pass (`89.94–90.06 FPS`, `6.92–10.41 ms` GPU).
 
+---
+
+## 4. Snapdragon 8 Gen 3 (`SM8650`) & Adreno 750 Hardware Optimization Pass
+
+Targeted SoC, SIMD, Vulkan queue-submission, and Adreno 750 half-GPR (`mediump` / `RelaxedPrecision`) optimizations measured back-to-back on physical Steam Frame hardware:
+
+### A. Live *Half-Life 2: VR Mod* (`658920`, City 17 3D Scene, `1600² → 2880² @ 80 Hz`, `roi=400`, Gaze `(0.18, -0.10)`)
+
+| Mode (`1600² → 2880² @ 80 Hz`) | Metric | Before (`main`) | After (`10-Item Pass`) | Measured Delta |
+| :--- | :--- | ---: | ---: | :--- |
+| **OpenVR Spatial `SGSR 1`** (`compfuse=0`) | `app_gpu` / True GPU Busy | `8.66 ms` / `7.64 ms` | **`6.60 ms` / `5.61 ms`** | **`-2.06 ms` / `-2.03 ms` (`-26.6%` GPU busy), `-0.48 W` GPU** |
+| **OpenVR Spatial `Crisp`** (`compfuse=0`) | `app_gpu` / True GPU Busy | `8.98 ms` / `7.95 ms` | **`6.88 ms` / `5.90 ms`** | **`-2.09 ms` / `-2.05 ms` (`-25.8%` GPU busy), `-0.48 W` GPU** |
+| **OpenVR Temporal `SGSR 2`** (`compfuse=1`) | `comp_gpu` / `dxvk-submit` CPU | `1.05 ms` / `1.89 ms` | **`0.97 ms` / `1.51 ms`** | **`-7.7%` compositor GPU, `-0.38 ms` (`-20.2%`) `dxvk-submit` CPU** |
+| **`1-Pass Fuse Calm`** (`passthru`) | `comp_gpu` / `dxvk-submit` CPU | `1.04 ms` / `1.68 ms` | **`0.94 ms` / `1.32 ms`** | **`-9.1%` compositor GPU, `-0.36 ms` (`-21.3%`) `dxvk-submit` CPU, `-1.30 ms` Frame Max** |
+
+### B. Component Microbenchmarks & Binary Metrics on Steam Frame
+
+| Subsystem | Before | After | Gain |
+| :--- | ---: | ---: | :--- |
+| **OpenXR Stereo `upscale_foveated` (`VkQueryPool` median)** | `1.022 ms` | **`0.763 ms`** | **`-25.3%` GPU pass time (`477–730` `RelaxedPrecision` ops)** |
+| **`VK_LAYER_SF_vr_scene_vrs` 10-Batch `vkQueueSubmit` (A720)** | `623.8 µs/frame` (`3N` submits) | **`208.6 µs/frame` (`1N` submits)** | **`-415.1 µs/frame` (`-66.6%` submit CPU overhead)** |
+| **NEON 4-Lane VRS Tile Gen (`3456×1728` SBS, X4 / A720)** | `125.5 µs` / `172.2 µs` | **`30.9 µs` / `53.0 µs`** | **`4.06×` / `3.25×` faster (`100%` bit-identical tiles)** |
+| **NEON 4-Lane Angular Theater VRS (`1080p`, X4 / A720)** | `72.0 µs` / `109.2 µs` | **`41.4 µs` / `68.1 µs`** | **`1.74×` / `1.60×` faster (`0 ns` global spinlock hold)** |
+| **Host ARMv8.2+ LSE Atomics (`-march=armv8.2-a+lse+fp16+dotprod`)** | `204` outlined `__aarch64_*` calls | **`0` outlined (`215` inline LSE)** | **`-100%` outlined atomic PLT/helper branches** |
+| **`MAP_SHARED` Seqlock Gaze Broker (`sf_vr_hud` $\leftrightarrow$ XR/OpenVR)** | `~2,800` VFS syscalls / `5 s` | **`0` steady-state VFS syscalls** | **Direct shared-inode `mmap` (`rw-s` / `r--s`)** |
+| **`sf_vr_record` Paired-Row NEON `1080p` RGBA$\to$NV12 (A520)** | `3.807 ms` (`46.9 FPS`) | **`1.726 ms` (`58.8–60.2 FPS`)** | **`2.21×` faster (`-54.7%`), byte-identical H.264** |
+| **Zero-Init `.bss` Vulkan Layer `DeviceSlot` Tables** | `13.8 MB` `.so` (`14.0 MB` `.data`) | **`440 KB` `.so` (`96 KB` `.data`)** | **`-96.9%` disk size (`-13.4 MB`), `~12.2 MB` un-faulted RSS** |
+
+
 

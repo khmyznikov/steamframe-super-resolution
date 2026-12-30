@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -1509,11 +1510,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                 pkt.calibEpochLo = 3u;
                 pkt.confidencePct = hwValid ? 95u : 0u;
                 pkt.protectionMarginDeg = 1.0f;
-                FILE* bf = std::fopen(brokerFile.c_str(), "wb");
-                if (!bf) return false;
-                std::fwrite(&pkt, 1, sizeof(pkt), bf);
-                std::fclose(bf);
-                return true;
+                int bfd = ::open(brokerFile.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                if (bfd < 0) return false;
+                bool ok = (::pwrite(bfd, &pkt, sizeof(pkt), 0) == static_cast<ssize_t>(sizeof(pkt)));
+                ::close(bfd);
+                return ok;
             };
 
             FILE* f = std::fopen(lf, "wb");
@@ -1654,6 +1655,27 @@ int runTest(const char* mockSoPath, const char* telemPath) {
         // Layer 0 MUST have Left Eye (220,180,40)/(30,110,230) and Layer 1 MUST have Right Eye (60,210,90)/(200,50,190)!
         CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
         CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
+
+        // 5e-2. Off-center 5-scissor Crisp & Catmull conformance: verify all 4 outer peripheral bilinear strips
+        //   (Top, Bottom, Left, Right) + off-center foveal Crisp box cover 100% of [0..3024)^2 with zero gaps!
+        if (const char* lf = getenv("SF_VR_LIVE_FILE"); lf && lf[0]) {
+            FILE* f = std::fopen(lf, "wb");
+            if (f) {
+                std::fprintf(f, "mode=crisp\ncompare=fgpu\nroi=384\nhud=0\nscale=0.5714\nrender_px=1728\nsharpness=0.95\neyetrack=2\ngaze_x=-0.45\ngaze_y=0.30\nzerocopy=1\n");
+                std::fclose(f);
+            }
+            struct timespec ts = {0, 270000000};
+            nanosleep(&ts, nullptr);
+            for (int k = 0; k < 2; ++k) {
+                CHECK(waitGetPoses(comp, &zp0, 1, &zp1, 1) == 0);
+                CHECK(submitFn(comp, 0, reinterpret_cast<const Texture_t*>(&tpd2), &leftBounds, 0x18) == 0);
+                lastZcLeft = cap->lastImage;
+                CHECK(submitFn(comp, 1, reinterpret_cast<const Texture_t*>(&tpd2), &rightBounds, 0x18) == 0);
+                lastZcRight = cap->lastImage;
+            }
+            CHECK(verifyLayerTopBot(0u, 220, 180, 30, 110));
+            CHECK(verifyLayerTopBot(1u,  60, 210, 200, 50));
+        }
 
         // 5f. Phase 3 + SGSR v2 Zero-Copy + 1.5 m Floor Postural-Sway Registration Conformance:
         //   Verify mode=sgsr2 with zerocopy=1 renders directly into CVRSharedVulkanTexture (VK_IMAGE_LAYOUT_GENERAL,

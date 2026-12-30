@@ -199,7 +199,8 @@ struct DeviceSlot {
 
 static SpinLock     gLock;
 static InstanceSlot gInstances[kMaxInstances] = {};
-static DeviceSlot   gDevices[kMaxDevices] = {};
+alignas(DeviceSlot) static unsigned char gDevicesStorage[kMaxDevices * sizeof(DeviceSlot)];
+static DeviceSlot* const gDevices = reinterpret_cast<DeviceSlot*>(gDevicesStorage);
 
 static int32_t      gTargetMsrtss = 0;    // 0, 2, or 4 (Adreno 750 framebufferColorSampleCounts = 0x7)
 static int32_t      gTargetConserv = 0;   // 0 or 1 (hardware 1x conservative rasterization on 3D VR eye pass)
@@ -208,9 +209,11 @@ static int32_t      gTargetAlphaGaze = 0; // 0 or 1: gate 8-Rook taps to live ey
 static int32_t      gTargetWaterVrs = 1;  // 0 or 1: 2x2 VK_KHR_fragment_shading_rate on 1024^2 Source water RTs
 static int32_t      gEngineProfile = SF_ENGINE_GENERIC;
 static const SfVrSharedGazeState* gSharedGazePtr = nullptr;
-static double       gLastLivePollMs = 0.0;
+static uint64_t     gNextLivePollMonoNs = 0ULL;
+static uint32_t     gRenderPassPollCounter = 0u;
 static char         gLivePath[256] = {};
 static bool         gLiveInit = false;
+static bool         gSceneVrsEnabled = false;
 
 static uint64_t nowMonoNs() {
     timespec ts = {0, 0};
@@ -241,43 +244,7 @@ static void resolveSharedGazeLocked() {
     gSharedGazePtr = sfParseVrSharedGazeEnv(s, static_cast<int>(getpid()));
 }
 
-static void refreshConfigLocked(double now) {
-    resolveSharedGazeLocked();
-    if (!gLiveInit) {
-        gLiveInit = true;
-        if (const char* envProf = getenv(kSfEnvEngineProfile); envProf && envProf[0]) {
-            gEngineProfile = sfParseEngineProfile(envProf);
-        }
-        const char* envM = getenv("SF_VR_MSRTSS");
-        gTargetMsrtss = envM ? parseMsrtssSamples(atoi(envM)) : 0;
-        const char* envC = getenv("SF_VR_CONSERV");
-        gTargetConserv = (envC && atoi(envC) != 0) ? 1 : 0;
-        const char* envA = getenv("SF_VR_ALPHASS");
-        if (envA && envA[0]) {
-            gTargetAlphaSs = (atoi(envA) != 0) ? 1 : 0;
-        } else {
-            gTargetAlphaSs = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9) ? 1 : 0;
-        }
-        const char* envG = getenv("SF_VR_ALPHAGAZE");
-        gTargetAlphaGaze = (envG && atoi(envG) != 0) ? 1 : 0;
-        const char* envW = getenv("SF_VR_WATERVRS");
-        if (envW && envW[0]) gTargetWaterVrs = (atoi(envW) != 0) ? 1 : 0;
-        const char* lf = getenv("SF_VR_LIVE_FILE");
-        if (lf && lf[0]) {
-            strncpy(gLivePath, lf, sizeof(gLivePath) - 1);
-            gLastLivePollMs = -1000.0; // Read initial INI immediately on first call
-        }
-    }
-    if (!gLivePath[0] || (now - gLastLivePollMs) < 250.0) return;
-    gLastLivePollMs = now;
-    int fd = open(gLivePath, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[512] = {};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
+static void applyParsedLiveBufLocked(const char* buf) {
     SfLiveConfig parsed = {};
     sfParseLiveIniBuffer(buf, parsed, false, true);
     if (parsed.seenMask & SF_SEEN_ENGINE) {
@@ -324,6 +291,83 @@ static void refreshConfigLocked(double now) {
         }
         p = (*end) ? (end + 1) : end;
     }
+}
+
+static void ensureConfigInitLocked(char outInitialLivePath[256]) {
+    outInitialLivePath[0] = '\0';
+    if (gSharedGazePtr == nullptr) {
+        resolveSharedGazeLocked();
+    }
+    if (gLiveInit) return;
+    gLiveInit = true;
+    const char* sceneVrsEnv = getenv("SF_VR_ENABLE_SCENE_VRS");
+    gSceneVrsEnabled = (sceneVrsEnv && strcmp(sceneVrsEnv, "1") == 0);
+    if (const char* envProf = getenv(kSfEnvEngineProfile); envProf && envProf[0]) {
+        gEngineProfile = sfParseEngineProfile(envProf);
+    }
+    const char* envM = getenv("SF_VR_MSRTSS");
+    gTargetMsrtss = envM ? parseMsrtssSamples(atoi(envM)) : 0;
+    const char* envC = getenv("SF_VR_CONSERV");
+    gTargetConserv = (envC && atoi(envC) != 0) ? 1 : 0;
+    const char* envA = getenv("SF_VR_ALPHASS");
+    if (envA && envA[0]) {
+        gTargetAlphaSs = (atoi(envA) != 0) ? 1 : 0;
+    } else {
+        gTargetAlphaSs = (gEngineProfile == SF_ENGINE_SOURCE_DXVK9) ? 1 : 0;
+    }
+    const char* envG = getenv("SF_VR_ALPHAGAZE");
+    gTargetAlphaGaze = (envG && atoi(envG) != 0) ? 1 : 0;
+    const char* envW = getenv("SF_VR_WATERVRS");
+    if (envW && envW[0]) gTargetWaterVrs = (atoi(envW) != 0) ? 1 : 0;
+    const char* lf = getenv("SF_VR_LIVE_FILE");
+    if (lf && lf[0]) {
+        strncpy(gLivePath, lf, sizeof(gLivePath) - 1);
+        memcpy(outInitialLivePath, gLivePath, sizeof(gLivePath));
+    }
+}
+
+// Polls `live.ini` completely OUTSIDE `gLock` at <= 4 Hz (250 ms) so VFS `open/read/close` and `getenv`
+// never run inside hot `vkCmdBeginRendering` spinlocks!
+static void maybeRefreshConfigUnlocked(bool forceCheck = false) {
+    if (!forceCheck && __atomic_load_n(&gLiveInit, __ATOMIC_ACQUIRE)) {
+        if ((__atomic_fetch_add(&gRenderPassPollCounter, 1u, __ATOMIC_RELAXED) & 15u) != 0u) {
+            return;
+        }
+        const uint64_t nextNs = __atomic_load_n(&gNextLivePollMonoNs, __ATOMIC_RELAXED);
+        const uint64_t nowNs = nowMonoNs();
+        if (nowNs < nextNs) return;
+    }
+
+    char pathCopy[256] = {};
+    const uint64_t nowNs = nowMonoNs();
+    {
+        LockGuard lk(gLock);
+        char initPath[256] = {};
+        ensureConfigInitLocked(initPath);
+        if (forceCheck && gSharedGazePtr == nullptr) {
+            resolveSharedGazeLocked();
+        }
+        if (initPath[0]) {
+            memcpy(pathCopy, initPath, sizeof(pathCopy));
+            __atomic_store_n(&gNextLivePollMonoNs, nowNs + 250000000ULL, __ATOMIC_RELAXED);
+        } else if (gLivePath[0] && nowNs >= gNextLivePollMonoNs) {
+            if (gSharedGazePtr == nullptr) resolveSharedGazeLocked();
+            memcpy(pathCopy, gLivePath, sizeof(pathCopy));
+            __atomic_store_n(&gNextLivePollMonoNs, nowNs + 250000000ULL, __ATOMIC_RELAXED);
+        }
+    }
+    if (!pathCopy[0]) return;
+
+    int fd = open(pathCopy, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[512] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    LockGuard lk(gLock);
+    applyParsedLiveBufLocked(buf);
 }
 
 static inline uint32_t hash64(uint64_t x) {
@@ -1374,9 +1418,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateShaderModule(
 ) {
     PFN_vkCreateShaderModule pfn = nullptr;
     bool doPatch = false;
+    maybeRefreshConfigUnlocked(true);
     {
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreateShaderModule;
@@ -1425,9 +1469,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(
     DeviceSlot* d = nullptr;
     InstanceSlot* inst = nullptr;
     bool wantMsrtssImages = false;
+    maybeRefreshConfigUnlocked(true);
     {
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         d = findDeviceLocked(device);
         if (d) inst = d->inst;
         wantMsrtssImages = (gTargetMsrtss >= 2);
@@ -1618,9 +1662,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreatePipelineLayout(
 ) {
     PFN_vkCreatePipelineLayout pfn = nullptr;
     bool extendForGaze = false;
+    maybeRefreshConfigUnlocked(true);
     {
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreatePipelineLayout;
@@ -1716,9 +1760,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
     bool injectConserv = false;
     bool injectFsrDyn = false;
     bool doAlphaSs = false;
+    maybeRefreshConfigUnlocked(true);
     {
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->CreateGraphicsPipelines;
@@ -2135,8 +2179,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
     bool enableWaterVrs2x2 = false;
 
     if (pRenderingInfo) {
+        maybeRefreshConfigUnlocked(false);
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         DeviceSlot* d = findDeviceLocked(commandBuffer);
         if (d) {
             pfnBegin = d->CmdBeginRendering;
@@ -2362,9 +2406,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer commandB
     VkSampleCountFlagBits appSamples = VK_SAMPLE_COUNT_1_BIT;
     VkSampleMask appMask = 0x1u;
     VkExtent2D restoreFragSize = kDefaultVrs1x1;
-    const char* sceneVrsEnv = getenv("SF_VR_ENABLE_SCENE_VRS");
     const VkFragmentShadingRateCombinerOpKHR defaultAttOp =
-        (sceneVrsEnv && strcmp(sceneVrsEnv, "1") == 0)
+        gSceneVrsEnabled
             ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR
             : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     VkFragmentShadingRateCombinerOpKHR restoreCombinerOps[2] = {
@@ -2439,8 +2482,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(
     VkResult res = pfnCreate(pCreateInfo, pAllocator, pInstance);
     if (res != VK_SUCCESS) return res;
 
+    maybeRefreshConfigUnlocked(true);
     LockGuard lk(gLock);
-    refreshConfigLocked(nowMs());
     void* k = dispatchKey(*pInstance);
     for (uint32_t i = 0; i < kMaxInstances; i++) {
         if (gInstances[i].key == nullptr || gInstances[i].key == k) {
@@ -2488,9 +2531,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     chainInfo->u.pLayerInfo = chainInfo->u.pLayerInfo->pNext;
 
     InstanceSlot* inst = nullptr;
+    maybeRefreshConfigUnlocked(true);
     {
         LockGuard lk(gLock);
-        refreshConfigLocked(nowMs());
         inst = findInstanceLocked(physicalDevice);
     }
     PFN_vkCreateDevice pfnCreate = reinterpret_cast<PFN_vkCreateDevice>(

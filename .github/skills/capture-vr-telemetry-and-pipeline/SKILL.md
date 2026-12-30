@@ -79,3 +79,13 @@ python scripts/sf_vr_record.py record --ssh steamos@10.86.200.233 \
 - **In-Layer 2-Pass & Split-Screen modes (`sgsr1`, `crisp`, `fgpu`, `sgsr2`, `*_split`):** `system.HeadsetView` captures 100% of the upscaled output, Split-Screen divider, Foveal Rings, and `Perf HUD`.
 - **`1-Pass Fuse` (`passthru` + `compfuse=1`):** `fsharp_vr_*.frag` runs during HMD lens scanout after `HeadsetView`; use `HeadsetView` to demonstrate locked `120 FPS` + `Perf HUD` frame-time graphs, and toggle `crisp_split` / `sgsr1_split` briefly to demonstrate shader pixel sharpness side-by-side.
 
+## 6. Privacy-Scrubbed User Bug Reports (`scripts/sf_vr_bugreport.py`)
+
+For non-development triage (or when helping a non-technical user capture crashes, SteamVR restarts, or layer issues without compiling code), use **App Settings -> Collect bug report data** (up to 5 minutes, crash-recoverable, always OFF on startup, saved to `~/Downloads/srl-bugreport-*.zip`) and skill `investigate-bug-report`:
+
+```sh
+python scripts/sf_vr_bugreport.py latest --ssh steamos@10.86.200.233
+# Or inspect a user-attached .zip directly:
+python scripts/sf_vr_bugreport.py inspect path/to/srl-bugreport-*.zip
+```
+

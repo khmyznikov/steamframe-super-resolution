@@ -746,6 +746,15 @@ struct FakeLaunchOptions : LaunchOptionsClient {
         verified = r;
         return true;
     }
+    int minimizedCount = 0;
+    uint32_t lastMinimizedAppId = 0;
+    bool lastMinimizedFlat = false;
+    bool minimizeDashboard(uint32_t appid, bool isFlatTheater, std::string&) override {
+        ++minimizedCount;
+        lastMinimizedAppId = appid;
+        lastMinimizedFlat = isFlatTheater;
+        return true;
+    }
 };
 
 static Rect findWidget(const Ui& ui, const std::string& id) {
@@ -897,12 +906,18 @@ static void testHudApp() {
     CHECK(findWidget(ui, "game.boost.0").w <= 0);
     CHECK(findWidget(ui, "live.sharpness.info").w > 0);
     CHECK(findWidget(ui, "live.mode.info").w > 0);
-    CHECK(findWidget(ui, "live.compfuse.info").w > 0);
     CHECK(d.click("live.mode.1"));  // switch back to crisp_split, then turn A/B off -> crisp!
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
     CHECK(d.click("live.ab.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
     CHECK(d.click("live.eyetrack"));
+    // Scroll down (+scroll) while Advanced is open so the grouped Display res + 1-Pass Fuse row is visible
+    d.in.x = 800.0f;
+    d.in.y = 500.0f;
+    d.in.inside = true;
+    d.in.scroll = 180.0f;
+    for (int i = 0; i < 30; ++i) d.frame();
+    CHECK(findWidget(ui, "live.compfuse.info").w > 0);
     CHECK(d.click("live.compfuse"));  // 1-Pass Fuse ON on Crisp -> passthru + compfuse=1 + compalgo=crisp!
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.mode, std::string("passthru"));
@@ -912,12 +927,24 @@ static void testHudApp() {
     d.frame();
     CHECK(findWidget(ui, "live.roi").w <= 0);  // ROI hidden while 1-Pass Fuse uses SteamVR's compositor mesh!
     CHECK(findWidget(ui, "live.ab.0").w <= 0); // A/B hidden in 1-Pass Fuse!
+    // While 1-Pass Fuse (`passthru`) overrides Display res, `next.target` ignores clicks while `next.hz` stays active!
+    const int prevRes885 = vr.settings["steam.app.885000/resolutionOverride"];
+    CHECK(d.click("next.target.3"));
+    CHECK_EQ(vr.settings["steam.app.885000/resolutionOverride"], prevRes885);
+    CHECK(d.click("next.hz.3"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
+
     CHECK(d.click("live.eyetrack"));
-    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse OFF -> back to 2-Pass In-Layer crisp!
+    CHECK(d.click("live.compfuse"));  // 1-Pass Fuse OFF -> back to 2-Pass In-Layer crisp & Display res re-enabled!
     live = parseLiveIni(slurp(p.liveHost(885000)));
     CHECK_EQ(live.mode, std::string("crisp"));
     CHECK_EQ(live.getExtraInt("eyetrack", 0), 0);
     CHECK_EQ(live.getExtraInt("compfuse", 0), 0);
+    d.in.x = 800.0f;
+    d.in.y = 500.0f;
+    d.in.inside = true;
+    d.in.scroll = -260.0f;
+    for (int i = 0; i < 30; ++i) d.frame();
     CHECK(d.click("live.mode.0"));
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     CHECK(d.click("live.advanced"));
@@ -927,6 +954,10 @@ static void testHudApp() {
     d.frame();
     CHECK(findWidget(ui, "next.render.info").w > 0);
     CHECK(findWidget(ui, "next.target.info").w > 0);
+    CHECK(findWidget(ui, "next.hz.info").w > 0);
+    // 1-Pass Fuse is always visible on the exact same row as Display res even when Advanced is closed!
+    CHECK(findWidget(ui, "live.compfuse").w > 0);
+    CHECK(std::fabs(findWidget(ui, "live.compfuse").cy() - findWidget(ui, "next.target.0").cy()) < 4.0f);
     CHECK(findWidget(ui, "game.fdm").w > 0);
     CHECK(findWidget(ui, "game.fdm.info").w > 0);
     CHECK(findWidget(ui, "game.affinity").w <= 0);
@@ -1235,12 +1266,54 @@ static void testHudApp() {
         "hlvr_foveation_radius1 \"0.50\"\n"
         "muzzleflash_light \"1\"\n");
 
-    // Launch directly from HUD with Affinity ON + Boost Quality ON
+    // Launch directly from HUD with Affinity ON + Boost Quality ON:
+    //   - Locks `game.launch` with animated spinner (`ui.animating()`) for 10 s so slow game boots can't double-fire;
+    //   - Keeps HUD visible for 2 s, then auto-minimizes ONLY if still in foreground (`visible == true`).
+    vr.overlayHidden = false;
+    lo.minimizedCount = 0;
     CHECK(d.click("game.launch"));
     app.waitJobs();
     d.frame();
     CHECK_EQ(vr.launchedAppId, 450390u);
+    CHECK(!vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 0);
+    CHECK(ui.animating());
+    vr.launchedAppId = 0u;
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 0u);  // Ignored during 10 s post-launch lock!
+
+    // +2.05 s while still in foreground (`visible == true`) -> auto-minimizes via both OpenVR & Steam CEF!
+    d.now += 2050.0;
+    d.frame();
+    app.waitJobs();
     CHECK(vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 1);
+    CHECK_EQ(lo.lastMinimizedAppId, 450390u);
+    CHECK(!lo.lastMinimizedFlat);
+
+    // +7.0 s (< 10 s) -> `game.launch` remains locked; +10.2 s -> unlocks cleanly!
+    d.now += 5000.0;
+    d.frame();
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 0u);
+    d.now += 3200.0;
+    d.frame();
+
+    // If user already closed HUD (`visible == false`) before +2.0 s, auto-minimize must NOT poke Dashboard!
+    vr.overlayHidden = false;
+    lo.minimizedCount = 0;
+    CHECK(d.click("game.launch"));
+    app.waitJobs();
+    CHECK_EQ(vr.launchedAppId, 450390u);
+    d.now += 2100.0;
+    app.tick(d.now, /*visible=*/false);
+    app.waitJobs();
+    CHECK(!vr.overlayHidden);
+    CHECK_EQ(lo.minimizedCount, 0);
+    d.now += 8200.0;
+    d.frame();
 
     // Select Boost Off (0) -> restores stock mobile.cfg & config.cfg cvars (keeping user's new JOY1 bind!)
     // and removes dxsupport_override.cfg + .sf_vr_config_vars.orig + launch suffix

@@ -1494,7 +1494,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             const auto slash = brokerFile.find_last_of('/');
             brokerFile = (slash != std::string::npos) ? (brokerFile.substr(0, slash + 1) + "gaze_broker.bin")
                                                       : std::string("gaze_broker.bin");
-            auto writeBroker = [&](uint64_t seqEven, uint8_t hwValid, uint8_t flags, float lx, float ly) {
+            auto writeBroker = [&](uint64_t seqEven, uint8_t hwValid, uint8_t flags, float lx, float ly) -> bool {
                 struct timespec tsNow = {};
                 clock_gettime(CLOCK_MONOTONIC, &tsNow);
                 SfGazeBrokerPacket pkt = {};
@@ -1510,11 +1510,10 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                 pkt.confidencePct = hwValid ? 95u : 0u;
                 pkt.protectionMarginDeg = 1.0f;
                 FILE* bf = std::fopen(brokerFile.c_str(), "wb");
-                CHECK(bf != nullptr);
-                if (bf) {
-                    std::fwrite(&pkt, 1, sizeof(pkt), bf);
-                    std::fclose(bf);
-                }
+                if (!bf) return false;
+                std::fwrite(&pkt, 1, sizeof(pkt), bf);
+                std::fclose(bf);
+                return true;
             };
 
             FILE* f = std::fopen(lf, "wb");
@@ -1527,7 +1526,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
 
             // Poison Valve slot 35 to (+0.80, +0.80) while broker reports clean (-0.50, 0.00) -> UV [0.25, 0.50]
             setMockGaze(true, 0.80f, 0.80f, 0.80f, 0.80f);
-            writeBroker(10ULL, 1u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY, -0.50f, 0.0f);
+            CHECK(writeBroker(10ULL, 1u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY, -0.50f, 0.0f));
             for (int k = 0; k < 4; ++k) {
                 CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);
                 (void)getProjMat(sys, 0, 2.1f, 28378.0f);
@@ -1539,7 +1538,7 @@ int runTest(const char* mockSoPath, const char* telemPath) {
             CHECK(std::fabs(sharedGaze->srcUvX[0] - 0.25f) < 1e-3f);
 
             // Close eyes (>160 ms): broker emits hwValid=0 + TRUSTED_AUTHORITY | FORCE_NEUTRAL
-            writeBroker(12ULL, 0u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY | SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL, 0.0f, 0.0f);
+            CHECK(writeBroker(12ULL, 0u, SF_GAZE_BROKER_FLAG_TRUSTED_AUTHORITY | SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL, 0.0f, 0.0f));
             uint64_t closedOutImg = 0;
             for (int k = 0; k < 4; ++k) {
                 CHECK(waitGetPoses(comp, &gp0, 1, &gp1, 1) == 0);

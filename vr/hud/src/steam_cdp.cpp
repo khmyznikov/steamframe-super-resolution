@@ -484,6 +484,27 @@ bool SteamCdpClient::launchFlatGame(uint32_t appid, std::string& err) {
     return evaluate(expr, v, err);
 }
 
+bool SteamCdpClient::minimizeDashboard(uint32_t appid, bool isFlatTheater, std::string& err) {
+    Json v;
+    std::string expr = isFlatTheater
+        ? strfmt(
+              "(async () => { const ov = SteamClient?.OpenVR?.VROverlay;"
+              " if (!ov) return false;"
+              " if (typeof ov.SwitchToDashboardOverlay === 'function') {"
+              "   await ov.SwitchToDashboardOverlay('valve.steam.desktopgame.0');"
+              "   return true;"
+              " }"
+              " return false; })()")
+        : std::string(
+              "(async () => { const ov = SteamClient?.OpenVR?.VROverlay;"
+              " if (!ov || typeof ov.HideDashboard !== 'function') return false;"
+              " const vis = (typeof ov.IsDashboardVisible === 'function') ? await ov.IsDashboardVisible() : true;"
+              " if (vis) await ov.HideDashboard();"
+              " return true; })()");
+    (void)appid;
+    return evaluate(expr, v, err);
+}
+
 bool SteamCdpClient::getPrimaryVrLaunchTypes(const std::vector<uint32_t>& appids, std::map<uint32_t, int>& outEType,
                                              std::string& err) {
     if (appids.empty()) return true;

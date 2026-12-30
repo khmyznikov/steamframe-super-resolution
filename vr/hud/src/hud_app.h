@@ -219,7 +219,8 @@ private:
     bool toggle(Ui& ui, const std::string& id, const Rect& r, bool on, bool enabled = true);
     bool slider(Ui& ui, const std::string& id, const Rect& r, double& value, double lo, double hi, double step,
                 bool enabled, bool& released);
-    bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true);
+    bool button(Ui& ui, const std::string& id, const Rect& r, const std::string& label, bool primary, bool enabled = true,
+                bool spinning = false);
     void card(Ui& ui, const Rect& r, const std::string& title, const std::string& hint);
     void rowLabel(Ui& ui, const Rect& r, const std::string& text);
     void rowLabelInfo(Ui& ui, const std::string& id, const Rect& r, const std::string& text,
@@ -263,6 +264,13 @@ private:
     bool hasResOverride_ = false;
     bool enableBusy_ = false;
     bool launchBusy_ = false;
+    uint32_t launchLockAppId_ = 0;
+    double launchLockUntilMs_ = -1e9;
+    bool launchSawRunning_ = false;
+    bool launchMinimizePending_ = false;
+    uint32_t launchMinimizeAppId_ = 0;
+    bool launchMinimizeFlat_ = false;
+    double launchMinimizeAtMs_ = -1e9;
     bool liveDirty_ = false;
     double lastLiveWriteMs_ = -1e9;
     double nowMs_ = 0.0;

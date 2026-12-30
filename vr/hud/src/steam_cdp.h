@@ -55,6 +55,12 @@ public:
         err = "Steam CEF lastPlayed query not supported";
         return false;
     }
+    virtual bool minimizeDashboard(uint32_t appid, bool isFlatTheater, std::string& err) {
+        (void)appid;
+        (void)isFlatTheater;
+        err.clear();
+        return true;
+    }
 };
 
 class SteamCdpClient : public LaunchOptionsClient {
@@ -71,6 +77,7 @@ public:
     bool getResolutionOverride(uint32_t appid, std::string& out, std::string& err) override;
     bool setResolutionOverride(uint32_t appid, const std::string& res, std::string& verified, std::string& err) override;
     bool getLastPlayedBatch(const std::vector<uint32_t>& appids, std::map<uint32_t, uint64_t>& out, std::string& err) override;
+    bool minimizeDashboard(uint32_t appid, bool isFlatTheater, std::string& err) override;
 
 private:
     std::string url_;

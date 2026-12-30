@@ -1095,7 +1095,7 @@ void HudApp::applyPreset(int index) {
     }
     if (g && p.hasBoostPreset && g->supportsBoostCfg) {
         setGameBoostPreset(p.boostPreset);
-    } else if (g && g->enabled && lo_ && (p.fdm >= 0 || p.affinity >= 0)) {
+    } else if (g && g->enabled && lo_ && (p.fdm >= 0 || p.affinity >= 0 || p.scenevrs >= 0)) {
         HudPaths paths = paths_;
         uint32_t appid = g->appid;
         GameRuntime runtime = g->runtime;
@@ -2030,6 +2030,7 @@ int HudApp::matchingPreset() const {
             continue;
         }
         if (p.compfuse >= 0 && live_.getExtraInt("compfuse", 0) != p.compfuse) continue;
+        if (p.scenevrs >= 0 && live_.getExtraInt("scenevrs", 0) != p.scenevrs) continue;
         if (p.fdm >= 0) {
             int curFdm = live_.getExtraInt("fdm", (g && g->fdm) ? 1 : 0);
             if ((curFdm != 0 ? 1 : 0) != p.fdm) continue;

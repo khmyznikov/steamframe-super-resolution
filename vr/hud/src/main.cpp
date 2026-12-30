@@ -580,6 +580,7 @@ int runVr(const Options& o, char** argv) {
                     }
                 }
                 bool visible = vr.fn.IsOverlayVisible(main);
+                vr.setHudTabVisible(visible);
                 if (!visible) {
                     if (wasVisible) {
                         app.flushLive();

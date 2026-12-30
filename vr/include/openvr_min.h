@@ -307,6 +307,7 @@ typedef uint32_t (*GetOverlayRenderingPid)(VROverlayHandle_t);
 typedef EVROverlayError (*ShowOverlay)(VROverlayHandle_t);
 typedef EVROverlayError (*HideOverlay)(VROverlayHandle_t);
 typedef bool (*IsOverlayVisible)(VROverlayHandle_t);
+typedef bool (*IsDashboardVisible)();
 typedef bool (*PollNextOverlayEvent)(VROverlayHandle_t, VREvent_t*, uint32_t);
 typedef const char* (*GetOverlayErrorNameFromEnum)(EVROverlayError);
 // IVRApplications
@@ -469,6 +470,7 @@ static_assert(methodIndex(kIVROverlayMethods, "ComputeOverlayIntersection") == 5
 static_assert(methodIndex(kIVROverlayMethods, "SetOverlayTexture") == 58, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "GetOverlayTextureSize") == 64, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVROverlayMethods, "CreateDashboardOverlay") == 65, "IVROverlay_027 slot");
+static_assert(methodIndex(kIVROverlayMethods, "IsDashboardVisible") == 66, "IVROverlay_027 slot");
 static_assert(methodIndex(kIVRApplicationsMethods, "GetCurrentSceneProcessId") == 29, "IVRApplications_007 slot");
 static_assert(methodIndex(kIVRSettingsMethods, "SetInt32") == 2, "IVRSettings_003 slot");
 static_assert(methodIndex(kIVRCompositorMethods, "GetCumulativeStats") == 11, "IVRCompositor_027 slot");

@@ -19,7 +19,7 @@ fail() { echo "FAIL  $*" >&2; exit 1; }
 need() { grep -qE "$1" "$2" || { echo "--- $2" >&2; cat "$2" >&2; fail "missing /$1/ in $(basename "$2")"; }; }
 
 echo "== unit tests"
-"$OUT_DIR/sf_vr_hud_tests"
+SF_TEST_MOCK_OPENVR_SO="$MOCK" "$OUT_DIR/sf_vr_hud_tests"
 
 # ---- Fake Steam library, sysfs rails and live layer telemetry
 STEAM="$WORK/Steam"

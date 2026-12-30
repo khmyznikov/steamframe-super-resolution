@@ -59,6 +59,7 @@ SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayFlag);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, SetOverlayWidthInMeters);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, HideOverlay);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, IsOverlayVisible);
+SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, IsDashboardVisible);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, PollNextOverlayEvent);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, DestroyOverlay);
 SLOT(VR_IVROverlay_FnTable, ovr::kIVROverlayMethods, FindOverlay);

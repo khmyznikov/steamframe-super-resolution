@@ -187,13 +187,20 @@ static void testLiveConfig() {
     CHECK_EQ(reloaded.extra.size(), 6u);
     CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n") != std::string::npos);
 
-    CHECK_EQ(kCuratedPresetCount, 6);
+    CHECK_EQ(kCuratedPresetCount, 7);
     for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
     CHECK(curatedPresetsForApp(0).empty());
     CHECK(curatedPresetsForApp(438100).empty());
     CHECK_EQ(curatedPresetsForApp(658920).size(), size_t(3));
     CHECK_EQ(curatedPresetsForApp(1079800).size(), size_t(2));
     CHECK_EQ(curatedPresetsForApp(885000).size(), size_t(1));
+    CHECK_EQ(curatedPresetsForApp(1003590).size(), size_t(1));
+    CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->id), std::string("tetris_vr_bal"));
+    CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->mode), std::string("sgsr1"));
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->renderPx, 1440);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->targetPx, 2880);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->hz, 80);
+    CHECK_EQ(curatedPresetsForApp(1003590)[0]->scenevrs, 2);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->hz, 120);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->renderPx, 1920);
     CHECK_EQ(curatedPresetsForApp(885000)[0]->targetPx, 3024);
@@ -2206,6 +2213,38 @@ static void testFlatTheaterSessionAndUi() {
     bool tetClean = verifyAppStockState(p, 1003590, stockRep);
     if (!tetClean) std::fprintf(stderr, "stockRep for 1003590: %s\n", stockRep.c_str());
     CHECK(tetClean);
+
+    // Also verify Tetris Effect: Connected (1003590) in 3D VR mode (`game.hybridmode.0`):
+    // Clicking Curated Preset "Balanced" (`preset.0`) applies 1440 -> 2880 @ 80 Hz, SGSR 1, scenevrs=2, and SF_VR_ENABLE_SCENE_VRS=1!
+    CHECK(d.click("game.hybridmode.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK(findWidget(ui, "preset.0").w > 0);
+    CHECK_EQ(app.matchingPreset(), -1);
+    CHECK(d.click("game.enable"));
+    app.waitJobs();
+    d.frame();
+    CHECK(d.click("preset.0"));
+    app.waitJobs();
+    d.frame();
+    CHECK_EQ(app.matchingPreset(), 0);
+    CHECK_EQ(vr.settings["steam.app.1003590/resolutionOverride"], 2880);
+    CHECK_EQ(vr.settings["steam.app.1003590/preferredRefreshRate"], 80);
+    CHECK_EQ(vr.settings["steam.app.1003590/sharpeningOverride"], kValveSharpeningForceOff);
+    LiveConfig tetVrLive = parseLiveIni(slurp(p.liveHost(1003590)));
+    CHECK_EQ(tetVrLive.mode, std::string("sgsr1"));
+    CHECK_EQ(tetVrLive.renderPx, 1440);
+    CHECK_EQ(tetVrLive.roi, 384);
+    CHECK_NEAR(tetVrLive.sharpness, 0.45, 1e-4);
+    CHECK_EQ(tetVrLive.getExtraInt("scenevrs", 0), 2);
+    CHECK_EQ(tetVrLive.getExtraInt("zerocopy", 0), 1);
+    CHECK_EQ(tetVrLive.getExtraInt("affinity", 0), 1);
+    CHECK(lo.opts[1003590].find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+    CHECK(lo.opts[1003590].find("SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(verifyAppStockState(p, 1003590, stockRep));
 }
 
 static void testLibraryRecencyAndFavorites() {
@@ -2677,6 +2716,99 @@ static void testEyeTrackingLogUsercalUnpoison() {
     st.ingestText(hmdRewear);
     CHECK(st.pendingPhysicalRewear);
     CHECK(!st.hmdOffSeen);
+
+    // 5. End-to-end 3D VR `OpenVrRuntime::sampleTrustedEyeGaze` check against synthetic `eye-server.mmap` + `+16.38 deg`
+    //    Dashboard-click-poisoned `eyetracking.txt`:
+    //    - 3D VR gaze MUST remain 100% centered (`0.0 deg` residual poison) even after off-gaze HUD clicks!
+    //    - 3D VR `protectionMarginDeg` MUST stay `1.0f` (`0.0 deg` artificial VR ROI inflation, `calibEpoch == 1`)!
+    const char* mockSo = std::getenv("SF_TEST_MOCK_OPENVR_SO");
+    if (mockSo && mockSo[0] != '\0') {
+        std::string td = makeTempDir();
+        std::string logFile = td + "/eyetracking.txt";
+        std::string mmapFile = td + "/eye-server.mmap";
+        const int selfPid = static_cast<int>(getpid());
+        put(logFile, strfmt(
+            "Tue Dec 29 2026 15:50:00.000000 [Info] - startup with PID=%d, cmd=/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking\n"
+            "Tue Dec 29 2026 15:56:52.609270 [Info] - Usercal solve (2.4 ms): L rot (-6.02 16.38 2.83) deg k 1.048, R rot (-2.30 12.16 2.63) deg k 1.077\n"
+            "Tue Dec 29 2026 15:56:52.609566 [Info] - Usercal terms: click n 7 rms 14.37, stereo n 300 rms 2.96, overlay n 64 (0 trimmed) rms 1.86, vor n 48 rms 1.27 (deg)\n",
+            selfPid));
+
+        // Construct a valid 0x300-byte `eye-server.mmap` snapshot where the user's true pre-Usercal gaze is straight
+        // ahead `(0, 0, -1)` and `S2C+73/+85` stores Valve's forward `ApplyUsercal` (`y = normalize(diag(k,k,1) * (R * p))`)!
+        auto applyValveForward = [](const float p[3], float rxDeg, float ryDeg, float rzDeg, float k, float outY[3]) {
+            const float wx = rxDeg * kSfDeg2Rad, wy = ryDeg * kSfDeg2Rad, wz = rzDeg * kSfDeg2Rad;
+            const float th = std::sqrt(wx * wx + wy * wy + wz * wz);
+            float rp[3] = {p[0], p[1], p[2]};
+            if (th > 1e-7f) {
+                const float ax = wx / th, ay = wy / th, az = wz / th;
+                const float c = std::cos(th), s = std::sin(th), omc = 1.0f - c;
+                const float dot = ax * p[0] + ay * p[1] + az * p[2];
+                const float cx = ay * p[2] - az * p[1];
+                const float cy = az * p[0] - ax * p[2];
+                const float cz = ax * p[1] - ay * p[0];
+                rp[0] = p[0] * c + cx * s + ax * dot * omc;
+                rp[1] = p[1] * c + cy * s + ay * dot * omc;
+                rp[2] = p[2] * c + cz * s + az * dot * omc;
+            }
+            outY[0] = k * rp[0];
+            outY[1] = k * rp[1];
+            outY[2] = rp[2];
+            (void)sfNormalize3(outY);
+        };
+        const float trueDir[3] = {0.0f, 0.0f, -1.0f};
+        float poisL[3]{}, poisR[3]{};
+        applyValveForward(trueDir, -6.02f, 16.38f, 2.83f, 1.048f, poisL);
+        applyValveForward(trueDir, -2.30f, 12.16f, 2.63f, 1.077f, poisR);
+
+        struct timespec tsNow{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &tsNow);
+        const uint64_t nowRaw = static_cast<uint64_t>(tsNow.tv_sec) * 1000000000ULL + static_cast<uint64_t>(tsNow.tv_nsec);
+        std::vector<uint8_t> mm(0x300, 0);
+        uint32_t seqVal = 10u;
+        uint32_t verVal = 1u;
+        float w1 = 1.0f;
+        float sig = 0.01f;
+        std::memcpy(mm.data() + kSfEyeServerOffS2CSeq, &seqVal, 4);
+        uint8_t* pay = mm.data() + kSfEyeServerOffS2CPayload;
+        std::memcpy(pay + 0,   &verVal, 4);
+        std::memcpy(pay + 17,  &nowRaw, 8);
+        std::memcpy(pay + 49,  poisL,   12);
+        std::memcpy(pay + 61,  poisR,   12);
+        std::memcpy(pay + 73,  poisL,   12);
+        std::memcpy(pay + 85,  poisR,   12);
+        std::memcpy(pay + 97,  &sig,    4);
+        std::memcpy(pay + 109, &sig,    4);
+        std::memcpy(pay + 121, &w1,     4);
+        std::memcpy(pay + 125, &w1,     4);
+        put(mmapFile, std::string(reinterpret_cast<const char*>(mm.data()), mm.size()));
+
+        setenv("SF_VR_EYETRACKING_LOG", logFile.c_str(), 1);
+        setenv("SF_VR_EYE_SERVER_MMAP", mmapFile.c_str(), 1);
+        OpenVrRuntime rt;
+        std::string rtErr;
+        if (rt.load(mockSo, rtErr) && rt.init(ovr::VRApplication_Background, rtErr)) {
+            rt.setHudTabVisible(true);  // Simulate SRL Dashboard HUD open during VR session
+            TrustedGazeObservation vrObs{};
+            // Note: `cachedRunningEtPid_` checks `findProcessByComm("eyetracking")`; when absent in headless test (-1),
+            // `syncEyeTrackingLog` accepts `hasStartupBanner == true`!
+            if (rt.sampleTrustedEyeGaze(vrObs)) {
+                CHECK(vrObs.valid);
+                CHECK(vrObs.independentRaw);
+                CHECK_EQ(vrObs.calibEpoch, 1u);
+                CHECK_NEAR(vrObs.protectionMarginDeg, 1.0f, 1e-4);
+                CHECK(vrObs.valveDiscrepancyDeg > 10.0f);  // Valve was poisoned ~15 deg, SRL stayed dead-center!
+                CHECK_NEAR(vrObs.headDir[0][0], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[0][1], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[1][0], 0.0f, 2e-3);
+                CHECK_NEAR(vrObs.headDir[1][1], 0.0f, 2e-3);
+            } else {
+                CHECK(false);
+            }
+            rt.shutdown();
+        }
+        unsetenv("SF_VR_EYETRACKING_LOG");
+        unsetenv("SF_VR_EYE_SERVER_MMAP");
+    }
 }
 
 static void testVrSceneVrsStagingAndUi() {

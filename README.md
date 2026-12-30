@@ -41,7 +41,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 
 Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
 
-* **Curated 1-Click Presets:** Real hardware-tested presets for validated VR and Theater titles (*Pistol Whip*, *Synth Riders*, *Half-Life 2: VR Mod*, and *Tetris Effect: Connected* in Theater mode).
+* **Curated 1-Click Presets:** Real hardware-tested presets for validated VR and Theater titles (*Pistol Whip*, *Synth Riders*, *Half-Life 2: VR Mod*, and *Tetris Effect: Connected* in both VR and Theater modes).
 * **Live Tuning (Applies Instantly in VR):**
   * **Sharpness & Foveal ROI** sliders with live A/B split-screen comparison.
   * **4 Upscaling Modes:**

@@ -136,6 +136,7 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     if (p.alphass >= 0)   c.setExtra("alphass",   p.alphass   ? "1" : "0");
     if (p.alphagaze >= 0) c.setExtra("alphagaze", p.alphagaze ? "1" : "0");
     if (p.affinity >= 0)  c.setExtra("affinity",  p.affinity  ? "1" : "0");
+    if (p.scenevrs >= 0)  c.setExtra("scenevrs",  std::to_string(p.scenevrs));
     return c;
 }
 

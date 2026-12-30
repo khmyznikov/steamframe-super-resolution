@@ -11,8 +11,9 @@ All measurements below were captured directly on physical **Valve Steam Frame** 
 | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | `XR_KHR_vulkan_enable2` (`RGBA8_SRGB` multiview) | **`120.0 FPS / 0.1% reproj`** (`1728²` `1-Pass Fuse Crisp` + Hardware FDM, `5.80 ms` GPU, `3.27 W` GPU) & **`90.0 FPS / 0.0% reproj`** (`1728² → 3024²` In-Layer `Crisp`, `8.62 ms` GPU) |
 | `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `350u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
 | `885000` | ***Synth Riders*** | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `SRGB8_ALPHA8`) | **`120.1 FPS / 0 drops`** (`1920² → 3024²` Direct GLES `SGSR 1`) & **`90.1 FPS`** (`-2.54 W` / `-14%` headset power vs stock) |
-| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`) |
+| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`; `2160²` `1-Pass Fuse` + `Scene VRS 2×2` **`0.0% reproj`**, `-18.6%` GPU W) |
 | `846470` | ***Moss*** | Lepton Android (`arm64`) / Unreal Engine 4 | `VulkanRHI` + `XR_KHR_vulkan_enable` | **`90 FPS / 0 drops`** (`1920²/2160² → 3024² @ 90 Hz` vs `2160²` stock) |
+| `1003590` | ***Tetris Effect: Connected*** | Proton 11.0 (`ARM64` + FEX) / Unreal Engine 4.26 | Hybrid D3D11 $\to$ DXVK (`IVRCompositor_029` VR & SteamVR Theater) | **Theater `Balanced`:** `720p` + `SGSR 1` + `2×2` VRS @ **`90.0 FPS`** (`6.9–10.4 ms` GPU) · **VR `Balanced`:** `1440² → 2880² @ 80 Hz` Zero-Copy `SGSR 1` + `Scene VRS 4×4` |
 
 ---
 
@@ -108,5 +109,7 @@ For flat desktop games played on SteamVR's virtual Theater screen (`valve.steam.
 | `1080p` Cinema + Foveated VRS (`Stock` overlay filter) | `1920 × 1080` | `120.0 FPS` | `4.68 ms` | `10.2%` / `89.8%` | `3.79 W` | `17.00 W` |
 | `720p` Unfoveated (`Observe`, `100% 1×1`) | `1280 × 720` | `120.0 FPS` | `2.89 ms` | `100%` / `0%` | `3.08 W` | `15.50 W` |
 | **`720p` Perf + Foveated VRS + 1-Pass `Crisp` Upscaler** | **`1280 × 720`** | **`120.1 FPS`** | **`2.41 ms` (`-48.5%` vs `1080p`)** | **`10.2%` / `89.8%`** | **`2.64 W` (`-30.3%`)** | **`14.49 W` (`-2.51 W`)** |
+
+*Curated Theater Preset (`1003590` **Tetris Effect: Connected** — `tetris_flat_bal`):* For titles without an in-game resolution dropdown (only an internal UE4 `Render Size` slider that pre-stretches into the window swapchain), setting SRL `Window res = 720p (Perf)` (`1280 × 720`) + `100%` in-game Render Size + `1-Pass SGSR 1 (Med)` + `2×2` VRS @ `90 FPS` feeds raw un-blurred `720p` texels directly into `vrcompositor`'s `120 Hz` `fsharp_2d` reconstruction pass (`89.94–90.06 FPS`, `6.92–10.41 ms` GPU).
 
 

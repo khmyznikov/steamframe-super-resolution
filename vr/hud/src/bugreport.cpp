@@ -678,6 +678,16 @@ void PrivacyScrubber::addSensitiveHomePath(const std::string& path) {
     }
 }
 
+void PrivacyScrubber::addKnownHardwareId(const std::string& hwId) {
+    std::string v = trim(hwId);
+    if (v.size() < 6 || v == "SteamFrameVirtual" || isTechnicalAllowlistWord(toLower(v))) return;
+    if (std::find(hardwareIds_.begin(), hardwareIds_.end(), v) == hardwareIds_.end()) {
+        hardwareIds_.push_back(std::move(v));
+        std::sort(hardwareIds_.begin(), hardwareIds_.end(),
+                  [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    }
+}
+
 PrivacyScrubber PrivacyScrubber::fromSteamEnvironment(const HudPaths& paths) {
     PrivacyScrubber sc;
     sc.addSensitiveHomePath(homeDir());
@@ -717,6 +727,23 @@ PrivacyScrubber PrivacyScrubber::fromSteamEnvironment(const HudPaths& paths) {
                     sc.addKnownSensitiveName(toks[i + 1].val);
                     ++i;
                 }
+            }
+        }
+    }
+
+    // 3. Discover systemd /etc/machine-id & any *Serial* values in steamvr.vrsettings (in memory only!)
+    std::string mid;
+    if (readFile("/etc/machine-id", mid, 128)) {
+        sc.addKnownHardwareId(trim(mid));
+    }
+    for (const std::string& cand : paths.steamvrSettingsCandidates()) {
+        std::string vrSet;
+        if (!readFile(cand, vrSet, 256u << 10)) continue;
+        std::vector<SimpleVdfTok> toks = tokenizeVdfSimple(vrSet);
+        for (size_t i = 0; i + 1 < toks.size(); ++i) {
+            if (toks[i].brace || toks[i + 1].brace) continue;
+            if (toLower(toks[i].val).find("serial") != std::string::npos) {
+                sc.addKnownHardwareId(toks[i + 1].val);
             }
         }
     }
@@ -791,7 +818,8 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
     {
         static const char* const kSensitiveKeys[] = {
             "PersonaName", "AccountName", "FriendName", "strSteamID", "SteamID", "AccountID",
-            "SerialNumber", "serial_number", "HMDSerial", "DeviceSerial", "TrackedDeviceSerial",
+            "HMDSerialNumber", "SerialNumber", "serial_number", "HMDSerial", "DeviceSerial",
+            "TrackedDeviceSerial", "Machine ID", "machine_id",
             "Authorization", "access_token", "refresh_token", "steamLoginSecure", "sessionid",
             "webapi_key", "api_key", "apikey", "shared_secret", "identity_secret", "client_secret",
             "auth_ticket", "password", "passwd", "BSSID", "SSID",
@@ -988,7 +1016,21 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
         }
     }
 
-    // Pass 6: Valve/HMD serials (LHR-xxxxxxxx), Bearer tokens & URL query secrets
+    // Pass 6: Known hardware IDs (/etc/machine-id, HMDSerialNumber), Valve/Deckard serials (LHR-*, FPR*), Bearer & URL secrets
+    for (const std::string& hid : hardwareIds_) {
+        size_t pos = 0;
+        while ((pos = s.find(hid, pos)) != std::string::npos) {
+            bool leftOk = (pos == 0) || !isWordChar(s[pos - 1]);
+            bool rightOk = (pos + hid.size() == s.size()) || !isWordChar(s[pos + hid.size()]);
+            if (leftOk && rightOk) {
+                s.replace(pos, hid.size(), "<REDACTED_SERIAL>");
+                pos += std::strlen("<REDACTED_SERIAL>");
+                ++local.serials;
+            } else {
+                pos += hid.size();
+            }
+        }
+    }
     {
         size_t pos = 0;
         while ((pos = s.find("LHR-", pos)) != std::string::npos) {
@@ -1001,6 +1043,27 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                 ++local.serials;
             } else {
                 pos += 4;
+            }
+        }
+    }
+    {
+        size_t pos = 0;
+        while ((pos = s.find("FPR", pos)) != std::string::npos) {
+            bool leftOk = (pos == 0) || !isWordChar(s[pos - 1]);
+            size_t hStart = pos + 3;
+            size_t hEnd = hStart;
+            bool hasDigit = false;
+            while (hEnd < s.size() && std::isalnum(static_cast<unsigned char>(s[hEnd]))) {
+                if (std::isdigit(static_cast<unsigned char>(s[hEnd]))) hasDigit = true;
+                ++hEnd;
+            }
+            bool rightOk = (hEnd == s.size()) || !isWordChar(s[hEnd]);
+            if (leftOk && rightOk && hasDigit && (hEnd - hStart) >= 7 && (hEnd - hStart) <= 16) {
+                s.replace(pos, hEnd - pos, "FPR-<REDACTED>");
+                pos += std::strlen("FPR-<REDACTED>");
+                ++local.serials;
+            } else {
+                pos += 3;
             }
         }
     }
@@ -1167,6 +1230,56 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                 if (!loopbackOrZero) {
                     s.replace(i, cur - i, "<REDACTED_IPV4>");
                     i += std::strlen("<REDACTED_IPV4>");
+                    ++local.ips;
+                    continue;
+                }
+            }
+            i = (cur > i) ? cur : (i + 1);
+        }
+    }
+
+    // Pass 10: Non-loopback IPv6 addresses (e.g. 2602:801:..., fe80::..., [2602:...]:80)
+    {
+        size_t i = 0;
+        while (i < s.size()) {
+            if (!isHexChar(s[i])) {
+                ++i;
+                continue;
+            }
+            if (i > 0 && (isWordChar(s[i - 1]) || s[i - 1] == ':')) {
+                while (i < s.size() && (isHexChar(s[i]) || s[i] == ':')) ++i;
+                continue;
+            }
+            size_t cur = i;
+            int colons = 0;
+            bool hasDoubleColon = false;
+            bool badGroup = false;
+            size_t groupLen = 0;
+            while (cur < s.size() && (isHexChar(s[cur]) || s[cur] == ':')) {
+                if (s[cur] == ':') {
+                    ++colons;
+                    if (cur > i && s[cur - 1] == ':') hasDoubleColon = true;
+                    groupLen = 0;
+                } else {
+                    ++groupLen;
+                    if (groupLen > 4) {
+                        badGroup = true;
+                        break;
+                    }
+                }
+                ++cur;
+            }
+            // Strip trailing single ':' if followed by port digits like [2602:...]:80 or 2602:...:
+            while (cur > i && s[cur - 1] == ':' && (cur - i < 2 || s[cur - 2] != ':')) {
+                --cur;
+                --colons;
+            }
+            bool rightBad = cur < s.size() && isWordChar(s[cur]);
+            if (!badGroup && !rightBad && colons >= 2 && (hasDoubleColon || colons >= 5)) {
+                std::string candidate = s.substr(i, cur - i);
+                if (candidate != "::1" && candidate != "::") {
+                    s.replace(i, cur - i, "<REDACTED_IPV6>");
+                    i += std::strlen("<REDACTED_IPV6>");
                     ++local.ips;
                     continue;
                 }

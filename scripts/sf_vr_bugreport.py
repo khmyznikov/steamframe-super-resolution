@@ -15,6 +15,7 @@ import argparse
 import json
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -24,6 +25,9 @@ DEFAULT_HUD_BIN = "/home/steamos/.local/share/sf-vr-hud/bin/sf_vr_hud"
 DEFAULT_DOWNLOADS = "/home/steamos/Downloads"
 
 STEAMID64_RE = re.compile(r"\b7656119\d{10}\b")
+STEAM3_RE = re.compile(r"\[U:\d+:\d+\]")
+HMD_SERIAL_RE = re.compile(r"\b(?:LHR-[0-9A-Fa-f]{6,12}|FPR[A-Z0-9]*\d[A-Z0-9]{6,15})\b")
+MACHINE_ID_RE = re.compile(r"(?i)\bMachine ID:\s*[0-9a-f]{32}\b")
 CRASH_LINE_RE = re.compile(
     r"(SIGSEGV|SIGABRT|SIGXCPU|SIGBUS|SIGILL|SIGFPE|Process \d+ .* dumped core)",
     re.IGNORECASE,
@@ -80,13 +84,39 @@ def analyze_bugreport_zip(zip_path: pathlib.Path) -> dict[str, Any]:
                 ).strip()
 
         crash_highlights: list[str] = []
+        if "system/coredumps_summary.txt" in names:
+            cd_text = zf.read("system/coredumps_summary.txt").decode("utf-8", errors="replace")
+            sections = cd_text.split("=== coredumpctl info PID ")
+            header_lines = sections[0].splitlines()
+            if len(sections) == 1:
+                for line in header_lines:
+                    if CRASH_LINE_RE.search(line) or STACK_FRAME_RE.match(line):
+                        crash_highlights.append(f"[coredumps_summary.txt] {line.strip()}")
+                        if len(crash_highlights) >= 32:
+                            break
+            else:
+                for line in reversed(header_lines):
+                    if CRASH_LINE_RE.search(line):
+                        crash_highlights.append(f"[coredumps_summary.txt] {line.strip()}")
+                        if len(crash_highlights) >= 6:
+                            break
+                for sec in reversed(sections[1:]):
+                    sec_lines = sec.splitlines()
+                    pid_hdr = sec_lines[0].strip() if sec_lines else ""
+                    crash_highlights.append(f"[coredumps_summary.txt] === PID {pid_hdr}")
+                    for line in sec_lines[1:]:
+                        if CRASH_LINE_RE.search(line) or STACK_FRAME_RE.match(line):
+                            crash_highlights.append(f"[coredumps_summary.txt] {line.strip()}")
+                            if len(crash_highlights) >= 32:
+                                break
+                    if len(crash_highlights) >= 32:
+                        break
         for cand in (
-            "system/coredumps_summary.txt",
             "system/systemd_journal_user.txt",
             "system/systemd_journal_system.txt",
             "system/systemd_journal_prev_boot.txt",
         ):
-            if cand not in names:
+            if len(crash_highlights) >= 32 or cand not in names:
                 continue
             text = zf.read(cand).decode("utf-8", errors="replace")
             for line in text.splitlines():
@@ -94,10 +124,8 @@ def analyze_bugreport_zip(zip_path: pathlib.Path) -> dict[str, Any]:
                     s = f"[{pathlib.PurePosixPath(cand).name}] {line.strip()}"
                     if s not in crash_highlights:
                         crash_highlights.append(s)
-                    if len(crash_highlights) >= 30:
+                    if len(crash_highlights) >= 32:
                         break
-            if len(crash_highlights) >= 30:
-                break
 
         warnings: list[str] = []
         if "system/layers_and_binaries.txt" in names:
@@ -116,14 +144,18 @@ def analyze_bugreport_zip(zip_path: pathlib.Path) -> dict[str, Any]:
                     )
 
         unredacted_steamids: list[str] = []
+        unredacted_hw_ids: list[str] = []
         forbidden_files = [
             n for n in names if pathlib.PurePosixPath(n).name in {"loginusers.vdf", "remote_connections.txt"}
         ]
         for n in names:
             text = zf.read(n).decode("utf-8", errors="replace")
-            for m in STEAMID64_RE.findall(text):
+            for m in STEAMID64_RE.findall(text) + STEAM3_RE.findall(text):
                 if m not in unredacted_steamids:
                     unredacted_steamids.append(m)
+            for m in HMD_SERIAL_RE.findall(text) + MACHINE_ID_RE.findall(text):
+                if m not in unredacted_hw_ids:
+                    unredacted_hw_ids.append(m)
 
     return {
         "zip_path": str(zip_path),
@@ -137,8 +169,13 @@ def analyze_bugreport_zip(zip_path: pathlib.Path) -> dict[str, Any]:
         "crash_highlights": crash_highlights,
         "warnings": warnings,
         "privacy_audit": {
-            "clean": (len(unredacted_steamids) == 0 and len(forbidden_files) == 0),
+            "clean": (
+                len(unredacted_steamids) == 0
+                and len(unredacted_hw_ids) == 0
+                and len(forbidden_files) == 0
+            ),
             "unredacted_steamid64_count": len(unredacted_steamids),
+            "unredacted_hardware_id_count": len(unredacted_hw_ids),
             "forbidden_files": forbidden_files,
         },
     }
@@ -234,7 +271,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     else:
         if not args.ssh:
             raise SystemExit("Pass --ssh steamos@<ip> or --local")
-        remote_cmd = " ".join(hud_cmd)
+        remote_cmd = " ".join(shlex.quote(x) for x in hud_cmd)
         proc = subprocess.run(
             _ssh_base(args.ssh, args.ssh_key) + [remote_cmd],
             capture_output=True,
@@ -265,11 +302,13 @@ def cmd_latest(args: argparse.Namespace) -> int:
     else:
         if not args.ssh:
             raise SystemExit("Pass --ssh steamos@<ip> or --local")
-        probe = (
-            f"python3 -c 'import glob, os; "
-            f"fs=sorted(glob.glob({args.downloads_dir!r} + \"/srl-bugreport-*.zip\"), key=os.path.getmtime, reverse=True); "
-            f"print(fs[0] if fs else \"\")'"
+        py_code = (
+            "import glob, os, sys; "
+            "fs=sorted(glob.glob(os.path.join(sys.argv[1], 'srl-bugreport-*.zip')), "
+            "key=os.path.getmtime, reverse=True); "
+            "print(fs[0] if fs else '')"
         )
+        probe = f"python3 -c {shlex.quote(py_code)} {shlex.quote(args.downloads_dir)}"
         proc = subprocess.run(
             _ssh_base(args.ssh, args.ssh_key) + [probe],
             capture_output=True,

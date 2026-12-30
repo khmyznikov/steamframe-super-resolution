@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <ctime>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "util.h"
 
@@ -184,33 +186,40 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
     // privacy-scrubbed .zip into Downloads automatically!
     BugReportSessionMeta interrupted{};
     if (readBugReportSession(paths_, interrupted)) {
-        bugReportBusy_ = true;
-        BugReportBuildOptions recOpts{};
-        recOpts.paths = paths_;
-        recOpts.reason = "crash_recovered";
-        recOpts.appVersion = appVersion;
-        recOpts.selectedAppId = interrupted.selectedAppId;
-        recOpts.activeAppId = interrupted.initialActiveAppId;
-        recOpts.startedEpoch = interrupted.startedEpoch;
-        recOpts.origBootId = interrupted.bootId;
-        recOpts.skipSystemCommands = bugReportSkipSysCmds_;
-        post([this, recOpts] {
-            BugReportResult res = finalizeBugReportZip(recOpts);
-            postResult([this, res] {
-                bugReportBusy_ = false;
-                if (res.ok) {
-                    lastBugReportZip_ = res.zipPath;
-                    lastBugReportBytes_ = res.zipBytes;
-                    lastBugReportRecovered_ = true;
-                    bugReportError_.clear();
-                    setStatus(StatusLine::Ok, "Recovered interrupted bug report \xE2\x86\x92 Downloads/" +
-                                                  baseName(res.zipPath));
-                } else {
-                    bugReportError_ = res.error;
-                    cleanupBugReportStaging(paths_);
-                }
+        const std::string curBoot = readCurrentBootId();
+        const bool sameBootLiveOwner = (!interrupted.bootId.empty() && interrupted.bootId == curBoot &&
+                                        interrupted.ownerPid > 0 &&
+                                        interrupted.ownerPid != static_cast<int32_t>(::getpid()) &&
+                                        ::kill(interrupted.ownerPid, 0) == 0);
+        if (!sameBootLiveOwner) {
+            bugReportBusy_ = true;
+            BugReportBuildOptions recOpts{};
+            recOpts.paths = paths_;
+            recOpts.reason = "crash_recovered";
+            recOpts.appVersion = appVersion;
+            recOpts.selectedAppId = interrupted.selectedAppId;
+            recOpts.activeAppId = interrupted.initialActiveAppId;
+            recOpts.startedEpoch = interrupted.startedEpoch;
+            recOpts.origBootId = interrupted.bootId;
+            recOpts.skipSystemCommands = bugReportSkipSysCmds_;
+            post([this, recOpts] {
+                BugReportResult res = finalizeBugReportZip(recOpts);
+                postResult([this, res] {
+                    bugReportBusy_ = false;
+                    if (res.ok) {
+                        lastBugReportZip_ = res.zipPath;
+                        lastBugReportBytes_ = res.zipBytes;
+                        lastBugReportRecovered_ = true;
+                        bugReportError_.clear();
+                        setStatus(StatusLine::Ok, "Recovered interrupted bug report \xE2\x86\x92 Downloads/" +
+                                                      baseName(res.zipPath));
+                    } else {
+                        bugReportError_ = res.error;
+                        cleanupBugReportStaging(paths_);
+                    }
+                });
             });
-        });
+        }
     }
     live_ = readLiveConfig(paths_, 0, nullptr);
     if (updater_ && isGithubReleaseInstall()) {

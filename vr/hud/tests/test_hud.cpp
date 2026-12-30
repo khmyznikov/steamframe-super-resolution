@@ -3095,11 +3095,15 @@ static void testBugReportPrivacyAndRecovery() {
         "\t\t\t\"LaunchOptions\"\t\t\"SF_VR_ENABLE_OPENXR=1 %command%\"\n"
         "\t\t}\n\t}\n}\n");
     mkdirs(p.steamRoot + "/logs");
+    put(p.steamRoot + "/config/steamvr.vrsettings",
+        "{\n  \"HMDSerialNumber\" : \"FPRAH63400608\",\n"
+        "  \"steam.app.885000\" : {\n    \"resolutionOverride\" : 3408,\n    \"preferredRefreshRate\" : 120.0\n  }\n}\n");
     put(p.steamRoot + "/logs/vrcompositor.txt",
-        "HMD Serial: LHR-9A8B7C6D connected for user 76561198098765432 ([U:1:138500004]) STEAM_0:0:69250002\n"
+        "HMD Serial: LHR-9A8B7C6D deckard=FPRAH63400608 connected for user 76561198098765432 ([U:1:138500004]) STEAM_0:0:69250002\n"
+        "Machine ID: 85f298965c214c0fa9a59c662e026910\n"
         "Client path /home/alice_private/.local/share/Steam/userdata/138500004/config\n"
         "AccountName=secret_steam_login PersonaName=\"GlebSecretProfile\" email=secret.user@example.com\n"
-        "Peer IP 192.168.50.77 local 127.0.0.1:8080 MAC aa:bb:cc:11:22:33\n"
+        "Peer IP 192.168.50.77 IPv6 [2602:801:f007:100::a2fe:c108]:80 local 127.0.0.1:8080 MAC aa:bb:cc:11:22:33\n"
         "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret https://api.steampowered.com/x?access_token=tok_998877&appid=438100\n"
         "Unit systemd-coredump@1-15065-0.service finished for AppID 438100\n");
     // Forbidden files that MUST NEVER be included in the zip
@@ -3188,9 +3192,12 @@ static void testBugReportPrivacyAndRecovery() {
         CHECK(kv.second.find("secret_steam_login") == std::string::npos);
         CHECK(kv.second.find("GlebSecretProfile") == std::string::npos);
         CHECK(kv.second.find("LHR-9A8B7C6D") == std::string::npos);
+        CHECK(kv.second.find("FPRAH63400608") == std::string::npos);
+        CHECK(kv.second.find("85f298965c214c0fa9a59c662e026910") == std::string::npos);
         CHECK(kv.second.find("alice_private") == std::string::npos);
         CHECK(kv.second.find("secret.user@example.com") == std::string::npos);
         CHECK(kv.second.find("192.168.50.77") == std::string::npos);
+        CHECK(kv.second.find("2602:801:f007:100::a2fe:c108") == std::string::npos);
         CHECK(kv.second.find("aa:bb:cc:11:22:33") == std::string::npos);
         CHECK(kv.second.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
         CHECK(kv.second.find("tok_998877") == std::string::npos);

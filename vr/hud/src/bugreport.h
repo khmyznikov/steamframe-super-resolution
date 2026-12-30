@@ -49,6 +49,7 @@ public:
     void addKnownAccountId(uint32_t accountId);
     void addKnownSensitiveName(const std::string& name);
     void addSensitiveHomePath(const std::string& path);
+    void addKnownHardwareId(const std::string& hwId);
 
     std::string scrub(const std::string& input, ScrubStats* stats = nullptr) const;
 
@@ -57,6 +58,7 @@ private:
     std::vector<std::string> accountIds_;
     std::vector<std::string> sensitiveNames_;
     std::vector<std::string> homePaths_;
+    std::vector<std::string> hardwareIds_;
 };
 
 class ZipWriter {

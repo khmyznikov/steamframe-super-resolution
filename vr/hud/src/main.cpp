@@ -838,6 +838,10 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     if (runBugReportCli) {
+        // Isolate CLI --bugreport staging into its own per-PID directory so it never overwrites
+        // or consumes an active in-HUD `bugreport_active/` recording!
+        o.paths.bugReportStagingOverride =
+            joinPath(o.paths.sharedHost(), strfmt("bugreport_cli_%d", static_cast<int>(::getpid())));
         uint32_t curActive = 0, curPid = 0;
         OpenVrRuntime vr;
         bool vrConnected = false;
@@ -870,22 +874,24 @@ int main(int argc, char** argv) {
                 CompositorSample cs{};
                 CompositorRates cr{};
                 if (vrConnected && vr.sampleCompositor(cs)) {
+                    cs.tMs = monoMs();
                     cr = computeRates(prevCs, cs);
                     prevCs = cs;
                 }
                 HwTelemetry hw = readHwTelemetry(o.paths.sysfsRoot);
                 LayerTelemetry lt = readLayerTelemetry(o.paths, curActive ? curActive : o.selectApp);
+                const bool freshLt = lt.valid && lt.ageSec < 3.0;
                 BugReportSamplePoint pt{};
                 pt.tElapsedSec = static_cast<double>(s);
                 pt.wallEpoch = static_cast<uint64_t>(std::time(nullptr));
                 pt.activeAppId = curActive;
                 pt.activePid = curPid;
-                pt.fps = cr.valid ? cr.presentFps : (lt.valid ? lt.fps : 0.0);
+                pt.fps = cr.valid ? cr.presentFps : (freshLt ? lt.fps : 0.0);
                 pt.reprojPct = (cr.valid && cr.presentFps > 0.5) ? std::min(100.0, 100.0 * cr.reprojFps / cr.presentFps) : 0.0;
                 pt.drops = cr.valid ? cr.droppedTotal : cs.dropped;
                 pt.appGpuMs = cr.valid ? cr.gpuMs : static_cast<double>(cs.gpuMs);
-                pt.layerEndframeMs = lt.valid ? lt.lastEndframeMs : 0.0;
-                pt.layerMode = lt.valid ? lt.mode : std::string();
+                pt.layerEndframeMs = freshLt ? lt.lastEndframeMs : 0.0;
+                pt.layerMode = freshLt ? lt.mode : std::string();
                 pt.vphW = hw.totalW;
                 pt.gpuW = hw.gpuW;
                 pt.cpuW = hw.cpuW;
@@ -981,6 +987,9 @@ int main(int argc, char** argv) {
                 OpenVrRuntime vr;
                 std::string vrErr;
                 if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                    int lockFd = ::open((o.paths.profilesJson() + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                    if (lockFd >= 0) (void)::flock(lockFd, LOCK_EX);
+                    db.load();
                     bool backupReady = db.hasStockVideo(appid);
                     if (!backupReady) {
                         int diskRes = 3024, diskHz = 90, diskSharp = 0;
@@ -993,6 +1002,7 @@ int main(int argc, char** argv) {
                         db.recordStockVideo(appid, hadRes, diskRes, hadHz, diskHz, hadSharp, diskSharp);
                         backupReady = db.save(nullptr);
                     }
+                    if (lockFd >= 0) ::close(lockFd);
                     if (backupReady) {
                         bool usesFuse = (c.getExtraInt("compfuse", 0) != 0) ||
                                         (c.mode == "passthru" || c.mode == "passthru_split");

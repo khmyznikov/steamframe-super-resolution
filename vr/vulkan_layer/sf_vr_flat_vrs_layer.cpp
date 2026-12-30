@@ -677,12 +677,12 @@ struct DeviceSlot {
     bool                  timerReserved[kNumFrameTimers]{};
     uint32_t              inFlightTimerMask = 0u;
     uint32_t              nextTimerSlot = 0u;
-    uint32_t              activeSampledSlotPlus1 = 0u;
-    VkQueue               activeSampledQueue = VK_NULL_HANDLE;
-    uint64_t              activeSampledStartNs = 0ULL;
+    bool                  samplingFrame = false;
+    bool                  pendingSampleFlush = false;
+    uint32_t              sampledFrameBatches = 0u;
+    double                sampledFrameGpuMs = 0.0;
     uint64_t              lastFrameSampleNs = 0ULL;
     uint64_t              lastHeadlessTickNs = 0ULL;
-    bool                  wantSampleNextFrame = false;
     float                 frameGpuMs = 0.0f;
 
     VkCommandPool         uploadPool = VK_NULL_HANDLE;
@@ -1872,16 +1872,15 @@ static void readVrSceneGazeSnapshotUnlocked(
             static char sVrsBrokerPath[448] = {};
             static uint64_t sVrsLastOpenNs = 0ULL;
 
-            const SfGazeBrokerPacket* shmPtr = nullptr;
+            SfGazeBrokerPacket bp{};
+            bool haveBp = false;
             {
                 LockGuard lk(gLock);
                 if (sVrsBrokerShm != nullptr && strcmp(sVrsBrokerPath, brokerPath) == 0) {
-                    shmPtr = sVrsBrokerShm;
+                    haveBp = (sfReadGazeBrokerPacket(sVrsBrokerShm, bp) &&
+                              sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
                 }
             }
-            SfGazeBrokerPacket bp{};
-            bool haveBp = (shmPtr != nullptr && sfReadGazeBrokerPacket(shmPtr, bp) &&
-                           sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
             if (!haveBp) {
                 bool canTry = false;
                 {
@@ -1909,12 +1908,12 @@ static void readVrSceneGazeSnapshotUnlocked(
                                     sVrsBrokerShm = newShm;
                                     strncpy(sVrsBrokerPath, brokerPath, sizeof(sVrsBrokerPath) - 1);
                                     sVrsBrokerPath[sizeof(sVrsBrokerPath) - 1] = '\0';
+                                    haveBp = (sfReadGazeBrokerPacket(newShm, bp) &&
+                                              sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
                                 }
                                 if (oldShm != nullptr) {
                                     munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
                                 }
-                                haveBp = (sfReadGazeBrokerPacket(newShm, bp) &&
-                                          sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
                             }
                         }
                         if (bfd >= 0) {
@@ -4034,15 +4033,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroySwapchainKHR(
             pfn = d->DestroySwapchainKHR;
             if (d->lastSwapchain == swapchain) {
                 d->lastSwapchain = VK_NULL_HANDLE;
-                if (d->activeSampledSlotPlus1 > 0u) {
-                    uint32_t uslot = d->activeSampledSlotPlus1 - 1u;
-                    if (uslot < kNumFrameTimers && !d->timerInFlight[uslot]) {
-                        d->timerReserved[uslot] = false;
-                    }
-                    d->activeSampledSlotPlus1 = 0u;
-                    d->activeSampledQueue = VK_NULL_HANDLE;
-                }
-                d->wantSampleNextFrame = false;
+                d->samplingFrame = false;
+                d->pendingSampleFlush = false;
+                d->sampledFrameBatches = 0u;
+                d->sampledFrameGpuMs = 0.0;
             }
         }
     }
@@ -4081,16 +4075,26 @@ static void harvestCompletedFrameTimersLocked(DeviceSlot& d) {
         if (qr == VK_SUCCESS && ts[1] > ts[0]) {
             double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(d.timestampPeriodNs) * 1e-6;
             if (ms > 0.0 && ms < 250.0) {
-                float sampleMs = static_cast<float>(ms);
-                d.frameGpuMs = (d.frameGpuMs <= 0.01f) ? sampleMs : (0.25f * sampleMs + 0.75f * d.frameGpuMs);
+                d.sampledFrameGpuMs += ms;
+                d.sampledFrameBatches++;
             }
         }
     }
+    if (d.pendingSampleFlush && d.inFlightTimerMask == 0u) {
+        if (d.sampledFrameBatches > 0u && d.sampledFrameGpuMs > 0.0 && d.sampledFrameGpuMs < 250.0) {
+            float sampleMs = static_cast<float>(d.sampledFrameGpuMs);
+            d.frameGpuMs = (d.frameGpuMs <= 0.01f) ? sampleMs : (0.25f * sampleMs + 0.75f * d.frameGpuMs);
+        }
+        d.sampledFrameGpuMs = 0.0;
+        d.sampledFrameBatches = 0u;
+        d.pendingSampleFlush = false;
+    }
 }
 
-// Submits a single TOP_OF_PIPE start timestamp CB at the start of a sampled 5 Hz Flat Theater frame
-// (eliminating per-batch start+end private queue submissions across unsampled frames & multi-batch submits).
-static void maybeStartSampledFrameTimer(DeviceSlot& d, VkQueue queue, uint64_t nowNs) {
+// Per-batch GPU timestamp pair used ONLY on the 5 Hz sampled Flat Theater frame (0 extra submits on
+// 96% of Theater frames and 100% of VR Scene frames; both submits execute on the caller-synchronized
+// vkQueueSubmit queue so inter-batch CPU idle gaps are excluded and vkQueuePresentKHR never submits).
+static int32_t beginSampledBatchTimer(DeviceSlot& d, VkQueue queue) {
     VkCommandBuffer startCb = VK_NULL_HANDLE;
     VkQueryPool qpool = VK_NULL_HANDLE;
     uint32_t slot = 0u;
@@ -4102,8 +4106,8 @@ static void maybeStartSampledFrameTimer(DeviceSlot& d, VkQueue queue, uint64_t n
     {
         LockGuard lk(gLock);
         if (gGate.vrSceneMode || !d.allowedProcess || !d.cfg.enabled ||
-            !d.wantSampleNextFrame || d.activeSampledSlotPlus1 > 0u || !isTimerQueueLocked(d, queue)) {
-            return;
+            !d.samplingFrame || !isTimerQueueLocked(d, queue)) {
+            return -1;
         }
         harvestCompletedFrameTimersLocked(d);
         int32_t freeSlot = -1;
@@ -4115,7 +4119,7 @@ static void maybeStartSampledFrameTimer(DeviceSlot& d, VkQueue queue, uint64_t n
                 break;
             }
         }
-        if (freeSlot < 0) return;
+        if (freeSlot < 0) return -1;
         slot = static_cast<uint32_t>(freeSlot);
         startCb = d.timerCbs[slot * 2u];
         qpool = d.tsPool;
@@ -4124,12 +4128,8 @@ static void maybeStartSampledFrameTimer(DeviceSlot& d, VkQueue queue, uint64_t n
         pfnResetQ = d.CmdResetQueryPool;
         pfnWriteTs = d.CmdWriteTimestamp;
         pfnSubmit = d.QueueSubmit;
-        if (!startCb || !qpool || !pfnBegin || !pfnEnd || !pfnResetQ || !pfnWriteTs || !pfnSubmit) return;
+        if (!startCb || !qpool || !pfnBegin || !pfnEnd || !pfnResetQ || !pfnWriteTs || !pfnSubmit) return -1;
         d.timerReserved[slot] = true;
-        d.wantSampleNextFrame = false;
-        d.activeSampledSlotPlus1 = slot + 1u;
-        d.activeSampledQueue = queue;
-        d.activeSampledStartNs = nowNs;
     }
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -4140,20 +4140,23 @@ static void maybeStartSampledFrameTimer(DeviceSlot& d, VkQueue queue, uint64_t n
         if (pfnEnd(startCb) == VK_SUCCESS) {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &startCb, 0u, nullptr};
             if (pfnSubmit(queue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
-                return;
+                return static_cast<int32_t>(slot);
             }
         }
     }
     LockGuard lk(gLock);
     d.timerReserved[slot] = false;
-    if (d.activeSampledSlotPlus1 == slot + 1u) {
-        d.activeSampledSlotPlus1 = 0u;
-        d.activeSampledQueue = VK_NULL_HANDLE;
-    }
+    return -1;
 }
 
-static void finishSampledFrameTimerBeforePresent(DeviceSlot& d, VkQueue queue, uint32_t uslot) {
-    if (uslot >= kNumFrameTimers || queue == VK_NULL_HANDLE) return;
+static void endSampledBatchTimer(DeviceSlot& d, VkQueue queue, int32_t slotIdx, bool submitSucceeded) {
+    if (slotIdx < 0 || static_cast<uint32_t>(slotIdx) >= kNumFrameTimers) return;
+    const uint32_t uslot = static_cast<uint32_t>(slotIdx);
+    if (!submitSucceeded || queue == VK_NULL_HANDLE) {
+        LockGuard lk(gLock);
+        d.timerReserved[uslot] = false;
+        return;
+    }
     VkCommandBuffer endCb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool qpool = VK_NULL_HANDLE;
@@ -4194,8 +4197,6 @@ static void finishSampledFrameTimerBeforePresent(DeviceSlot& d, VkQueue queue, u
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     PFN_vkQueuePresentKHR pfn = nullptr;
     DeviceSlot* devPtr = nullptr;
-    uint32_t finishSlotPlus1 = 0u;
-    VkQueue finishQueue = VK_NULL_HANDLE;
     uint64_t nowNs = nowMonoNs();
     {
         LockGuard lk(gLock);
@@ -4205,20 +4206,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
                 devPtr = &gDevices[i];
                 pfn = devPtr->QueuePresentKHR;
                 devPtr->drewDebugThisPresent = false;
-                if (devPtr->activeSampledSlotPlus1 > 0u) {
-                    finishSlotPlus1 = devPtr->activeSampledSlotPlus1;
-                    finishQueue = devPtr->activeSampledQueue;
-                    devPtr->activeSampledSlotPlus1 = 0u;
-                    devPtr->activeSampledQueue = VK_NULL_HANDLE;
+                if (devPtr->samplingFrame) {
+                    devPtr->samplingFrame = false;
+                    devPtr->pendingSampleFlush = true;
                 }
                 harvestCompletedFrameTimersLocked(*devPtr);
                 if (!devPtr->cfg.enabled) {
-                    devPtr->wantSampleNextFrame = false;
+                    devPtr->samplingFrame = false;
+                    devPtr->pendingSampleFlush = false;
+                    devPtr->sampledFrameBatches = 0u;
+                    devPtr->sampledFrameGpuMs = 0.0;
                     devPtr->frameGpuMs = 0.0f;
-                } else if (!gGate.vrSceneMode && finishSlotPlus1 == 0u &&
+                } else if (!gGate.vrSceneMode && !devPtr->pendingSampleFlush &&
+                           devPtr->inFlightTimerMask == 0u &&
                            (devPtr->lastFrameSampleNs == 0ULL ||
                             nowNs - devPtr->lastFrameSampleNs >= 200000000ULL)) {
-                    devPtr->wantSampleNextFrame = true;
+                    devPtr->samplingFrame = true;
+                    devPtr->sampledFrameBatches = 0u;
+                    devPtr->sampledFrameGpuMs = 0.0;
                     devPtr->lastFrameSampleNs = nowNs;
                 }
                 devPtr->presentsInWindow++;
@@ -4235,9 +4240,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (devPtr && finishSlotPlus1 > 0u) {
-        finishSampledFrameTimerBeforePresent(*devPtr, finishQueue, finishSlotPlus1 - 1u);
-    }
     if (devPtr) {
         pollLiveConfigIfNeeded(*devPtr, nowNs);
         maybePublishStatusUnlocked(*devPtr, nowNs);
@@ -6577,13 +6579,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
             pfn = dPtr->QueueSubmit;
             subSerial = ++dPtr->submitSerial;
             hasVrsWork = (dPtr->highWaterResources > 0u);
-            wantTimerStart = (!gGate.vrSceneMode && dPtr->wantSampleNextFrame && dPtr->activeSampledSlotPlus1 == 0u);
+            wantTimerStart = (!gGate.vrSceneMode && dPtr->samplingFrame);
             isHeadlessVr = (gGate.vrSceneMode && dPtr->lastSwapchain == VK_NULL_HANDLE);
             if (dPtr->lastSwapchain == VK_NULL_HANDLE) dPtr->drewDebugThisPresent = false;
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     uint64_t nowNs = 0ULL;
+    int32_t batchTimerSlot = -1;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u && (hasVrsWork || wantTimerStart)) {
         nowNs = nowMonoNs();
         uint64_t usedActiveMask = 0ULL, usedNeutralMask = 0ULL;
@@ -6601,10 +6604,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(
             maybeUploadSharedExtents(*dPtr, queue, usedActiveMask, usedNeutralMask, nowNs);
         }
         if (wantTimerStart && totalCbs > 0u) {
-            maybeStartSampledFrameTimer(*dPtr, queue, nowNs);
+            batchTimerSlot = beginSampledBatchTimer(*dPtr, queue);
         }
     }
     VkResult res = pfn(queue, submitCount, pSubmits, fence);
+    if (batchTimerSlot >= 0) {
+        endSampledBatchTimer(*dPtr, queue, batchTimerSlot, res == VK_SUCCESS);
+    }
     if (isHeadlessVr && (nowNs != 0ULL || (subSerial & 7ULL) == 1ULL)) {
         if (nowNs == 0ULL) nowNs = nowMonoNs();
         maybeTickHeadlessVrTelemetry(*dPtr, nowNs);
@@ -6628,13 +6634,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
             pfn = dPtr->QueueSubmit2;
             subSerial = ++dPtr->submitSerial;
             hasVrsWork = (dPtr->highWaterResources > 0u);
-            wantTimerStart = (!gGate.vrSceneMode && dPtr->wantSampleNextFrame && dPtr->activeSampledSlotPlus1 == 0u);
+            wantTimerStart = (!gGate.vrSceneMode && dPtr->samplingFrame);
             isHeadlessVr = (gGate.vrSceneMode && dPtr->lastSwapchain == VK_NULL_HANDLE);
             if (dPtr->lastSwapchain == VK_NULL_HANDLE) dPtr->drewDebugThisPresent = false;
         }
     }
     if (!pfn) return VK_ERROR_INITIALIZATION_FAILED;
     uint64_t nowNs = 0ULL;
+    int32_t batchTimerSlot = -1;
     if (dPtr && dPtr->allowedProcess && pSubmits && submitCount > 0u && (hasVrsWork || wantTimerStart)) {
         nowNs = nowMonoNs();
         uint64_t usedActiveMask = 0ULL, usedNeutralMask = 0ULL;
@@ -6653,10 +6660,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(
             maybeUploadSharedExtents(*dPtr, queue, usedActiveMask, usedNeutralMask, nowNs);
         }
         if (wantTimerStart && totalCbs > 0u) {
-            maybeStartSampledFrameTimer(*dPtr, queue, nowNs);
+            batchTimerSlot = beginSampledBatchTimer(*dPtr, queue);
         }
     }
     VkResult res = pfn(queue, submitCount, pSubmits, fence);
+    if (batchTimerSlot >= 0) {
+        endSampledBatchTimer(*dPtr, queue, batchTimerSlot, res == VK_SUCCESS);
+    }
     if (isHeadlessVr && (nowNs != 0ULL || (subSerial & 7ULL) == 1ULL)) {
         if (nowNs == 0ULL) nowNs = nowMonoNs();
         maybeTickHeadlessVrTelemetry(*dPtr, nowNs);

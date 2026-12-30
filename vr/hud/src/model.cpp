@@ -211,6 +211,7 @@ std::string HudPaths::downloadsDirHost() const {
 }
 
 std::string HudPaths::bugReportStagingDir() const {
+    if (!bugReportStagingOverride.empty()) return bugReportStagingOverride;
     return joinPath(sharedHost(), "bugreport_active");
 }
 

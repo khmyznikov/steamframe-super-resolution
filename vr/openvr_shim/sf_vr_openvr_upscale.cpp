@@ -1895,15 +1895,14 @@ static bool readFreshGazeBrokerUnlocked(const char* brokerPath, SfGazeBrokerPack
     static char sBrokerMappedPath[280] = {};
     static uint64_t sLastOpenAttemptNs = 0ULL;
 
-    const SfGazeBrokerPacket* shmPtr = nullptr;
+    SfGazeBrokerPacket pkt = {};
+    bool haveCached = false;
     lockB();
     if (sBrokerShm != nullptr && strcmp(sBrokerMappedPath, brokerPath) == 0) {
-        shmPtr = sBrokerShm;
+        haveCached = (sfReadGazeBrokerPacket(sBrokerShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs));
     }
     unlockB();
-
-    SfGazeBrokerPacket pkt = {};
-    if (shmPtr != nullptr && sfReadGazeBrokerPacket(shmPtr, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+    if (haveCached) {
         outPkt = pkt;
         return true;
     }
@@ -1928,16 +1927,18 @@ static bool readFreshGazeBrokerUnlocked(const char* brokerPath, SfGazeBrokerPack
             close(fd);
             auto* newShm = static_cast<const SfGazeBrokerPacket*>(mp);
             const SfGazeBrokerPacket* oldShm = nullptr;
+            bool freshNew = false;
             lockB();
             oldShm = sBrokerShm;
             sBrokerShm = newShm;
             strncpy(sBrokerMappedPath, brokerPath, sizeof(sBrokerMappedPath) - 1);
             sBrokerMappedPath[sizeof(sBrokerMappedPath) - 1] = '\0';
+            freshNew = (sfReadGazeBrokerPacket(newShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs));
             unlockB();
             if (oldShm != nullptr) {
                 munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
             }
-            if (sfReadGazeBrokerPacket(newShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+            if (freshNew) {
                 outPkt = pkt;
                 return true;
             }

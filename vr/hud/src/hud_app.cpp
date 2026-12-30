@@ -187,10 +187,15 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
     BugReportSessionMeta interrupted{};
     if (readBugReportSession(paths_, interrupted)) {
         const std::string curBoot = readCurrentBootId();
+        std::string ownerComm;
+        if (interrupted.ownerPid > 0) {
+            readFile(strfmt("/proc/%d/comm", static_cast<int>(interrupted.ownerPid)), ownerComm, 64);
+        }
         const bool sameBootLiveOwner = (!interrupted.bootId.empty() && interrupted.bootId == curBoot &&
                                         interrupted.ownerPid > 0 &&
                                         interrupted.ownerPid != static_cast<int32_t>(::getpid()) &&
-                                        ::kill(interrupted.ownerPid, 0) == 0);
+                                        ::kill(interrupted.ownerPid, 0) == 0 &&
+                                        trim(ownerComm) == "sf_vr_hud");
         if (!sameBootLiveOwner) {
             bugReportBusy_ = true;
             BugReportBuildOptions recOpts{};
@@ -214,8 +219,8 @@ HudApp::HudApp(HudPaths paths, SteamVrBridge* vr, LaunchOptionsClient* launchOpt
                         setStatus(StatusLine::Ok, "Recovered interrupted bug report \xE2\x86\x92 Downloads/" +
                                                       baseName(res.zipPath));
                     } else {
+                        // Preserve bugreport_active/ on transient write failure (e.g. disk full) so recovery can retry!
                         bugReportError_ = res.error;
-                        cleanupBugReportStaging(paths_);
                     }
                 });
             });
@@ -1008,6 +1013,7 @@ void HudApp::tickBugReport(double nowMs) {
         curActive = vr_->activeSceneAppId();
         curPid = vr_->activeScenePid();
         if (vr_->sampleCompositor(cs)) {
+            cs.tMs = nowMs;
             cr = computeRates(bugReportCompPrev_, cs);
             bugReportCompPrev_ = cs;
         }
@@ -1016,6 +1022,7 @@ void HudApp::tickBugReport(double nowMs) {
     uint32_t flatId = flatSessions_.activeFlatAppId();
     HwTelemetry hw = readHwTelemetry(paths_.sysfsRoot);
     LayerTelemetry lt = readLayerTelemetry(paths_, curActive ? curActive : selected_);
+    const bool freshLt = lt.valid && lt.ageSec < 3.0;
     FlatLayerTelemetry ft = flatId ? readFlatLayerTelemetry(paths_, flatId) : FlatLayerTelemetry{};
 
     BugReportSamplePoint pt{};
@@ -1024,12 +1031,12 @@ void HudApp::tickBugReport(double nowMs) {
     pt.activeAppId = curActive;
     pt.activePid = curPid;
     pt.flatAppId = flatId;
-    pt.fps = cr.valid ? cr.presentFps : (lt.valid ? lt.fps : ft.presentFps);
+    pt.fps = cr.valid ? cr.presentFps : (freshLt ? lt.fps : ft.presentFps);
     pt.reprojPct = (cr.valid && cr.presentFps > 0.5) ? std::min(100.0, 100.0 * cr.reprojFps / cr.presentFps) : 0.0;
     pt.drops = cr.valid ? cr.droppedTotal : cs.dropped;
     pt.appGpuMs = cr.valid ? cr.gpuMs : static_cast<double>(cs.gpuMs);
-    pt.layerEndframeMs = lt.valid ? lt.lastEndframeMs : 0.0;
-    pt.layerMode = lt.valid ? lt.mode : std::string();
+    pt.layerEndframeMs = freshLt ? lt.lastEndframeMs : 0.0;
+    pt.layerMode = freshLt ? lt.mode : std::string();
     pt.vrsSelected = ft.selectedInstances;
     pt.vphW = hw.totalW;
     pt.gpuW = hw.gpuW;

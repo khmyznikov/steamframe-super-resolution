@@ -21,6 +21,8 @@
 #include "json.h"
 #include "util.h"
 
+extern char** environ;
+
 namespace sfhud {
 
 namespace {
@@ -349,11 +351,55 @@ bool readFileTail(const std::string& path, std::string& out, size_t maxBytes) {
     return true;
 }
 
-// Bounded, shell-free subprocess runner with poll timeout and SIGKILL cleanup.
+std::string resolveExecutableInPath(const std::string& bin) {
+    if (bin.empty()) return "";
+    if (bin.find('/') != std::string::npos) return bin;
+    const char* pathEnv = ::getenv("PATH");
+    std::string pathStr = (pathEnv && pathEnv[0]) ? pathEnv : "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    for (const std::string& dir : split(pathStr, ':')) {
+        if (dir.empty()) continue;
+        std::string cand = joinPath(dir, bin);
+        if (::access(cand.c_str(), X_OK) == 0) return cand;
+    }
+    return "";
+}
+
+// Bounded, shell-free, fork-safe subprocess runner with rolling-tail capture and SIGKILL timeout.
 bool runSubprocessBounded(const std::vector<std::string>& argv, std::string& out,
                           int timeoutMs = 2500, size_t maxBytes = 512u << 10) {
     out.clear();
     if (argv.empty()) return false;
+    const std::string exePath = resolveExecutableInPath(argv[0]);
+    if (exePath.empty()) return false;
+
+    // Prepare argv and envp BEFORE fork() so the child performs only async-signal-safe syscalls.
+    std::vector<char*> cargs;
+    cargs.reserve(argv.size() + 1);
+    for (const std::string& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
+    cargs.push_back(nullptr);
+
+    std::vector<std::string> envStrings;
+    bool hasXdg = false;
+    if (environ) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            if (std::strncmp(*ep, "LC_ALL=", 7) == 0) continue;
+            if (std::strncmp(*ep, "XDG_RUNTIME_DIR=", 16) == 0) hasXdg = true;
+            envStrings.emplace_back(*ep);
+        }
+    }
+    envStrings.emplace_back("LC_ALL=C");
+    if (!hasXdg) {
+        std::string runDir = strfmt("/run/user/%u", static_cast<unsigned>(::getuid()));
+        struct stat rst{};
+        if (::stat(runDir.c_str(), &rst) == 0 && S_ISDIR(rst.st_mode)) {
+            envStrings.emplace_back("XDG_RUNTIME_DIR=" + runDir);
+        }
+    }
+    std::vector<char*> cenv;
+    cenv.reserve(envStrings.size() + 1);
+    for (std::string& es : envStrings) cenv.push_back(&es[0]);
+    cenv.push_back(nullptr);
+
     int pfd[2] = {-1, -1};
     if (::pipe(pfd) != 0) return false;
     (void)::fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
@@ -375,25 +421,18 @@ bool runSubprocessBounded(const std::vector<std::string>& argv, std::string& out
             (void)::dup2(devNull, STDIN_FILENO);
             if (devNull > STDERR_FILENO) ::close(devNull);
         }
-        ::setenv("LC_ALL", "C", 1);
-        std::string runDir = strfmt("/run/user/%u", static_cast<unsigned>(::getuid()));
-        struct stat rst{};
-        if (::stat(runDir.c_str(), &rst) == 0 && S_ISDIR(rst.st_mode)) {
-            ::setenv("XDG_RUNTIME_DIR", runDir.c_str(), 0);
-        }
-        std::vector<char*> cargs;
-        cargs.reserve(argv.size() + 1);
-        for (const std::string& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
-        cargs.push_back(nullptr);
-        ::execvp(cargs[0], cargs.data());
+        ::execve(exePath.c_str(), cargs.data(), cenv.data());
         _exit(127);
     }
 
     ::close(pfd[1]);
     (void)::fcntl(pfd[0], F_SETFL, O_NONBLOCK);
     const double startMs = monoMs();
+    const size_t maxStreamBytes = 16u << 20;  // Guard total read volume while keeping newest maxBytes tail
+    size_t totalRead = 0;
+    size_t droppedHead = 0;
     bool timedOut = false;
-    char buf[4096];
+    char buf[8192];
     for (;;) {
         double elapsed = monoMs() - startMs;
         int rem = timeoutMs - static_cast<int>(elapsed);
@@ -408,10 +447,15 @@ bool runSubprocessBounded(const std::vector<std::string>& argv, std::string& out
             for (;;) {
                 ssize_t n = ::read(pfd[0], buf, sizeof(buf));
                 if (n > 0) {
-                    if (out.size() < maxBytes) {
-                        size_t keep = std::min<size_t>(static_cast<size_t>(n), maxBytes - out.size());
-                        out.append(buf, keep);
+                    size_t chunk = static_cast<size_t>(n);
+                    totalRead += chunk;
+                    out.append(buf, chunk);
+                    if (out.size() > maxBytes + (64u << 10)) {
+                        size_t trimBy = out.size() - maxBytes;
+                        droppedHead += trimBy;
+                        out.erase(0, trimBy);
                     }
+                    if (totalRead >= maxStreamBytes) break;
                 } else if (n == 0) {
                     eof = true;
                     break;
@@ -420,15 +464,28 @@ bool runSubprocessBounded(const std::vector<std::string>& argv, std::string& out
                     break;
                 }
             }
-            if (eof || out.size() >= maxBytes) break;
+            if (eof || totalRead >= maxStreamBytes) break;
         }
     }
     ::close(pfd[0]);
-    if (timedOut || out.size() >= maxBytes) {
+    if (timedOut || totalRead >= maxStreamBytes) {
         ::kill(pid, SIGKILL);
     }
     int st = 0;
     (void)::waitpid(pid, &st, 0);
+    if (out.size() > maxBytes) {
+        size_t trimBy = out.size() - maxBytes;
+        droppedHead += trimBy;
+        out.erase(0, trimBy);
+    }
+    if (droppedHead > 0) {
+        size_t nl = out.find('\n');
+        if (nl != std::string::npos && nl + 1 < out.size() && nl < 512) {
+            droppedHead += (nl + 1);
+            out.erase(0, nl + 1);
+        }
+        out = strfmt("[... truncated %zu earlier bytes ...]\n", droppedHead) + out;
+    }
     if (timedOut) out += "\n[... command timed out ...]\n";
     return !timedOut && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
@@ -610,7 +667,8 @@ std::string buildProcessSnapshotText(const PrivacyScrubber& scrubber, uint32_t a
 }
 
 void removeStagingTreeSafe(const std::string& dir) {
-    if (dir.empty() || baseName(dir) != "bugreport_active" || !isDir(dir)) return;
+    const std::string bn = baseName(dir);
+    if (dir.empty() || (bn != "bugreport_active" && !startsWith(bn, "bugreport_cli_")) || !isDir(dir)) return;
     for (const std::string& name : listDir(dir)) {
         std::string child = joinPath(dir, name);
         if (isDir(child)) {
@@ -696,6 +754,13 @@ PrivacyScrubber PrivacyScrubber::fromSteamEnvironment(const HudPaths& paths) {
         if (pw->pw_name && pw->pw_name[0] && std::strcmp(pw->pw_name, "steamos") != 0 &&
             std::strcmp(pw->pw_name, "root") != 0) {
             sc.addKnownSensitiveName(pw->pw_name);
+        }
+    }
+    char hostBuf[256] = {};
+    if (::gethostname(hostBuf, sizeof(hostBuf) - 1) == 0 && hostBuf[0] != '\0') {
+        std::string hl = toLower(trim(hostBuf));
+        if (hl != "frame" && hl != "steamframe" && hl != "steamos" && hl != "steamdeck" && hl != "localhost") {
+            sc.addKnownSensitiveName(trim(hostBuf));
         }
     }
 
@@ -814,7 +879,55 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
         }
     }
 
-    // Pass 3:Sensitive key-value pairs in VDF / JSON / INI / log lines
+    // Pass 3A: Bearer / Basic auth headers & NetworkManager Wi-Fi SSID phrases BEFORE generic key-value scrubbing
+    for (const char* authScheme : {"Bearer ", "Basic "}) {
+        const size_t aLen = std::strlen(authScheme);
+        size_t pos = 0;
+        while ((pos = s.find(authScheme, pos)) != std::string::npos) {
+            bool leftOk = (pos == 0) || !isWordChar(s[pos - 1]);
+            size_t tStart = pos + aLen;
+            size_t tEnd = tStart;
+            while (tEnd < s.size() && !std::isspace(static_cast<unsigned char>(s[tEnd])) &&
+                   s[tEnd] != '"' && s[tEnd] != '\'') {
+                ++tEnd;
+            }
+            if (leftOk && tEnd > tStart && s.substr(tStart, tEnd - tStart) != "<REDACTED_SECRET>") {
+                s.replace(tStart, tEnd - tStart, "<REDACTED_SECRET>");
+                pos = tStart + std::strlen("<REDACTED_SECRET>");
+                ++local.secrets;
+            } else {
+                pos = tEnd > pos ? tEnd : (pos + aLen);
+            }
+        }
+    }
+    for (const char* nmPat : {"connection '", "'ssid' value '"}) {
+        const size_t pLen = std::strlen(nmPat);
+        size_t pos = 0;
+        while (pos + pLen < s.size()) {
+            size_t found = std::string::npos;
+            for (size_t scan = pos; scan + pLen < s.size(); ++scan) {
+                if (iequalsSlice(s, scan, nmPat, pLen)) {
+                    found = scan;
+                    break;
+                }
+            }
+            if (found == std::string::npos) break;
+            size_t vStart = found + pLen;
+            size_t vEnd = vStart;
+            while (vEnd < s.size() && s[vEnd] != '\'' && s[vEnd] != '\n') ++vEnd;
+            if (vEnd > vStart && vEnd < s.size() && s[vEnd] == '\'') {
+                if (s.substr(vStart, vEnd - vStart) != "<REDACTED_SSID>") {
+                    s.replace(vStart, vEnd - vStart, "<REDACTED_SSID>");
+                    ++local.secrets;
+                }
+                pos = vStart + std::strlen("<REDACTED_SSID>") + 1;
+            } else {
+                pos = found + pLen;
+            }
+        }
+    }
+
+    // Pass 3B: Sensitive key-value pairs in VDF / JSON / INI / log lines
     {
         static const char* const kSensitiveKeys[] = {
             "PersonaName", "AccountName", "FriendName", "strSteamID", "SteamID", "AccountID",
@@ -824,8 +937,15 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
             "webapi_key", "api_key", "apikey", "shared_secret", "identity_secret", "client_secret",
             "auth_ticket", "password", "passwd", "BSSID", "SSID",
         };
+        auto isMultiWordLineKey = [](const char* k) {
+            return std::strcmp(k, "Authorization") == 0 || std::strcmp(k, "password") == 0 ||
+                   std::strcmp(k, "passwd") == 0 || std::strcmp(k, "PersonaName") == 0 ||
+                   std::strcmp(k, "AccountName") == 0 || std::strcmp(k, "FriendName") == 0 ||
+                   std::strcmp(k, "SSID") == 0;
+        };
         for (const char* key : kSensitiveKeys) {
             const size_t kLen = std::strlen(key);
+            const bool lineSpanKey = isMultiWordLineKey(key);
             size_t pos = 0;
             while (pos + kLen <= s.size()) {
                 size_t found = std::string::npos;
@@ -844,9 +964,11 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                 bool keyQuoted = (found > 0 && s[found - 1] == '"' && cur < s.size() && s[cur] == '"');
                 if (keyQuoted) ++cur;
                 while (cur < s.size() && (s[cur] == ' ' || s[cur] == '\t')) ++cur;
+                char sepChar = '\0';
                 bool hadSep = false;
                 if (cur < s.size() && (s[cur] == ':' || s[cur] == '=')) {
                     hadSep = true;
+                    sepChar = s[cur];
                     ++cur;
                     while (cur < s.size() && (s[cur] == ' ' || s[cur] == '\t')) ++cur;
                 }
@@ -854,14 +976,15 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                     pos = found + kLen;
                     continue;
                 }
-                if (cur < s.size() && s[cur] == '"') {
+                if (cur < s.size() && (s[cur] == '"' || s[cur] == '\'')) {
+                    const char q = s[cur];
                     size_t vStart = cur + 1;
                     size_t vEnd = vStart;
-                    while (vEnd < s.size() && s[vEnd] != '"' && s[vEnd] != '\n') {
+                    while (vEnd < s.size() && s[vEnd] != q && s[vEnd] != '\n') {
                         if (s[vEnd] == '\\' && vEnd + 1 < s.size()) vEnd += 2;
                         else ++vEnd;
                     }
-                    if (vEnd < s.size() && s[vEnd] == '"') {
+                    if (vEnd < s.size() && s[vEnd] == q) {
                         std::string existing = s.substr(vStart, vEnd - vStart);
                         if (!startsWith(existing, "<") || !endsWith(existing, ">")) {
                             s.replace(vStart, vEnd - vStart, "<REDACTED>");
@@ -874,10 +997,23 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                            s[cur] != '{' && s[cur] != '[') {
                     size_t vStart = cur;
                     size_t vEnd = vStart;
+                    const bool spanToEol = lineSpanKey && !keyQuoted && sepChar == ':';
                     while (vEnd < s.size() && s[vEnd] != '\n' && s[vEnd] != '\r' &&
-                           s[vEnd] != ',' && s[vEnd] != '}' && s[vEnd] != ']' &&
-                           s[vEnd] != ';' && s[vEnd] != ' ' && s[vEnd] != '\t') {
+                           s[vEnd] != ',' && s[vEnd] != '}' && s[vEnd] != ']' && s[vEnd] != ';') {
+                        if (!spanToEol && (s[vEnd] == ' ' || s[vEnd] == '\t' || s[vEnd] == ')')) break;
+                        // On multi-field log lines (`AccountName: john smith PersonaName=...`), stop before the next key=
+                        if (spanToEol && (s[vEnd] == ' ' || s[vEnd] == '\t')) {
+                            size_t nw = vEnd;
+                            while (nw < s.size() && (s[nw] == ' ' || s[nw] == '\t')) ++nw;
+                            size_t ke = nw;
+                            while (ke < s.size() && isWordChar(s[ke])) ++ke;
+                            if (ke > nw && ke < s.size() && (s[ke] == '=' || s[ke] == ':')) break;
+                        }
                         ++vEnd;
+                    }
+                    while (spanToEol && vEnd > vStart &&
+                           (s[vEnd - 1] == ' ' || s[vEnd - 1] == '\t')) {
+                        --vEnd;
                     }
                     if (vEnd > vStart) {
                         std::string existing = s.substr(vStart, vEnd - vStart);
@@ -993,7 +1129,7 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
         }
     }
 
-    // Pass 5: Known AccountName / PersonaName values
+    // Pass 5: Known AccountName / PersonaName / custom hostname values (treating '_' as a separator!)
     for (const std::string& nm : sensitiveNames_) {
         const size_t nLen = nm.size();
         size_t pos = 0;
@@ -1001,8 +1137,8 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
             size_t found = std::string::npos;
             for (size_t scan = pos; scan + nLen <= s.size(); ++scan) {
                 if (iequalsSlice(s, scan, nm.c_str(), nLen)) {
-                    bool leftOk = (scan == 0) || !isWordChar(s[scan - 1]);
-                    bool rightOk = (scan + nLen == s.size()) || !isWordChar(s[scan + nLen]);
+                    bool leftOk = (scan == 0) || !std::isalnum(static_cast<unsigned char>(s[scan - 1]));
+                    bool rightOk = (scan + nLen == s.size()) || !std::isalnum(static_cast<unsigned char>(s[scan + nLen]));
                     if (leftOk && rightOk) {
                         found = scan;
                         break;
@@ -1160,21 +1296,24 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
         }
     }
 
-    // Pass 8: MAC addresses (XX:XX:XX:XX:XX:XX)
+    // Pass 8: MAC addresses (XX:XX:XX:XX:XX:XX, XX-XX-XX-XX-XX-XX, or BlueZ dev_XX_XX_XX_XX_XX_XX)
     {
         size_t i = 0;
         while (i + 17 <= s.size()) {
-            bool ok = true;
-            for (int seg = 0; seg < 6; ++seg) {
+            char sep = s[i + 2];
+            bool ok = (sep == ':' || sep == '-' || sep == '_');
+            for (int seg = 0; ok && seg < 6; ++seg) {
                 size_t p = i + static_cast<size_t>(seg) * 3;
-                if (!isHexChar(s[p]) || !isHexChar(s[p + 1]) || (seg < 5 && s[p + 2] != ':')) {
+                if (!isHexChar(s[p]) || !isHexChar(s[p + 1]) || (seg < 5 && s[p + 2] != sep)) {
                     ok = false;
-                    break;
                 }
             }
             if (ok) {
-                bool leftHex = i > 0 && (isHexChar(s[i - 1]) || s[i - 1] == ':');
-                bool rightHex = i + 17 < s.size() && (isHexChar(s[i + 17]) || s[i + 17] == ':');
+                bool devPrefix = (sep == '_' && i >= 4 && iequalsSlice(s, i - 4, "dev_", 4));
+                bool leftHex = i > 0 && !devPrefix && (isHexChar(s[i - 1]) || s[i - 1] == sep ||
+                                                       (sep != ':' && std::isalnum(static_cast<unsigned char>(s[i - 1]))));
+                bool rightHex = i + 17 < s.size() && (isHexChar(s[i + 17]) || s[i + 17] == sep ||
+                                                      (sep != ':' && std::isalnum(static_cast<unsigned char>(s[i + 17]))));
                 if (!leftHex && !rightHex) {
                     s.replace(i, 17, "<REDACTED_MAC>");
                     i += std::strlen("<REDACTED_MAC>");
@@ -1186,7 +1325,8 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
         }
     }
 
-    // Pass 9: Non-loopback IPv4 addresses (preserving 127.0.0.1, 0.0.0.0, and version numbers)
+    // Pass 9: Non-loopback IPv4 addresses (preserving 127.0.0.1, 0.0.0.0, and version numbers like 1.2.3.4.5,
+    // while still redacting IPv4 followed by sentence-ending punctuation like "address 192.168.1.23.")
     {
         size_t i = 0;
         while (i < s.size()) {
@@ -1223,7 +1363,9 @@ std::string PrivacyScrubber::scrub(const std::string& input, ScrubStats* stats) 
                 }
             }
             bool rightBad = cur < s.size() &&
-                            (std::isalnum(static_cast<unsigned char>(s[cur])) || s[cur] == '.');
+                            (std::isalnum(static_cast<unsigned char>(s[cur])) ||
+                             (s[cur] == '.' && cur + 1 < s.size() &&
+                              std::isdigit(static_cast<unsigned char>(s[cur + 1]))));
             if (ok && !rightBad) {
                 bool loopbackOrZero = (octets[0] == 127) ||
                                       (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0);
@@ -2101,9 +2243,28 @@ BugReportResult finalizeBugReportZip(const BugReportBuildOptions& opts) {
             zip.addFile("system/systemd_journal_user.txt", scrubber.scrub(userJournal, &stats), nowEpoch);
         }
 
+        auto filterNetworkDaemonLines = [](const std::string& raw) {
+            std::string filtered;
+            filtered.reserve(raw.size());
+            for (const std::string& line : split(raw, '\n')) {
+                if (line.find("NetworkManager[") != std::string::npos ||
+                    line.find("wpa_supplicant[") != std::string::npos ||
+                    line.find("iwd[") != std::string::npos ||
+                    line.find("bluetoothd[") != std::string::npos ||
+                    line.find("avahi-daemon[") != std::string::npos ||
+                    line.find("systemd-networkd[") != std::string::npos ||
+                    line.find("systemd-resolved[") != std::string::npos) {
+                    continue;
+                }
+                filtered += line + "\n";
+            }
+            return filtered;
+        };
+
         std::string sysJournal;
         (void)runSubprocessBounded({"journalctl", "--no-pager", "--since", sinceArg, "-n", "2500"},
                                    sysJournal, 3000, 640u << 10);
+        sysJournal = filterNetworkDaemonLines(sysJournal);
         if (!sysJournal.empty()) {
             zip.addFile("system/systemd_journal_system.txt", scrubber.scrub(sysJournal, &stats), nowEpoch);
         }
@@ -2112,6 +2273,7 @@ BugReportResult finalizeBugReportZip(const BugReportBuildOptions& opts) {
             std::string prevBootJournal;
             (void)runSubprocessBounded({"journalctl", "-b", "-1", "--no-pager", "-n", "1500"},
                                        prevBootJournal, 3000, 512u << 10);
+            prevBootJournal = filterNetworkDaemonLines(prevBootJournal);
             if (!prevBootJournal.empty()) {
                 zip.addFile("system/systemd_journal_prev_boot.txt",
                             scrubber.scrub(prevBootJournal, &stats), nowEpoch);
@@ -2119,16 +2281,12 @@ BugReportResult finalizeBugReportZip(const BugReportBuildOptions& opts) {
         }
 
         std::string dmesgOut;
-        if (!runSubprocessBounded({"dmesg", "--ctime", "--nopager"}, dmesgOut, 2000, 256u << 10) ||
-            dmesgOut.empty()) {
+        (void)runSubprocessBounded({"dmesg", "--ctime", "--nopager"}, dmesgOut, 2000, 192u << 10);
+        if (dmesgOut.empty()) {
             (void)runSubprocessBounded({"journalctl", "-k", "--no-pager", "-n", "500"},
-                                       dmesgOut, 2000, 256u << 10);
+                                       dmesgOut, 2000, 192u << 10);
         }
         if (!dmesgOut.empty()) {
-            if (dmesgOut.size() > (192u << 10)) {
-                dmesgOut = "[... earlier kernel messages omitted ...]\n" +
-                           dmesgOut.substr(dmesgOut.size() - (192u << 10));
-            }
             zip.addFile("system/dmesg_tail.txt", scrubber.scrub(dmesgOut, &stats), nowEpoch);
         }
 

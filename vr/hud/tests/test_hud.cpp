@@ -697,10 +697,16 @@ struct FakeBridge : SteamVrBridge {
         ++autoLaunchCalls;
         return true;
     }
+    uint32_t simPresents = 0;
+    uint32_t simReprojected = 0;
+    float simGpuMs = 0.0f;
     void hideDashboardOverlay() override { overlayHidden = true; }
     bool sampleCompositor(CompositorSample& s) override {
         s.valid = true;
         s.pid = 99;
+        s.presents = simPresents;
+        s.reprojected = simReprojected;
+        s.gpuMs = simGpuMs;
         return true;
     }
     float displayHz() override { return 120.0f; }
@@ -3102,10 +3108,13 @@ static void testBugReportPrivacyAndRecovery() {
         "HMD Serial: LHR-9A8B7C6D deckard=FPRAH63400608 connected for user 76561198098765432 ([U:1:138500004]) STEAM_0:0:69250002\n"
         "Machine ID: 85f298965c214c0fa9a59c662e026910\n"
         "Client path /home/alice_private/.local/share/Steam/userdata/138500004/config\n"
-        "AccountName=secret_steam_login PersonaName=\"GlebSecretProfile\" email=secret.user@example.com\n"
-        "Peer IP 192.168.50.77 IPv6 [2602:801:f007:100::a2fe:c108]:80 local 127.0.0.1:8080 MAC aa:bb:cc:11:22:33\n"
-        "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret https://api.steampowered.com/x?access_token=tok_998877&appid=438100\n"
-        "Unit systemd-coredump@1-15065-0.service finished for AppID 438100\n");
+        "AccountName: john smith PersonaName=\"GlebSecretProfile\" backup=GlebSecretProfile_backup email=secret.user@example.com\n"
+        "WiFi: starting connection 'Smith Family WiFi' added 'ssid' value 'Smith Family WiFi' (SSID='Smith Family WiFi' freq=5180)\n"
+        "Peer IP 192.168.50.77 with address 192.168.1.23. IPv6 [2602:801:f007:100::a2fe:c108]:80 local 127.0.0.1:8080\n"
+        "MAC aa:bb:cc:11:22:33 BlueZ /org/bluez/hci0/dev_DE_AD_BE_EF_12_34\n"
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret\n"
+        "Authorization: Basic dXNlcjpzZWNyZXRwYXNz https://api.steampowered.com/x?access_token=tok_998877&appid=438100\n"
+        "Unit systemd-coredump@1-15065-0.service Vulkan 1.4.303 finished for AppID 438100\n");
     // Forbidden files that MUST NEVER be included in the zip
     put(p.steamRoot + "/logs/remote_connections.txt", "198.51.100.9");
     put(p.steamRoot + "/logs/steamui_login.txt", "login_secret");
@@ -3157,12 +3166,32 @@ static void testBugReportPrivacyAndRecovery() {
 
     vr.active = 438100;
     vr.activePid = static_cast<uint32_t>(getpid());
+    vr.simPresents += 110;
+    vr.simReprojected += 22;  // 20.0% reprojection rate!
+    vr.simGpuMs = 6.25f;
     d.now += 1100.0;
     app.pollBackgroundAffinity(d.now);
+    vr.simPresents += 110;
+    vr.simReprojected += 22;
     d.now += 1100.0;
     app.pollBackgroundAffinity(d.now);
     app.waitJobs();
     d.frame();
+
+    // Concurrent CLI --bugreport using per-PID bugReportStagingOverride MUST NOT touch HUD's active staging!
+    {
+        HudPaths cliPaths = p;
+        cliPaths.bugReportStagingOverride = p.sharedHost() + "/bugreport_cli_77777";
+        cliPaths.downloadsDir = root + "/CliDownloads";
+        BugReportBuildOptions cliOpts{};
+        cliOpts.paths = cliPaths;
+        cliOpts.reason = "cli_snapshot";
+        cliOpts.selectedAppId = 438100;
+        cliOpts.skipSystemCommands = true;
+        BugReportResult cliRes = finalizeBugReportZip(cliOpts);
+        CHECK(cliRes.ok);
+        CHECK(fileExists(p.bugReportSessionJson()));  // HUD session.json untouched!
+    }
 
     CHECK(d.click("settings.bugreport"));  // Stop & Save!
     app.waitJobs();
@@ -3190,23 +3219,34 @@ static void testBugReportPrivacyAndRecovery() {
         CHECK(kv.second.find("138500004") == std::string::npos);
         CHECK(kv.second.find("69250002") == std::string::npos);
         CHECK(kv.second.find("secret_steam_login") == std::string::npos);
+        CHECK(kv.second.find("john smith") == std::string::npos);
         CHECK(kv.second.find("GlebSecretProfile") == std::string::npos);
+        CHECK(kv.second.find("Smith Family WiFi") == std::string::npos);
         CHECK(kv.second.find("LHR-9A8B7C6D") == std::string::npos);
         CHECK(kv.second.find("FPRAH63400608") == std::string::npos);
         CHECK(kv.second.find("85f298965c214c0fa9a59c662e026910") == std::string::npos);
         CHECK(kv.second.find("alice_private") == std::string::npos);
         CHECK(kv.second.find("secret.user@example.com") == std::string::npos);
         CHECK(kv.second.find("192.168.50.77") == std::string::npos);
+        CHECK(kv.second.find("192.168.1.23") == std::string::npos);
         CHECK(kv.second.find("2602:801:f007:100::a2fe:c108") == std::string::npos);
         CHECK(kv.second.find("aa:bb:cc:11:22:33") == std::string::npos);
+        CHECK(kv.second.find("DE_AD_BE_EF_12_34") == std::string::npos);
         CHECK(kv.second.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
+        CHECK(kv.second.find("dXNlcjpzZWNyZXRwYXNz") == std::string::npos);
         CHECK(kv.second.find("tok_998877") == std::string::npos);
     }
-    // Verify technical identifiers (systemd @instance.service, 127.0.0.1, AppID 438100) stayed intact!
+    // Verify technical identifiers (systemd @instance.service, 127.0.0.1, Vulkan 1.4.303, AppID 438100)
+    // AND non-zero reprojection rate (20.0%) stayed intact!
     const std::string& scrubbedComp = zfiles["steamvr_and_steam_logs/vrcompositor.txt"];
     CHECK(scrubbedComp.find("systemd-coredump@1-15065-0.service") != std::string::npos);
     CHECK(scrubbedComp.find("127.0.0.1:8080") != std::string::npos);
+    CHECK(scrubbedComp.find("1.4.303") != std::string::npos);
     CHECK(scrubbedComp.find("AppID 438100") != std::string::npos);
+    Json telemSum;
+    CHECK(Json::parse(zfiles["telemetry/telemetry_summary.json"], telemSum));
+    CHECK_NEAR(telemSum.get("fps").get("median").asNumber(0.0), 100.0, 2.0);
+    CHECK_NEAR(telemSum.get("reproj_pct").get("median").asNumber(0.0), 20.0, 1.0);
 
     // 3. Hard 5-minute (300 s) background auto-stop limit!
     d.frame();

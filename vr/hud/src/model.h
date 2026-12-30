@@ -198,6 +198,7 @@ struct HudPaths {
     std::string sharedHostOverride;  // default <steamRoot>/logs/sf-vr-openxr
     std::string installPrefix;       // default ~/.local/share/sf-vr-hud
     std::string downloadsDir;        // default XDG_DOWNLOAD_DIR or ~/Downloads
+    std::string bugReportStagingOverride;  // optional per-PID staging dir for CLI --bugreport
 
     std::string installPrefixHost() const;
     std::string downloadsDirHost() const;

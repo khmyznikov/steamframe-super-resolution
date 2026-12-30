@@ -286,47 +286,37 @@ void main() {
         return;
     }
 
-    vec3 mda = textureLod(uMotionDepthClip, jitterUv, 0.0).xyz;
-    vec2 motion = mda.xy;
-    float depthFactor = mda.z;
-
-    vec2 prevUv = -0.5 * motion + hruv;
-    bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
-    prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
-
-    // Evaluate whether prevUv came from last frame's clean unfeathered temporal core (rPrev < rInner - Catmull margin):
-    // Rejects peripheral bilinear & feathered pixels exposed by eye saccades so newly foveated regions never tremble!
-    float qPrev = 0.0;
-    if (prevInBounds && pc.reset <= 0.5 && rInner > 0.0) {
-        vec3 prevDEye = vec3(mix(pc.tanL, pc.tanR, prevUv.x), mix(pc.tanY0, pc.tanY1, prevUv.y), -1.0);
-        vec3 prevDHead = vec3(
-            dot(vec3(pc.r00, pc.r01, pc.r02), prevDEye),
-            dot(vec3(pc.r10, pc.r11, pc.r12), prevDEye),
-            dot(vec3(pc.r20, pc.r21, pc.r22), prevDEye)
-        );
-        vec2 prevHeadTan = prevDHead.xy / max(-prevDHead.z, 1e-4);
-        float rPrev = length(prevHeadTan - vec2(pc.prevGazeHeadTanX, pc.prevGazeHeadTanY));
-        float catmullMargin = 2.5 * max(abs(pc.tanR - pc.tanL), abs(pc.tanY1 - pc.tanY0)) / max(float(pc.outW), 1.0);
-        float rCoreSafe = max(0.0, rInner - catmullMargin);
-        qPrev = 1.0 - smoothstep(rCoreSafe * 0.90, max(rCoreSafe, 1e-5), rPrev);
-    }
-
     bool hasJit = (abs(pc.jitterX) + abs(pc.jitterY) > 1e-4);
     vec2 halfRenderUv = 0.5 * renderSizeRcp;
-    ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
 
-    vec3 cTL = fetchEyePercep(inputPos + ivec2(-1, -1));
-    vec3 cU  = fetchEyePercep(inputPos + ivec2( 0, -1));
-    vec3 cTR = fetchEyePercep(inputPos + ivec2( 1, -1));
-    vec3 cL  = fetchEyePercep(inputPos + ivec2(-1,  0));
-    vec3 c0  = fetchEyePercep(inputPos);
-    vec3 cR  = fetchEyePercep(inputPos + ivec2( 1,  0));
-    vec3 cBL = fetchEyePercep(inputPos + ivec2(-1,  1));
-    vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
-    vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
+    float depthFactor = 0.0;
+    vec2 prevUv = hruv;
+    float qPrev = 0.0;
+    if (hasJit || (pc.reset <= 0.5 && rInner > 0.0)) {
+        vec3 mda = textureLod(uMotionDepthClip, jitterUv, 0.0).xyz;
+        vec2 motion = mda.xy;
+        depthFactor = mda.z;
 
-    vec3 c3Min = min(c0, min(min(min(cL, cR), min(cU, cD)), min(min(cTL, cTR), min(cBL, cBR))));
-    vec3 c3Max = max(c0, max(max(max(cL, cR), max(cU, cD)), max(max(cTL, cTR), max(cBL, cBR))));
+        prevUv = -0.5 * motion + hruv;
+        bool prevInBounds = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
+        prevUv = clamp(prevUv, vec2(0.0), vec2(1.0));
+
+        // Evaluate whether prevUv came from last frame's clean unfeathered temporal core (rPrev < rInner - Catmull margin):
+        // Rejects peripheral bilinear & feathered pixels exposed by eye saccades so newly foveated regions never tremble!
+        if (prevInBounds && pc.reset <= 0.5 && rInner > 0.0) {
+            vec3 prevDEye = vec3(mix(pc.tanL, pc.tanR, prevUv.x), mix(pc.tanY0, pc.tanY1, prevUv.y), -1.0);
+            vec3 prevDHead = vec3(
+                dot(vec3(pc.r00, pc.r01, pc.r02), prevDEye),
+                dot(vec3(pc.r10, pc.r11, pc.r12), prevDEye),
+                dot(vec3(pc.r20, pc.r21, pc.r22), prevDEye)
+            );
+            vec2 prevHeadTan = prevDHead.xy / max(-prevDHead.z, 1e-4);
+            float rPrev = length(prevHeadTan - vec2(pc.prevGazeHeadTanX, pc.prevGazeHeadTanY));
+            float catmullMargin = 2.5 * max(abs(pc.tanR - pc.tanL), abs(pc.tanY1 - pc.tanY0)) / max(float(pc.outW), 1.0);
+            float rCoreSafe = max(0.0, rInner - catmullMargin);
+            qPrev = 1.0 - smoothstep(rCoreSafe * 0.90, max(rCoreSafe, 1e-5), rPrev);
+        }
+    }
 
     vec3 outPercep;
 
@@ -338,6 +328,20 @@ void main() {
         if (qPrev <= 1e-3) {
             outPercep = sgsr1Cur;
         } else {
+            ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
+            vec3 cTL = fetchEyePercep(inputPos + ivec2(-1, -1));
+            vec3 cU  = fetchEyePercep(inputPos + ivec2( 0, -1));
+            vec3 cTR = fetchEyePercep(inputPos + ivec2( 1, -1));
+            vec3 cL  = fetchEyePercep(inputPos + ivec2(-1,  0));
+            vec3 c0  = fetchEyePercep(inputPos);
+            vec3 cR  = fetchEyePercep(inputPos + ivec2( 1,  0));
+            vec3 cBL = fetchEyePercep(inputPos + ivec2(-1,  1));
+            vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
+            vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
+
+            vec3 c3Min = min(c0, min(min(min(cL, cR), min(cU, cD)), min(min(cTL, cTR), min(cBL, cBR))));
+            vec3 c3Max = max(c0, max(max(max(cL, cR), max(cU, cD)), max(max(cTL, cTR), max(cBL, cBR))));
+
             vec3 rectCenter = (c0 * 4.0 + (cL + cR + cU + cD) * 2.0 + (cTL + cTR + cBL + cBR)) * (1.0 / 16.0);
             vec3 rectSq     = (c0*c0 * 4.0 + (cL*cL + cR*cR + cU*cU + cD*cD) * 2.0 + (cTL*cTL + cTR*cTR + cBL*cBL + cBR*cBR)) * (1.0 / 16.0);
             vec3 rectVar    = sqrt(max(rectSq - rectCenter * rectCenter, vec3(1e-8)));
@@ -390,6 +394,20 @@ void main() {
         }
     } else {
         // Opt-in SF_VR_SGSR2_JITTER=1 path: 4-phase antithetic RGSS + zero-phase spline reconstruction
+        ivec2 inputPos = clamp(ivec2(jitterUv * renderSize), ivec2(0), ivec2(pc.subW - 1, pc.subH - 1));
+        vec3 cTL = fetchEyePercep(inputPos + ivec2(-1, -1));
+        vec3 cU  = fetchEyePercep(inputPos + ivec2( 0, -1));
+        vec3 cTR = fetchEyePercep(inputPos + ivec2( 1, -1));
+        vec3 cL  = fetchEyePercep(inputPos + ivec2(-1,  0));
+        vec3 c0  = fetchEyePercep(inputPos);
+        vec3 cR  = fetchEyePercep(inputPos + ivec2( 1,  0));
+        vec3 cBL = fetchEyePercep(inputPos + ivec2(-1,  1));
+        vec3 cD  = fetchEyePercep(inputPos + ivec2( 0,  1));
+        vec3 cBR = fetchEyePercep(inputPos + ivec2( 1,  1));
+
+        vec3 c3Min = min(c0, min(min(min(cL, cR), min(cU, cD)), min(min(cTL, cTR), min(cBL, cBR))));
+        vec3 c3Max = max(c0, max(max(max(cL, cR), max(cU, cD)), max(max(cTL, cTR), max(cBL, cBR))));
+
         vec2 srcPos = vec2(inputPos) + vec2(0.5) - jitterOff;
         vec2 deltaPos = srcPos - hruv * renderSize;
         // inputPos already selects the nearest source texel (|deltaPos| <= 0.5), so direct distance is exact!

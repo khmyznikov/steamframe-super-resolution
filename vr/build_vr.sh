@@ -233,7 +233,7 @@ if command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
     mkdir -p "$STUB_DIR"
     cat > "$STUB_DIR/libc.c" <<'EOF'
 #define S(n) void n(void) {}
-S(atoi) S(clock_gettime) S(close) S(connect) S(dup) S(getenv) S(memcpy) S(memset)
+S(atoi) S(clock_gettime) S(close) S(connect) S(dup) S(getenv) S(lseek) S(memcpy) S(memset) S(mmap) S(munmap)
 S(open) S(read) S(recv) S(recvmsg) S(rename) S(send) S(setsockopt) S(snprintf)
 S(socket) S(strcmp) S(strlen) S(strncmp) S(strncpy) S(strstr) S(unlink) S(write)
 EOF

@@ -74,6 +74,11 @@ struct cmsghdr {
 #define O_CREAT          0x40
 #define O_TRUNC          0x200
 #define O_CLOEXEC        0x80000
+#define SEEK_SET         0
+#define SEEK_END         2
+#define PROT_READ        1
+#define MAP_SHARED       1
+#define MAP_FAILED       (reinterpret_cast<void*>(-1))
 #define CLOCK_MONOTONIC  1
 #define ANDROID_LOG_INFO 4
 
@@ -91,6 +96,9 @@ int     snprintf(char* str, size_t size, const char* fmt, ...);
 int     open(const char* path, int flags, ...);
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
+long    lseek(int fd, long offset, int whence);
+void*   mmap(void* addr, size_t length, int prot, int flags, int fd, long offset);
+int     munmap(void* addr, size_t length);
 int     close(int fd);
 int     dup(int oldfd);
 int     unlink(const char* path);
@@ -115,6 +123,7 @@ int     __android_log_print(int prio, const char* tag, const char* fmt, ...);
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -3599,16 +3608,71 @@ static XrResult XRAPI_CALL layer_xrReleaseSwapchainImage(
 
 static bool readFreshGazeBrokerPacket(const char* brokerPath, SfGazeBrokerPacket& outPkt) {
     if (!brokerPath || !brokerPath[0]) return false;
+    const uint64_t nowNs = nowMonoNs();
+
+    static volatile int sOxrBrokerLock = 0;
+    auto lockB = []() {
+        while (__atomic_test_and_set(&sOxrBrokerLock, __ATOMIC_ACQUIRE)) {}
+    };
+    auto unlockB = []() {
+        __atomic_clear(&sOxrBrokerLock, __ATOMIC_RELEASE);
+    };
+    static const SfGazeBrokerPacket* sBrokerShm = nullptr;
+    static char sBrokerMappedPath[280] = {};
+    static uint64_t sLastOpenAttemptNs = 0ULL;
+
+    const SfGazeBrokerPacket* shmPtr = nullptr;
+    lockB();
+    if (sBrokerShm != nullptr && strcmp(sBrokerMappedPath, brokerPath) == 0) {
+        shmPtr = sBrokerShm;
+    }
+    unlockB();
+
+    SfGazeBrokerPacket pkt = {};
+    if (shmPtr != nullptr && sfReadGazeBrokerPacket(shmPtr, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+        outPkt = pkt;
+        return true;
+    }
+
+    bool canTryOpen = false;
+    lockB();
+    if (sLastOpenAttemptNs == 0ULL || nowNs < sLastOpenAttemptNs ||
+        (nowNs - sLastOpenAttemptNs) >= 200000000ULL || strcmp(sBrokerMappedPath, brokerPath) != 0) {
+        sLastOpenAttemptNs = nowNs;
+        canTryOpen = true;
+    }
+    unlockB();
+    if (!canTryOpen) return false;
+
     int fd = open(brokerPath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    SfGazeBrokerPacket pkt = {};
+    long fsz = static_cast<long>(lseek(fd, 0, SEEK_END));
+    if (fsz >= static_cast<long>(sizeof(SfGazeBrokerPacket))) {
+        void* mp = mmap(nullptr, sizeof(SfGazeBrokerPacket), PROT_READ, MAP_SHARED, fd, 0);
+        if (mp != MAP_FAILED && mp != nullptr) {
+            close(fd);
+            auto* newShm = static_cast<const SfGazeBrokerPacket*>(mp);
+            lockB();
+            const SfGazeBrokerPacket* oldShm = sBrokerShm;
+            sBrokerShm = newShm;
+            strncpy(sBrokerMappedPath, brokerPath, sizeof(sBrokerMappedPath) - 1);
+            sBrokerMappedPath[sizeof(sBrokerMappedPath) - 1] = '\0';
+            unlockB();
+            if (oldShm != nullptr) {
+                munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
+            }
+            if (sfReadGazeBrokerPacket(newShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+                outPkt = pkt;
+                return true;
+            }
+            return false;
+        }
+    }
+    (void)lseek(fd, 0, SEEK_SET);
     ssize_t n = read(fd, &pkt, sizeof(pkt));
     close(fd);
     if (n != static_cast<ssize_t>(sizeof(pkt))) return false;
-    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
-    uint64_t nowNs = nowMonoNs();
-    if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
-    if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > kSfGazeBrokerMaxStaleNs) return false;
+    if (!sfIsGazeBrokerPacketFresh(pkt, nowNs)) return false;
     outPkt = pkt;
     return true;
 }

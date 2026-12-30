@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -1881,16 +1882,73 @@ static void refreshEyeGeometryIfNeeded(int eye) {
 
 static bool readFreshGazeBrokerUnlocked(const char* brokerPath, SfGazeBrokerPacket& outPkt) {
     if (!brokerPath || !brokerPath[0]) return false;
+    const uint64_t nowNs = nowMonoNs();
+
+    static volatile int sBrokerMapLock = 0;
+    auto lockB = []() {
+        while (__atomic_test_and_set(&sBrokerMapLock, __ATOMIC_ACQUIRE)) {}
+    };
+    auto unlockB = []() {
+        __atomic_clear(&sBrokerMapLock, __ATOMIC_RELEASE);
+    };
+    static const SfGazeBrokerPacket* sBrokerShm = nullptr;
+    static char sBrokerMappedPath[280] = {};
+    static uint64_t sLastOpenAttemptNs = 0ULL;
+
+    const SfGazeBrokerPacket* shmPtr = nullptr;
+    lockB();
+    if (sBrokerShm != nullptr && strcmp(sBrokerMappedPath, brokerPath) == 0) {
+        shmPtr = sBrokerShm;
+    }
+    unlockB();
+
+    SfGazeBrokerPacket pkt = {};
+    if (shmPtr != nullptr && sfReadGazeBrokerPacket(shmPtr, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+        outPkt = pkt;
+        return true;
+    }
+
+    // Mapping absent or stale (e.g. file not yet created or replaced): throttle VFS reopen attempts to <= 5 Hz
+    bool canTryOpen = false;
+    lockB();
+    if (sLastOpenAttemptNs == 0ULL || nowNs < sLastOpenAttemptNs ||
+        (nowNs - sLastOpenAttemptNs) >= 200000000ULL || strcmp(sBrokerMappedPath, brokerPath) != 0) {
+        sLastOpenAttemptNs = nowNs;
+        canTryOpen = true;
+    }
+    unlockB();
+    if (!canTryOpen) return false;
+
     int fd = open(brokerPath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    SfGazeBrokerPacket pkt = {};
+    off_t fsz = lseek(fd, 0, SEEK_END);
+    if (fsz >= static_cast<off_t>(sizeof(SfGazeBrokerPacket))) {
+        void* mp = mmap(nullptr, sizeof(SfGazeBrokerPacket), PROT_READ, MAP_SHARED, fd, 0);
+        if (mp != MAP_FAILED && mp != nullptr) {
+            close(fd);
+            auto* newShm = static_cast<const SfGazeBrokerPacket*>(mp);
+            const SfGazeBrokerPacket* oldShm = nullptr;
+            lockB();
+            oldShm = sBrokerShm;
+            sBrokerShm = newShm;
+            strncpy(sBrokerMappedPath, brokerPath, sizeof(sBrokerMappedPath) - 1);
+            sBrokerMappedPath[sizeof(sBrokerMappedPath) - 1] = '\0';
+            unlockB();
+            if (oldShm != nullptr) {
+                munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
+            }
+            if (sfReadGazeBrokerPacket(newShm, pkt) && sfIsGazeBrokerPacketFresh(pkt, nowNs)) {
+                outPkt = pkt;
+                return true;
+            }
+            return false;
+        }
+    }
+    (void)lseek(fd, 0, SEEK_SET);
     ssize_t n = read(fd, &pkt, sizeof(pkt));
     close(fd);
     if (n != static_cast<ssize_t>(sizeof(pkt))) return false;
-    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
-    uint64_t nowNs = nowMonoNs();
-    if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
-    if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > kSfGazeBrokerMaxStaleNs) return false;
+    if (!sfIsGazeBrokerPacketFresh(pkt, nowNs)) return false;
     outPkt = pkt;
     return true;
 }

@@ -1867,32 +1867,81 @@ static void readVrSceneGazeSnapshotUnlocked(
             out.v[0] = out.v[1] = 0.5f - 0.5f * sy;
             out.eyeTrackLive = true;
         } else if (eyeTrackMode == 1 && brokerPath && brokerPath[0]) {
-            int bfd = open(brokerPath, O_RDONLY | O_CLOEXEC);
-            if (bfd >= 0) {
-                SfGazeBrokerPacket bp{};
-                ssize_t bn = read(bfd, &bp, sizeof(bp));
-                close(bfd);
-                if (bn == static_cast<ssize_t>(sizeof(bp)) &&
-                    bp.magic == kSfGazeBrokerMagic && bp.version == kSfGazeBrokerVersion &&
-                    (bp.seq & 1ULL) == 0ULL && bp.seq != 0ULL &&
-                    bp.sampleMonoNs <= nowNs + 50000000ULL &&
-                    (nowNs <= bp.sampleMonoNs || (nowNs - bp.sampleMonoNs) <= 180000000ULL)) {
-                    if (bp.hwValid != 0u && (bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u &&
-                        SfStereoGazeFilter::isValidNdcPair(bp.leftNdc[0], bp.leftNdc[1], bp.rightNdc[0], bp.rightNdc[1])) {
-                        float lx = bp.leftNdc[0] < -1.0f ? -1.0f : (bp.leftNdc[0] > 1.0f ? 1.0f : bp.leftNdc[0]);
-                        float ly = bp.leftNdc[1] < -1.0f ? -1.0f : (bp.leftNdc[1] > 1.0f ? 1.0f : bp.leftNdc[1]);
-                        float rx = bp.rightNdc[0] < -1.0f ? -1.0f : (bp.rightNdc[0] > 1.0f ? 1.0f : bp.rightNdc[0]);
-                        float ry = bp.rightNdc[1] < -1.0f ? -1.0f : (bp.rightNdc[1] > 1.0f ? 1.0f : bp.rightNdc[1]);
-                        out.u[0] = 0.5f + 0.5f * lx; out.v[0] = 0.5f - 0.5f * ly;
-                        out.u[1] = 0.5f + 0.5f * rx; out.v[1] = 0.5f - 0.5f * ry;
-                        out.eyeTrackLive = true;
-                        out.gazeAgeMs = (nowNs > bp.sampleMonoNs)
-                                            ? static_cast<float>(static_cast<double>(nowNs - bp.sampleMonoNs) * 1e-6)
-                                            : 0.0f;
-                        float extraDeg = (bp.protectionMarginDeg > 1.0f) ? (bp.protectionMarginDeg - 1.0f) : 0.0f;
-                        if (extraDeg > 10.0f) extraDeg = 10.0f;
-                        roiFrac += 0.5f * extraDeg * 0.01745329f;
+            static const SfGazeBrokerPacket* sVrsBrokerShm = nullptr;
+            static char sVrsBrokerPath[448] = {};
+            static uint64_t sVrsLastOpenNs = 0ULL;
+
+            const SfGazeBrokerPacket* shmPtr = nullptr;
+            {
+                LockGuard lk(gLock);
+                if (sVrsBrokerShm != nullptr && strcmp(sVrsBrokerPath, brokerPath) == 0) {
+                    shmPtr = sVrsBrokerShm;
+                }
+            }
+            SfGazeBrokerPacket bp{};
+            bool haveBp = (shmPtr != nullptr && sfReadGazeBrokerPacket(shmPtr, bp) &&
+                           sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
+            if (!haveBp) {
+                bool canTry = false;
+                {
+                    LockGuard lk(gLock);
+                    if (sVrsLastOpenNs == 0ULL || nowNs < sVrsLastOpenNs ||
+                        (nowNs - sVrsLastOpenNs) >= 200000000ULL || strcmp(sVrsBrokerPath, brokerPath) != 0) {
+                        sVrsLastOpenNs = nowNs;
+                        canTry = true;
                     }
+                }
+                if (canTry) {
+                    int bfd = open(brokerPath, O_RDONLY | O_CLOEXEC);
+                    if (bfd >= 0) {
+                        off_t fsz = lseek(bfd, 0, SEEK_END);
+                        if (fsz >= static_cast<off_t>(sizeof(SfGazeBrokerPacket))) {
+                            void* mp = mmap(nullptr, sizeof(SfGazeBrokerPacket), PROT_READ, MAP_SHARED, bfd, 0);
+                            if (mp != MAP_FAILED && mp != nullptr) {
+                                close(bfd);
+                                bfd = -1;
+                                auto* newShm = static_cast<const SfGazeBrokerPacket*>(mp);
+                                const SfGazeBrokerPacket* oldShm = nullptr;
+                                {
+                                    LockGuard lk(gLock);
+                                    oldShm = sVrsBrokerShm;
+                                    sVrsBrokerShm = newShm;
+                                    strncpy(sVrsBrokerPath, brokerPath, sizeof(sVrsBrokerPath) - 1);
+                                    sVrsBrokerPath[sizeof(sVrsBrokerPath) - 1] = '\0';
+                                }
+                                if (oldShm != nullptr) {
+                                    munmap(const_cast<SfGazeBrokerPacket*>(oldShm), sizeof(SfGazeBrokerPacket));
+                                }
+                                haveBp = (sfReadGazeBrokerPacket(newShm, bp) &&
+                                          sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
+                            }
+                        }
+                        if (bfd >= 0) {
+                            (void)lseek(bfd, 0, SEEK_SET);
+                            ssize_t bn = read(bfd, &bp, sizeof(bp));
+                            close(bfd);
+                            haveBp = (bn == static_cast<ssize_t>(sizeof(bp)) &&
+                                      sfIsGazeBrokerPacketFresh(bp, nowNs, 180000000ULL));
+                        }
+                    }
+                }
+            }
+            if (haveBp) {
+                if (bp.hwValid != 0u && (bp.brokerFlags & SF_GAZE_BROKER_FLAG_FORCE_NEUTRAL) == 0u &&
+                    SfStereoGazeFilter::isValidNdcPair(bp.leftNdc[0], bp.leftNdc[1], bp.rightNdc[0], bp.rightNdc[1])) {
+                    float lx = bp.leftNdc[0] < -1.0f ? -1.0f : (bp.leftNdc[0] > 1.0f ? 1.0f : bp.leftNdc[0]);
+                    float ly = bp.leftNdc[1] < -1.0f ? -1.0f : (bp.leftNdc[1] > 1.0f ? 1.0f : bp.leftNdc[1]);
+                    float rx = bp.rightNdc[0] < -1.0f ? -1.0f : (bp.rightNdc[0] > 1.0f ? 1.0f : bp.rightNdc[0]);
+                    float ry = bp.rightNdc[1] < -1.0f ? -1.0f : (bp.rightNdc[1] > 1.0f ? 1.0f : bp.rightNdc[1]);
+                    out.u[0] = 0.5f + 0.5f * lx; out.v[0] = 0.5f - 0.5f * ly;
+                    out.u[1] = 0.5f + 0.5f * rx; out.v[1] = 0.5f - 0.5f * ry;
+                    out.eyeTrackLive = true;
+                    out.gazeAgeMs = (nowNs > bp.sampleMonoNs)
+                                        ? static_cast<float>(static_cast<double>(nowNs - bp.sampleMonoNs) * 1e-6)
+                                        : 0.0f;
+                    float extraDeg = (bp.protectionMarginDeg > 1.0f) ? (bp.protectionMarginDeg - 1.0f) : 0.0f;
+                    if (extraDeg > 10.0f) extraDeg = 10.0f;
+                    roiFrac += 0.5f * extraDeg * 0.01745329f;
                 }
             }
         }

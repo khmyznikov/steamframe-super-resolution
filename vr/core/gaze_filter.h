@@ -35,9 +35,65 @@ struct SfGazeBrokerPacket {
     float    protectionMarginDeg; // 44: Extra foveal protection margin in degrees (>= 0.0f)
 };
 static_assert(sizeof(SfGazeBrokerPacket) == 48, "SfGazeBrokerPacket ABI mismatch");
+static_assert((sizeof(SfGazeBrokerPacket) % sizeof(uint64_t)) == 0, "SfGazeBrokerPacket 8-byte word alignment");
+static_assert(offsetof(SfGazeBrokerPacket, seq) == 8, "offset seq");
 static_assert(offsetof(SfGazeBrokerPacket, hwValid) == 40, "offset hwValid");
 static_assert(offsetof(SfGazeBrokerPacket, brokerFlags) == 41, "offset brokerFlags");
 static_assert(offsetof(SfGazeBrokerPacket, protectionMarginDeg) == 44, "offset protectionMarginDeg");
+
+// Lock-free single-writer ARM64 seqlock publish into a persistent 48-byte `MAP_SHARED` `SfGazeBrokerPacket`
+// (`seq` odd = write in progress, even != 0 = coherent snapshot; zero VFS syscalls per sample!).
+static inline void sfWriteGazeBrokerPacket(SfGazeBrokerPacket* shm, const SfGazeBrokerPacket& src) {
+    if (!shm) return;
+    const uint64_t prevSeq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+    const uint64_t targetEven = (src.seq != 0ULL && (src.seq & 1ULL) == 0ULL && src.seq > prevSeq)
+                                    ? src.seq
+                                    : ((prevSeq & ~1ULL) + 2ULL);
+    const uint64_t oddSeq = targetEven - 1ULL;
+    __atomic_store_n(&shm->seq, oddSeq, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    auto* dstWords = reinterpret_cast<uint64_t*>(shm);
+    const auto* srcWords = reinterpret_cast<const uint64_t*>(&src);
+    __atomic_store_n(&dstWords[0], srcWords[0], __ATOMIC_RELAXED);
+    for (size_t w = 2u; w < sizeof(SfGazeBrokerPacket) / sizeof(uint64_t); ++w) {
+        __atomic_store_n(&dstWords[w], srcWords[w], __ATOMIC_RELAXED);
+    }
+
+    __atomic_store_n(&shm->seq, targetEven, __ATOMIC_RELEASE);
+}
+
+// Bounded lock-free seqlock reader from a `MAP_SHARED` `SfGazeBrokerPacket` (zero syscalls, <= 4 retries).
+static inline bool sfReadGazeBrokerPacket(const SfGazeBrokerPacket* shm, SfGazeBrokerPacket& out) {
+    if (!shm) return false;
+    const auto* srcWords = reinterpret_cast<const uint64_t*>(shm);
+    auto* dstWords = reinterpret_cast<uint64_t*>(&out);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1ULL) != 0ULL || s1 == 0ULL) continue;
+        dstWords[0] = __atomic_load_n(&srcWords[0], __ATOMIC_RELAXED);
+        dstWords[1] = s1;
+        for (size_t w = 2u; w < sizeof(SfGazeBrokerPacket) / sizeof(uint64_t); ++w) {
+            dstWords[w] = __atomic_load_n(&srcWords[w], __ATOMIC_RELAXED);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint64_t s2 = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            return (out.magic == kSfGazeBrokerMagic && out.version == kSfGazeBrokerVersion);
+        }
+    }
+    return false;
+}
+
+static inline bool sfIsGazeBrokerPacketFresh(
+    const SfGazeBrokerPacket& pkt, uint64_t nowNs, uint64_t maxStaleNs = kSfGazeBrokerMaxStaleNs
+) {
+    if (pkt.magic != kSfGazeBrokerMagic || pkt.version != kSfGazeBrokerVersion) return false;
+    if ((pkt.seq & 1ULL) != 0ULL || pkt.seq == 0ULL) return false;
+    if (pkt.sampleMonoNs > nowNs + 50000000ULL) return false;
+    if (nowNs > pkt.sampleMonoNs && (nowNs - pkt.sampleMonoNs) > maxStaleNs) return false;
+    return true;
+}
 
 struct SfStereoGazeFilter {
     bool    hwValid             = false;

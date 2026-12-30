@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -1509,11 +1510,11 @@ int runTest(const char* mockSoPath, const char* telemPath) {
                 pkt.calibEpochLo = 3u;
                 pkt.confidencePct = hwValid ? 95u : 0u;
                 pkt.protectionMarginDeg = 1.0f;
-                FILE* bf = std::fopen(brokerFile.c_str(), "wb");
-                if (!bf) return false;
-                std::fwrite(&pkt, 1, sizeof(pkt), bf);
-                std::fclose(bf);
-                return true;
+                int bfd = ::open(brokerFile.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                if (bfd < 0) return false;
+                bool ok = (::pwrite(bfd, &pkt, sizeof(pkt), 0) == static_cast<ssize_t>(sizeof(pkt)));
+                ::close(bfd);
+                return ok;
             };
 
             FILE* f = std::fopen(lf, "wb");

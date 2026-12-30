@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -428,7 +429,63 @@ bool writeTrustedGazeBrokerPacket(const HudPaths& paths, uint64_t seq, const Tru
     pkt.calibEpochLo        = static_cast<uint8_t>(obs.calibEpoch & 0xFFu);
     pkt.confidencePct       = obs.confidencePct;
     pkt.protectionMarginDeg = obs.protectionMarginDeg > 0.0f ? obs.protectionMarginDeg : 1.0f;
-    return writeBinaryPacketAtomic(paths.gazeBrokerHost(), &pkt, sizeof(pkt), 0644);
+
+    const std::string path = paths.gazeBrokerHost();
+    if (path.empty()) return false;
+
+    static std::mutex sShmMtx;
+    static std::string sMappedPath;
+    static SfGazeBrokerPacket* sMappedPtr = nullptr;
+    static ino_t sMappedIno = 0;
+    static dev_t sMappedDev = 0;
+    static uint64_t sLastStatCheckNs = 0ULL;
+
+    std::lock_guard<std::mutex> lk(sShmMtx);
+    bool needOpen = (sMappedPtr == nullptr || sMappedPath != path);
+    if (!needOpen && (nowNs < sLastStatCheckNs || (nowNs - sLastStatCheckNs) >= 2000000000ULL)) {
+        sLastStatCheckNs = nowNs;
+        struct stat st = {};
+        if (::stat(path.c_str(), &st) != 0 ||
+            st.st_ino != sMappedIno || st.st_dev != sMappedDev ||
+            st.st_size < static_cast<off_t>(sizeof(SfGazeBrokerPacket))) {
+            needOpen = true;
+        }
+    }
+
+    if (needOpen) {
+        if (sMappedPtr != nullptr) {
+            ::munmap(sMappedPtr, sizeof(SfGazeBrokerPacket));
+            sMappedPtr = nullptr;
+        }
+        const std::string dir = dirName(path);
+        if (!dir.empty() && !isDir(dir)) mkdirs(dir, 0755);
+        int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            return writeBinaryPacketAtomic(path, &pkt, sizeof(pkt), 0644);
+        }
+        struct stat st = {};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(SfGazeBrokerPacket))) {
+            if (::pwrite(fd, &pkt, sizeof(pkt), 0) != static_cast<ssize_t>(sizeof(pkt))) {
+                ::close(fd);
+                return writeBinaryPacketAtomic(path, &pkt, sizeof(pkt), 0644);
+            }
+            (void)::fchmod(fd, 0644);
+            (void)::fstat(fd, &st);
+        }
+        void* mp = ::mmap(nullptr, sizeof(SfGazeBrokerPacket), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (mp == MAP_FAILED || mp == nullptr) {
+            return writeBinaryPacketAtomic(path, &pkt, sizeof(pkt), 0644);
+        }
+        sMappedPtr = static_cast<SfGazeBrokerPacket*>(mp);
+        sMappedPath = path;
+        sMappedIno = st.st_ino;
+        sMappedDev = st.st_dev;
+        sLastStatCheckNs = nowNs;
+    }
+
+    sfWriteGazeBrokerPacket(sMappedPtr, pkt);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------

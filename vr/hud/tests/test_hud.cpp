@@ -708,7 +708,13 @@ struct FakeLaunchOptions : LaunchOptionsClient {
     std::map<uint32_t, std::string> opts;
     uint32_t launchedFlatAppId = 0;
     uint32_t launchedVrCefAppId = 0;
-    bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string&) override {
+    bool failGetBatch = false;
+    int setCalls = 0;
+    bool getBatch(const std::vector<uint32_t>& ids, std::map<uint32_t, std::string>& out, std::string& err) override {
+        if (failGetBatch) {
+            err = "CEF offline";
+            return false;
+        }
         for (uint32_t id : ids)
             if (opts.count(id)) out[id] = opts[id];
         return true;
@@ -718,6 +724,7 @@ struct FakeLaunchOptions : LaunchOptionsClient {
         return true;
     }
     bool set(uint32_t id, const std::string& o, std::string& verified, std::string&) override {
+        ++setCalls;
         opts[id] = o;
         verified = o;
         return true;
@@ -2991,8 +2998,42 @@ static void testVrSceneVrsStagingAndUi() {
     CHECK_EQ(lo.opts[1592190], std::string("%command%"));
     CHECK(verifyAppStockState(p, 1592190, stockRep));
 
-    // 3. Legacy already-enabled HostProton profile lacking `STEAM_LAUNCH_WRAPPER_RPO=0` is automatically migrated
-    //    in-place on `refreshGames()` while preserving original stock LaunchOptions for 100% stock restoration!
+    // 3. User-provided stock `STEAM_LAUNCH_WRAPPER_RPO=0` and `STEAM_LAUNCH_WRAPPER_RPO=1` MUST NOT be
+    //    misclassified as SRL markers: verifyAppStockState passes, disabled launches leave them untouched,
+    //    and enabling + disabling SRL restores them 100% verbatim!
+    for (const char* userRpo : {"STEAM_LAUNCH_WRAPPER_RPO=0 %command% -u0", "STEAM_LAUNCH_WRAPPER_RPO=1 %command% -u1"}) {
+        CHECK(!hasAnySrlLaunchMarker(userRpo));
+        lo.opts[1592190] = userRpo;
+        mkdirs(p.steamRoot + "/userdata/12345/config");
+        put(p.steamRoot + "/userdata/12345/config/localconfig.vdf",
+            strfmt("\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
+                   "\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1592190\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"%s\"\n"
+                   "\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n",
+                   userRpo));
+        CHECK(verifyAppStockState(p, 1592190, stockRep));
+
+        app.refreshGames();
+        app.waitJobs();
+        app.selectApp(1592190);
+        d.now += 11000.0;
+        d.frame();
+        CHECK(d.click("game.launch"));
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string(userRpo));
+
+        app.setEnabled(true);
+        app.waitJobs();
+        CHECK(launchOptionsEnabled(lo.opts[1592190]));
+        app.setEnabled(false);
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string(userRpo));
+        CHECK(verifyAppStockState(p, 1592190, stockRep));
+    }
+
+    // 4. Legacy already-enabled HostProton profile lacking `STEAM_LAUNCH_WRAPPER_RPO=0`:
+    //    - MUST NOT write stale DB LaunchOptions to Steam when CEF batch retrieval fails (`failGetBatch = true`),
+    //    - Automatically retries on `onShown` once CEF recovers, migrates in-place without clobbering concurrent
+    //      UI DB settings (`setPerfOverlay`), and restores exact original stock LaunchOptions on disable!
     {
         ProfilesDb seedDb(p.profilesJson());
         seedDb.load();
@@ -3002,16 +3043,34 @@ static void testVrSceneVrsStagingAndUi() {
             " SF_VR_TELEMETRY_FILE=" + p.telemetryHost(1592190) + " taskset -c 2-7 %command% -fpfc";
         seedDb.recordEnabled(1592190, "%command% -fpfc", legacyLo);
         CHECK(seedDb.save(nullptr));
-        lo.opts[1592190] = legacyLo;
 
-        app.refreshGames();
-        app.waitJobs();
+        // User cleared LaunchOptions in Steam while CEF is temporarily offline on startup: MUST NOT overwrite!
+        lo.opts[1592190] = "%command% -user-edited-while-offline";
+        lo.failGetBatch = true;
+        lo.setCalls = 0;
+        HudApp migApp(p, &vr, &lo, /*asyncJobs=*/false);
+        migApp.refreshGames();
+        migApp.waitJobs();
+        CHECK_EQ(lo.setCalls, 0);
+        CHECK_EQ(lo.opts[1592190], std::string("%command% -user-edited-while-offline"));
+
+        // Now CEF comes online with legacy SRL options, and UI also toggles perfOverlay before onShown retry:
+        lo.opts[1592190] = legacyLo;
+        lo.failGetBatch = false;
+        migApp.setPerfOverlay(true);
+        migApp.onShown(2500.0);
+        migApp.waitJobs();
+        CHECK(migApp.perfOverlayEnabled());
         CHECK(lo.opts[1592190].find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
         CHECK(lo.opts[1592190].find("%command% -fpfc") != std::string::npos);
 
-        app.selectApp(1592190);
-        app.setEnabled(false);
-        app.waitJobs();
+        ProfilesDb afterMig(p.profilesJson());
+        afterMig.load();
+        CHECK(afterMig.perfOverlay(false));
+
+        migApp.selectApp(1592190);
+        migApp.setEnabled(false);
+        migApp.waitJobs();
         CHECK_EQ(lo.opts[1592190], std::string("%command% -fpfc"));
     }
 }

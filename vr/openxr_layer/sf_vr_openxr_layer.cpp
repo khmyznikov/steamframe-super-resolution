@@ -4097,31 +4097,45 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     (void)isEnabled;
     if (active) {
         const char* keepRpo = getenv("SF_VR_KEEP_VALVE_RPO");
-        if (!keepRpo || strcmp(keepRpo, "1") != 0) {
+        const char* wrapRpo = getenv("STEAM_LAUNCH_WRAPPER_RPO");
+        const bool explicitKeep = (keepRpo && strcmp(keepRpo, "1") == 0) ||
+                                  (wrapRpo && strcmp(wrapRpo, "1") == 0);
+        if (!explicitKeep) {
             const char* vkLayers = getenv("VK_INSTANCE_LAYERS");
-            if (vkLayers && strstr(vkLayers, "VK_LAYER_VALVE_rpo") != nullptr) {
-                char cleaned[1024] = {};
+            if (vkLayers && vkLayers[0] != '\0') {
+                char cleaned[2048] = {};
                 size_t outLen = 0;
+                bool removedAny = false;
+                bool overflow = false;
                 const char* p = vkLayers;
                 while (*p) {
-                    while (*p == ':' || *p == ';' || *p == ' ') ++p;
+                    while (*p == ':' || *p == ';' || *p == ' ' || *p == '\t') ++p;
                     if (!*p) break;
                     const char* start = p;
                     while (*p && *p != ':' && *p != ';') ++p;
                     size_t tokLen = static_cast<size_t>(p - start);
-                    if (!(tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0)) {
-                        if (outLen > 0 && outLen + 1 < sizeof(cleaned)) cleaned[outLen++] = ':';
-                        if (outLen + tokLen < sizeof(cleaned)) {
-                            memcpy(cleaned + outLen, start, tokLen);
-                            outLen += tokLen;
+                    while (tokLen > 0 && (start[tokLen - 1] == ' ' || start[tokLen - 1] == '\t')) --tokLen;
+                    if (tokLen == 0) continue;
+                    if (tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0) {
+                        removedAny = true;
+                    } else {
+                        size_t need = (outLen > 0 ? 1u : 0u) + tokLen;
+                        if (outLen + need >= sizeof(cleaned)) {
+                            overflow = true;
+                            break;
                         }
+                        if (outLen > 0) cleaned[outLen++] = ':';
+                        memcpy(cleaned + outLen, start, tokLen);
+                        outLen += tokLen;
                     }
                 }
-                cleaned[outLen] = '\0';
-                if (outLen == 0) {
-                    unsetenv("VK_INSTANCE_LAYERS");
-                } else {
-                    setenv("VK_INSTANCE_LAYERS", cleaned, 1);
+                if (removedAny && !overflow) {
+                    cleaned[outLen] = '\0';
+                    if (outLen == 0) {
+                        unsetenv("VK_INSTANCE_LAYERS");
+                    } else {
+                        setenv("VK_INSTANCE_LAYERS", cleaned, 1);
+                    }
                 }
             }
         }

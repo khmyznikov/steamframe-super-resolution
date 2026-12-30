@@ -1414,7 +1414,6 @@ bool hasAnySrlLaunchMarker(const std::string& opts) {
            opts.find("SF_VR_ENGINE_PROFILE=") != std::string::npos ||
            opts.find("LEPTON_ENV_SF_VR_") != std::string::npos ||
            opts.find("LEPTON_ENV_FDM_DEBUG=") != std::string::npos ||
-           opts.find("STEAM_LAUNCH_WRAPPER_RPO=") != std::string::npos ||
            opts.find("FEX_PROFILESTATS=0") != std::string::npos ||
            opts.find("PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7") != std::string::npos;
 }
@@ -1446,7 +1445,7 @@ std::string stripSrlLaunchOptions(const std::string& opts) {
             startsWith(t, "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=") ||
             startsWith(t, "LEPTON_ENV_FDM_DEBUG=") ||
             startsWith(t, "LEPTON_ENV_FOVE_LEVEL=") ||
-            startsWith(t, "STEAM_LAUNCH_WRAPPER_RPO=") ||
+            t == "STEAM_LAUNCH_WRAPPER_RPO=0" ||
             t == "FEX_PROFILESTATS=0" ||
             t == "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7" ||
             t == "DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\"" ||

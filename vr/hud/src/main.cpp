@@ -699,9 +699,12 @@ bool parseLiveSpec(const std::string& spec, LiveConfig& c) {
         else if (k == "render_px" && parseInt(v, iv)) c.renderPx = static_cast<int>(iv);
         else if (k == "sharpness" && parseDouble(v, dv)) c.sharpness = dv;
         else if (k == "compalgo" && (v == "calm" || v == "crisp")) c.setExtra(k, v);
-        else if ((k == "compfuse" || k == "eyetrack" || k == "zerocopy" || k == "scenevrs" ||
-                  k == "affinity" || k == "fdm" || k == "fxaa" || k == "alphass" || k == "msrtss") &&
-                 parseInt(v, iv)) {
+        else if (k == "eyetrack" && parseInt(v, iv) && iv >= 0 && iv <= 2) c.setExtra(k, std::to_string(iv));
+        else if ((k == "scenevrs" || k == "msrtss") && parseInt(v, iv) && iv >= 0 && iv <= 3) {
+            c.setExtra(k, std::to_string(iv));
+        } else if ((k == "compfuse" || k == "zerocopy" || k == "affinity" || k == "fdm" ||
+                    k == "fxaa" || k == "alphass") &&
+                   parseInt(v, iv) && (iv == 0 || iv == 1)) {
             c.setExtra(k, std::to_string(iv));
         } else return false;
     }
@@ -863,16 +866,38 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (setLiveAppid > 0 && findProcessByComm("vrcompositor") >= 0) {
-            importCompositorEnvironment(nullptr);
-            OpenVrRuntime vr;
-            std::string vrErr;
-            if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
-                bool usesFuse = (c.getExtraInt("compfuse", 0) != 0) ||
-                                (c.mode == "passthru" || c.mode == "passthru_split");
-                std::string ignored;
-                vr.setAppInt(static_cast<uint32_t>(setLiveAppid), "sharpeningOverride",
-                             usesFuse ? kValveSharpeningForceOn : kValveSharpeningForceOff, ignored);
-                vr.shutdown();
+            const uint32_t appid = static_cast<uint32_t>(setLiveAppid);
+            ProfilesDb db(o.paths.profilesJson());
+            db.load();
+            const std::string lastLo = db.lastKnownLaunchOptions(appid);
+            const bool vrProfileEnabled = launchOptionsEnabled(lastLo) &&
+                                          lastLo.find("SF_VR_ENABLE_FLAT_VRS=1") == std::string::npos;
+            if (vrProfileEnabled) {
+                importCompositorEnvironment(nullptr);
+                OpenVrRuntime vr;
+                std::string vrErr;
+                if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                    bool backupReady = db.hasStockVideo(appid);
+                    if (!backupReady) {
+                        int diskRes = 3024, diskHz = 90, diskSharp = 0;
+                        bool hadRes = false, hadHz = false, hadSharp = false;
+                        readDiskSteamVrVideo(o.paths, appid, diskRes, diskHz, &hadRes, &hadHz, &diskSharp, &hadSharp);
+                        int v = 0;
+                        if (vr.getAppInt(appid, "resolutionOverride", v) && v > 0) { hadRes = true; diskRes = v; }
+                        if (vr.getAppInt(appid, "preferredRefreshRate", v) && v > 0) { hadHz = true; diskHz = v; }
+                        if (vr.getAppInt(appid, "sharpeningOverride", v) && v > 0) { hadSharp = true; diskSharp = v; }
+                        db.recordStockVideo(appid, hadRes, diskRes, hadHz, diskHz, hadSharp, diskSharp);
+                        backupReady = db.save(nullptr);
+                    }
+                    if (backupReady) {
+                        bool usesFuse = (c.getExtraInt("compfuse", 0) != 0) ||
+                                        (c.mode == "passthru" || c.mode == "passthru_split");
+                        std::string ignored;
+                        vr.setAppInt(appid, "sharpeningOverride",
+                                     usesFuse ? kValveSharpeningForceOn : kValveSharpeningForceOff, ignored);
+                    }
+                    vr.shutdown();
+                }
             }
         }
         std::printf("%s", formatLiveIni(c).c_str());

@@ -238,8 +238,16 @@ void HudApp::refreshGames() {
     ProfilesDb dbCopy = db_;
     LaunchOptionsClient* lo = lo_;
     post([this, paths, dbCopy, lo] {
+        struct MigratedLo {
+            uint32_t appid = 0;
+            std::string prevOpts;
+            std::string newOpts;
+        };
         std::vector<GameInfo> found = discoverGames(paths, dbCopy);
+        std::vector<std::pair<uint32_t, bool>> hybridUpdates;
+        std::vector<MigratedLo> migratedUpdates;
         std::string cefErr;
+        bool cefBatchOk = false;
         if (lo && !found.empty()) {
             std::vector<uint32_t> ids;
             std::vector<uint32_t> typeQueryIds;
@@ -249,6 +257,7 @@ void HudApp::refreshGames() {
             }
             std::map<uint32_t, std::string> opts;
             if (lo->getBatch(ids, opts, cefErr)) {
+                cefBatchOk = true;
                 for (GameInfo& g : found) {
                     auto it = opts.find(g.appid);
                     if (it == opts.end()) continue;
@@ -264,9 +273,6 @@ void HudApp::refreshGames() {
                 std::map<uint32_t, int> launchTypes;
                 std::string typeErr;
                 if (lo->getPrimaryVrLaunchTypes(typeQueryIds, launchTypes, typeErr)) {
-                    ProfilesDb persistDb(paths.profilesJson());
-                    persistDb.load();
-                    bool dbDirty = false;
                     for (GameInfo& g : found) {
                         auto tit = launchTypes.find(g.appid);
                         if (tit == launchTypes.end()) continue;
@@ -288,9 +294,8 @@ void HudApp::refreshGames() {
                             if (g.nativeVrRuntime != GameRuntime::FlatTheater &&
                                 g.nativeVrRuntime != GameRuntime::LeptonAndroid) {
                                 g.supportsHybridFlat = hasFlatOpt;
-                                if (persistDb.supportsHybrid(g.appid) != hasFlatOpt) {
-                                    persistDb.setSupportsHybrid(g.appid, hasFlatOpt);
-                                    dbDirty = true;
+                                if (dbCopy.supportsHybrid(g.appid) != hasFlatOpt) {
+                                    hybridUpdates.emplace_back(g.appid, hasFlatOpt);
                                 }
                                 bool activeFlat = g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos;
                                 bool activeVr = g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos ||
@@ -299,7 +304,7 @@ void HudApp::refreshGames() {
                                     g.runtime = GameRuntime::FlatTheater;
                                 } else if (activeVr || !hasFlatOpt) {
                                     g.runtime = g.nativeVrRuntime;
-                                } else if (persistDb.preferredTargetMode(g.appid) == "flat") {
+                                } else if (dbCopy.preferredTargetMode(g.appid) == "flat") {
                                     g.runtime = GameRuntime::FlatTheater;
                                     g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
                                 } else {
@@ -308,21 +313,19 @@ void HudApp::refreshGames() {
                             }
                         }
                     }
-                    if (dbDirty) persistDb.save(nullptr);
                 }
             }
-            // Automatically migrate already-enabled HostProton OpenXR profiles that predate
-            // `STEAM_LAUNCH_WRAPPER_RPO=0` so launching directly from Steam Library never loads
-            // Valve's `VK_LAYER_VALVE_rpo` (`eliminate_dxvk_attachment_barriers` NULL read_uses crash).
-            {
-                ProfilesDb migDb(paths.profilesJson());
-                migDb.load();
-                bool migDirty = false;
+            // Automatically migrate CEF-confirmed already-enabled HostProton OpenXR profiles that
+            // predate `STEAM_LAUNCH_WRAPPER_RPO=0` so launching directly from Steam Library never
+            // loads Valve's `VK_LAYER_VALVE_rpo` (`eliminate_dxvk_attachment_barriers` NULL crash).
+            if (cefBatchOk) {
                 for (GameInfo& g : found) {
-                    if (!g.enabled || g.runtime != GameRuntime::HostProton) continue;
+                    if (!g.launchOptionsKnown || !g.enabled || g.runtime != GameRuntime::HostProton) continue;
                     if (g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos) continue;
                     if (g.launchOptions.find("STEAM_LAUNCH_WRAPPER_RPO=") != std::string::npos) continue;
-                    std::string migrated = g.launchOptions;
+                    std::string freshCur, migErr;
+                    if (!lo->get(g.appid, freshCur, migErr) || freshCur != g.launchOptions) continue;
+                    std::string migrated = freshCur;
                     const std::string anchor = "DISABLE_VULKAN_FDM_INJECTION_LAYER=1";
                     size_t pos = migrated.find(anchor);
                     if (pos != std::string::npos) {
@@ -334,14 +337,13 @@ void HudApp::refreshGames() {
                             migrated.insert(pos + oxrTok.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
                         }
                     }
-                    std::string verified, migErr;
-                    if (migrated != g.launchOptions && lo->set(g.appid, migrated, verified, migErr)) {
-                        migDb.recordEnabled(g.appid, g.launchOptions, migrated);
+                    std::string verified;
+                    if (migrated != freshCur && lo->set(g.appid, migrated, verified, migErr) &&
+                        (verified == migrated || verified.empty())) {
+                        migratedUpdates.push_back(MigratedLo{g.appid, freshCur, migrated});
                         g.launchOptions = migrated;
-                        migDirty = true;
                     }
                 }
-                if (migDirty) migDb.save(nullptr);
             }
             std::map<uint32_t, uint64_t> cefLastPlayed;
             std::string lpErr;
@@ -355,11 +357,23 @@ void HudApp::refreshGames() {
             }
             sortLibraryGames(found);
         }
-        postResult([this, found, cefErr] {
-            db_.load();
+        const bool hadLoClient = (lo != nullptr);
+        postResult([this, found, cefErr, hadLoClient, hybridUpdates, migratedUpdates] {
+            bool dbMutated = false;
+            for (const auto& hu : hybridUpdates) {
+                if (db_.supportsHybrid(hu.first) != hu.second) {
+                    db_.setSupportsHybrid(hu.first, hu.second);
+                    dbMutated = true;
+                }
+            }
+            for (const MigratedLo& m : migratedUpdates) {
+                db_.recordEnabled(m.appid, m.prevOpts, m.newOpts);
+                dbMutated = true;
+            }
+            if (dbMutated) db_.save(nullptr);
             games_ = found;
             discovering_ = false;
-            discoveredOnce_ = true;
+            discoveredOnce_ = !hadLoClient || found.empty() || cefErr.empty();
             if (!cefErr.empty()) setStatus(StatusLine::Info, "Steam CEF: " + cefErr + " \xE2\x80\x94 showing last known state");
             if (activeAppId_ && activeAppId_ != lastAutoSelected_ && findGame(activeAppId_)) {
                 lastAutoSelected_ = activeAppId_;

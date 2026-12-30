@@ -49,10 +49,12 @@ struct MockRuntimeSwapchain {
     uint32_t                    width = 0;
     uint32_t                    height = 0;
     uint32_t                    arraySize = 1;
+    uint64_t                    usageFlags = 0;
     VkFormat                    format = VK_FORMAT_R8G8B8A8_UNORM;
     VkDevice                    dev = VK_NULL_HANDLE;
     std::vector<VkImage>        images;
     std::vector<VkDeviceMemory> mems;
+    std::vector<bool>           imgInitialized;
     uint32_t                    acqIdx = 0;
 };
 
@@ -153,6 +155,7 @@ static XrResult XRAPI_CALL rt_xrCreateSwapchain(
     msc.width = ci->width;
     msc.height = ci->height;
     msc.arraySize = ci->arraySize;
+    msc.usageFlags = ci->usageFlags;
     msc.format = static_cast<VkFormat>(ci->format);
     msc.dev = gRt.dev;
 
@@ -178,39 +181,11 @@ static XrResult XRAPI_CALL rt_xrCreateSwapchain(
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, reqs.size, mt};
         VkDeviceMemory mem = VK_NULL_HANDLE;
         if (vkAllocateMemory(gRt.dev, &mai, nullptr, &mem) != VK_SUCCESS) return XR_ERROR_OUT_OF_MEMORY;
-        vkBindImageMemory(gRt.dev, img, mem, 0);
+        if (vkBindImageMemory(gRt.dev, img, mem, 0) != VK_SUCCESS) return XR_ERROR_RUNTIME_FAILURE;
 
         msc.images.push_back(img);
         msc.mems.push_back(mem);
-    }
-
-    if (gRt.dev != VK_NULL_HANDLE && gRt.queue != VK_NULL_HANDLE &&
-        (ci->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT)) {
-        VkCommandPool cp = VK_NULL_HANDLE;
-        VkCommandPoolCreateInfo cpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, gRt.qf};
-        vkCreateCommandPool(gRt.dev, &cpci, nullptr, &cp);
-        VkCommandBuffer cb = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        vkAllocateCommandBuffers(gRt.dev, &cbai, &cb);
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        vkBeginCommandBuffer(cb, &bi);
-        VkImageMemoryBarrier bars[2] = {};
-        for (size_t i = 0; i < msc.images.size(); i++) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].image = msc.images[i];
-            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, msc.arraySize};
-        }
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(msc.images.size()), bars);
-        vkEndCommandBuffer(cb);
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
-        vkQueueSubmit(gRt.queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gRt.queue);
-        vkDestroyCommandPool(gRt.dev, cp, nullptr);
+        msc.imgInitialized.push_back(false);
     }
 
     uint64_t id = gRt.nextId++;
@@ -243,9 +218,51 @@ static XrResult XRAPI_CALL rt_xrEnumerateSwapchainImages(
 }
 
 static XrResult XRAPI_CALL rt_xrAcquireSwapchainImage(XrSwapchain sc, const XrSwapchainImageAcquireInfo*, uint32_t* idx) {
-    auto& msc = gRt.swapchains[reinterpret_cast<uint64_t>(sc)];
-    *idx = msc.acqIdx;
-    msc.acqIdx = (msc.acqIdx + 1) % static_cast<uint32_t>(msc.images.size());
+    auto it = gRt.swapchains.find(reinterpret_cast<uint64_t>(sc));
+    if (it == gRt.swapchains.end() || !idx || it->second.images.empty()) return XR_ERROR_HANDLE_INVALID;
+    auto& msc = it->second;
+    uint32_t cur = msc.acqIdx;
+    *idx = cur;
+    msc.acqIdx = (cur + 1u) % static_cast<uint32_t>(msc.images.size());
+    if (!msc.imgInitialized[cur] && msc.dev != VK_NULL_HANDLE && gRt.queue != VK_NULL_HANDLE &&
+        (msc.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT)) {
+        VkCommandPool cp = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo cpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, gRt.qf};
+        if (vkCreateCommandPool(msc.dev, &cpci, nullptr, &cp) != VK_SUCCESS) return XR_ERROR_RUNTIME_FAILURE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        if (vkAllocateCommandBuffers(msc.dev, &cbai, &cb) != VK_SUCCESS) {
+            vkDestroyCommandPool(msc.dev, cp, nullptr);
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
+            vkDestroyCommandPool(msc.dev, cp, nullptr);
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
+        VkImageMemoryBarrier bar = {};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bar.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.image = msc.images[cur];
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, msc.arraySize};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &bar);
+        if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+            vkDestroyCommandPool(msc.dev, cp, nullptr);
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+        if (vkQueueSubmit(gRt.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS ||
+            vkQueueWaitIdle(gRt.queue) != VK_SUCCESS) {
+            vkDestroyCommandPool(msc.dev, cp, nullptr);
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
+        vkDestroyCommandPool(msc.dev, cp, nullptr);
+        msc.imgInitialized[cur] = true;
+    }
     return XR_SUCCESS;
 }
 
@@ -606,8 +623,15 @@ int main(int argc, char** argv) {
         std::vector<XrSwapchainImageVulkanKHR> imgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
         pfnEnumScImgs(eyeSc[0], ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
         for (uint32_t k = 0; k < ic; k++) {
-            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 0, 0);
-            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 1, 1);
+            uint32_t ai = 0;
+            XrSwapchainImageAcquireInfo acq = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
+            XrSwapchainImageWaitInfo wt = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+            XrSwapchainImageReleaseInfo rel = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+            pfnAcqSc(eyeSc[0], &acq, &ai);
+            pfnWaitSc(eyeSc[0], &wt);
+            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[ai].image, appW, appH, 0, 0);
+            uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[ai].image, appW, appH, 1, 1);
+            pfnRelSc(eyeSc[0], &rel);
         }
     } else {
         for (int e = 0; e < 2; e++) {
@@ -622,7 +646,14 @@ int main(int argc, char** argv) {
             std::vector<XrSwapchainImageVulkanKHR> imgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
             pfnEnumScImgs(eyeSc[e], ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
             for (uint32_t k = 0; k < ic; k++) {
-                uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[k].image, appW, appH, 0, e);
+                uint32_t ai = 0;
+                XrSwapchainImageAcquireInfo acq = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
+                XrSwapchainImageWaitInfo wt = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+                XrSwapchainImageReleaseInfo rel = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+                pfnAcqSc(eyeSc[e], &acq, &ai);
+                pfnWaitSc(eyeSc[e], &wt);
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, imgs[ai].image, appW, appH, 0, e);
+                pfnRelSc(eyeSc[e], &rel);
             }
         }
     }
@@ -767,18 +798,24 @@ int main(int argc, char** argv) {
             pfnEnumScImgs(projSc, 0, &ic, nullptr);
             std::vector<XrSwapchainImageVulkanKHR> pImgs(ic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
             pfnEnumScImgs(projSc, ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader*>(pImgs.data()));
-            for (uint32_t k = 0; k < ic; k++) {
-                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[k].image, appW, appH, 0, 0);
-                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[k].image, appW, appH, 1, 1);
-            }
 
             uint32_t acqIdx = 0;
             XrSwapchainImageAcquireInfo acq = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr};
             XrSwapchainImageWaitInfo wt = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
             XrSwapchainImageReleaseInfo rel = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+
+            // Exercise first-frame no-draw Acquire -> Wait -> Release -> EndFrame before any app GPU upload!
             CONF_CHECK(pfnAcqSc(projSc, &acq, &acqIdx) == XR_SUCCESS);
             CONF_CHECK(pfnWaitSc(projSc, &wt) == XR_SUCCESS);
             CONF_CHECK(pfnRelSc(projSc, &rel) == XR_SUCCESS);
+
+            for (uint32_t k = 0; k < ic; k++) {
+                CONF_CHECK(pfnAcqSc(projSc, &acq, &acqIdx) == XR_SUCCESS);
+                CONF_CHECK(pfnWaitSc(projSc, &wt) == XR_SUCCESS);
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[acqIdx].image, appW, appH, 0, 0);
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, pImgs[acqIdx].image, appW, appH, 1, 1);
+                CONF_CHECK(pfnRelSc(projSc, &rel) == XR_SUCCESS);
+            }
             CONF_CHECK(pfnAcqSc(quadSc, &acq, &acqIdx) == XR_SUCCESS);
             CONF_CHECK(pfnWaitSc(quadSc, &wt) == XR_SUCCESS);
             CONF_CHECK(pfnRelSc(quadSc, &rel) == XR_SUCCESS);
@@ -843,7 +880,10 @@ int main(int argc, char** argv) {
             std::vector<XrSwapchainImageVulkanKHR> aImgs(aic, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
             pfnEnumScImgs(atlasSc, aic, &aic, reinterpret_cast<XrSwapchainImageBaseHeader*>(aImgs.data()));
             for (uint32_t k = 0; k < aic; k++) {
-                uploadTestPattern(vkPhys, vkDev, vkQ, 0, aImgs[k].image, appW * 2u, appH, 0, 0);
+                CONF_CHECK(pfnAcqSc(atlasSc, &acq, &acqIdx) == XR_SUCCESS);
+                CONF_CHECK(pfnWaitSc(atlasSc, &wt) == XR_SUCCESS);
+                uploadTestPattern(vkPhys, vkDev, vkQ, 0, aImgs[acqIdx].image, appW * 2u, appH, 0, 0);
+                CONF_CHECK(pfnRelSc(atlasSc, &rel) == XR_SUCCESS);
             }
             CONF_CHECK(pfnAcqSc(atlasSc, &acq, &acqIdx) == XR_SUCCESS);
             CONF_CHECK(pfnWaitSc(atlasSc, &wt) == XR_SUCCESS);

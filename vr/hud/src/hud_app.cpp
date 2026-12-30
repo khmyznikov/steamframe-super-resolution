@@ -1156,7 +1156,7 @@ void HudApp::setEnabled(bool enable) {
         flatLive_ = offCfg;
     }
     setStatus(StatusLine::Info,
-              enable ? (isFlat ? "Enabling Theater Foveated Rendering\xE2\x80\xA6" : "Enabling VR layer\xE2\x80\xA6")
+              enable ? "Enabling upscale & optimizations\xE2\x80\xA6"
                      : "Restoring stock Launch Options & settings\xE2\x80\xA6");
     HudPaths paths = paths_;
     LiveConfig live = live_;
@@ -3064,12 +3064,12 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     }
     y += rowH + 5;
 
-    // Foveal size (shown when running 2-pass In-Layer or SGSR 2; hidden when 1-Pass Fuse uses SteamVR's lens mesh)
+    // Focus size (shown when running 2-pass In-Layer or SGSR 2; hidden when 1-Pass Fuse uses SteamVR's lens mesh)
     if (!isOnePassPassthru) {
-        rowLabelInfo(ui, "live.roi.info", Rect{r.x + x0, y, lw, rowH}, "Foveal size", "Sharp Eye-Tracked Area Size",
-                     "Controls how wide the sharpest area around your gaze is. Raise it if edges near your peripheral "
-                     "vision look soft; lower it to gain extra FPS.\n---\n"
-                     "Diameter (in render pixels) of the full-quality upscale region in 2-pass and SGSR 2 modes. "
+        rowLabelInfo(ui, "live.roi.info", Rect{r.x + x0, y, lw, rowH}, "Focus size", "Eye-Focus Area Size",
+                     "Controls how wide the sharp focus area around your eyes is. Raise it if edges near the side "
+                     "of your view look soft; lower it to gain extra FPS.\n---\n"
+                     "Diameter (in render pixels) of the full-quality upscale circle in 2-pass and SGSR 2 modes. "
                      "Pixels outside this circle use fast bilinear filtering; hidden when 1-Pass Fuse uses SteamVR's lens mesh.");
         double roi = live_.roi;
         if (slider(ui, "live.roi", Rect{r.x + x0 + lw, y, sw, rowH}, roi, 128, 1536, 4, enabled, rel) || rel) {
@@ -3103,10 +3103,10 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     y += 8;
 
     // Lane 1: Eye track (left) + Eye-track debug (right)
-    rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye track", "Eye-Tracked Foveation",
+    rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye track", "Eye-Tracked Focus",
                  "Keeps maximum sharpness right where your eyes are looking instead of only in the center of the lens.\n---\n"
-                 "Steers the upscaler's high-resolution region and Scene VRS using real-time eye gaze (on by default). "
-                 "When off, the sharp region stays locked to the optical center.");
+                 "Steers the upscaler's sharp focus circle and Scene VRS using real-time eye gaze (on by default). "
+                 "When off, the sharp circle stays locked to the optical center.");
     bool eyeTrackOn = live_.getExtraInt("eyetrack", 0) != 0;
     Rect etSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
     if (toggle(ui, "live.eyetrack", etSw, eyeTrackOn, enabled)) {
@@ -3315,9 +3315,9 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     float innerW = r.w - 2 * x0;
 
     if (g->runtime == GameRuntime::LeptonAndroid) {
-        rowLabelInfo(ui, "game.fdm.info", Rect{r.x + x0, y, lw, optH}, "Foveated shading",
-                     "Eye-Tracked Foveated Shading",
-                     "Renders full detail where your eyes look and lighter detail in peripheral vision to boost FPS "
+        rowLabelInfo(ui, "game.fdm.info", Rect{r.x + x0, y, lw, optH}, "Eye-track shading",
+                     "Eye-Tracked Peripheral Shading",
+                     "Renders full detail where your eyes look and lighter detail toward the edges to boost FPS "
                      "and reduce heat.\n---\n"
                      "Enables eye-tracked hardware Fragment Density Map shading in the Vulkan pipeline. Pairs well "
                      "with 1-Pass Fuse; takes effect on next game launch.");
@@ -3327,7 +3327,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
             setFdm(!fdmOn);
         }
         ui.dl.textIn(ui.font, Rect{fdmSw.right() + 12, y, 280, optH}, kSmall, fdmOn ? t.good : t.dim,
-                     fdmOn ? "Eye-Tracked Foveation ON" : "Off (Full Peripheral Shading)", Align::Left, 0.2f);
+                     fdmOn ? "On (Sharp Where You Look)" : "Off (Full Screen)", Align::Left, 0.2f);
         return;
     }
 
@@ -3627,9 +3627,9 @@ void HudApp::drawFlatTheaterPanel(Ui& ui, const Rect& r) {
     }
 
     y += rowH + rowGap;
-    rowLabelInfo(ui, "flat.fovea.info", Rect{liveCard.x + x0, y, lw, rowH}, "Foveal size",
-                 "Sharp Eye-Tracked Area Size",
-                 "Controls how wide the full-detail circle around your gaze is on the Theater screen. Raise it if "
+    rowLabelInfo(ui, "flat.fovea.info", Rect{liveCard.x + x0, y, lw, rowH}, "Focus size",
+                 "Eye-Focus Area Size",
+                 "Controls how wide the sharp focus area around your eyes is on the Theater screen. Raise it if "
                  "nearby edges look soft; lower it for extra FPS.\n---\n"
                  "Half-angle radius (in degrees from your gaze ray) kept at full 1x1 shading and sharp upscaling "
                  "(13\xC2\xB0 suits most games). Applies instantly.");

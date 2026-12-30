@@ -61,6 +61,8 @@ struct MockRuntimeState {
     uint32_t        recEyeH = 1728;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice         dev = VK_NULL_HANDLE;
+    VkQueue          queue = VK_NULL_HANDLE;
+    uint32_t         qf = 0;
     uint64_t         nextId = 0x77000001ULL;
     bool             sawFbFovExt = false;
     bool             sawMetaEyeExt = false;
@@ -123,7 +125,21 @@ static XrResult XRAPI_CALL rt_xrCreateVulkanDeviceKHR(
     return XR_SUCCESS;
 }
 
-static XrResult XRAPI_CALL rt_xrCreateSession(XrInstance, const XrSessionCreateInfo*, XrSession* session) {
+static XrResult XRAPI_CALL rt_xrCreateSession(XrInstance, const XrSessionCreateInfo* sci, XrSession* session) {
+    if (sci) {
+        const auto* next = reinterpret_cast<const XrBaseInStructure*>(sci->next);
+        while (next) {
+            if (next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
+                const auto* vb = reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(next);
+                gRt.phys = vb->physicalDevice;
+                gRt.dev = vb->device;
+                gRt.qf = vb->queueFamilyIndex;
+                vkGetDeviceQueue(gRt.dev, vb->queueFamilyIndex, vb->queueIndex, &gRt.queue);
+                break;
+            }
+            next = next->next;
+        }
+    }
     *session = reinterpret_cast<XrSession>(0x66000001ULL);
     return XR_SUCCESS;
 }
@@ -166,6 +182,35 @@ static XrResult XRAPI_CALL rt_xrCreateSwapchain(
 
         msc.images.push_back(img);
         msc.mems.push_back(mem);
+    }
+
+    if (gRt.dev != VK_NULL_HANDLE && gRt.queue != VK_NULL_HANDLE &&
+        (ci->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT)) {
+        VkCommandPool cp = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo cpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, gRt.qf};
+        vkCreateCommandPool(gRt.dev, &cpci, nullptr, &cp);
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(gRt.dev, &cbai, &cb);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        vkBeginCommandBuffer(cb, &bi);
+        VkImageMemoryBarrier bars[2] = {};
+        for (size_t i = 0; i < msc.images.size(); i++) {
+            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bars[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bars[i].image = msc.images[i];
+            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, msc.arraySize};
+        }
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(msc.images.size()), bars);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+        vkQueueSubmit(gRt.queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(gRt.queue);
+        vkDestroyCommandPool(gRt.dev, cp, nullptr);
     }
 
     uint64_t id = gRt.nextId++;

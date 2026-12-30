@@ -3403,27 +3403,10 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 }
             }
         }
-
-        // Transition appSwapchain VkImages from UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL so OpenXR spec & mock runtimes agree
-        vkResetCommandBuffer(sd.cmdBuf, 0);
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        vkBeginCommandBuffer(sd.cmdBuf, &bi);
-        VkImageMemoryBarrier initBarriers[kMaxScImages] = {};
-        for (uint32_t i = 0; i < appImgCount; i++) {
-            initBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            initBarriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            initBarriers[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            initBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            initBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            initBarriers[i].image = sc.lowImages[i];
-            initBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, sc.arraySize};
-        }
-        vkCmdPipelineBarrier(sd.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, appImgCount, initBarriers);
-        vkEndCommandBuffer(sd.cmdBuf);
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &sd.cmdBuf, 0, nullptr};
-        vkQueueSubmit(sd.vkQueue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(sd.vkQueue);
+        // Per XR_KHR_vulkan_enable, the OpenXR runtime owns transitioning appSc images to
+        // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL on xrWaitSwapchainImage; do not submit on
+        // sd.vkQueue from xrCreateSwapchain (which violates VkQueue external sync with DXVK
+        // and triggers VK_LAYER_VALVE_rpo's NULL read_uses barrier-elimination crash).
     }
 
     *swapchain = appSc;
@@ -4112,6 +4095,37 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
 #else
     bool active = !isDisabled;
     (void)isEnabled;
+    if (active) {
+        const char* keepRpo = getenv("SF_VR_KEEP_VALVE_RPO");
+        if (!keepRpo || strcmp(keepRpo, "1") != 0) {
+            const char* vkLayers = getenv("VK_INSTANCE_LAYERS");
+            if (vkLayers && strstr(vkLayers, "VK_LAYER_VALVE_rpo") != nullptr) {
+                char cleaned[1024] = {};
+                size_t outLen = 0;
+                const char* p = vkLayers;
+                while (*p) {
+                    while (*p == ':' || *p == ';' || *p == ' ') ++p;
+                    if (!*p) break;
+                    const char* start = p;
+                    while (*p && *p != ':' && *p != ';') ++p;
+                    size_t tokLen = static_cast<size_t>(p - start);
+                    if (!(tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0)) {
+                        if (outLen > 0 && outLen + 1 < sizeof(cleaned)) cleaned[outLen++] = ':';
+                        if (outLen + tokLen < sizeof(cleaned)) {
+                            memcpy(cleaned + outLen, start, tokLen);
+                            outLen += tokLen;
+                        }
+                    }
+                }
+                cleaned[outLen] = '\0';
+                if (outLen == 0) {
+                    unsetenv("VK_INSTANCE_LAYERS");
+                } else {
+                    setenv("VK_INSTANCE_LAYERS", cleaned, 1);
+                }
+            }
+        }
+    }
 #endif
 
     // Append XR_FB_swapchain_update_state + XR_FB_foveation + XR_META_foveation_eye_tracked when active

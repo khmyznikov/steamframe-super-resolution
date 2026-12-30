@@ -494,6 +494,7 @@ int runVr(const Options& o, char** argv) {
                 if (te != ovr::VROverlayError_None)
                     std::fprintf(stderr, "sf_vr_hud: SetOverlayTexture: %s\n", vr.overlayErrorName(te).c_str());
             };
+            app.refreshGames();
             submit(monoMs());  // seed the panel so the first dashboard open is never blank
 
             bool running = true;
@@ -697,7 +698,12 @@ bool parseLiveSpec(const std::string& spec, LiveConfig& c) {
         else if (k == "scale" && parseDouble(v, dv)) c.scale = dv;
         else if (k == "render_px" && parseInt(v, iv)) c.renderPx = static_cast<int>(iv);
         else if (k == "sharpness" && parseDouble(v, dv)) c.sharpness = dv;
-        else return false;
+        else if (k == "compalgo" && (v == "calm" || v == "crisp")) c.setExtra(k, v);
+        else if ((k == "compfuse" || k == "eyetrack" || k == "zerocopy" || k == "scenevrs" ||
+                  k == "affinity" || k == "fdm" || k == "fxaa" || k == "alphass" || k == "msrtss") &&
+                 parseInt(v, iv)) {
+            c.setExtra(k, std::to_string(iv));
+        } else return false;
     }
     return true;
 }
@@ -855,6 +861,19 @@ int main(int argc, char** argv) {
         if (!parseLiveSpec(setLiveSpec, c) || !writeLiveConfigs(o.paths, static_cast<uint32_t>(setLiveAppid), c, &err)) {
             std::fprintf(stderr, "sf_vr_hud: --set-live failed: %s\n", err.empty() ? "bad key" : err.c_str());
             return 2;
+        }
+        if (setLiveAppid > 0 && findProcessByComm("vrcompositor") >= 0) {
+            importCompositorEnvironment(nullptr);
+            OpenVrRuntime vr;
+            std::string vrErr;
+            if (vr.load(o.openvrLib, vrErr) && vr.init(ovr::VRApplication_Background, vrErr)) {
+                bool usesFuse = (c.getExtraInt("compfuse", 0) != 0) ||
+                                (c.mode == "passthru" || c.mode == "passthru_split");
+                std::string ignored;
+                vr.setAppInt(static_cast<uint32_t>(setLiveAppid), "sharpeningOverride",
+                             usesFuse ? kValveSharpeningForceOn : kValveSharpeningForceOff, ignored);
+                vr.shutdown();
+            }
         }
         std::printf("%s", formatLiveIni(c).c_str());
         return 0;

@@ -311,6 +311,38 @@ void HudApp::refreshGames() {
                     if (dbDirty) persistDb.save(nullptr);
                 }
             }
+            // Automatically migrate already-enabled HostProton OpenXR profiles that predate
+            // `STEAM_LAUNCH_WRAPPER_RPO=0` so launching directly from Steam Library never loads
+            // Valve's `VK_LAYER_VALVE_rpo` (`eliminate_dxvk_attachment_barriers` NULL read_uses crash).
+            {
+                ProfilesDb migDb(paths.profilesJson());
+                migDb.load();
+                bool migDirty = false;
+                for (GameInfo& g : found) {
+                    if (!g.enabled || g.runtime != GameRuntime::HostProton) continue;
+                    if (g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos) continue;
+                    if (g.launchOptions.find("STEAM_LAUNCH_WRAPPER_RPO=") != std::string::npos) continue;
+                    std::string migrated = g.launchOptions;
+                    const std::string anchor = "DISABLE_VULKAN_FDM_INJECTION_LAYER=1";
+                    size_t pos = migrated.find(anchor);
+                    if (pos != std::string::npos) {
+                        migrated.insert(pos + anchor.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
+                    } else {
+                        const std::string oxrTok = "SF_VR_ENABLE_OPENXR=1";
+                        pos = migrated.find(oxrTok);
+                        if (pos != std::string::npos) {
+                            migrated.insert(pos + oxrTok.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
+                        }
+                    }
+                    std::string verified, migErr;
+                    if (migrated != g.launchOptions && lo->set(g.appid, migrated, verified, migErr)) {
+                        migDb.recordEnabled(g.appid, g.launchOptions, migrated);
+                        g.launchOptions = migrated;
+                        migDirty = true;
+                    }
+                }
+                if (migDirty) migDb.save(nullptr);
+            }
             std::map<uint32_t, uint64_t> cefLastPlayed;
             std::string lpErr;
             if (lo->getLastPlayedBatch(ids, cefLastPlayed, lpErr)) {
@@ -324,6 +356,7 @@ void HudApp::refreshGames() {
             sortLibraryGames(found);
         }
         postResult([this, found, cefErr] {
+            db_.load();
             games_ = found;
             discovering_ = false;
             discoveredOnce_ = true;

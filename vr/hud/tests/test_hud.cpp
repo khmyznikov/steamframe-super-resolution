@@ -301,7 +301,7 @@ static void testLaunchOptionsAndProfiles() {
                          "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_1079800.ini "
                          "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
     CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
-             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
@@ -2978,17 +2978,42 @@ static void testVrSceneVrsStagingAndUi() {
     std::string stockRep;
     CHECK(verifyAppStockState(p, 629730, stockRep));
 
-    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` and restores stock cleanly
+    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` + `STEAM_LAUNCH_WRAPPER_RPO=0` and restores stock cleanly
     app.selectApp(1592190);
     app.setEnabled(true);
     app.waitJobs();
     app.setSceneVrs(2);
     app.waitJobs();
     CHECK(lo.opts[1592190].find("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
     app.setEnabled(false);
     app.waitJobs();
     CHECK_EQ(lo.opts[1592190], std::string("%command%"));
     CHECK(verifyAppStockState(p, 1592190, stockRep));
+
+    // 3. Legacy already-enabled HostProton profile lacking `STEAM_LAUNCH_WRAPPER_RPO=0` is automatically migrated
+    //    in-place on `refreshGames()` while preserving original stock LaunchOptions for 100% stock restoration!
+    {
+        ProfilesDb seedDb(p.profilesJson());
+        seedDb.load();
+        const std::string legacyLo =
+            "SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
+            "SF_VR_DAEMON_SOCK=" + p.sockHost() + " SF_VR_LIVE_FILE=" + p.liveHost(1592190) +
+            " SF_VR_TELEMETRY_FILE=" + p.telemetryHost(1592190) + " taskset -c 2-7 %command% -fpfc";
+        seedDb.recordEnabled(1592190, "%command% -fpfc", legacyLo);
+        CHECK(seedDb.save(nullptr));
+        lo.opts[1592190] = legacyLo;
+
+        app.refreshGames();
+        app.waitJobs();
+        CHECK(lo.opts[1592190].find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
+        CHECK(lo.opts[1592190].find("%command% -fpfc") != std::string::npos);
+
+        app.selectApp(1592190);
+        app.setEnabled(false);
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1592190], std::string("%command% -fpfc"));
+    }
 }
 
 int main() {

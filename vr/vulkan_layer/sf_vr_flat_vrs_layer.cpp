@@ -518,6 +518,7 @@ struct PipeMeta {
 struct CmdPoolMeta {
     VkCommandPool pool = VK_NULL_HANDLE;
     bool          graphicsCapable = true;
+    uint16_t      headCbPlus1 = 0u;
 };
 
 struct CmdBufMeta {
@@ -525,6 +526,9 @@ struct CmdBufMeta {
     void*           key = nullptr;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkCommandPool   pool = VK_NULL_HANDLE;
+    uint16_t        poolSlotPlus1 = 0u;
+    uint16_t        prevInPoolPlus1 = 0u;
+    uint16_t        nextInPoolPlus1 = 0u;
     bool            isPrimary = false;
     bool            recording = false;
     bool            oneTimeSubmit = false;
@@ -617,12 +621,14 @@ struct SharedExtentRate {
 
 struct UploadRingSlot {
     bool            inFlight = false;
+    bool            reserved = false;
     bool            hostCoherent = true;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence         fence = VK_NULL_HANDLE;
     VkBuffer        buf = VK_NULL_HANDLE;
     VkDeviceMemory  mem = VK_NULL_HANDLE;
     uint8_t*        mapped = nullptr;
+    uint8_t*        cpuScratch = nullptr;
     VkDeviceSize    capacity = 0u;
 };
 
@@ -681,6 +687,7 @@ struct DeviceSlot {
 
     VkCommandPool         uploadPool = VK_NULL_HANDLE;
     uint32_t              nextUploadSlot = 0u;
+    uint64_t              uploadingExtentMask = 0ULL;
     UploadRingSlot        uploadSlots[kNumUploadSlots]{};
     SharedExtentRate      sharedExtents[kMaxSharedExtents]{};
 
@@ -748,10 +755,10 @@ struct DeviceSlot {
     float                 lastGazeAgeMs = 0.0f;
     char                  statusReason[48] = "init";
 
-    // Intra-frame CPU VRS tile map cache (eliminates redundant map rebuilds across D3D12 multi-CB frames)
-    CpuMapCacheKey        cpuCacheKey{};
-    SfFlatVrsMapStats     cpuCacheStats{};
-    uint8_t               cpuTileCache[kCpuCacheMaxTiles]{};
+    // 2-way CPU VRS tile map cache (eliminates redundant map rebuilds & stereo Left/Right eye cache thrash)
+    CpuMapCacheKey        cpuCacheKeys[2]{};
+    SfFlatVrsMapStats     cpuCacheStats[2]{};
+    uint8_t               cpuTileCaches[2][kCpuCacheMaxTiles]{};
 
     ImageMeta             images[kMaxImages]{};
     uint32_t              imageLiveCount = 0u;
@@ -766,6 +773,7 @@ struct DeviceSlot {
     CmdPoolMeta           pools[kMaxCmdPools]{};
     CmdBufMeta            cbs[kMaxCmdBuffers]{};
     uint32_t              cbLiveCount = 0u;
+    bool                  hasUnpooledCbs = false;
     FlatRateResource      resources[kMaxRateResources]{};
 
     PFN_vkGetDeviceProcAddr         gdpa = nullptr;
@@ -1261,24 +1269,72 @@ static CmdBufMeta* findCmdBufLocked(DeviceSlot& d, VkCommandBuffer cb) {
     return nullptr;
 }
 
-static void upsertCmdBufLocked(DeviceSlot& d, const CmdBufMeta& val) {
+static void linkCbToPoolLocked(DeviceSlot& d, uint32_t cbIdx, uint32_t poolIdx) {
+    if (cbIdx >= kMaxCmdBuffers || poolIdx >= kMaxCmdPools) return;
+    CmdBufMeta& cb = d.cbs[cbIdx];
+    CmdPoolMeta& pm = d.pools[poolIdx];
+    cb.poolSlotPlus1 = static_cast<uint16_t>(poolIdx + 1u);
+    cb.prevInPoolPlus1 = 0u;
+    cb.nextInPoolPlus1 = pm.headCbPlus1;
+    if (pm.headCbPlus1 > 0u && static_cast<uint32_t>(pm.headCbPlus1 - 1u) < kMaxCmdBuffers) {
+        d.cbs[pm.headCbPlus1 - 1u].prevInPoolPlus1 = static_cast<uint16_t>(cbIdx + 1u);
+    }
+    pm.headCbPlus1 = static_cast<uint16_t>(cbIdx + 1u);
+}
+
+static void unlinkCbFromPoolLocked(DeviceSlot& d, uint32_t cbIdx) {
+    if (cbIdx >= kMaxCmdBuffers) return;
+    CmdBufMeta& cb = d.cbs[cbIdx];
+    if (cb.poolSlotPlus1 == 0u) return;
+    const uint32_t poolIdx = static_cast<uint32_t>(cb.poolSlotPlus1 - 1u);
+    if (cb.prevInPoolPlus1 > 0u && static_cast<uint32_t>(cb.prevInPoolPlus1 - 1u) < kMaxCmdBuffers) {
+        d.cbs[cb.prevInPoolPlus1 - 1u].nextInPoolPlus1 = cb.nextInPoolPlus1;
+    } else if (poolIdx < kMaxCmdPools && d.pools[poolIdx].headCbPlus1 == static_cast<uint16_t>(cbIdx + 1u)) {
+        d.pools[poolIdx].headCbPlus1 = cb.nextInPoolPlus1;
+    }
+    if (cb.nextInPoolPlus1 > 0u && static_cast<uint32_t>(cb.nextInPoolPlus1 - 1u) < kMaxCmdBuffers) {
+        d.cbs[cb.nextInPoolPlus1 - 1u].prevInPoolPlus1 = cb.prevInPoolPlus1;
+    }
+    cb.poolSlotPlus1 = 0u;
+    cb.prevInPoolPlus1 = 0u;
+    cb.nextInPoolPlus1 = 0u;
+}
+
+static void upsertCmdBufLocked(DeviceSlot& d, const CmdBufMeta& val, int32_t poolSlotIdx) {
     if (val.hkey == 0ULL || val.hkey == kTombstoneU64) return;
     const uint32_t mask = kMaxCmdBuffers - 1u;
     uint32_t idx = hashHandle64(val.hkey, mask);
     int32_t firstTomb = -1;
+    uint32_t placedIdx = UINT32_MAX;
     for (uint32_t step = 0u; step < kMaxCmdBuffers; ++step) {
         CmdBufMeta& e = d.cbs[idx];
-        if (e.hkey == val.hkey) { e = val; return; }
+        if (e.hkey == val.hkey) {
+            unlinkCbFromPoolLocked(d, idx);
+            e = val;
+            placedIdx = idx;
+            break;
+        }
         if (e.hkey == kTombstoneU64 && firstTomb < 0) firstTomb = static_cast<int32_t>(idx);
         if (e.hkey == 0ULL) {
             uint32_t dst = (firstTomb >= 0) ? static_cast<uint32_t>(firstTomb) : idx;
             if (firstTomb < 0) d.cbLiveCount++;
             d.cbs[dst] = val;
-            return;
+            placedIdx = dst;
+            break;
         }
         idx = (idx + 1u) & mask;
     }
-    if (firstTomb >= 0) d.cbs[firstTomb] = val;
+    if (placedIdx == UINT32_MAX && firstTomb >= 0) {
+        d.cbs[firstTomb] = val;
+        placedIdx = static_cast<uint32_t>(firstTomb);
+    }
+    if (placedIdx < kMaxCmdBuffers) {
+        if (poolSlotIdx >= 0 && static_cast<uint32_t>(poolSlotIdx) < kMaxCmdPools) {
+            linkCbToPoolLocked(d, placedIdx, static_cast<uint32_t>(poolSlotIdx));
+        } else {
+            d.hasUnpooledCbs = true;
+        }
+    }
 }
 
 static uint32_t findMemoryType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t typeBits, VkMemoryPropertyFlags req) {
@@ -1328,6 +1384,10 @@ static void destroyUploadSlotBufferLocked(DeviceSlot& d, UploadRingSlot& us) {
     if (us.mapped && d.UnmapMemory) d.UnmapMemory(d.device, us.mem);
     if (us.buf && d.DestroyBuffer) d.DestroyBuffer(d.device, us.buf, nullptr);
     if (us.mem && d.FreeMemory) d.FreeMemory(d.device, us.mem, nullptr);
+    if (us.cpuScratch) {
+        free(us.cpuScratch);
+        us.cpuScratch = nullptr;
+    }
     us.buf = VK_NULL_HANDLE;
     us.mem = VK_NULL_HANDLE;
     us.mapped = nullptr;
@@ -1362,8 +1422,8 @@ static int32_t acquireSharedExtentLocked(
         if (!se.allocated && freeIdx < 0) freeIdx = static_cast<int32_t>(i);
     }
     if (freeIdx < 0) {
-        // Evict the oldest unreferenced (`fbRefCount == 0`) slot that is not referenced by any currently recording CB
-        uint64_t activeRecordMask = 0ULL;
+        // Evict the oldest unreferenced (`fbRefCount == 0`) slot that is not referenced by any currently recording CB or off-lock upload
+        uint64_t activeRecordMask = d.uploadingExtentMask;
         for (uint32_t ci = 0u; ci < kMaxCmdBuffers; ++ci) {
             const CmdBufMeta& cbm = d.cbs[ci];
             if (cbm.hkey != 0ULL && cbm.hkey != kTombstoneU64 && cbm.recording) {
@@ -1460,8 +1520,15 @@ static int32_t acquireSharedExtentLocked(
 }
 
 static bool ensureUploadSlotCapacityLocked(DeviceSlot& d, UploadRingSlot& us, VkDeviceSize minBytes) {
+    if (!us.cpuScratch) {
+        us.cpuScratch = static_cast<uint8_t*>(malloc(kCpuCacheMaxTiles));
+        if (!us.cpuScratch) return false;
+    }
     if (us.buf != VK_NULL_HANDLE && us.mapped != nullptr && us.capacity >= minBytes) return true;
+    uint8_t* keepScratch = us.cpuScratch;
+    us.cpuScratch = nullptr;
     destroyUploadSlotBufferLocked(d, us);
+    us.cpuScratch = keepScratch;
     VkDeviceSize atom = d.nonCoherentAtomSize > 0u ? d.nonCoherentAtomSize : 64u;
     VkDeviceSize target = minBytes < kCpuCacheMaxTiles ? kCpuCacheMaxTiles : minBytes;
     VkDeviceSize allocSz = ((target + atom - 1u) / atom) * atom;
@@ -3873,7 +3940,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(
             d->swapchainH = h;
             d->swapchainFormat = pCreateInfo->imageFormat;
             d->swapchainGen++;
-            d->cpuCacheKey.valid = false;
+            d->cpuCacheKeys[0].valid = false;
+            d->cpuCacheKeys[1].valid = false;
             d->lastSwapchain = *pSwapchain;
             d->swapchainImgCount = 0u;
             bool canColorAttach = ((useSci->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) && d->CreateImageView;
@@ -4346,7 +4414,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateCommandPool(
                        ((d->graphicsQueueMask & (1ULL << pCreateInfo->queueFamilyIndex)) != 0ULL);
             for (uint32_t i = 0; i < kMaxCmdPools; ++i) {
                 if (d->pools[i].pool == VK_NULL_HANDLE || d->pools[i].pool == *pCommandPool) {
-                    d->pools[i] = {*pCommandPool, gfx};
+                    uint16_t keepHead = (d->pools[i].pool == *pCommandPool) ? d->pools[i].headCbPlus1 : 0u;
+                    d->pools[i] = {*pCommandPool, gfx, keepHead};
                     break;
                 }
             }
@@ -4364,10 +4433,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_ResetCommandPool(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->ResetCommandPool;
-            for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-                if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
-                    releaseCmdBufResourceLocked(*d, d->cbs[i]);
-                    d->cbs[i].recording = false;
+            int32_t poolIdx = -1;
+            for (uint32_t p = 0; p < kMaxCmdPools; ++p) {
+                if (d->pools[p].pool == commandPool) { poolIdx = static_cast<int32_t>(p); break; }
+            }
+            if (poolIdx >= 0) {
+                uint16_t curPlus1 = d->pools[poolIdx].headCbPlus1;
+                uint32_t guard = 0u;
+                while (curPlus1 > 0u && guard++ < kMaxCmdBuffers) {
+                    uint32_t ci = static_cast<uint32_t>(curPlus1 - 1u);
+                    if (ci >= kMaxCmdBuffers) break;
+                    curPlus1 = d->cbs[ci].nextInPoolPlus1;
+                    releaseCmdBufResourceLocked(*d, d->cbs[ci]);
+                    d->cbs[ci].recording = false;
+                }
+            } else if (d->hasUnpooledCbs) {
+                for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
+                    if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
+                        releaseCmdBufResourceLocked(*d, d->cbs[i]);
+                        d->cbs[i].recording = false;
+                    }
                 }
             }
         }
@@ -4384,15 +4469,30 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyCommandPool(
         DeviceSlot* d = findDeviceLocked(device);
         if (d) {
             pfn = d->DestroyCommandPool;
-            for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
-                if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
-                    releaseCmdBufResourceLocked(*d, d->cbs[i]);
-                    d->cbs[i] = CmdBufMeta{};
-                    d->cbs[i].hkey = kTombstoneU64;
-                }
+            int32_t poolIdx = -1;
+            for (uint32_t p = 0; p < kMaxCmdPools; ++p) {
+                if (d->pools[p].pool == commandPool) { poolIdx = static_cast<int32_t>(p); break; }
             }
-            for (uint32_t i = 0; i < kMaxCmdPools; ++i) {
-                if (d->pools[i].pool == commandPool) d->pools[i] = CmdPoolMeta{};
+            if (poolIdx >= 0) {
+                uint16_t curPlus1 = d->pools[poolIdx].headCbPlus1;
+                uint32_t guard = 0u;
+                while (curPlus1 > 0u && guard++ < kMaxCmdBuffers) {
+                    uint32_t ci = static_cast<uint32_t>(curPlus1 - 1u);
+                    if (ci >= kMaxCmdBuffers) break;
+                    curPlus1 = d->cbs[ci].nextInPoolPlus1;
+                    releaseCmdBufResourceLocked(*d, d->cbs[ci]);
+                    d->cbs[ci] = CmdBufMeta{};
+                    d->cbs[ci].hkey = kTombstoneU64;
+                }
+                d->pools[poolIdx] = CmdPoolMeta{};
+            } else if (d->hasUnpooledCbs) {
+                for (uint32_t i = 0; i < kMaxCmdBuffers; ++i) {
+                    if (d->cbs[i].hkey != 0ULL && d->cbs[i].hkey != kTombstoneU64 && d->cbs[i].pool == commandPool) {
+                        releaseCmdBufResourceLocked(*d, d->cbs[i]);
+                        d->cbs[i] = CmdBufMeta{};
+                        d->cbs[i].hkey = kTombstoneU64;
+                    }
+                }
             }
         }
     }
@@ -4415,9 +4515,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_AllocateCommandBuffers(
         DeviceSlot* d = findDeviceLocked(device);
         if (d && d->allowedProcess) {
             bool gfx = true;
+            int32_t poolSlotIdx = -1;
             for (uint32_t p = 0; p < kMaxCmdPools; ++p) {
                 if (d->pools[p].pool == pAllocateInfo->commandPool) {
                     gfx = d->pools[p].graphicsCapable;
+                    poolSlotIdx = static_cast<int32_t>(p);
                     break;
                 }
             }
@@ -4430,7 +4532,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_AllocateCommandBuffers(
                 m.cb = cb;
                 m.pool = pAllocateInfo->commandPool;
                 m.isPrimary = isPrim;
-                upsertCmdBufLocked(*d, m);
+                upsertCmdBufLocked(*d, m, poolSlotIdx);
             }
         }
     }
@@ -4450,6 +4552,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_FreeCommandBuffers(
                 for (uint32_t c = 0; c < commandBufferCount; ++c) {
                     CmdBufMeta* cbm = findCmdBufLocked(*d, pCommandBuffers[c]);
                     if (cbm) {
+                        uint32_t cbIdx = static_cast<uint32_t>(cbm - d->cbs);
+                        unlinkCbFromPoolLocked(*d, cbIdx);
                         releaseCmdBufResourceLocked(*d, *cbm);
                         *cbm = CmdBufMeta{};
                         cbm->hkey = kTombstoneU64;
@@ -5831,18 +5935,9 @@ static void populateOneRateResource(
         bool cacheHit = false;
         if (totalTiles <= kCpuCacheMaxTiles) {
             LockGuard lk(gLock);
-            if (d.cpuCacheKey.valid &&
-                d.cpuCacheKey.gazeSeq == ck.gazeSeq &&
-                d.cpuCacheKey.mode == ck.mode &&
-                d.cpuCacheKey.maxFrag == ck.maxFrag &&
-                d.cpuCacheKey.allow4x4 == ck.allow4x4 &&
-                d.cpuCacheKey.enabled == ck.enabled &&
-                d.cpuCacheKey.renderW == ck.renderW &&
-                d.cpuCacheKey.renderH == ck.renderH &&
-                d.cpuCacheKey.cosFovBits == ck.cosFovBits &&
-                d.cpuCacheKey.cosMidBits == ck.cosMidBits) {
-                memcpy(vrsDst, d.cpuTileCache, totalTiles);
-                stats = d.cpuCacheStats;
+            if (cpuCacheKeyEquals(d.cpuCacheKeys[0], ck)) {
+                memcpy(vrsDst, d.cpuTileCaches[0], totalTiles);
+                stats = d.cpuCacheStats[0];
                 cacheHit = true;
             }
         }
@@ -5866,9 +5961,9 @@ static void populateOneRateResource(
             }
             if (totalTiles <= kCpuCacheMaxTiles) {
                 LockGuard lk(gLock);
-                memcpy(d.cpuTileCache, vrsDst, totalTiles);
-                d.cpuCacheStats = stats;
-                d.cpuCacheKey = ck;
+                memcpy(d.cpuTileCaches[0], vrsDst, totalTiles);
+                d.cpuCacheStats[0] = stats;
+                d.cpuCacheKeys[0] = ck;
             }
         }
     }
@@ -6026,8 +6121,13 @@ static void maybeUploadSharedExtents(
     VkDeviceMemory upMem = VK_NULL_HANDLE;
     VkDeviceSize upCap = 0u;
     uint8_t* upMapped = nullptr;
+    uint8_t* upScratch = nullptr;
     bool upCoherent = true;
     int32_t uSlot = -1;
+    uint64_t dirtyExtentBits = 0ULL;
+    VkDevice waitDev = VK_NULL_HANDLE;
+    VkFence waitFenceOffLock = VK_NULL_HANDLE;
+    PFN_vkWaitForFences pfnWaitFence = nullptr;
     PFN_vkBeginCommandBuffer pfnBegin = nullptr;
     PFN_vkEndCommandBuffer pfnEnd = nullptr;
     PFN_vkCmdPipelineBarrier pfnBar = nullptr;
@@ -6088,6 +6188,7 @@ static void maybeUploadSharedExtents(
             }
 
             DirtyExt& de = dirty[dirtyCount++];
+            dirtyExtentBits |= (1ULL << e);
             if (!isNeutralOnly) ++activeDirtyCount;
             de.eIdx = e;
             de.image = se.image;
@@ -6111,7 +6212,7 @@ static void maybeUploadSharedExtents(
         // Harvest completed upload ring fences
         for (uint32_t ui = 0; ui < kNumUploadSlots; ++ui) {
             UploadRingSlot& us = d.uploadSlots[ui];
-            if (us.inFlight && us.fence != VK_NULL_HANDLE &&
+            if (us.inFlight && !us.reserved && us.fence != VK_NULL_HANDLE &&
                 d.GetFenceStatus(d.device, us.fence) == VK_SUCCESS) {
                 d.ResetFences(d.device, 1u, &us.fence);
                 us.inFlight = false;
@@ -6119,35 +6220,77 @@ static void maybeUploadSharedExtents(
         }
         for (uint32_t i = 0; i < kNumUploadSlots; ++i) {
             uint32_t cand = (d.nextUploadSlot + i) & (kNumUploadSlots - 1u);
-            if (!d.uploadSlots[cand].inFlight) {
+            if (!d.uploadSlots[cand].inFlight && !d.uploadSlots[cand].reserved) {
                 uSlot = static_cast<int32_t>(cand);
+                d.uploadSlots[cand].reserved = true;
                 d.nextUploadSlot = cand + 1u;
                 break;
             }
         }
         if (uSlot < 0) {
-            // All 16 upload slots simultaneously in flight -> wait briefly on oldest slot so no upload is ever dropped!
-            uint32_t oldest = d.nextUploadSlot & (kNumUploadSlots - 1u);
-            VkFence waitF = d.uploadSlots[oldest].fence;
-            d.nextUploadSlot = oldest + 1u;
-            if (waitF != VK_NULL_HANDLE && d.WaitForFences) {
-                if (d.WaitForFences(d.device, 1u, &waitF, VK_TRUE, 50000000ULL) == VK_SUCCESS) {
-                    d.ResetFences(d.device, 1u, &waitF);
-                    d.uploadSlots[oldest].inFlight = false;
-                    uSlot = static_cast<int32_t>(oldest);
+            // All 16 upload slots busy -> reserve oldest unreserved in-flight slot and wait OFF-LOCK!
+            for (uint32_t i = 0; i < kNumUploadSlots; ++i) {
+                uint32_t cand = (d.nextUploadSlot + i) & (kNumUploadSlots - 1u);
+                if (!d.uploadSlots[cand].reserved && d.uploadSlots[cand].fence != VK_NULL_HANDLE && d.WaitForFences) {
+                    uSlot = static_cast<int32_t>(cand);
+                    d.uploadSlots[cand].reserved = true;
+                    d.nextUploadSlot = cand + 1u;
+                    waitDev = d.device;
+                    waitFenceOffLock = d.uploadSlots[cand].fence;
+                    pfnWaitFence = d.WaitForFences;
+                    break;
                 }
             }
         }
         if (uSlot < 0) return;
+        d.uploadingExtentMask |= dirtyExtentBits;
+        if (waitFenceOffLock == VK_NULL_HANDLE) {
+            UploadRingSlot& us = d.uploadSlots[uSlot];
+            if (!ensureUploadSlotCapacityLocked(d, us, totalBytes)) {
+                us.reserved = false;
+                d.uploadingExtentMask &= ~dirtyExtentBits;
+                return;
+            }
+            upCb = us.cb;
+            upFence = us.fence;
+            upBuf = us.buf;
+            upMem = us.mem;
+            upCap = us.capacity;
+            upMapped = us.mapped;
+            upScratch = us.cpuScratch;
+            upCoherent = us.hostCoherent;
+            pfnBegin = d.BeginCommandBuffer;
+            pfnEnd = d.EndCommandBuffer;
+            pfnBar = d.CmdPipelineBarrier;
+            pfnCopy = d.CmdCopyBufferToImage;
+            pfnSubmit = d.QueueSubmit;
+            pfnFlush = d.FlushMappedMemoryRanges;
+        }
+    }
 
+    if (waitFenceOffLock != VK_NULL_HANDLE) {
+        VkResult wr = pfnWaitFence(waitDev, 1u, &waitFenceOffLock, VK_TRUE, 50000000ULL);
+        LockGuard lk(gLock);
         UploadRingSlot& us = d.uploadSlots[uSlot];
-        if (!ensureUploadSlotCapacityLocked(d, us, totalBytes)) return;
+        if (wr != VK_SUCCESS) {
+            us.reserved = false;
+            d.uploadingExtentMask &= ~dirtyExtentBits;
+            return;
+        }
+        d.ResetFences(d.device, 1u, &waitFenceOffLock);
+        us.inFlight = false;
+        if (!ensureUploadSlotCapacityLocked(d, us, totalBytes)) {
+            us.reserved = false;
+            d.uploadingExtentMask &= ~dirtyExtentBits;
+            return;
+        }
         upCb = us.cb;
         upFence = us.fence;
         upBuf = us.buf;
         upMem = us.mem;
         upCap = us.capacity;
         upMapped = us.mapped;
+        upScratch = us.cpuScratch;
         upCoherent = us.hostCoherent;
         pfnBegin = d.BeginCommandBuffer;
         pfnEnd = d.EndCommandBuffer;
@@ -6157,7 +6300,14 @@ static void maybeUploadSharedExtents(
         pfnFlush = d.FlushMappedMemoryRanges;
     }
 
+    auto abortUploadSlot = [&]() {
+        LockGuard lk(gLock);
+        d.uploadSlots[uSlot].reserved = false;
+        d.uploadingExtentMask &= ~dirtyExtentBits;
+    };
+
     if (!upCb || !upFence || !upBuf || !upMapped || !pfnBegin || !pfnEnd || !pfnBar || !pfnCopy || !pfnSubmit) {
+        abortUploadSlot();
         return;
     }
 
@@ -6173,12 +6323,13 @@ static void maybeUploadSharedExtents(
             continue;
         }
         SfFlatVrsMapStats st{};
+        const uint32_t cacheWay = de.key.eyeSlot & 1u;
         bool hit = false;
         if (totalTiles <= kCpuCacheMaxTiles) {
             LockGuard lk(gLock);
-            if (cpuCacheKeyEquals(d.cpuCacheKey, de.key)) {
-                memcpy(dst, d.cpuTileCache, totalTiles);
-                st = d.cpuCacheStats;
+            if (cpuCacheKeyEquals(d.cpuCacheKeys[cacheWay], de.key)) {
+                memcpy(dst, d.cpuTileCaches[cacheWay], totalTiles);
+                st = d.cpuCacheStats[cacheWay];
                 hit = true;
             }
         }
@@ -6225,13 +6376,14 @@ static void maybeUploadSharedExtents(
                     sfFlatVrsFillCoarse(targetBuf, totalTiles, deMaxFrag, deAllow4x4, &st);
                 }
             };
-            // Generate directly into L1-cached `d.cpuTileCache` when <= 64 KB (0 stack pressure, 0 WC readbacks!)
-            if (totalTiles <= kCpuCacheMaxTiles) {
+            // Generate completely OFF-LOCK into reserved WB L1 scratch, then publish to 2-way cache briefly
+            if (totalTiles <= kCpuCacheMaxTiles && upScratch != nullptr) {
+                genInto(upScratch);
+                memcpy(dst, upScratch, totalTiles);
                 LockGuard lk(gLock);
-                genInto(d.cpuTileCache);
-                d.cpuCacheStats = st;
-                d.cpuCacheKey = de.key;
-                memcpy(dst, d.cpuTileCache, totalTiles);
+                memcpy(d.cpuTileCaches[cacheWay], upScratch, totalTiles);
+                d.cpuCacheStats[cacheWay] = st;
+                d.cpuCacheKeys[cacheWay] = de.key;
             } else {
                 genInto(dst);
             }
@@ -6246,7 +6398,7 @@ static void maybeUploadSharedExtents(
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    if (pfnBegin(upCb, &bi) != VK_SUCCESS) return;
+    if (pfnBegin(upCb, &bi) != VK_SUCCESS) { abortUploadSlot(); return; }
 
     VkMemoryBarrier hostToXfer{};
     hostToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6303,13 +6455,15 @@ static void maybeUploadSharedExtents(
            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
            0u, 0u, nullptr, 0u, nullptr, dirtyCount, toFsr);
 
-    if (pfnEnd(upCb) != VK_SUCCESS) return;
+    if (pfnEnd(upCb) != VK_SUCCESS) { abortUploadSlot(); return; }
 
     VkSubmitInfo siUp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &upCb, 0u, nullptr};
-    if (pfnSubmit(queue, 1u, &siUp, upFence) != VK_SUCCESS) return;
+    if (pfnSubmit(queue, 1u, &siUp, upFence) != VK_SUCCESS) { abortUploadSlot(); return; }
 
     LockGuard lk(gLock);
     d.uploadSlots[uSlot].inFlight = true;
+    d.uploadSlots[uSlot].reserved = false;
+    d.uploadingExtentMask &= ~dirtyExtentBits;
     for (uint32_t di = 0; di < dirtyCount; ++di) {
         SharedExtentRate& se = d.sharedExtents[dirty[di].eIdx];
         if (se.allocated) {

@@ -124,7 +124,6 @@ int indexOf(const T (&arr)[N], const T& v) {
 
 const std::vector<std::string> kModeOptsOpenVr{"SGSR 1", "Crisp", "bRCAS", "SGSR 2"};
 const std::vector<std::string> kModeOptsOpenXr{"SGSR 1", "Crisp", "bRCAS"};
-const std::vector<std::string> kAbOpts{"Off", "Split"};
 const std::vector<std::string> kHzOpts{"72", "80", "90", "120 Hz"};
 
 std::string baseMode(const std::string& mode) {
@@ -981,6 +980,7 @@ void HudApp::syncValveSharpeningForApp(ProfilesDb& db, uint32_t appid, const Liv
 void HudApp::setLive(const LiveConfig& c, bool final) {
     if (!requireUpscalerEnabled()) return;
     LiveConfig n = c;
+    if (modeIsSplit(n.mode)) n.mode = baseMode(n.mode);
     n.roi = clampRoi(n.roi);
     n.sharpness = clampSharpness(n.sharpness);
     n.hud = n.hud ? 1 : 0;
@@ -2973,7 +2973,7 @@ float HudApp::liveCardHeight() const {
     if (!advanced_) return h + 10.0f;
     h += 18.0f;                          // Divider
     if (!inlineMode) h += 52.0f;         // Mode row (inside Advanced when Curated Presets are present)
-    h += 52.0f;                          // A/B compare + Split HUD row
+    h += 50.0f;                          // Foveal HUD gaze-circle debug row
     h += 50.0f;                          // Eye Track (+ Source Gaze AlphaSS) row
     if (isOpenVr) h += 50.0f;            // Zero-Copy (OpenVR) row (1-Pass Fuse lives next to Display res!)
     h += 30.0f;                          // Summary caption footer
@@ -3026,7 +3026,6 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
     bool inlineMode = (selected_ != 0 && curatedPresetsForApp(selected_).empty());
     std::string algo = effectiveAlgoForLive(live_, isOpenVr);
-    bool split = modeIsSplit(live_.mode);
     bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
 
     auto drawModeRow = [&](float rowY) {
@@ -3051,15 +3050,15 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
                 c.setExtra("compalgo", "calm");
             }
             if (nb == "fgpu") {
-                c.mode = split ? "fgpu_split" : "fgpu";
+                c.mode = "fgpu";
                 c.setExtra("compfuse", "0");
             } else if (nb == "sgsr2") {
-                c.mode = split ? "sgsr2_split" : "sgsr2";
-            } else if (compFuseOn && !split) {
+                c.mode = "sgsr2";
+            } else if (compFuseOn) {
                 c.mode = "passthru";
                 c.setExtra("compfuse", "1");
             } else {
-                c.mode = split ? nb + "_split" : nb;
+                c.mode = nb;
             }
             setLive(c, true);
         }
@@ -3110,44 +3109,21 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
         drawModeRow(y);
         y += rowH + 8;
     }
-    if (!isOnePassPassthru) {
-        rowLabelInfo(ui, "live.ab.info", Rect{r.x + x0, y, lw, rowH}, "A/B compare", "A/B Split Screen",
-                     "Splits each eye vertically so you can compare bRCAS on the left half against your active "
-                     "upscaler on the right half in real time.");
-        int abIdx = !split ? 0 : 1;
-        int na = segmented(ui, "live.ab", Rect{r.x + x0 + lw, y + 2, 240, rowH - 4}, kAbOpts, abIdx, enabled);
-        if (na >= 0) {
-            LiveConfig c = live_;
-            std::string b = (algo == "sgsr1" || algo == "crisp" || algo == "fgpu" || (algo == "sgsr2" && isOpenVr))
-                                ? algo : std::string("sgsr1");
-            if (na == 0) {
-                c.mode = b;
-            } else {
-                c.mode = b + "_split";
-                c.compare = "catmull";
-                c.setExtra("compfuse", "0");
-            }
-            setLive(c, true);
-        }
-        Rect hudSw{r.right() - 22 - 60, y + (rowH - 32) * 0.5f, 60, 32};
-        rightLabelInfo(ui, "live.hud.info", Rect{hudSw.x - 178, y, 166, rowH}, "Split HUD", t.dim, "Foveal Debug HUD",
-                       "Draws a live diagnostic boundary ring around your active eye-tracked foveal region.");
-        if (toggle(ui, "live.hud", hudSw, live_.hud != 0, enabled)) {
-            LiveConfig c = live_;
-            c.hud = c.hud ? 0 : 1;
-            setLive(c, true);
-        }
-    } else {
-        rowLabelInfo(ui, "live.hud.info", Rect{r.x + x0, y, lw, rowH}, "Foveal HUD", "Foveal Mesh Contour",
-                     "Draws a live cyan/magenta contour ring inside SteamVR's compositor showing the active "
-                     "1-Pass Fuse foveated sharpening boundary.");
-        Rect hudSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
-        if (toggle(ui, "live.hud", hudSw, live_.hud != 0, enabled)) {
-            LiveConfig c = live_;
-            c.hud = c.hud ? 0 : 1;
-            setLive(c, true);
-        }
+
+    rowLabelInfo(ui, "live.hud.info", Rect{r.x + x0, y, lw, rowH}, "Foveal HUD", "Live Gaze Debug Circle",
+                 isOnePassPassthru
+                     ? "Draws a live cyan/magenta contour circle inside SteamVR's compositor showing the active "
+                       "1-Pass Fuse foveated sharpening boundary."
+                     : "Draws a live diagnostic boundary circle around your active eye-tracked foveal region.");
+    bool hudOn = live_.hud != 0;
+    Rect hudSw{r.x + x0 + lw, y + (rowH - 32) * 0.5f, 60, 32};
+    if (toggle(ui, "live.hud", hudSw, hudOn, enabled)) {
+        LiveConfig c = live_;
+        c.hud = hudOn ? 0 : 1;
+        setLive(c, true);
     }
+    ui.dl.textIn(ui.font, Rect{hudSw.right() + 12, y, 220, rowH}, kSmall, hudOn ? t.accentHi : t.dim,
+                 hudOn ? "Gaze Circle Visible" : "Hidden", Align::Left, 0.2f);
 
     y += rowH + 6;
     rowLabelInfo(ui, "live.eyetrack.info", Rect{r.x + x0, y, lw, rowH}, "Eye Track", "Dynamic Eye-Tracked Foveation",
@@ -3194,10 +3170,6 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
     }
 
     y += rowH + 6;
-    std::string splitDesc = algo == "sgsr2" ? "A/B: left half SGSR 1, right half SGSR 2 (temporal)"
-                          : algo == "crisp" ? "A/B: left half bRCAS, right half Crisp (vector)"
-                          : algo == "fgpu"  ? "A/B: left half bilinear, right half bRCAS"
-                                            : "A/B: left half bRCAS, right half SGSR 1";
     std::string singleDesc = isOnePassPassthru
                                ? (algo == "crisp"
                                       ? "1-Pass Direct \xC2\xB7 Crisp fused inside SteamVR compositor"
@@ -3207,8 +3179,7 @@ void HudApp::drawLive(Ui& ui, const Rect& r) {
                            : algo == "sgsr2" ? "Temporal SGSR 2" + std::string(compFuseOn ? " + Calm compositor lens pass" : "")
                                              : "2-Pass In-Layer \xC2\xB7 Eye-tracked SGSR 1";
     ui.dl.textIn(ui.font, Rect{r.x + x0, y, r.w - 2 * x0, 18}, kCaps, t.faint,
-                 (split ? splitDesc : singleDesc) +
-                     (footerInfo.empty() ? std::string() : "  \xC2\xB7  " + footerInfo),
+                 singleDesc + (footerInfo.empty() ? std::string() : "  \xC2\xB7  " + footerInfo),
                  Align::Left);
 }
 
@@ -3221,7 +3192,6 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
     bool isOpenVr = !g || (g->runtime == GameRuntime::OpenVrLegacy);
     std::string algo = effectiveAlgoForLive(live_, isOpenVr);
     bool isOnePassPassthru = (baseMode(live_.mode) == "passthru");
-    bool split = modeIsSplit(live_.mode);
     bool compFuseOn = live_.getExtraInt("compfuse", 0) != 0 || isOnePassPassthru;
     bool showFuseToggle = (algo != "fgpu");
     const float lw = 178, x0 = 22, rowH = 42;
@@ -3233,11 +3203,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
         c.setExtra("compfuse", nextFuse ? "1" : "0");
         if (algo == "crisp" || algo == "sgsr1") {
             c.setExtra("compalgo", algo == "crisp" ? "crisp" : "calm");
-            if (nextFuse) {
-                c.mode = "passthru";
-            } else {
-                c.mode = split ? algo + "_split" : algo;
-            }
+            c.mode = nextFuse ? "passthru" : algo;
         }
         setLive(c, true);
     };

@@ -875,27 +875,26 @@ static void testHudApp() {
     resetLive.setExtra("eyetrack", "0");
     app.setLive(resetLive, true);
 
-    // Mode / A/B / Split HUD live under the Advanced settings toggle on curated titles.
+    // Mode & Foveal HUD gaze-circle toggle live under Advanced settings on curated titles (A/B split removed).
     d.frame();
     CHECK(findWidget(ui, "live.mode.1").w <= 0);
     CHECK(d.click("live.advanced"));
     CHECK(app.advancedOpen());
     for (int i = 0; i < 60; ++i) d.frame();  // reveal-scroll animation
+    CHECK(findWidget(ui, "live.ab.0").w <= 0);  // Historical A/B compare removed!
     CHECK(d.click("live.mode.2"));  // bRCAS (index 2)
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("fgpu"));
     d.frame();
     CHECK(findWidget(ui, "live.compfuse").w <= 0);  // bRCAS runs in-layer only -> 1-Pass Fuse hidden!
-    CHECK(d.click("live.ab.1"));
     CHECK(d.click("live.hud"));
     live = parseLiveIni(slurp(p.liveHost(885000)));
-    CHECK_EQ(live.mode, std::string("fgpu_split"));
-    CHECK_EQ(live.compare, std::string("catmull"));
+    CHECK_EQ(live.mode, std::string("fgpu"));
     CHECK_EQ(live.hud, 1);
     CHECK_EQ(app.matchingPreset(), -1);
-    CHECK(d.click("live.mode.1"));  // Crisp (index 1) keeps the A/B split -> crisp_split!
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
-    CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0) keeps the A/B split -> sgsr1_split
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1_split"));
+    CHECK(d.click("live.mode.1"));  // Crisp (index 1)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
+    CHECK(d.click("live.mode.0"));  // SGSR 1 (index 0)
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("sgsr1"));
     // OpenXR (885000 LeptonAndroid) hides SGSR 2 (mode.3), Pass (mode.4), Gaze AlphaSS, Zero-Copy, CPU Affinity, and Boost!
     d.frame();
     CHECK(findWidget(ui, "live.mode.3").w <= 0);
@@ -906,10 +905,11 @@ static void testHudApp() {
     CHECK(findWidget(ui, "game.boost.0").w <= 0);
     CHECK(findWidget(ui, "live.sharpness.info").w > 0);
     CHECK(findWidget(ui, "live.mode.info").w > 0);
-    CHECK(d.click("live.mode.1"));  // switch back to crisp_split, then turn A/B off -> crisp!
-    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp_split"));
-    CHECK(d.click("live.ab.0"));
+    CHECK(findWidget(ui, "live.hud.info").w > 0);
+    CHECK(d.click("live.mode.1"));  // Crisp
     CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).mode, std::string("crisp"));
+    CHECK(d.click("live.hud"));     // Toggle Foveal HUD gaze circle back OFF
+    CHECK_EQ(parseLiveIni(slurp(p.liveHost(885000))).hud, 0);
     CHECK(d.click("live.eyetrack"));
     // Scroll down (+scroll) while Advanced is open so the grouped Display res + 1-Pass Fuse row is visible
     d.in.x = 800.0f;
@@ -926,7 +926,7 @@ static void testHudApp() {
     CHECK_EQ(live.getExtraInt("compfuse", 0), 1);
     d.frame();
     CHECK(findWidget(ui, "live.roi").w <= 0);  // ROI hidden while 1-Pass Fuse uses SteamVR's compositor mesh!
-    CHECK(findWidget(ui, "live.ab.0").w <= 0); // A/B hidden in 1-Pass Fuse!
+    CHECK(findWidget(ui, "live.hud").w > 0);   // Gaze debug circle toggle stays cleanly accessible in 1-Pass Fuse too!
     // While 1-Pass Fuse (`passthru`) overrides Display res, `next.target` ignores clicks while `next.hz` stays active!
     const int prevRes885 = vr.settings["steam.app.885000/resolutionOverride"];
     CHECK(d.click("next.target.3"));

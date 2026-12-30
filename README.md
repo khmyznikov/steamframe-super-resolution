@@ -43,7 +43,7 @@ Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of you
 
 * **Curated 1-Click Presets:** Real hardware-tested presets for validated VR and Theater titles (*Pistol Whip*, *Synth Riders*, *Half-Life 2: VR Mod*, and *Tetris Effect: Connected* in both VR and Theater modes).
 * **Live Tuning (Applies Instantly in VR):**
-  * **Sharpness & Foveal ROI** sliders with live A/B split-screen comparison.
+  * **Sharpness & Foveal ROI** sliders with an optional live gaze debug circle (`Foveal HUD`).
   * **4 Upscaling Modes:**
     * **`SGSR 1`** — Smooth, natural edge-directed upscaling for general 3D worlds.
     * **`Crisp`** — Vector-sharp RGB edge reconstruction built for stylized/geometric games and crisp text (*Pistol Whip*, *SUPERHOT VR*, *Beat Saber*).

@@ -5,6 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__aarch64__) && !defined(SF_VRS_DISABLE_SIMD) && (!defined(__has_include) || __has_include(<arm_neon.h>))
+#include <arm_neon.h>
+#define SF_VRS_HAS_NEON 1
+#else
+#define SF_VRS_HAS_NEON 0
+#endif
+
 static constexpr uint32_t kSfFlatVrsTileSize = 8u;
 
 // VK_KHR_fragment_shading_rate attachment byte encoding: (log2(width) << 2) | log2(height)
@@ -40,8 +47,8 @@ static inline void sfFlatVrsRateExtent(
 
 static inline void sfFlatVrsFillNeutral(uint8_t* dst, uint32_t totalTiles, SfFlatVrsMapStats* outStats = nullptr) {
     if (!dst) return;
-    for (uint32_t i = 0u; i < totalTiles; ++i) {
-        dst[i] = kSfFlatVrsRate1x1;
+    if (totalTiles > 0u) {
+        __builtin_memset(dst, kSfFlatVrsRate1x1, totalTiles);
     }
     if (outStats) {
         outStats->totalTiles = totalTiles;
@@ -61,8 +68,8 @@ static inline void sfFlatVrsFillCoarse(
     if (!dst) return;
     const bool use4x4 = (maxFragmentSize >= 4u && allow4x4);
     const uint8_t b = use4x4 ? kSfFlatVrsRate4x4 : kSfFlatVrsRate2x2;
-    for (uint32_t i = 0u; i < totalTiles; ++i) {
-        dst[i] = b;
+    if (totalTiles > 0u) {
+        __builtin_memset(dst, b, totalTiles);
     }
     if (outStats) {
         outStats->totalTiles = totalTiles;
@@ -151,6 +158,7 @@ static inline void sfFlatVrsGenerateAngularMap(
     }
 
     const uint8_t outerByte = (maxFragmentSize >= 4u && allow4x4) ? kSfFlatVrsRate4x4 : kSfFlatVrsRate2x2;
+    const uint8_t midByte   = (outerByte == kSfFlatVrsRate4x4) ? kSfFlatVrsRate2x2 : kSfFlatVrsRate2x1;
     const float cosFovSq = cosFovea * cosFovea;
     const float effCosMid = (cosMid > 0.0f && cosMid < cosFovea) ? cosMid : cosFovea;
     const float cosMidSq = effCosMid * effCosMid;
@@ -169,33 +177,90 @@ static inline void sfFlatVrsGenerateAngularMap(
     const float gx = gazeDir[0], gy = gazeDir[1], gz = gazeDir[2];
     uint32_t c1 = 0u, c2 = 0u, c4 = 0u;
 
+#if SF_VRS_HAS_NEON
+    const float32x4_t vLaneIdx  = {0.0f, 1.0f, 2.0f, 3.0f};
+    const float32x4_t vZero     = vdupq_n_f32(0.0f);
+    const float32x4_t vU0       = vdupq_n_f32(u0);
+    const float32x4_t vU1       = vdupq_n_f32(u1);
+    const float32x4_t vStepU    = vdupq_n_f32(8.0f * invW);
+    const float32x4_t vStepUx   = vdupq_n_f32(stepUx);
+    const float32x4_t vStepUy   = vdupq_n_f32(stepUy);
+    const float32x4_t vStepUz   = vdupq_n_f32(stepUz);
+    const uint32x4_t  vRate1x1  = vdupq_n_u32(kSfFlatVrsRate1x1);
+    const uint32x4_t  vMidByte  = vdupq_n_u32(midByte);
+    const uint32x4_t  vOuter    = vdupq_n_u32(outerByte);
+    const uint32x4_t  vRate4x4  = vdupq_n_u32(kSfFlatVrsRate4x4);
+#endif
+
     for (uint32_t ty = 0u; ty < rateH; ++ty) {
         uint32_t y0Px = ty * 8u;
         uint32_t y1Px = (y0Px + 8u <= renderH) ? (y0Px + 8u) : renderH;
         float vTex = (0.5f * static_cast<float>(y0Px + y1Px)) * invH;
         bool vInside = (vTex >= v0 && vTex <= v1);
-        float vSurf = (vTex - v0) / spanV;
-
-        float rowX = baseX + vSurf * screenAxisV[0] + ((4.0f * invW - u0) / spanU) * screenAxisU[0];
-        float rowY = baseY + vSurf * screenAxisV[1] + ((4.0f * invW - u0) / spanU) * screenAxisU[1];
-        float rowZ = baseZ + vSurf * screenAxisV[2] + ((4.0f * invW - u0) / spanU) * screenAxisU[2];
-
         uint8_t* rowDst = dst + ty * rateW;
-        for (uint32_t tx = 0u; tx < rateW; ++tx) {
+
+        if (!vInside) {
+            __builtin_memset(rowDst, outerByte, rateW);
+            if (outerByte == kSfFlatVrsRate4x4) c4 += rateW;
+            else c2 += rateW;
+            continue;
+        }
+
+        float vSurf = (vTex - v0) / spanV;
+        float rowBaseX = baseX + vSurf * screenAxisV[0] + ((4.0f * invW - u0) / spanU) * screenAxisU[0];
+        float rowBaseY = baseY + vSurf * screenAxisV[1] + ((4.0f * invW - u0) / spanU) * screenAxisU[1];
+        float rowBaseZ = baseZ + vSurf * screenAxisV[2] + ((4.0f * invW - u0) / spanU) * screenAxisU[2];
+
+        uint32_t tx = 0u;
+#if SF_VRS_HAS_NEON
+        uint32x4_t vc1 = vdupq_n_u32(0u);
+        uint32x4_t vc4 = vdupq_n_u32(0u);
+        for (; tx + 4u <= rateW; tx += 4u) {
+            const float32x4_t vTx = vaddq_f32(vdupq_n_f32(static_cast<float>(tx)), vLaneIdx);
+            const float32x4_t vUTex = vfmaq_f32(vdupq_n_f32(4.0f * invW), vTx, vStepU);
+            const uint32x4_t  uIn = vandq_u32(vcgeq_f32(vUTex, vU0), vcleq_f32(vUTex, vU1));
+
+            const float32x4_t vx = vfmaq_f32(vdupq_n_f32(rowBaseX), vTx, vStepUx);
+            const float32x4_t vy = vfmaq_f32(vdupq_n_f32(rowBaseY), vTx, vStepUy);
+            const float32x4_t vz = vfmaq_f32(vdupq_n_f32(rowBaseZ), vTx, vStepUz);
+
+            const float32x4_t dot4 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(vx, gx), vy, gy), vz, gz);
+            const float32x4_t q2_4 = vfmaq_f32(vfmaq_f32(vmulq_f32(vx, vx), vy, vy), vz, vz);
+            const uint32x4_t  posMask = vandq_u32(uIn, vcgtq_f32(dot4, vZero));
+            const float32x4_t dotSq = vmulq_f32(dot4, dot4);
+
+            const uint32x4_t m1 = vandq_u32(posMask, vcgeq_f32(dotSq, vmulq_n_f32(q2_4, cosFovSq)));
+            const uint32x4_t mM = vandq_u32(posMask, vcgeq_f32(dotSq, vmulq_n_f32(q2_4, cosMidSq)));
+            const uint32x4_t b4 = vbslq_u32(m1, vRate1x1, vbslq_u32(mM, vMidByte, vOuter));
+
+            vc1 = vsubq_u32(vc1, m1);
+            if (outerByte == kSfFlatVrsRate4x4) {
+                vc4 = vsubq_u32(vc4, vceqq_u32(b4, vRate4x4));
+            }
+            const uint16x4_t b16 = vmovn_u32(b4);
+            const uint8x8_t  b8  = vmovn_u16(vcombine_u16(b16, b16));
+            const uint32_t   packed = vget_lane_u32(vreinterpret_u32_u8(b8), 0);
+            __builtin_memcpy(rowDst + tx, &packed, sizeof(packed));
+        }
+        const uint32_t rowC1 = vaddvq_u32(vc1);
+        const uint32_t rowC4 = (outerByte == kSfFlatVrsRate4x4) ? vaddvq_u32(vc4) : 0u;
+        c1 += rowC1;
+        c4 += rowC4;
+        c2 += (tx - rowC1 - rowC4);
+#endif
+        float rowX = rowBaseX + static_cast<float>(tx) * stepUx;
+        float rowY = rowBaseY + static_cast<float>(tx) * stepUy;
+        float rowZ = rowBaseZ + static_cast<float>(tx) * stepUz;
+        for (; tx < rateW; ++tx) {
             float uTex = (static_cast<float>(tx * 8u + 4u)) * invW;
             uint8_t b = outerByte;
-            if (vInside && uTex >= u0 && uTex <= u1) {
+            if (uTex >= u0 && uTex <= u1) {
                 float dot = rowX * gx + rowY * gy + rowZ * gz;
                 float q2  = rowX * rowX + rowY * rowY + rowZ * rowZ;
                 if (dot > 0.0f && (dot * dot) >= (cosFovSq * q2)) {
                     b = kSfFlatVrsRate1x1;
                 } else if (dot > 0.0f && (dot * dot) >= (cosMidSq * q2)) {
-                    // Balanced uses a gentle 2x1 (full vertical res) parafoveal transition ring before outer 2x2
-                    b = (outerByte == kSfFlatVrsRate4x4) ? kSfFlatVrsRate2x2 : kSfFlatVrsRate2x1;
-                } else if (outerByte == kSfFlatVrsRate2x2) {
-                    b = kSfFlatVrsRate2x2;
-                } else {
-                    b = kSfFlatVrsRate4x4;
+                    b = midByte;
                 }
             }
             if (b == kSfFlatVrsRate1x1) ++c1;

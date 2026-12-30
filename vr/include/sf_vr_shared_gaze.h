@@ -101,3 +101,54 @@ static inline const SfVrSharedGazeState* sfParseVrSharedGazeEnv(const char* s, i
     return (cand->magic == kSfVrSharedGazeMagic) ? cand : nullptr;
 }
 
+// Begins a single-writer seqlock update (caller must already serialize concurrent writers).
+// Pairing `fetch_add(ACQ_REL)` with an explicit `RELEASE` fence establishes a portable C++11
+// fence-to-fence happens-before edge whenever a reader's `ACQUIRE` fence observes any new relaxed store.
+static inline void sfBeginVrSharedGazeWrite(SfVrSharedGazeState& s) {
+    __atomic_fetch_add(&s.seq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static inline void sfEndVrSharedGazeWrite(SfVrSharedGazeState& s) {
+    __atomic_fetch_add(&s.seq, 1u, __ATOMIC_RELEASE);
+}
+
+struct SfVrSharedGazeMetaSnapshot {
+    uint16_t eyeRenderW   = 0u;
+    uint16_t eyeRenderH   = 0u;
+    uint32_t frameIndex   = 0u;
+    uint64_t submitImg[2] = {0ULL, 0ULL};
+};
+
+// Reads a coherent v3 `(eyeRenderW, eyeRenderH, frameIndex, submitImg[0..1])` snapshot under the seqlock.
+static inline bool sfReadVrSharedGazeMeta(const SfVrSharedGazeState* sh, SfVrSharedGazeMetaSnapshot& out) {
+    if (!sh) return false;
+    for (int spin = 0; spin < 4; ++spin) {
+        uint32_t s0 = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) continue;
+        uint8_t  ver = __atomic_load_n(&sh->version, __ATOMIC_RELAXED);
+        uint16_t ew  = 0u, eh = 0u;
+        uint32_t fi  = 0u;
+        uint64_t im0 = 0ULL, im1 = 0ULL;
+        if (ver >= 3u) {
+            ew  = __atomic_load_n(&sh->eyeRenderW, __ATOMIC_RELAXED);
+            eh  = __atomic_load_n(&sh->eyeRenderH, __ATOMIC_RELAXED);
+            fi  = __atomic_load_n(&sh->frameIndex, __ATOMIC_RELAXED);
+            im0 = __atomic_load_n(&sh->submitImg[0], __ATOMIC_RELAXED);
+            im1 = __atomic_load_n(&sh->submitImg[1], __ATOMIC_RELAXED);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s1 = __atomic_load_n(&sh->seq, __ATOMIC_RELAXED);
+        if (s0 == s1 && s0 != 0u) {
+            if (ver < 3u) return false;
+            out.eyeRenderW   = ew;
+            out.eyeRenderH   = eh;
+            out.frameIndex   = fi;
+            out.submitImg[0] = im0;
+            out.submitImg[1] = im1;
+            return true;
+        }
+    }
+    return false;
+}
+

@@ -2013,7 +2013,7 @@ static void publishSharedGazeLocked() {
     uint32_t fIdx = static_cast<uint32_t>(gSt.waitPoseCalls > 0u ? gSt.waitPoseCalls : gSt.totalStereoSubmits);
 
     uint64_t tsNs = nowMonoNs();
-    __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_ACQ_REL);
+    sfBeginVrSharedGazeWrite(gSharedGaze);
     __atomic_store(&gSharedGaze.srcUvX[0], &uvX[0], __ATOMIC_RELAXED);
     __atomic_store(&gSharedGaze.srcUvX[1], &uvX[1], __ATOMIC_RELAXED);
     __atomic_store(&gSharedGaze.srcUvY[0], &uvY[0], __ATOMIC_RELAXED);
@@ -2029,7 +2029,7 @@ static void publishSharedGazeLocked() {
     __atomic_store_n(&gSharedGaze.frameIndex, fIdx, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.submitImg[0], gSt.lastAppSubmitImg[0], __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.submitImg[1], gSt.lastAppSubmitImg[1], __ATOMIC_RELAXED);
-    __atomic_fetch_add(&gSharedGaze.seq, 1u, __ATOMIC_RELEASE);
+    sfEndVrSharedGazeWrite(gSharedGaze);
 }
 
 static void filterStereoGazeAndPublishLocked() {

@@ -1,7 +1,9 @@
 // Phase 1 Unit & Freestanding Conformance Suite for vr/core/{flat_vrs,theater_geometry,theater_session,flat_config}.h
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "core/config_schema.h"
@@ -551,6 +553,124 @@ int main() {
         // Unmapped address `0xdeadbeef0` under a foreign PID MUST return nullptr without dereferencing `0xdeadbeef0`!
         CHECK(sfParseVrSharedGazeEnv("999999:0xdeadbeef0", 4242) == nullptr);
         CHECK(sfParseVrSharedGazeEnv("0xdeadbeef0", 4242) == nullptr);
+
+        // Multi-threaded cross-core seqlock coherence stress test (PR #3 + writer release fences + metadata reader):
+        // 1 writer thread publishes 300,000 correlated generations while 4 reader threads spin concurrently across cores
+        // verifying BOTH the full gaze reader (`__atomic_thread_fence(__ATOMIC_ACQUIRE)` + `RELAXED` closing seq)
+        // AND `sfReadVrSharedGazeMeta` observe ZERO mixed-generation / torn tuples!
+        {
+            alignas(64) SfVrSharedGazeState shared{};
+            shared.magic = kSfVrSharedGazeMagic;
+            std::atomic<bool> startFlag{false};
+            std::atomic<bool> doneFlag{false};
+            std::atomic<uint64_t> acceptedGaze{0ULL};
+            std::atomic<uint64_t> acceptedMeta{0ULL};
+            std::atomic<uint64_t> tornCount{0ULL};
+
+            auto readerFn = [&](int tid) {
+                while (!startFlag.load(std::memory_order_acquire)) {}
+                uint64_t localGaze = 0ULL, localMeta = 0ULL;
+                while (!doneFlag.load(std::memory_order_relaxed) || localGaze < 64ULL) {
+                    // 1. Full gaze reader (exact PR #3 + Flat VRS pattern)
+                    uint32_t s0 = __atomic_load_n(&shared.seq, __ATOMIC_ACQUIRE);
+                    if ((s0 & 1u) == 0u && s0 != 0u) {
+                        float ux0 = 0.0f, uy0 = 0.0f, ux1 = 0.0f, uy1 = 0.0f, rf = 0.0f;
+                        uint8_t etAct = 0u, ver = 0u, flg = 0u;
+                        uint64_t tsNs = 0ULL;
+                        uint32_t fi = 0u;
+                        __atomic_load(&shared.srcUvX[0], &ux0, __ATOMIC_RELAXED);
+                        __atomic_load(&shared.srcUvY[0], &uy0, __ATOMIC_RELAXED);
+                        __atomic_load(&shared.srcUvX[1], &ux1, __ATOMIC_RELAXED);
+                        __atomic_load(&shared.srcUvY[1], &uy1, __ATOMIC_RELAXED);
+                        __atomic_load(&shared.roiRadiusFrac, &rf, __ATOMIC_RELAXED);
+                        etAct = __atomic_load_n(&shared.eyeTrackActive, __ATOMIC_RELAXED);
+                        ver   = __atomic_load_n(&shared.version, __ATOMIC_RELAXED);
+                        flg   = __atomic_load_n(&shared.flags, __ATOMIC_RELAXED);
+                        __atomic_load(&shared.sampleMonoNs, &tsNs, __ATOMIC_RELAXED);
+                        fi    = __atomic_load_n(&shared.frameIndex, __ATOMIC_RELAXED);
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        uint32_t s1 = __atomic_load_n(&shared.seq, __ATOMIC_RELAXED);
+                        if (s0 == s1) {
+                            ++localGaze;
+                            const uint32_t g = fi;
+                            const float expU0 = static_cast<float>(g & 511u) / 1024.0f;
+                            const float expU1 = 1.0f - expU0;
+                            const float expV0 = static_cast<float>((g * 7u) & 511u) / 1024.0f;
+                            const float expRf = 0.20f + static_cast<float>(g & 31u) * (1.0f / 128.0f);
+                            const uint8_t expEt = static_cast<uint8_t>(g & 1u);
+                            const uint8_t expFl = static_cast<uint8_t>((g >> 1u) & 3u);
+                            const uint64_t expTs = 0x100000000ULL * static_cast<uint64_t>(g) + static_cast<uint64_t>(g ^ 0x5A5Au);
+                            if (g == 0u || ver != kSfVrSharedGazeVersion ||
+                                ux0 != expU0 || ux1 != expU1 || uy0 != expV0 || uy1 != (1.0f - expV0) ||
+                                rf != expRf || etAct != expEt || flg != expFl || tsNs != expTs) {
+                                tornCount.fetch_add(1ULL, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+
+                    // 2. Validated metadata tuple reader (`sfReadVrSharedGazeMeta`)
+                    if (((localGaze + static_cast<uint64_t>(tid)) & 1ULL) == 0ULL) {
+                        SfVrSharedGazeMetaSnapshot m{};
+                        if (sfReadVrSharedGazeMeta(&shared, m)) {
+                            ++localMeta;
+                            const uint32_t g = m.frameIndex;
+                            const uint16_t expW = static_cast<uint16_t>(1440u + (g & 15u) * 16u);
+                            const uint16_t expH = static_cast<uint16_t>(1440u + (g & 15u) * 32u);
+                            const uint64_t expI0 = 0xABC0000000000000ULL | static_cast<uint64_t>(g);
+                            const uint64_t expI1 = 0xDEF0000000000000ULL | (static_cast<uint64_t>(g) << 4u);
+                            if (g == 0u || m.eyeRenderW != expW || m.eyeRenderH != expH ||
+                                m.submitImg[0] != expI0 || m.submitImg[1] != expI1) {
+                                tornCount.fetch_add(1ULL, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                acceptedGaze.fetch_add(localGaze, std::memory_order_relaxed);
+                acceptedMeta.fetch_add(localMeta, std::memory_order_relaxed);
+            };
+
+            std::thread r0(readerFn, 0), r1(readerFn, 1), r2(readerFn, 2), r3(readerFn, 3);
+            startFlag.store(true, std::memory_order_release);
+
+            for (uint32_t g = 1u; g <= 300000u; ++g) {
+                const float u0 = static_cast<float>(g & 511u) / 1024.0f;
+                const float u1 = 1.0f - u0;
+                const float v0 = static_cast<float>((g * 7u) & 511u) / 1024.0f;
+                const float v1 = 1.0f - v0;
+                const float rf = 0.20f + static_cast<float>(g & 31u) * (1.0f / 128.0f);
+                const uint8_t et = static_cast<uint8_t>(g & 1u);
+                const uint8_t fl = static_cast<uint8_t>((g >> 1u) & 3u);
+                const uint64_t ts = 0x100000000ULL * static_cast<uint64_t>(g) + static_cast<uint64_t>(g ^ 0x5A5Au);
+                const uint16_t ew = static_cast<uint16_t>(1440u + (g & 15u) * 16u);
+                const uint16_t eh = static_cast<uint16_t>(1440u + (g & 15u) * 32u);
+                const uint64_t i0 = 0xABC0000000000000ULL | static_cast<uint64_t>(g);
+                const uint64_t i1 = 0xDEF0000000000000ULL | (static_cast<uint64_t>(g) << 4u);
+
+                sfBeginVrSharedGazeWrite(shared);
+                __atomic_store(&shared.srcUvX[0], &u0, __ATOMIC_RELAXED);
+                __atomic_store(&shared.srcUvX[1], &u1, __ATOMIC_RELAXED);
+                __atomic_store(&shared.srcUvY[0], &v0, __ATOMIC_RELAXED);
+                __atomic_store(&shared.srcUvY[1], &v1, __ATOMIC_RELAXED);
+                __atomic_store(&shared.roiRadiusFrac, &rf, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.eyeTrackActive, et, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.eyeTrackHwValid, et, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.flags, fl, __ATOMIC_RELAXED);
+                __atomic_store(&shared.sampleMonoNs, &ts, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.eyeRenderW, ew, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.eyeRenderH, eh, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.frameIndex, g, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.submitImg[0], i0, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared.submitImg[1], i1, __ATOMIC_RELAXED);
+                sfEndVrSharedGazeWrite(shared);
+            }
+
+            doneFlag.store(true, std::memory_order_release);
+            r0.join(); r1.join(); r2.join(); r3.join();
+            CHECK(tornCount.load() == 0ULL);
+            CHECK(acceptedGaze.load() >= 256ULL);
+            CHECK(acceptedMeta.load() >= 128ULL);
+        }
     }
 
     if (gFails == 0) {

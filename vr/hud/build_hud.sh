@@ -24,7 +24,17 @@ done
 OUT_DIR="${OUT_ARG:-${OUT_DIR:-/tmp/sf-vr-build/hud}}"
 CXX="${CXX:-g++}"
 GLSLC="${GLSLC:-glslc}"
-CXXFLAGS="${CXXFLAGS:--O2}"
+if [ -z "${CXXFLAGS:-}" ]; then
+  CXXFLAGS="-O3 -fno-math-errno -fno-trapping-math"
+  if echo '' | "$CXX" -march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics -E - >/dev/null 2>&1; then
+    CXXFLAGS="$CXXFLAGS -march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics"
+    if echo '' | "$CXX" -mtune=cortex-a720 -E - >/dev/null 2>&1; then
+      CXXFLAGS="$CXXFLAGS -mtune=cortex-a720"
+    elif echo '' | "$CXX" -mtune=cortex-a715 -E - >/dev/null 2>&1; then
+      CXXFLAGS="$CXXFLAGS -mtune=cortex-a715"
+    fi
+  fi
+fi
 GEN="$OUT_DIR/gen"
 OBJ="$OUT_DIR/obj"
 mkdir -p "$GEN" "$OBJ"

@@ -37,6 +37,22 @@ else
   CXX="${CXX:-aarch64-linux-gnu-g++}"
 fi
 
+# Target Snapdragon 8 Gen 3 (SM8650: Cortex-X4 + Cortex-A720 + Cortex-A520) on ARM64:
+# - Inline ARMv8.2+ LSE atomics (`ldaddal`, `swpab`, `casal` — eliminates ~204 outlined `__aarch64_*` branch calls)
+# - Enable hardware FP16 + DotProd SIMD extensions & Cortex-A720 scheduling
+# - IEEE-safe FP flags (`-fno-math-errno -fno-trapping-math`, NEVER `-ffinite-math-only` so `isfinite()` pose/gaze guards hold)
+SOC_ARCH_FLAGS=(-fno-math-errno -fno-trapping-math)
+if echo '' | "$CC" -march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics -E - >/dev/null 2>&1; then
+  SOC_ARCH_FLAGS=(-march=armv8.2-a+lse+fp16+dotprod -mno-outline-atomics -fno-math-errno -fno-trapping-math)
+fi
+if echo '' | "$CC" -mtune=cortex-a720 -E - >/dev/null 2>&1; then
+  SOC_ARCH_FLAGS+=(-mtune=cortex-a720)
+elif echo '' | "$CC" -mtune=cortex-a715 -E - >/dev/null 2>&1; then
+  SOC_ARCH_FLAGS+=(-mtune=cortex-a715)
+elif echo '' | "$CC" -mtune=cortex-a76 -E - >/dev/null 2>&1; then
+  SOC_ARCH_FLAGS+=(-mtune=cortex-a76)
+fi
+
 # Expose architecture-neutral Khronos Vulkan headers when cross-compiling on x86_64 without
 # polluting target aarch64 glibc system headers with /usr/include.
 VK_INC_FLAGS=()
@@ -143,7 +159,7 @@ PY
 # 2. Compile Host SteamOS (glibc) OpenXR API layer shared library + manifest
 #    Link with `-Wl,-z,nodelete` so `xrDestroyInstance` unloading the API layer cannot unmap `gOxrSharedGaze`
 #    while `VK_LAYER_SF_vr_scene_vrs` continues rendering in the same process.
-"$CXX" -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
+"$CXX" -std=c++17 -O3 "${SOC_ARCH_FLAGS[@]}" -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti $NPU_CFLAGS \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
   "${VK_LIB_FLAGS[@]}" -lpthread -o "$OUT_DIR/libXrApiLayer_SF_vr_upscale.so"
@@ -151,27 +167,27 @@ cp "$REPO_ROOT/vr/openxr_layer/XrApiLayer_SF_vr_upscale.json" "$OUT_DIR/XrApiLay
 
 # 3b. Compile freestanding Host/Proton OpenVR Vulkan interceptor (zero libstdc++ / zero link-time libvulkan
 #     so pressure-vessel / SteamLinuxRuntime_4-arm64 loads it cleanly without container ABI clashes)
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 "${SOC_ARCH_FLAGS[@]}" -fPIC -shared -Wl,-z,nodelete -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/openvr_shim/sf_vr_openvr_upscale.cpp" \
   -ldl -lpthread -lm -o "$OUT_DIR/libsf_vr_openvr_upscale.so"
 
 # 3c. Compile freestanding Adreno GMEM Tile MSRTSS Vulkan layer (zero libstdc++ / zero link-time libvulkan)
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 "${SOC_ARCH_FLAGS[@]}" -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_msrtss_layer.cpp" \
   -lpthread -o "$OUT_DIR/libVkLayer_SF_vr_msrtss.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_msrtss.json" "$OUT_DIR/VkLayer_SF_vr_msrtss.json"
 
 # 3d. Compile Phase 4 freestanding Compositor-Fused Calm SGSRv1 + Ridge FXAA Vulkan layer
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 "${SOC_ARCH_FLAGS[@]}" -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_compositor_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_compositor.so"
 cp "$REPO_ROOT/vr/vulkan_layer/VkLayer_SF_vr_compositor.json" "$OUT_DIR/VkLayer_SF_vr_compositor.json"
 
 # 3e. Compile freestanding SteamVR Theater & Stereo VR Scene Eye-Tracked Attachment VRS Vulkan layer
-"$CC" -x c++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+"$CC" -x c++ -std=c++17 -O3 "${SOC_ARCH_FLAGS[@]}" -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   "${VK_INC_FLAGS[@]}" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
   "$REPO_ROOT/vr/vulkan_layer/sf_vr_flat_vrs_layer.cpp" \
   -lpthread -lm -o "$OUT_DIR/libVkLayer_SF_vr_flat_vrs.so"
@@ -192,7 +208,12 @@ if command -v clang++ >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
   if [ -d /usr/include/vk_video ]; then
     ln -sfn /usr/include/vk_video "$OUT_DIR/android/.vk_inc/vk_video"
   fi
-  clang++ --target=aarch64-linux-android29 -march=armv8.2-a -mno-outline-atomics -std=c++17 -O3 -fPIC -fvisibility=hidden \
+  BIONIC_TUNE_FLAGS=()
+  if echo '' | clang++ --target=aarch64-linux-android29 -mtune=cortex-a720 -E - >/dev/null 2>&1; then
+    BIONIC_TUNE_FLAGS=(-mtune=cortex-a720)
+  fi
+  clang++ --target=aarch64-linux-android29 -march=armv8.2-a+lse+fp16+dotprod "${BIONIC_TUNE_FLAGS[@]}" \
+    -mno-outline-atomics -fno-math-errno -fno-trapping-math -std=c++17 -O3 -fPIC -fvisibility=hidden \
     -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -DSF_ANDROID_BIONIC=1 $NPU_CFLAGS \
     -nostdinc -isystem "$CLANG_RES_INC" -I"$OUT_DIR/android/.vk_inc" -I"$OUT_DIR/spv" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" \
     -c "$REPO_ROOT/vr/openxr_layer/sf_vr_openxr_layer.cpp" \
@@ -314,7 +335,7 @@ if [ "${SF_VR_BUILD_HUD:-1}" = "1" ]; then
 fi
 
 # 7. Zero-overhead VR mirror hardware recorder (CPU 0-1 NEON + EGL-PBO + Qualcomm Iris V4L2 M2M)
-"$CC" -std=c11 -O3 -Wall -Wextra "${VK_INC_FLAGS[@]}" \
+"$CC" -std=c11 -O3 "${SOC_ARCH_FLAGS[@]}" -Wall -Wextra "${VK_INC_FLAGS[@]}" \
   "$REPO_ROOT/vr/tools/sf_vr_record.c" \
   -ldl -lpthread -o "$OUT_DIR/sf_vr_record"
 

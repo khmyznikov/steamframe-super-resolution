@@ -22,37 +22,67 @@ inline constexpr const char* kImportedEnvKeys[] = {"VR_OVERRIDE", "OPENVR_CONFIG
                                                    "LD_LIBRARY_PATH", "PATH", "HOME"};
 
 // Incremental state parser for SteamVR's `Steam/logs/eyetracking.txt` (`Usercal solve` + `Usercal terms`).
-// Allows exact closed-form inversion (`sfUndoValveUsercal`) of live `Usercal` poisoning while extracting a
-// bounded, click-RMS-gated personal visual-axis median prior.
+// Allows exact closed-form inversion (`sfUndoValveUsercal`) of live `Usercal` poisoning while tracking a
+// corroborated per-eye `SfValveStereoUsercal` baseline (`rotDeg[0..2]` + post-rotation gain `k`).
 struct EyeTrackingLogState {
     static constexpr uint32_t kCleanCap = 32u;
 
-    int                 logPid                = -1;
-    bool                hasStartupBanner      = false;
-    bool                hmdOffSeen            = false;
-    bool                pendingPhysicalRewear = false;
-    bool                awaitingTerms         = false;
-    uint32_t            solveHoldFrames       = 0u;
+    int                  logPid                = -1;
+    bool                 hasStartupBanner      = false;
+    bool                 hmdOffSeen            = false;
+    bool                 pendingPhysicalRewear = false;
+    bool                 pendingBadClick       = false;
+    bool                 awaitingTerms         = false;
+    uint32_t             solveHoldFrames       = 0u;
+    float                lastLiveStepDeg       = 0.0f;
     SfValveStereoUsercal live{};
+    SfValveStereoUsercal prevLive{};
 
-    float    cleanAlphaRad[kCleanCap]{};
-    float    cleanBetaRad[kCleanCap]{};
-    uint32_t cleanCount     = 0u;
-    uint32_t cleanHead      = 0u;
-    bool     hasCleanMedian = false;
-    float    medianAlphaRad = 0.0f;
-    float    medianBetaRad  = 0.0f;
+    SfValveEyeUsercal    cleanEyeRing[2][kCleanCap]{};
+    float                cleanAlphaRad[kCleanCap]{};
+    float                cleanBetaRad[kCleanCap]{};
+    uint32_t             cleanCount            = 0u;
+    uint32_t             cleanHead             = 0u;
+    bool                 hasCleanMedian        = false;
+    bool                 hasCleanBaseline      = false;
+    uint32_t             baselineGen           = 0u;
+    float                medianAlphaRad        = 0.0f;
+    float                medianBetaRad         = 0.0f;
+    SfValveStereoUsercal cleanBaseline{};
 
-    void resetForNewFile() {
-        logPid = -1;
-        hasStartupBanner = false;
-        hmdOffSeen = false;
-        pendingPhysicalRewear = false;
-        awaitingTerms = false;
-        solveHoldFrames = 0u;
-        live = SfValveStereoUsercal{};
+    // Multi-solve corroborated passive recovery when stale outliers remain in Valve's 7-slot click ring:
+    uint32_t             recoveryStreak        = 0u;
+    SfValveStereoUsercal prevRecoveryCand{};
+    SfValveStereoUsercal recoveryBuf[3]{};
+
+    void resetCleanState() {
+        cleanCount       = 0u;
+        cleanHead        = 0u;
+        hasCleanMedian   = false;
+        hasCleanBaseline = false;
+        medianAlphaRad   = 0.0f;
+        medianBetaRad    = 0.0f;
+        cleanBaseline    = SfValveStereoUsercal{};
+        recoveryStreak   = 0u;
+        prevRecoveryCand = SfValveStereoUsercal{};
+        ++baselineGen;
     }
 
+    void resetForNewFile() {
+        logPid                = -1;
+        hasStartupBanner      = false;
+        hmdOffSeen            = false;
+        pendingPhysicalRewear = false;
+        pendingBadClick       = false;
+        awaitingTerms         = false;
+        solveHoldFrames       = 0u;
+        lastLiveStepDeg       = 0.0f;
+        live                  = SfValveStereoUsercal{};
+        prevLive              = SfValveStereoUsercal{};
+        resetCleanState();
+    }
+
+    void admitCleanSolve(const SfValveStereoUsercal& solved);
     void ingestLine(const std::string& line);
     void ingestText(const std::string& chunk);
 };
@@ -176,6 +206,8 @@ private:
     uint64_t lastValidBlinkHoldNs_ = 0;
     uint64_t lastValidVrBlinkHoldNs_ = 0;
     uint32_t lastUnpoisonedSeq_ = 0;
+    uint32_t solveHoldActiveSeq_ = 0;
+    uint32_t lastAppliedBaselineGen_ = 0;
     TrustedGazeObservation lastValidTrustedObs_{};
     TrustedGazeObservation lastValidVrObs_{};
     EyeTrackingLogState eyeLogState_{};

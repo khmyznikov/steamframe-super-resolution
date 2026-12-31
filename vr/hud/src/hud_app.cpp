@@ -413,12 +413,14 @@ void HudApp::refreshGames() {
                                             g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos);
                     const bool isHostOvr = (g.runtime == GameRuntime::OpenVrLegacy &&
                                             g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
-                    if (!isHostOxr && !isHostOvr) continue;
+                    const bool isFlatVrs = (g.runtime == GameRuntime::FlatTheater &&
+                                            g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos);
+                    if (!isHostOxr && !isHostOvr && !isFlatVrs) continue;
 
                     const bool needRpo = isHostOxr && g.launchOptions.find("STEAM_LAUNCH_WRAPPER_RPO=") == std::string::npos;
-                    const bool needFdm = g.launchOptions.find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos &&
+                    const bool needFdm = (g.launchOptions.find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos || isFlatVrs) &&
                                          g.launchOptions.find("STEAM_LAUNCH_WRAPPER_FDM=") == std::string::npos;
-                    const bool needEng = isHostOxr && g.engineProfile != SF_ENGINE_GENERIC &&
+                    const bool needEng = (isHostOxr || isFlatVrs) && g.engineProfile != SF_ENGINE_GENERIC &&
                                          g.launchOptions.find("SF_VR_ENGINE_PROFILE=") == std::string::npos;
                     const bool needFex = isHostOxr && g.cpuAffinity &&
                                          (g.engineProfile == SF_ENGINE_UNITY || g.engineProfile == SF_ENGINE_SOURCE_DXVK9) &&
@@ -450,13 +452,26 @@ void HudApp::refreshGames() {
                         size_t pos = migrated.find(anchor);
                         if (pos != std::string::npos) {
                             migrated.insert(pos + anchor.size(), " STEAM_LAUNCH_WRAPPER_FDM=0");
+                        } else {
+                            const std::string flatVrsTok = "SF_VR_ENABLE_FLAT_VRS=1";
+                            pos = migrated.find(flatVrsTok);
+                            if (pos != std::string::npos) {
+                                migrated.insert(pos + flatVrsTok.size(),
+                                                " DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0");
+                            }
                         }
                     }
                     if (needEng) {
                         const std::string engTok = strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(g.engineProfile));
+                        const std::string flatAppTok = strfmt("SF_VR_FLAT_APPID=%u", g.appid);
+                        const std::string flatVrsTok = "SF_VR_ENABLE_FLAT_VRS=1";
                         const std::string vrsTok = "SF_VR_ENABLE_SCENE_VRS=1";
-                        size_t pos = migrated.find(vrsTok);
+                        size_t pos = migrated.find(flatAppTok);
                         if (pos != std::string::npos) {
+                            migrated.insert(pos + flatAppTok.size(), engTok);
+                        } else if ((pos = migrated.find(flatVrsTok)) != std::string::npos) {
+                            migrated.insert(pos + flatVrsTok.size(), engTok);
+                        } else if ((pos = migrated.find(vrsTok)) != std::string::npos) {
                             migrated.insert(pos + vrsTok.size(), engTok);
                         } else {
                             const std::string oxrTok = "SF_VR_ENABLE_OPENXR=1";
@@ -681,9 +696,10 @@ void HudApp::applyFlatPreset(int index) {
 
     g->flatRes = wantRes;
     if (needAffUpdate) g->cpuAffinity = wantAff;
+    SfEngineProfile engProf = g->engineProfile;
     LaunchOptionsClient* lo = lo_;
     HudPaths paths = paths_;
-    post([this, paths, appid, wantRes, prevRes, needResUpdate, wantAff, prevAff, needAffUpdate, presetTitle, lo] {
+    post([this, paths, appid, engProf, wantRes, prevRes, needResUpdate, wantAff, prevAff, needAffUpdate, presetTitle, lo] {
         ProfilesDb db(paths.profilesJson());
         db.load();
         std::string err;
@@ -711,7 +727,7 @@ void HudApp::applyFlatPreset(int index) {
         if (needAffUpdate) {
             db.setCpuAffinity(appid, wantAff);
             std::string cur, loErr;
-            std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, wantAff, false);
+            std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, wantAff, false, false, engProf);
             if (lo && lo->get(appid, cur, loErr) && lo->set(appid, newOpts, verOpts, loErr)) {
                 affOk = true;
                 db.recordEnabled(appid, cur, newOpts);
@@ -828,7 +844,7 @@ void HudApp::setHybridFlatMode(bool wantFlat) {
                 if (flatCfg.mode == SF_FLAT_MODE_OFF) {
                     flatCfg.mode = flatCfg.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
                 }
-                std::string srlOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAff, false);
+                std::string srlOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAff, false, false, engProf);
                 std::string fullOpts = baseOrig.empty() ? srlOpts : (srlOpts + " " + baseOrig);
                 // Preserve user args around %command% cleanly via recordEnabled after setting baseOrig -> srlOpts
                 if (writeFlatLiveConfig(paths, appid, flatCfg, &err) && lo->set(appid, srlOpts, verified, err)) {
@@ -1587,7 +1603,7 @@ void HudApp::setEnabled(bool enable) {
                     flatCfg.mode = flatCfg.eyetrack ? SF_FLAT_MODE_THEATER_VRS : SF_FLAT_MODE_FIXED;
                 }
                 StageResult st = ensureLayersStaged(paths);
-                std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false);
+                std::string newOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false, false, engProf);
                 std::string cur;
                 if (!st.error.empty()) {
                     err = "layer staging: " + st.error;
@@ -1830,7 +1846,7 @@ void HudApp::setCpuAffinity(bool enable) {
             db.load();
             std::string cur;
             std::string newOpts = usesFlatTheaterBroker(runtime)
-                                      ? buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, enable, false)
+                                      ? buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, enable, false, false, engProf)
                                       : buildAppLaunchOpts(paths, appid, runtime, engProf, enable, gameBoost,
                                                            fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0,
                                                            liveSnap);
@@ -2200,7 +2216,7 @@ void HudApp::launchSelected() {
                 }
                 if (lo) {
                     std::string cur, loErr;
-                    std::string wantOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false);
+                    std::string wantOpts = buildLaunchOptions(paths, appid, GameRuntime::FlatTheater, cpuAffinity, false, false, engProf);
                     if (lo->get(appid, cur, loErr) && cur != wantOpts && lo->set(appid, wantOpts, verified, loErr)) {
                         db.recordEnabled(appid, cur, wantOpts);
                         updatedLo = true;

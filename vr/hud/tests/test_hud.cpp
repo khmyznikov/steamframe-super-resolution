@@ -2092,6 +2092,9 @@ static void testFlatTheaterSessionAndUi() {
     CHECK(fileExists(p.vkFlatVrsSoHost()));
     CHECK(lo.opts[1544360].find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos);
     CHECK(lo.opts[1544360].find("SF_VR_FLAT_APPID=1544360") != std::string::npos);
+    CHECK(lo.opts[1544360].find("SF_VR_ENGINE_PROFILE=unity") != std::string::npos);
+    CHECK(lo.opts[1544360].find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos);
+    CHECK(lo.opts[1544360].find("STEAM_LAUNCH_WRAPPER_FDM=0") != std::string::npos);
     CHECK_EQ(lo.resOverrides[1544360], std::string("1920x1080"));
     CHECK(d.click("flat.res.2"));  // Switch Window res -> 2560x1440 (1440p SSAA)
     app.waitJobs();
@@ -2872,18 +2875,66 @@ static void testEyeTrackingLogUsercalUnpoison() {
     CHECK(std::fabs(st.medianAlphaRad - cleanAlphaBeforePoison) < 1e-6f);
     CHECK(std::fabs(st.medianBetaRad  - cleanBetaBeforePoison)  < 1e-6f);
 
-    // 4. Physical HMD removal & re-wear (`HMD off, stopping eye tracking` -> `HMD on, starting eye tracking`) MUST set `pendingPhysicalRewear = true`!
+    // 4. Physical HMD removal & re-wear (`HMD off, stopping eye tracking` -> `HMD on, starting eye tracking`)
+    //    MUST set `pendingPhysicalRewear = true` and clear old-wear sample ring (`cleanCount == 0`) while keeping
+    //    provisional `cleanBaseline` until the new wear solves cleanly!
     const std::string hmdRewear =
         "Mon Dec 28 2026 15:18:00.000000 [Info] - HMD off, stopping eye tracking\n"
         "Mon Dec 28 2026 15:18:09.000000 [Info] - HMD on, starting eye tracking\n";
     st.ingestText(hmdRewear);
     CHECK(st.pendingPhysicalRewear);
     CHECK(!st.hmdOffSeen);
+    CHECK_EQ(st.cleanCount, 0u);
+    CHECK(st.hasCleanBaseline);
 
-    // 5. End-to-end 3D VR `OpenVrRuntime::sampleTrustedEyeGaze` check against synthetic `eye-server.mmap` + `+16.38 deg`
-    //    Dashboard-click-poisoned `eyetracking.txt`:
-    //    - 3D VR gaze MUST remain 100% centered (`0.0 deg` residual poison) even after off-gaze HUD clicks!
-    //    - 3D VR `protectionMarginDeg` MUST stay `1.0f` (`0.0 deg` artificial VR ROI inflation, `calibEpoch == 1`)!
+    // 4b. Realistic higher HMD sit (`L = -7.39 deg, k = 1.108`, `R = -4.04 deg, k = 1.062`), off-gaze click spike
+    //     quarantine (`L = -20.65 deg`), single-solve rejection, and 3-solve corroborated passive recovery
+    //     (`L = -10.47 deg, k = 1.132`, `R = -7.53 deg, k = 1.157`, `click n 7 rms 8.75`, `vor n 48 rms 1.04`)!
+    {
+        st.ingestText(
+            "Thu Dec 31 2026 00:01:50.666227 [Info] - Usercal solve (5.0 ms): L rot (-7.39 1.70 -0.78) deg k 1.108, R rot (-4.04 -0.40 3.01) deg k 1.062\n"
+            "Thu Dec 31 2026 00:01:50.666375 [Info] - Usercal terms: click n 7 rms 2.89, stereo n 300 rms 1.98, overlay n 64 (0 trimmed) rms 1.68, vor n 48 rms 1.24 (deg)\n");
+        CHECK_EQ(st.cleanCount, 1u); // Pure new-wear fit, zero dilution from prior wear!
+        CHECK_NEAR(st.cleanBaseline.eye[0].rotDeg[0], -7.39f, 1e-4);
+        CHECK_NEAR(st.cleanBaseline.eye[1].rotDeg[0], -4.04f, 1e-4);
+        CHECK_NEAR(st.cleanBaseline.eye[0].k, 1.108f, 1e-4);
+        CHECK_NEAR(st.cleanBaseline.eye[1].k, 1.062f, 1e-4);
+
+        // Off-gaze click (`corrected 18.8`) + spike to `-17.52 / -20.65 deg` MUST be quarantined!
+        st.ingestText(
+            "Thu Dec 31 2026 00:02:03.392623 [Info] - Usercal click accepted: L used (raw 26.4, corrected 18.8, sigma 1.5), R used (raw 23.8, corrected 20.0, sigma 2.0) (deg)\n"
+            "Thu Dec 31 2026 00:02:03.401473 [Info] - Usercal solve (7.7 ms): L rot (-11.01 3.92 -3.56) deg k 1.170, R rot (-7.63 2.26 0.83) deg k 1.157\n"
+            "Thu Dec 31 2026 00:02:03.401714 [Info] - Usercal terms: click n 7 rms 6.74, stereo n 300 rms 2.09, overlay n 64 (0 trimmed) rms 1.75, vor n 48 rms 1.27 (deg)\n"
+            "Thu Dec 31 2026 00:03:05.324914 [Info] - Usercal solve (2.8 ms): L rot (-20.65 4.98 -1.55) deg k 1.215, R rot (-17.43 3.95 1.24) deg k 1.159\n"
+            "Thu Dec 31 2026 00:03:05.325204 [Info] - Usercal terms: click n 7 rms 12.64, stereo n 300 rms 2.23, overlay n 64 (0 trimmed) rms 1.73, vor n 48 rms 1.31 (deg)\n");
+        CHECK_EQ(st.cleanCount, 1u);
+        CHECK_NEAR(st.cleanBaseline.eye[1].rotDeg[0], -4.04f, 1e-4);
+
+        // First jump back (`step > 1.5 deg`) and first 2 settled solves MUST NOT promote prematurely (`streak < 3`)!
+        st.ingestText(
+            "Thu Dec 31 2026 00:03:06.199511 [Info] - Usercal solve (10.4 ms): L rot (-11.02 1.06 1.08) deg k 1.149, R rot (-7.32 -0.66 3.92) deg k 1.085\n"
+            "Thu Dec 31 2026 00:03:06.199860 [Info] - Usercal terms: click n 7 rms 8.94, stereo n 300 rms 2.18, overlay n 64 (0 trimmed) rms 1.56, vor n 48 rms 1.29 (deg)\n"
+            "Thu Dec 31 2026 00:04:06.987138 [Info] - Usercal solve (3.0 ms): L rot (-10.33 1.04 -1.69) deg k 1.142, R rot (-7.50 -0.49 4.73) deg k 1.081\n"
+            "Thu Dec 31 2026 00:04:06.987449 [Info] - Usercal terms: click n 7 rms 9.02, stereo n 300 rms 2.15, overlay n 64 (0 trimmed) rms 1.58, vor n 48 rms 1.26 (deg)\n"
+            "Thu Dec 31 2026 00:05:08.250179 [Info] - Usercal solve (2.8 ms): L rot (-10.31 1.02 -1.00) deg k 1.171, R rot (-7.32 -0.55 2.78) deg k 1.080\n"
+            "Thu Dec 31 2026 00:05:08.250571 [Info] - Usercal terms: click n 7 rms 8.97, stereo n 300 rms 2.15, overlay n 64 (0 trimmed) rms 1.47, vor n 48 rms 1.26 (deg)\n");
+        CHECK_EQ(st.cleanCount, 1u); // Only 2 consistent settled solves so far -> not promoted yet!
+        CHECK_EQ(st.recoveryStreak, 2u);
+
+        // 3rd & 4th consistent passive-corroborated solves atomically rebase `cleanRing` onto the new fit (`4` clean solves)!
+        st.ingestText(
+            "Thu Dec 31 2026 00:25:47.661852 [Info] - Usercal solve (5.1 ms): L rot (-10.28 0.66 2.97) deg k 1.125, R rot (-7.79 -0.43 7.38) deg k 1.086\n"
+            "Thu Dec 31 2026 00:25:47.662136 [Info] - Usercal terms: click n 7 rms 9.02, stereo n 300 rms 2.12, overlay n 64 (0 trimmed) rms 1.60, vor n 48 rms 1.12 (deg)\n"
+            "Thu Dec 31 2026 00:26:48.455186 [Info] - Usercal solve (2.8 ms): L rot (-10.47 0.98 2.40) deg k 1.132, R rot (-7.53 -0.70 1.44) deg k 1.157\n"
+            "Thu Dec 31 2026 00:26:48.455393 [Info] - Usercal terms: click n 7 rms 8.75, stereo n 300 rms 2.22, overlay n 64 (0 trimmed) rms 1.64, vor n 48 rms 1.04 (deg)\n");
+        CHECK_EQ(st.cleanCount, 4u);
+        CHECK_NEAR(st.cleanBaseline.eye[0].rotDeg[0], -10.32f, 0.20f);
+        CHECK_NEAR(st.cleanBaseline.eye[1].rotDeg[0], -7.515f, 0.20f);
+        CHECK_NEAR(st.cleanBaseline.eye[1].k, 1.0835f, 0.08f);
+    }
+
+    // 5. End-to-end 3D VR `OpenVrRuntime::sampleTrustedEyeGaze` + 2D Theater monocular `sampleTheaterOverlay`
+    //    verification against synthetic `eye-server.mmap`:
     const char* mockSo = std::getenv("SF_TEST_MOCK_OPENVR_SO");
     if (mockSo && mockSo[0] != '\0') {
         std::string td = makeTempDir();
@@ -2896,79 +2947,139 @@ static void testEyeTrackingLogUsercalUnpoison() {
             "Tue Dec 29 2026 15:56:52.609566 [Info] - Usercal terms: click n 7 rms 14.37, stereo n 300 rms 2.96, overlay n 64 (0 trimmed) rms 1.86, vor n 48 rms 1.27 (deg)\n",
             selfPid));
 
-        // Construct a valid 0x300-byte `eye-server.mmap` snapshot where the user's true pre-Usercal gaze is straight
-        // ahead `(0, 0, -1)` and `S2C+73/+85` stores Valve's forward `ApplyUsercal` (`y = normalize(diag(k,k,1) * (R * p))`)!
-        auto applyValveForward = [](const float p[3], float rxDeg, float ryDeg, float rzDeg, float k, float outY[3]) {
-            const float wx = rxDeg * kSfDeg2Rad, wy = ryDeg * kSfDeg2Rad, wz = rzDeg * kSfDeg2Rad;
-            const float th = std::sqrt(wx * wx + wy * wy + wz * wz);
-            float rp[3] = {p[0], p[1], p[2]};
-            if (th > 1e-7f) {
-                const float ax = wx / th, ay = wy / th, az = wz / th;
-                const float c = std::cos(th), s = std::sin(th), omc = 1.0f - c;
-                const float dot = ax * p[0] + ay * p[1] + az * p[2];
-                const float cx = ay * p[2] - az * p[1];
-                const float cy = az * p[0] - ax * p[2];
-                const float cz = ax * p[1] - ay * p[0];
-                rp[0] = p[0] * c + cx * s + ax * dot * omc;
-                rp[1] = p[1] * c + cy * s + ay * dot * omc;
-                rp[2] = p[2] * c + cz * s + az * dot * omc;
+        // Construct/update a 0x300-byte `eye-server.mmap` snapshot IN-PLACE (preserving inode for `MAP_SHARED`)!
+        auto writeMmapSnap = [&](uint32_t seqVal, const float calL[3], const float calR[3],
+                                 const float rawL[3], const float rawR[3],
+                                 float wL, float wR, float varDiag) {
+            struct timespec tsNow{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &tsNow);
+            const double nowRawSec = static_cast<double>(tsNow.tv_sec) + static_cast<double>(tsNow.tv_nsec) * 1e-9;
+            std::vector<uint8_t> mm(0x300, 0);
+            const uint32_t verVal = 1u;
+            const float dv[3] = {varDiag, varDiag, varDiag};
+            std::memcpy(mm.data() + kSfEyeServerOffS2CSeq, &seqVal, 4);
+            uint8_t* pay = mm.data() + kSfEyeServerOffS2CPayload;
+            std::memcpy(pay + 0,   &verVal,    4);
+            std::memcpy(pay + 5,   &nowRawSec, 8);
+            std::memcpy(pay + 13,  calL,       12);
+            std::memcpy(pay + 25,  calR,       12);
+            std::memcpy(pay + 73,  rawL,       12);
+            std::memcpy(pay + 85,  rawR,       12);
+            std::memcpy(pay + 97,  dv,         12);
+            std::memcpy(pay + 109, dv,         12);
+            std::memcpy(pay + 121, &wL,        4);
+            std::memcpy(pay + 125, &wR,        4);
+            FILE* fp = std::fopen(mmapFile.c_str(), "r+b");
+            if (!fp) fp = std::fopen(mmapFile.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) {
+                CHECK(std::fwrite(mm.data(), 1, mm.size(), fp) == mm.size());
+                std::fflush(fp);
+                std::fclose(fp);
             }
-            outY[0] = k * rp[0];
-            outY[1] = k * rp[1];
-            outY[2] = rp[2];
-            (void)sfNormalize3(outY);
         };
-        const float trueDir[3] = {0.0f, 0.0f, -1.0f};
-        float poisL[3]{}, poisR[3]{};
-        applyValveForward(trueDir, -6.02f, 16.38f, 2.83f, 1.048f, poisL);
-        applyValveForward(trueDir, -2.30f, 12.16f, 2.63f, 1.077f, poisR);
 
-        struct timespec tsNow{};
-        clock_gettime(CLOCK_MONOTONIC_RAW, &tsNow);
-        const uint64_t nowRaw = static_cast<uint64_t>(tsNow.tv_sec) * 1000000000ULL + static_cast<uint64_t>(tsNow.tv_nsec);
-        std::vector<uint8_t> mm(0x300, 0);
-        uint32_t seqVal = 10u;
-        uint32_t verVal = 1u;
-        float w1 = 1.0f;
-        float sig = 0.01f;
-        std::memcpy(mm.data() + kSfEyeServerOffS2CSeq, &seqVal, 4);
-        uint8_t* pay = mm.data() + kSfEyeServerOffS2CPayload;
-        std::memcpy(pay + 0,   &verVal, 4);
-        std::memcpy(pay + 17,  &nowRaw, 8);
-        std::memcpy(pay + 49,  poisL,   12);
-        std::memcpy(pay + 61,  poisR,   12);
-        std::memcpy(pay + 73,  poisL,   12);
-        std::memcpy(pay + 85,  poisR,   12);
-        std::memcpy(pay + 97,  &sig,    4);
-        std::memcpy(pay + 109, &sig,    4);
-        std::memcpy(pay + 121, &w1,     4);
-        std::memcpy(pay + 125, &w1,     4);
-        put(mmapFile, std::string(reinterpret_cast<const char*>(mm.data()), mm.size()));
+        const float trueDir[3] = {0.0f, 0.0f, -1.0f};
+        const SfValveEyeUsercal poisCalL{{-6.02f, 16.38f, 2.83f}, 1.048f};
+        const SfValveEyeUsercal poisCalR{{-2.30f, 12.16f, 2.63f}, 1.077f};
+        float poisL[3]{}, poisR[3]{};
+        CHECK(sfApplyValveUsercal(trueDir, poisCalL, poisL));
+        CHECK(sfApplyValveUsercal(trueDir, poisCalR, poisR));
+        writeMmapSnap(10u, poisL, poisR, poisL, poisR, 1.0f, 1.0f, 0.0002f);
 
         setenv("SF_VR_EYETRACKING_LOG", logFile.c_str(), 1);
         setenv("SF_VR_EYE_SERVER_MMAP", mmapFile.c_str(), 1);
         OpenVrRuntime rt;
         std::string rtErr;
-        if (rt.load(mockSo, rtErr) && rt.init(ovr::VRApplication_Background, rtErr)) {
+        CHECK(rt.load(mockSo, rtErr));
+        CHECK(rt.init(ovr::VRApplication_Background, rtErr));
+        {
             rt.setHudTabVisible(true);  // Simulate SRL Dashboard HUD open during VR session
             TrustedGazeObservation vrObs{};
-            // Note: `cachedRunningEtPid_` checks `findProcessByComm("eyetracking")`; when absent in headless test (-1),
-            // `syncEyeTrackingLog` accepts `hasStartupBanner == true`!
-            if (rt.sampleTrustedEyeGaze(vrObs)) {
-                CHECK(vrObs.valid);
-                CHECK(vrObs.independentRaw);
-                CHECK_EQ(vrObs.calibEpoch, 1u);
-                CHECK_NEAR(vrObs.protectionMarginDeg, 1.0f, 1e-4);
-                CHECK(vrObs.valveDiscrepancyDeg > 10.0f);  // Valve was poisoned ~15 deg, SRL stayed dead-center!
-                CHECK_NEAR(vrObs.headDir[0][0], 0.0f, 2e-3);
-                CHECK_NEAR(vrObs.headDir[0][1], 0.0f, 2e-3);
-                CHECK_NEAR(vrObs.headDir[1][0], 0.0f, 2e-3);
-                CHECK_NEAR(vrObs.headDir[1][1], 0.0f, 2e-3);
-            } else {
-                CHECK(false);
-            }
-            rt.shutdown();
+            CHECK(rt.sampleTrustedEyeGaze(vrObs));
+            CHECK(vrObs.valid);
+            CHECK(vrObs.independentRaw);
+            CHECK_EQ(vrObs.calibEpoch, 1u);
+            CHECK_NEAR(vrObs.protectionMarginDeg, 1.0f, 1e-4);
+            CHECK(vrObs.valveDiscrepancyDeg > 10.0f);  // Valve was poisoned ~15 deg, SRL stayed dead-center!
+            CHECK_NEAR(vrObs.headDir[0][0], 0.0f, 2e-3);
+            CHECK_NEAR(vrObs.headDir[0][1], 0.0f, 2e-3);
+            CHECK_NEAR(vrObs.headDir[1][0], 0.0f, 2e-3);
+            CHECK_NEAR(vrObs.headDir[1][1], 0.0f, 2e-3);
+            rt.setHudTabVisible(false);
         }
+
+        // 5b. Reproduce LEGO Builder's Journey (1544360) monocular Right-eye Theater scenario:
+        //     - `eyetracking.txt` has converged clean per-eye baseline `L=(-10.47, 0.98, 2.40) k=1.132`, `R=(-7.53, -0.70, 1.44) k=1.157`
+        //     - Left eye occluded (`wL = 0.12 < 0.55`), Right eye tracked (`wR = 1.00`), saturated 15 Hz `dirVar = 0.010`!
+        //     - Right eye looks down at bottom-third of the 4.20 m Theater screen (`targetUV = (0.62, 0.78)`):
+        //       * `gazeGameUV` MUST land on `(0.62, 0.78)` within `< 0.002` (zero +10.8 deg upward shift, zero fake 2.5m Left-eye shift!)
+        //       * `protectionMarginDeg` MUST stay bounded `<= 1.65 deg` (never `7.6..8.6 deg` 2x radius inflation!)
+        setenv("SF_MOCK_THEATER_APPID", "1544360", 1);
+        std::string logFile2 = td + "/eyetracking_lego.txt";
+        put(logFile2, strfmt(
+            "Thu Dec 31 2026 00:00:00.000000 [Info] - startup with PID=%d, cmd=/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking\n"
+            "Thu Dec 31 2026 00:01:50.000000 [Info] - Usercal solve (5.0 ms): L rot (-10.47 0.98 2.40) deg k 1.132, R rot (-7.53 -0.70 1.44) deg k 1.157\n"
+            "Thu Dec 31 2026 00:01:50.000100 [Info] - Usercal terms: click n 4 rms 2.10, stereo n 300 rms 1.98, overlay n 64 (0 trimmed) rms 1.55, vor n 48 rms 1.12 (deg)\n",
+            selfPid));
+        setenv("SF_VR_EYETRACKING_LOG", logFile2.c_str(), 1);
+        // Right eye at `(+0.0315, 1.60, 0.0)` aiming at `(u=0.62, v_game=0.78)` -> `v_ov = 0.22` on 7.347x4.133m @ Z=-4.20m:
+        const float targetX = -0.5f * 7.347f + 0.62f * 7.347f;
+        const float targetY = (1.60f - 0.5f * 4.133f) + (1.0f - 0.78f) * 4.133f;
+        float trueRightDir[3] = {targetX - 0.0315f, targetY - 1.60f, -4.20f};
+        CHECK(sfNormalize3(trueRightDir));
+        const float staleGarbageLeft[3] = {0.27f, -0.80f, -0.53f}; // Stale frozen Left eye (`wL = 0.12`)
+        // Note: `startup` -> `(-10.47, -7.53)` arms `solveHoldFrames = 2` (`seq 23, 24`); `seq 25` evaluates live!
+        writeMmapSnap(23u, staleGarbageLeft, trueRightDir, staleGarbageLeft, trueRightDir, 0.12f, 1.00f, 0.010f);
+        TheaterOverlaySample thSamp{};
+        (void)rt.sampleTheaterOverlay(1544360u, thSamp);
+        writeMmapSnap(24u, staleGarbageLeft, trueRightDir, staleGarbageLeft, trueRightDir, 0.12f, 1.00f, 0.010f);
+        (void)rt.sampleTheaterOverlay(1544360u, thSamp);
+        writeMmapSnap(25u, staleGarbageLeft, trueRightDir, staleGarbageLeft, trueRightDir, 0.12f, 1.00f, 0.010f);
+
+        CHECK(rt.sampleTheaterOverlay(1544360u, thSamp));
+        CHECK(thSamp.gazeValid && thSamp.poseValid && thSamp.overlayVisible && thSamp.mappingValid);
+        CHECK(!thSamp.eyeValid[0] && thSamp.eyeValid[1]);
+        CHECK_NEAR(thSamp.gazeGameUV[0], 0.62f, 2e-3);
+        CHECK_NEAR(thSamp.gazeGameUV[1], 0.78f, 2e-3);
+        CHECK(thSamp.valveDiscrepancyDeg < 0.05f);
+        CHECK(thSamp.protectionMarginDeg >= 1.0f && thSamp.protectionMarginDeg <= 1.65f);
+
+        // Now append an off-gaze click-poisoning spike (`R = (-19.20, +6.40, -2.10) k=1.215, click rms 13.40`):
+        // Valve's `calR` jumps >10 deg off target, while SRL's `gazeGameUV` stays locked on `(0.62, 0.78)`!
+        const SfValveEyeUsercal cleanR{{-7.53f, -0.70f, 1.44f}, 1.157f};
+        const SfValveEyeUsercal spikeR{{-19.20f, 6.40f, -2.10f}, 1.215f};
+        float preRightDir[3]{}, spikedRightDir[3]{};
+        CHECK(sfUndoValveUsercal(trueRightDir, cleanR, preRightDir));
+        CHECK(sfApplyValveUsercal(preRightDir, spikeR, spikedRightDir));
+        {
+            FILE* fp = std::fopen(logFile2.c_str(), "ab");
+            CHECK(fp != nullptr);
+            const std::string spikeLines =
+                "Thu Dec 31 2026 00:02:04.000000 [Info] - Usercal click accepted: L used (raw 28.1, corrected 16.1, sigma 1.5), R used (raw 27.1, corrected 18.8, sigma 2.1) (deg)\n"
+                "Thu Dec 31 2026 00:02:04.001000 [Info] - Usercal solve (9.0 ms): L rot (-21.10 5.80 -3.10) deg k 1.220, R rot (-19.20 6.40 -2.10) deg k 1.215\n"
+                "Thu Dec 31 2026 00:02:04.001100 [Info] - Usercal terms: click n 7 rms 13.40, stereo n 300 rms 2.35, overlay n 64 (4 trimmed) rms 2.40, vor n 48 rms 1.35 (deg)\n";
+            if (fp) {
+                CHECK(std::fwrite(spikeLines.data(), 1, spikeLines.size(), fp) == spikeLines.size());
+                std::fflush(fp);
+                std::fclose(fp);
+            }
+        }
+        // Verify repeated polls of `seq 26` BOTH honor the exposure-cached `solveHoldActiveSeq_` (`isHeld == true`),
+        // then advance past `seq 26, 27` -> `seq 28`!
+        writeMmapSnap(26u, staleGarbageLeft, spikedRightDir, staleGarbageLeft, spikedRightDir, 0.12f, 1.00f, 0.010f);
+        CHECK(rt.sampleTheaterOverlay(1544360u, thSamp) && thSamp.isHeld);
+        CHECK(rt.sampleTheaterOverlay(1544360u, thSamp) && thSamp.isHeld); // Second poll of same seq MUST still hold!
+        writeMmapSnap(27u, staleGarbageLeft, spikedRightDir, staleGarbageLeft, spikedRightDir, 0.12f, 1.00f, 0.010f);
+        CHECK(rt.sampleTheaterOverlay(1544360u, thSamp) && thSamp.isHeld);
+        writeMmapSnap(28u, staleGarbageLeft, spikedRightDir, staleGarbageLeft, spikedRightDir, 0.12f, 1.00f, 0.010f);
+        CHECK(rt.sampleTheaterOverlay(1544360u, thSamp) && !thSamp.isHeld);
+        CHECK_NEAR(thSamp.gazeGameUV[0], 0.62f, 2e-3);
+        CHECK_NEAR(thSamp.gazeGameUV[1], 0.78f, 2e-3);
+        CHECK(thSamp.valveDiscrepancyDeg > 10.0f);
+
+        rt.shutdown();
+        unsetenv("SF_MOCK_THEATER_APPID");
         unsetenv("SF_VR_EYETRACKING_LOG");
         unsetenv("SF_VR_EYE_SERVER_MMAP");
     }

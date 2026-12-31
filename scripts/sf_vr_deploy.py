@@ -155,7 +155,7 @@ rm -rf ./build/spv
 """
     if run_tests:
         body += """
-LD_LIBRARY_PATH=./build/hud ./build/hud/sf_vr_hud_tests
+LD_LIBRARY_PATH=./build/hud SF_TEST_MOCK_OPENVR_SO=./build/hud/libopenvr_api_mock.so ./build/hud/sf_vr_hud_tests
 ./build/flat_core_test
 ./build/flat_vrs_layer_test ./build
 VK_IMPLICIT_LAYER_PATH=/nonexistent VK_LAYER_PATH=./build SF_VR_COMPOSITOR_TEST=1 ./build/compositor_layer_test ./build/spv/fsharp_test_vert.spv /opt/steamvr/resources/shaders/vulkan/fsharp_vr_ps.spv | tail -n 5

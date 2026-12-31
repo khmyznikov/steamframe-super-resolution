@@ -1417,10 +1417,14 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     }
     if (runtime == GameRuntime::FlatTheater) {
         const char* tasksetFlat = cpuAffinity ? "taskset -c 2-7 " : "";
+        std::string flatEngPart = (engineProfile != SF_ENGINE_GENERIC)
+                                      ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
+                                      : std::string();
         return strfmt(
-            "SF_VR_ENABLE_FLAT_VRS=1 SF_VR_FLAT_APPID=%u SF_VR_FLAT_DIR=%s "
+            "SF_VR_ENABLE_FLAT_VRS=1%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 "
+            "SF_VR_FLAT_APPID=%u SF_VR_FLAT_DIR=%s "
             "DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\" %s%%command%%",
-            appid, paths.flatAppDirHost(appid).c_str(), tasksetFlat);
+            flatEngPart.c_str(), appid, paths.flatAppDirHost(appid).c_str(), tasksetFlat);
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";

@@ -84,7 +84,8 @@ static inline void sfFlatVrsGenerateFixedCenterMap(
     uint8_t* dst, uint32_t renderW, uint32_t renderH,
     float foveaRadiusNormH, float midRadiusNormH,
     uint32_t maxFragmentSize, bool allow4x4,
-    SfFlatVrsMapStats* outStats = nullptr
+    SfFlatVrsMapStats* outStats = nullptr,
+    const float contentRect[4] = nullptr
 ) {
     uint32_t rateW = 0u, rateH = 0u;
     sfFlatVrsRateExtent(renderW, renderH, rateW, rateH);
@@ -93,17 +94,43 @@ static inline void sfFlatVrsGenerateFixedCenterMap(
         if (outStats) *outStats = {0u, 0u, 0u, 0u};
         return;
     }
+    const float u0 = contentRect ? contentRect[0] : 0.0f;
+    const float v0 = contentRect ? contentRect[1] : 0.0f;
+    const float u1 = contentRect ? contentRect[2] : 1.0f;
+    const float v1 = contentRect ? contentRect[3] : 1.0f;
+    const float spanU = u1 - u0;
+    const float spanV = v1 - v0;
+    if (spanU <= 1e-4f || spanV <= 1e-4f) {
+        sfFlatVrsFillNeutral(dst, total, outStats);
+        return;
+    }
     const uint8_t outerByte = (maxFragmentSize >= 4u && allow4x4) ? kSfFlatVrsRate4x4 : kSfFlatVrsRate2x2;
-    const float aspect = static_cast<float>(renderW) / static_cast<float>(renderH);
+    const float effW = static_cast<float>(renderW) * spanU;
+    const float effH = static_cast<float>(renderH) * spanV;
+    const float aspect = (effH > 1e-4f) ? (effW / effH) : (static_cast<float>(renderW) / static_cast<float>(renderH));
     const float r1Sq = foveaRadiusNormH * foveaRadiusNormH;
     const float r2Sq = midRadiusNormH * midRadiusNormH;
     uint32_t c1 = 0u, c2 = 0u, c4 = 0u;
 
     for (uint32_t ty = 0u; ty < rateH; ++ty) {
-        float py = ((static_cast<float>(ty) * 8.0f + 4.0f) / static_cast<float>(renderH)) - 0.5f;
+        float vTex = (static_cast<float>(ty) * 8.0f + 4.0f) / static_cast<float>(renderH);
+        if (vTex < v0 || vTex > v1) {
+            __builtin_memset(dst + ty * rateW, outerByte, rateW);
+            if (outerByte == kSfFlatVrsRate4x4) c4 += rateW;
+            else c2 += rateW;
+            continue;
+        }
+        float py = ((vTex - v0) / spanV) - 0.5f;
         float py2 = py * py;
         for (uint32_t tx = 0u; tx < rateW; ++tx) {
-            float px = (((static_cast<float>(tx) * 8.0f + 4.0f) / static_cast<float>(renderW)) - 0.5f) * aspect;
+            float uTex = (static_cast<float>(tx) * 8.0f + 4.0f) / static_cast<float>(renderW);
+            if (uTex < u0 || uTex > u1) {
+                dst[ty * rateW + tx] = outerByte;
+                if (outerByte == kSfFlatVrsRate4x4) ++c4;
+                else ++c2;
+                continue;
+            }
+            float px = (((uTex - u0) / spanU) - 0.5f) * aspect;
             float d2 = px * px + py2;
             uint8_t b = kSfFlatVrsRate1x1;
             if (d2 <= r1Sq) {

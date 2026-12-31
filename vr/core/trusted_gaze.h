@@ -135,6 +135,33 @@ static inline bool sfUndoValveUsercal(const float postDir[3], const SfValveEyeUs
     return sfNormalize3(outPreDir) && (outPreDir[2] < -0.15f);
 }
 
+// Evaluates the worst-case pointing discrepancy (degrees) between two `SfValveEyeUsercal` transforms across
+// optical center and ~23 deg eccentric gaze corners, zeroing unobservable eyeball cyclotorsion (`rotDeg[2]`,
+// which wanders +/-6 deg in Valve's periodic solver) while capturing pitch, yaw, and post-rotation gain `k` shifts.
+static inline float sfEyeUsercalPointingStepDeg(const SfValveEyeUsercal& a, const SfValveEyeUsercal& b) {
+    static constexpr float kProbeDirs[5][3] = {
+        { 0.00f,  0.00f, -1.000000f},
+        {-0.28f, -0.28f, -0.918259f},
+        {+0.28f, -0.28f, -0.918259f},
+        {-0.28f, +0.28f, -0.918259f},
+        {+0.28f, +0.28f, -0.918259f},
+    };
+    const SfValveEyeUsercal aNoRoll{{a.rotDeg[0], a.rotDeg[1], 0.0f}, a.k};
+    const SfValveEyeUsercal bNoRoll{{b.rotDeg[0], b.rotDeg[1], 0.0f}, b.k};
+    float maxDeg = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        float qa[3]{}, qb[3]{};
+        if (!sfApplyValveUsercal(kProbeDirs[i], aNoRoll, qa) ||
+            !sfApplyValveUsercal(kProbeDirs[i], bNoRoll, qb)) {
+            return 180.0f;
+        }
+        const float dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2];
+        const float deg = (dot < 0.0f) ? 180.0f : (sfAcosNonNeg(dot) * kSfRad2Deg);
+        if (deg > maxDeg) maxDeg = deg;
+    }
+    return maxDeg;
+}
+
 static inline void sfMemcpyRaw(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
@@ -510,16 +537,19 @@ struct SfPassiveEyeCalibrator {
 
     struct FixSample {
         float R[3][3];       // HMD rotation at exact eye exposure time
-        float cWorld[3];     // Cyclopean eye world position at exposure time
-        float zCyc[2];       // Differential-corrected cyclopean optical tangent (zx, zy)
-        float refDistM;      // Known screen hit distance or physiological vergence distance
+        float cWorld[3];     // Measured eye (or cyclopean) world position at exposure time
+        float zCyc[2];       // Optical tangent (zx, zy) of the measured eye(s)
+        float sEye;          // 0.0 = binocular cyclopean, +1.0 = Left-only, -1.0 = Right-only
+        float refDistM;      // Slant distance along ray to screen / fixation target
         float sigmaRad;      // Combined measurement + timing angular std (rad)
     };
 
-    bool     diffInitialized = false;
-    uint32_t calibEpoch      = 1u;
-    uint32_t lastSeq         = 0u;
-    uint64_t lastSampleNs    = 0ULL;
+    bool     diffInitialized  = false;
+    uint32_t calibEpoch       = 1u;
+    uint32_t lastSeq          = 0u;
+    uint32_t lastLearnedSeq   = 0u;
+    uint64_t lastSampleNs     = 0ULL;
+    bool     skipNextGapReset = false;
 
     // Differential binocular kappa alignment (observable every binocular sample via stereo epipolar + vergence):
     float alphaDiff    = 0.0f;   // +s_e * alphaDiff horizontal nasalward kappa (rad)
@@ -540,6 +570,7 @@ struct SfPassiveEyeCalibrator {
     // Active fixation window accumulator:
     FixSample fixBuf[kMaxFixSamples]{};
     uint32_t  fixCount         = 0u;
+    uint8_t   activeFixEyeMask = 0u;
     uint64_t  lastFixSampleNs  = 0ULL;
     float     fixAnchorWorld[3]= {0.0f, 0.0f, 0.0f};
     uint32_t  vorWindowsSolved = 0u;
@@ -568,7 +599,9 @@ struct SfPassiveEyeCalibrator {
         diffInitialized = true;
         calibEpoch++;
         lastSeq = 0u;
+        lastLearnedSeq = 0u;
         lastSampleNs = 0ULL;
+        skipNextGapReset = false;
         alphaDiff = 0.0f;
         betaDiff = 0.0f;
         varAlphaDiff = 0.0004f; // ~1.1 deg factory-calibrated differential prior
@@ -579,37 +612,74 @@ struct SfPassiveEyeCalibrator {
         initPriorCovariance(hasPersonalPrior ? 0.85 : 1.1, hasPersonalPrior ? 0.90 : 1.2);
         epiResidualStreak = 0u;
         fixCount = 0u;
+        activeFixEyeMask = 0u;
         lastFixSampleNs = 0ULL;
         vorWindowsSolved = 0u;
+        lastMeasSigmaRad = 0.018f;
+        lastTimingSkewS = 0.0f;
     }
 
     void clearFixationWindow() {
         fixCount = 0u;
+        activeFixEyeMask = 0u;
         lastFixSampleNs = 0ULL;
     }
 
     // Updates the clean personal visual-axis offset prior (derived strictly from unpoisoned low-RMS solves).
     void setPersonalVisualPrior(float alphaRad, float betaRad) {
-        const float kMaxPrior = 6.5f * kSfDeg2Rad;
+        const float kMaxPrior = 13.5f * kSfDeg2Rad;
         if (!__builtin_isfinite(alphaRad) || !__builtin_isfinite(betaRad)) return;
-        personalPrior[0] = sfClampf(alphaRad, -kMaxPrior, +kMaxPrior);
-        personalPrior[1] = sfClampf(betaRad,  -kMaxPrior, +kMaxPrior);
+        const float clampedA = sfClampf(alphaRad, -kMaxPrior, +kMaxPrior);
+        const float clampedB = sfClampf(betaRad,  -kMaxPrior, +kMaxPrior);
+        const bool changed = !hasPersonalPrior ||
+                             __builtin_fabsf(clampedA - personalPrior[0]) > 1e-5f ||
+                             __builtin_fabsf(clampedB - personalPrior[1]) > 1e-5f;
+        personalPrior[0] = clampedA;
+        personalPrior[1] = clampedB;
         hasPersonalPrior = true;
-        if (vorWindowsSolved == 0u) {
+        if (vorWindowsSolved == 0u && changed) {
             x[0] = personalPrior[0];
             x[1] = personalPrior[1];
             initPriorCovariance(0.85, 0.90);
         }
     }
 
-    // Triggered ONLY on genuine HMD off->on physical re-wear or sustained epipolar slip (NEVER Dashboard visits!):
-    void onFitChanged() {
-        calibEpoch++;
-        initPriorCovariance(1.2, 1.4);
-        varAlphaDiff = (varAlphaDiff < 0.0003f) ? 0.0003f : varAlphaDiff;
-        varBetaDiff  = (varBetaDiff  < 0.0003f) ? 0.0003f : varBetaDiff;
+    // Rebases passive residual state to identity once `preDir -> baseDir` incorporates an accepted per-eye Usercal baseline.
+    void onBaselineRebased() {
+        hasPersonalPrior = false;
+        personalPrior[0] = personalPrior[1] = 0.0f;
+        alphaDiff = 0.0f;
+        betaDiff = 0.0f;
+        varAlphaDiff = 0.0003f;
+        varBetaDiff = 0.0003f;
+        x[0] = x[1] = x[2] = x[3] = 0.0f;
+        initPriorCovariance(0.35, 0.35);
+        vorWindowsSolved = 0u;
         fixCount = 0u;
+        activeFixEyeMask = 0u;
+        lastFixSampleNs = 0ULL;
         epiResidualStreak = 0u;
+    }
+
+    // Triggered ONLY on genuine HMD off->on physical re-wear or sustained epipolar slip (NEVER Dashboard visits!):
+    void onFitChanged(bool fromExplicitEvent = false) {
+        calibEpoch++;
+        alphaDiff = 0.0f;
+        betaDiff = 0.0f;
+        varAlphaDiff = 0.0004f;
+        varBetaDiff  = 0.0004f;
+        x[0] = hasPersonalPrior ? personalPrior[0] : 0.0f;
+        x[1] = hasPersonalPrior ? personalPrior[1] : 0.0f;
+        x[2] = x[3] = 0.0f;
+        initPriorCovariance(hasPersonalPrior ? 0.85 : 1.2, hasPersonalPrior ? 0.90 : 1.4);
+        vorWindowsSolved = 0u;
+        lastMeasSigmaRad = 0.018f;
+        lastTimingSkewS  = 0.0f;
+        fixCount = 0u;
+        activeFixEyeMask = 0u;
+        lastFixSampleNs = 0ULL;
+        epiResidualStreak = 0u;
+        if (fromExplicitEvent) skipNextGapReset = true;
     }
 
     // Evaluates calibrated head-space unit gaze ray `outQ` for eye `e` (0=Left, 1=Right) or cyclopean (`s_e = 0`).
@@ -683,7 +753,7 @@ struct SfPassiveEyeCalibrator {
         double P[3] = {0.0, 0.0, 0.0};
         for (uint32_t k = 0u; k < N; ++k) {
             float qc[3]{};
-            evalForwardRay(x, 0.0f, 0.0f, 0.0f, fixBuf[k].zCyc[0], fixBuf[k].zCyc[1], qc);
+            evalForwardRay(x, alphaDiff, betaDiff, fixBuf[k].sEye, fixBuf[k].zCyc[0], fixBuf[k].zCyc[1], qc);
             float w[3] = {
                 fixBuf[k].R[0][0] * qc[0] + fixBuf[k].R[0][1] * qc[1] + fixBuf[k].R[0][2] * qc[2],
                 fixBuf[k].R[1][0] * qc[0] + fixBuf[k].R[1][1] * qc[1] + fixBuf[k].R[1][2] * qc[2],
@@ -702,7 +772,7 @@ struct SfPassiveEyeCalibrator {
             for (uint32_t k = 0u; k < N; ++k) {
                 const FixSample& sk = fixBuf[k];
                 float qc[3]{};
-                evalForwardRay(x, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qc);
+                evalForwardRay(x, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qc);
                 double vx = P[0] - sk.cWorld[0], vy = P[1] - sk.cWorld[1], vz = P[2] - sk.cWorld[2];
                 // Transform v into head space: v_h = R_k^T * v
                 double vhx = sk.R[0][0] * vx + sk.R[1][0] * vy + sk.R[2][0] * vz;
@@ -760,7 +830,7 @@ struct SfPassiveEyeCalibrator {
         for (uint32_t k = 0u; k < N; ++k) {
             const FixSample& sk = fixBuf[k];
             float qc[3]{};
-            evalForwardRay(x, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qc);
+            evalForwardRay(x, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qc);
             double vx = P[0] - sk.cWorld[0], vy = P[1] - sk.cWorld[1], vz = P[2] - sk.cWorld[2];
             double vhx = sk.R[0][0] * vx + sk.R[1][0] * vy + sk.R[2][0] * vz;
             double vhy = sk.R[0][1] * vx + sk.R[1][1] * vy + sk.R[2][1] * vz;
@@ -790,8 +860,8 @@ struct SfPassiveEyeCalibrator {
                 xp[m] += eps;
                 xm[m] -= eps;
                 float qp[3]{}, qm[3]{};
-                evalForwardRay(xp, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qp);
-                evalForwardRay(xm, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qm);
+                evalForwardRay(xp, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qp);
+                evalForwardRay(xm, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qm);
                 const double inv2Eps = 0.5 / static_cast<double>(eps);
                 Jx[0][m] = static_cast<double>(qp[0] - qm[0]) * inv2Eps;
                 Jx[1][m] = static_cast<double>(qp[1] - qm[1]) * inv2Eps;
@@ -941,7 +1011,7 @@ struct SfPassiveEyeCalibrator {
             for (uint32_t k = 0u; k < N; ++k) {
                 const FixSample& sk = fixBuf[k];
                 float qc[3]{};
-                evalForwardRay(candX, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qc);
+                evalForwardRay(candX, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qc);
                 double vx = Pcand[0] - sk.cWorld[0], vy = Pcand[1] - sk.cWorld[1], vz = Pcand[2] - sk.cWorld[2];
                 double vhx = sk.R[0][0] * vx + sk.R[1][0] * vy + sk.R[2][0] * vz;
                 double vhy = sk.R[0][1] * vx + sk.R[1][1] * vy + sk.R[2][1] * vz;
@@ -982,7 +1052,7 @@ struct SfPassiveEyeCalibrator {
             if (!inlierMask[k]) continue;
             const FixSample& sk = fixBuf[k];
             float qc[3]{};
-            evalForwardRay(candX, 0.0f, 0.0f, 0.0f, sk.zCyc[0], sk.zCyc[1], qc);
+            evalForwardRay(candX, alphaDiff, betaDiff, sk.sEye, sk.zCyc[0], sk.zCyc[1], qc);
             double vx = Pcand[0] - sk.cWorld[0], vy = Pcand[1] - sk.cWorld[1], vz = Pcand[2] - sk.cWorld[2];
             double vhx = sk.R[0][0] * vx + sk.R[1][0] * vy + sk.R[2][0] * vz;
             double vhy = sk.R[0][1] * vx + sk.R[1][1] * vy + sk.R[2][1] * vz;
@@ -1019,124 +1089,176 @@ struct SfPassiveEyeCalibrator {
         }
     }
 
-    // Ingests one fresh pre-Usercal eye-server sample aligned to HMD pose `hmdM` at `sample.sampleMonoNs`.
-    // `knownDepthM > 0` provides optical-axis screen depth when Theater overlay is active; otherwise 0.
+    // Ingests one fresh pre-Usercal (or clean-baseline-anchored) eye-server sample aligned to HMD pose `hmdM`.
+    // `knownDepthM > 0` provides optical-axis screen depth (`-headHit.z`) when Theater overlay is active; otherwise 0.
     // `allowLearning == false` (e.g. while Dashboard/HUD tab is open) keeps `lastSeq`/`lastSampleNs` warm
-    // without polluting Theater calibration or triggering spurious re-wear epochs!
+    // without consuming `lastLearnedSeq` or polluting Theater calibration!
     void ingestSample(
         const SfRawEyeServerSample& sample,
         const float hmdM[3][4],
         float ipdMeters,
         float knownDepthM,
         float timingSkewSec,
-        bool allowLearning = true
+        bool allowLearning = true,
+        const float headEyeOrig[2][3] = nullptr
     ) {
-        if (sample.seq == lastSeq) return; // Deduplicate repeated polls of the same sensor exposure!
-
-        // Detect eye-server restart (`seq` regression) vs genuine HMD off->on physical re-wear:
-        // Only treat a >1.5s timestamp gap as HMD removal when `seq` ALSO stalled (>350 ms/frame average),
-        // NEVER when `eyetracking` streamed continuously at 15-100 Hz during a Dashboard visit!
-        if (lastSeq != 0u && sample.seq < lastSeq) {
-            resetAll();
-        } else if (lastSampleNs != 0ULL && sample.sampleMonoNs > lastSampleNs) {
-            const uint64_t dtNs = sample.sampleMonoNs - lastSampleNs;
-            const uint32_t dSeq = sample.seq - lastSeq;
-            if (dtNs > 1500000000ULL && (dtNs / static_cast<uint64_t>(dSeq > 0u ? dSeq : 1u)) > 350000000ULL) {
-                onFitChanged();
+        if (sample.seq != lastSeq) {
+            // Detect eye-server restart (`seq` regression) vs genuine HMD off->on physical re-wear:
+            // Only treat a >1.5s timestamp gap as HMD removal when `seq` ALSO stalled (>350 ms/frame average),
+            // NEVER when `eyetracking` streamed continuously at 15-100 Hz during a Dashboard visit!
+            if (lastSeq != 0u && sample.seq < lastSeq) {
+                resetAll();
+            } else if (lastSampleNs != 0ULL && sample.sampleMonoNs > lastSampleNs) {
+                const uint64_t dtNs = sample.sampleMonoNs - lastSampleNs;
+                const uint32_t dSeq = sample.seq - lastSeq;
+                if (dtNs > 1500000000ULL && (dtNs / static_cast<uint64_t>(dSeq > 0u ? dSeq : 1u)) > 350000000ULL) {
+                    if (!skipNextGapReset) {
+                        onFitChanged();
+                    }
+                }
             }
+            skipNextGapReset = false;
+            lastSeq = sample.seq;
+            lastSampleNs = sample.sampleMonoNs;
         }
-        lastSeq = sample.seq;
-        lastSampleNs = sample.sampleMonoNs;
-        lastTimingSkewS = timingSkewSec;
 
         if (!allowLearning) {
             fixCount = 0u;
+            activeFixEyeMask = 0u;
             return;
         }
+        if (sample.seq == lastLearnedSeq) return; // Deduplicate repeated polls of the same sensor exposure!
+        lastLearnedSeq = sample.seq;
+        lastTimingSkewS = timingSkewSec;
 
-        const bool bothValid = (sample.validWeight[0] >= 0.55f && sample.validWeight[1] >= 0.55f);
-        if (!bothValid) {
+        const bool leftOk  = (sample.validWeight[0] >= 0.55f);
+        const bool rightOk = (sample.validWeight[1] >= 0.55f);
+        const uint8_t eyeMask = (leftOk ? 1u : 0u) | (rightOk ? 2u : 0u);
+        if (eyeMask == 0u) {
             if (fixCount >= 6u) solveFixationWindow();
             fixCount = 0u;
+            activeFixEyeMask = 0u;
             return;
         }
 
-        lastMeasSigmaRad = 0.5f * (sample.sigmaRad[0] + sample.sigmaRad[1]);
-
-        // 1. Differential binocular refinement on top of CDSP factory calibration:
-        //    `rawDir` (after `sfUndoValveUsercal`) carries factory calibration + live vergence (B / Z).
-        //    Only update differential offsets on mid/far fixations (`dRotX < 0.085 rad`, Z > ~0.75 m) so glancing
-        //    at a close controller (~0.35-0.50 m) is never mistaken for horizontal kappa drift!
-        const float zLx = sample.rawDir[0][0] / (-sample.rawDir[0][2]);
-        const float zLy = sample.rawDir[0][1] / (-sample.rawDir[0][2]);
-        const float zRx = sample.rawDir[1][0] / (-sample.rawDir[1][2]);
-        const float zRy = sample.rawDir[1][1] / (-sample.rawDir[1][2]);
-
-        const float g  = sfExpSmall(x[2]);
-        const float cr = sfCosRad(x[3]);
-        const float sr = sfSinRad(x[3]);
-        const float dRotX = g * (cr * (zLx - zRx) - sr * (zLy - zRy));
-        const float dRotY = g * (sr * (zLx - zRx) + cr * (zLy - zRy));
+        const bool bothValid = (eyeMask == 3u);
+        lastMeasSigmaRad = bothValid
+                               ? (0.5f * (sample.sigmaRad[0] + sample.sigmaRad[1]))
+                               : (leftOk ? sample.sigmaRad[0] : sample.sigmaRad[1]);
 
         const float B = sfClampf(ipdMeters, 0.050f, 0.078f);
         const float refD = (knownDepthM >= 0.45f && knownDepthM <= 20.0f) ? knownDepthM : 2.5f;
-        const float targetDispX = B / refD; // Left eye nasal (+X) minus Right eye nasal (-X)
-        const float measBetaDiff  = -0.5f * dRotY;
-        const float measAlphaDiff =  0.5f * (targetDispX - dRotX);
-        const float kMaxDiffRad   =  3.0f * kSfDeg2Rad;
 
-        // Gate differential updates on plausible mid/far vergence (`dRotX` in [-0.025 .. +0.085] rad -> Z >= ~0.75 m)
-        if (dRotX > -0.025f && dRotX < 0.085f && __builtin_fabsf(measBetaDiff) < 0.08f) {
-            const float errB = measBetaDiff - betaDiff;
-            if (__builtin_fabsf(errB) > 0.065f) {
-                if (++epiResidualStreak >= 16u) onFitChanged();
-            } else {
-                epiResidualStreak = 0u;
-            }
-            const float rVarB = (sample.sigmaRad[0] * sample.sigmaRad[0] + sample.sigmaRad[1] * sample.sigmaRad[1]) + 0.0004f;
-            const float wHuberB = 1.0f / (1.0f + (errB * errB) / (0.020f * 0.020f));
-            const float kB = sfClampf((varBetaDiff / (varBetaDiff + rVarB)) * wHuberB, 0.002f, 0.04f);
-            betaDiff = sfClampf(betaDiff + kB * errB, -kMaxDiffRad, +kMaxDiffRad);
-            varBetaDiff = (1.0f - kB) * varBetaDiff + 1e-6f;
+        // 1. Differential binocular refinement (strictly gated on `bothValid`):
+        //    Only update differential offsets on mid/far fixations (`dRotX < 0.085 rad`, Z > ~0.75 m) so glancing
+        //    at a close controller (~0.35-0.50 m) is never mistaken for horizontal kappa drift!
+        float zLx = 0.0f, zLy = 0.0f, zRx = 0.0f, zRy = 0.0f;
+        if (leftOk) {
+            zLx = sample.rawDir[0][0] / (-sample.rawDir[0][2]);
+            zLy = sample.rawDir[0][1] / (-sample.rawDir[0][2]);
+        }
+        if (rightOk) {
+            zRx = sample.rawDir[1][0] / (-sample.rawDir[1][2]);
+            zRy = sample.rawDir[1][1] / (-sample.rawDir[1][2]);
+        }
 
-            // Only refine horizontal differential kappa when optical-axis screen depth is explicitly known
-            // and vergence is consistent with fixating the screen (not looking at a hand in front of the screen!)
-            if (knownDepthM >= 0.65f && knownDepthM <= 15.0f && __builtin_fabsf(measAlphaDiff) < 0.045f) {
-                const float errA = measAlphaDiff - alphaDiff;
-                const float rVarA = rVarB + 0.0004f;
-                const float wHuberA = 1.0f / (1.0f + (errA * errA) / (0.020f * 0.020f));
-                const float kA = sfClampf((varAlphaDiff / (varAlphaDiff + rVarA)) * wHuberA, 0.002f, 0.03f);
-                alphaDiff = sfClampf(alphaDiff + kA * errA, -kMaxDiffRad, +kMaxDiffRad);
-                varAlphaDiff = (1.0f - kA) * varAlphaDiff + 1e-6f;
+        if (bothValid) {
+            const float g  = sfExpSmall(x[2]);
+            const float cr = sfCosRad(x[3]);
+            const float sr = sfSinRad(x[3]);
+            const float dRotX = g * (cr * (zLx - zRx) - sr * (zLy - zRy));
+            const float dRotY = g * (sr * (zLx - zRx) + cr * (zLy - zRy));
+
+            const float targetDispX   = B / refD; // Left eye nasal (+X) minus Right eye nasal (-X)
+            const float measBetaDiff  = -0.5f * dRotY;
+            const float measAlphaDiff =  0.5f * (targetDispX - dRotX);
+            const float kMaxDiffRad   =  3.0f * kSfDeg2Rad;
+
+            if (dRotX > -0.025f && dRotX < 0.085f && __builtin_fabsf(measBetaDiff) < 0.08f) {
+                const float errB = measBetaDiff - betaDiff;
+                if (__builtin_fabsf(errB) > 0.065f) {
+                    if (++epiResidualStreak >= 16u) onFitChanged();
+                } else {
+                    epiResidualStreak = 0u;
+                }
+                const float rVarB = (sample.sigmaRad[0] * sample.sigmaRad[0] + sample.sigmaRad[1] * sample.sigmaRad[1]) + 0.0004f;
+                const float wHuberB = 1.0f / (1.0f + (errB * errB) / (0.020f * 0.020f));
+                const float kB = sfClampf((varBetaDiff / (varBetaDiff + rVarB)) * wHuberB, 0.002f, 0.04f);
+                betaDiff = sfClampf(betaDiff + kB * errB, -kMaxDiffRad, +kMaxDiffRad);
+                varBetaDiff = (1.0f - kB) * varBetaDiff + 1e-6f;
+
+                if (knownDepthM >= 0.65f && knownDepthM <= 15.0f && __builtin_fabsf(measAlphaDiff) < 0.045f) {
+                    const float errA = measAlphaDiff - alphaDiff;
+                    const float rVarA = rVarB + 0.0004f;
+                    const float wHuberA = 1.0f / (1.0f + (errA * errA) / (0.020f * 0.020f));
+                    const float kA = sfClampf((varAlphaDiff / (varAlphaDiff + rVarA)) * wHuberA, 0.002f, 0.03f);
+                    alphaDiff = sfClampf(alphaDiff + kA * errA, -kMaxDiffRad, +kMaxDiffRad);
+                    varAlphaDiff = (1.0f - kA) * varAlphaDiff + 1e-6f;
+                }
             }
         }
 
         // 2. Fixation segmentation & accumulation for Schur-complement 3D VOR / parallax calibration
+        //    (supports both binocular cyclopean and monocular single-eye windows; splits cleanly on eye-mask change!)
         if (!sfIsRigidMat34(hmdM) || timingSkewSec > 0.015f) return;
 
-        // Cyclopean tangent after canceling anti-symmetric anatomical kappa:
-        const float zCycX = 0.5f * (zLx + zRx);
-        const float zCycY = 0.5f * (zLy + zRy);
+        if (fixCount > 0u && activeFixEyeMask != eyeMask) {
+            if (fixCount >= 6u) solveFixationWindow();
+            fixCount = 0u;
+        }
+        activeFixEyeMask = eyeMask;
+
+        float zObsX = 0.0f, zObsY = 0.0f, sEye = 0.0f;
+        float headOff[3] = {0.0f, 0.0f, 0.0f};
+        if (bothValid) {
+            zObsX = 0.5f * (zLx + zRx);
+            zObsY = 0.5f * (zLy + zRy);
+            sEye  = 0.0f;
+            if (headEyeOrig != nullptr) {
+                headOff[0] = 0.5f * (headEyeOrig[0][0] + headEyeOrig[1][0]);
+                headOff[1] = 0.5f * (headEyeOrig[0][1] + headEyeOrig[1][1]);
+                headOff[2] = 0.5f * (headEyeOrig[0][2] + headEyeOrig[1][2]);
+            }
+        } else {
+            const int ei = leftOk ? 0 : 1;
+            zObsX = leftOk ? zLx : zRx;
+            zObsY = leftOk ? zLy : zRy;
+            sEye  = leftOk ? +1.0f : -1.0f;
+            if (headEyeOrig != nullptr) {
+                sfMemcpyRaw(headOff, headEyeOrig[ei], sizeof(headOff));
+            } else {
+                headOff[0] = (leftOk ? -0.5f : +0.5f) * B;
+            }
+        }
+
         float qc[3]{};
-        evalForwardRay(x, 0.0f, 0.0f, 0.0f, zCycX, zCycY, qc);
+        evalForwardRay(x, alphaDiff, betaDiff, sEye, zObsX, zObsY, qc);
 
         const float wDir[3] = {
             hmdM[0][0] * qc[0] + hmdM[0][1] * qc[1] + hmdM[0][2] * qc[2],
             hmdM[1][0] * qc[0] + hmdM[1][1] * qc[1] + hmdM[1][2] * qc[2],
             hmdM[2][0] * qc[0] + hmdM[2][1] * qc[1] + hmdM[2][2] * qc[2],
         };
-        const float cWorld[3] = {hmdM[0][3], hmdM[1][3], hmdM[2][3]};
+        const float cWorld[3] = {
+            hmdM[0][3] + hmdM[0][0] * headOff[0] + hmdM[0][1] * headOff[1] + hmdM[0][2] * headOff[2],
+            hmdM[1][3] + hmdM[1][0] * headOff[0] + hmdM[1][1] * headOff[1] + hmdM[1][2] * headOff[2],
+            hmdM[2][3] + hmdM[2][0] * headOff[0] + hmdM[2][1] * headOff[1] + hmdM[2][2] * headOff[2],
+        };
+        // Convert optical-axis plane depth `knownDepthM` (`-headHit.z`) into true ray slant distance `refD / (-qc.z)`!
+        const float slantD = (knownDepthM >= 0.45f && knownDepthM <= 20.0f)
+                                 ? (refD / sfClampf(-qc[2], 0.35f, 1.0f))
+                                 : refD;
         const float X[3] = {
-            cWorld[0] + refD * wDir[0],
-            cWorld[1] + refD * wDir[1],
-            cWorld[2] + refD * wDir[2],
+            cWorld[0] + slantD * wDir[0],
+            cWorld[1] + slantD * wDir[1],
+            cWorld[2] + slantD * wDir[2],
         };
 
         if (fixCount > 0u) {
             float dx = X[0] - fixAnchorWorld[0];
             float dy = X[1] - fixAnchorWorld[1];
             float dz = X[2] - fixAnchorWorld[2];
-            float angDisp = __builtin_sqrtf(dx * dx + dy * dy + dz * dz) / refD;
+            float angDisp = __builtin_sqrtf(dx * dx + dy * dy + dz * dz) / slantD;
             // Allow up to ~6.5 deg apparent anchor excursion so an uncalibrated ~5 deg offset rotating during
             // a wide VOR head turn stays inside one coherent fixation window while real saccades split cleanly!
             if (angDisp > (6.5f * kSfDeg2Rad)) {
@@ -1158,12 +1280,15 @@ struct SfPassiveEyeCalibrator {
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c) fs.R[r][c] = hmdM[r][c];
         sfMemcpyRaw(fs.cWorld, cWorld, sizeof(fs.cWorld));
-        fs.zCyc[0] = zCycX;
-        fs.zCyc[1] = zCycY;
-        fs.refDistM = refD;
-        // Inflate per-sample sigma with timing uncertainty (~1.5 rad/s nominal head speed * timingSkewSec)
-        float sigT = 1.5f * timingSkewSec;
-        fs.sigmaRad = __builtin_sqrtf(lastMeasSigmaRad * lastMeasSigmaRad + sigT * sigT);
+        fs.zCyc[0] = zObsX;
+        fs.zCyc[1] = zObsY;
+        fs.sEye = sEye;
+        fs.refDistM = slantD;
+        // Inflate per-sample solver sigma (capped to realistic <=0.92 deg CDSP optical jitter so 15 Hz pre-UKF
+        // `dirVar` saturation `0.075 rad` never starves Fisher information `kMinMarginalInfo`) with timing skew!
+        const float effRaySigma = sfClampf(lastMeasSigmaRad, 0.010f, 0.016f);
+        const float sigT = 1.5f * timingSkewSec;
+        fs.sigmaRad = __builtin_sqrtf(effRaySigma * effRaySigma + sigT * sigT);
         lastFixSampleNs = sample.sampleMonoNs;
 
         if (fixCount >= 20u) {
@@ -1185,11 +1310,24 @@ struct SfPassiveEyeCalibrator {
         return sfClampf(static_cast<float>(eps99Rad * static_cast<double>(kSfRad2Deg)), 1.0f, 7.5f);
     }
 
+    // Calibration + pose-timing uncertainty margin (degrees) decoupled from raw pre-UKF CDSP single-frame `dirVar`
+    // saturation (`0.075 rad == 4.30 deg` at 15 Hz), suitable for bounded rendering cone sizing.
+    float calibAndTimingMarginDeg() const {
+        const double a = cov[0][0];
+        const double b = cov[0][1];
+        const double d = cov[1][1];
+        const double tr = a + d;
+        const double disc = __builtin_sqrt((a - d) * (a - d) + 4.0 * b * b);
+        const double lamMax = 0.5 * (tr + disc);
+        const double timeVar = static_cast<double>((1.5f * lastTimingSkewS) * (1.5f * lastTimingSkewS));
+        const double eps99Rad = __builtin_sqrt(9.2103 * (lamMax + timeVar));
+        return sfClampf(static_cast<float>(eps99Rad * static_cast<double>(kSfRad2Deg)), 1.0f, 3.5f);
+    }
+
     uint8_t confidencePercent() const {
-        float m = protectionMarginDeg();
-        // Map margin [1.0 deg -> 98%, 7.5 deg -> 30%]
-        float pct = 98.0f - (m - 1.0f) * (68.0f / 6.5f);
-        int ip = static_cast<int>(sfClampf(pct, 15.0f, 99.0f));
+        float m = calibAndTimingMarginDeg();
+        float pct = 98.0f - (m - 1.0f) * (58.0f / 2.5f);
+        int ip = static_cast<int>(sfClampf(pct, 25.0f, 99.0f));
         return static_cast<uint8_t>(ip);
     }
 };

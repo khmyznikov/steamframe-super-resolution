@@ -162,7 +162,54 @@ EVROverlayError SetOverlayWidthInMeters(VROverlayHandle_t, float w) {
     logf("width %.2f", w);
     return VROverlayError_None;
 }
-bool IsOverlayVisible(VROverlayHandle_t) {
+EVROverlayError FindOverlay(const char* key, VROverlayHandle_t* handle) {
+    const char* thApp = getenv("SF_MOCK_THEATER_APPID");
+    if (thApp && thApp[0] != '\0' && key && std::string(key) == (std::string("valve.steam.desktopgame.") + thApp)) {
+        if (handle) *handle = 0x2001;
+        return VROverlayError_None;
+    }
+    return static_cast<EVROverlayError>(10);
+}
+EVROverlayError GetOverlayTextureSize(VROverlayHandle_t h, uint32_t* w, uint32_t* hgt) {
+    if (h == 0x2001) {
+        if (w) *w = 1920u;
+        if (hgt) *hgt = 1080u;
+        return VROverlayError_None;
+    }
+    return static_cast<EVROverlayError>(10);
+}
+EVROverlayError GetOverlayTextureBounds(VROverlayHandle_t h, VRTextureBounds_t* b) {
+    if (h == 0x2001 && b) {
+        *b = {0.0f, 0.0f, 1.0f, 1.0f};
+        return VROverlayError_None;
+    }
+    return static_cast<EVROverlayError>(10);
+}
+bool ComputeOverlayIntersection(VROverlayHandle_t h, const VROverlayIntersectionParams_t* p, VROverlayIntersectionResults_t* r) {
+    if (h != 0x2001 || !p || !r) return false;
+    if (p->vDirection.v[2] >= -1e-5f) return false;
+    const float kScreenZ = -4.20f;
+    const float kScreenW = 7.347f;
+    const float kScreenH = 4.133f;
+    const float kCenterY = 1.60f;
+    const float t = (kScreenZ - p->vSource.v[2]) / p->vDirection.v[2];
+    if (t <= 0.05f || t >= 250.0f) return false;
+    const float hx = p->vSource.v[0] + t * p->vDirection.v[0];
+    const float hy = p->vSource.v[1] + t * p->vDirection.v[1];
+    const float uOv = (hx + 0.5f * kScreenW) / kScreenW;
+    const float vOv = (hy - (kCenterY - 0.5f * kScreenH)) / kScreenH;
+    if (uOv < 0.0f || uOv > 1.0f || vOv < 0.0f || vOv > 1.0f) return false;
+    r->vPoint.v[0] = hx; r->vPoint.v[1] = hy; r->vPoint.v[2] = kScreenZ;
+    r->vNormal.v[0] = 0.0f; r->vNormal.v[1] = 0.0f; r->vNormal.v[2] = 1.0f;
+    r->vUVs.v[0] = uOv; r->vUVs.v[1] = vOv;
+    r->fDistance = t;
+    return true;
+}
+bool IsOverlayVisible(VROverlayHandle_t h) {
+    if (h == 0x2001) {
+        const char* thApp = getenv("SF_MOCK_THEATER_APPID");
+        return thApp && thApp[0] != '\0';
+    }
     advanceScript();
     ++gVisibleCalls;
     if (!gVisible && gEverShown) ++gHiddenVisibleCalls;
@@ -289,7 +336,7 @@ void GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin, float, TrackedDevi
     poses[0].mDeviceToAbsoluteTracking.m[0][0] = 1.0f;
     poses[0].mDeviceToAbsoluteTracking.m[1][1] = 1.0f;
     poses[0].mDeviceToAbsoluteTracking.m[2][2] = 1.0f;
-    poses[0].mDeviceToAbsoluteTracking.m[1][3] = gHeight;
+    poses[0].mDeviceToAbsoluteTracking.m[1][3] = 1.6f;
 }
 void GetOutputDevice(uint64_t* dev, ETextureType type, VkInstance_T* inst) {
     logf("outputdevice type=%d instance=%d", type, inst ? 1 : 0);
@@ -355,6 +402,7 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     }
     gOverlay.set("CreateOverlay", &CreateOverlay);
     gOverlay.set("CreateDashboardOverlay", &CreateDashboardOverlay);
+    gOverlay.set("FindOverlay", &FindOverlay);
     gOverlay.set("DestroyOverlay", &DestroyOverlay);
     gOverlay.set("SetOverlayAlpha", &SetOverlayAlpha);
     gOverlay.set("SetOverlayTransformTrackedDeviceRelative", &SetOverlayTransformTrackedDeviceRelative);
@@ -365,6 +413,9 @@ __attribute__((visibility("default"))) uint32_t VR_InitInternal2(EVRInitError* e
     gOverlay.set("SetOverlayMouseScale", &SetOverlayMouseScale);
     gOverlay.set("SetOverlayFlag", &SetOverlayFlag);
     gOverlay.set("SetOverlayWidthInMeters", &SetOverlayWidthInMeters);
+    gOverlay.set("GetOverlayTextureBounds", &GetOverlayTextureBounds);
+    gOverlay.set("ComputeOverlayIntersection", &ComputeOverlayIntersection);
+    gOverlay.set("GetOverlayTextureSize", &GetOverlayTextureSize);
     gOverlay.set("HideOverlay", &HideOverlay);
     gOverlay.set("IsOverlayVisible", &IsOverlayVisible);
     gOverlay.set("IsDashboardVisible", &IsDashboardVisible);

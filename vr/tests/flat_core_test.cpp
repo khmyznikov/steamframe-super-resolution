@@ -447,6 +447,105 @@ int main() {
         CHECK(std::fabs(cal3D.x[1] - trueBeta)  < (0.85f * kSfDeg2Rad));
         CHECK(cal3D.protectionMarginDeg() < initialMargin);
 
+        //   (iii) Monocular Right-eye-only (`wL = 0.12 < 0.55, wR = 1.00`) pure-pitch gauge invariance & 3D VOR convergence
+        //         + re-wear `onFitChanged()` full residual reset + 15 Hz saturated `dirVar` decoupling!
+        {
+            const float headEyeOrig[2][3] = {{-0.0315f, 0.0f, 0.0f}, {+0.0315f, 0.0f, 0.0f}};
+            SfPassiveEyeCalibrator calMonoPitch{};
+            for (uint32_t i = 0; i < 20u; ++i) {
+                float pitch = (-8.0f + 0.85f * static_cast<float>(i)) * kSfDeg2Rad;
+                float cp = std::cos(pitch), sp = std::sin(pitch);
+                float pose[3][4] = {{1, 0, 0, 0}, {0, cp, -sp, 1.5f}, {0, sp, cp, 0}};
+                SfRawEyeServerSample s{};
+                synthRawForHeadPose(pose, farTarget, i + 1u, 30.0 + 0.020 * i, s);
+                s.validWeight[0] = 0.12f; // Left eye occluded (< 0.55)
+                s.validWeight[1] = 1.00f;
+                calMonoPitch.ingestSample(s, pose, 0.063f, 0.0f, 0.001f, true, headEyeOrig);
+            }
+            // Monocular pure pitch at far distance MUST keep unobservable common pitch `x[1] == 0`!
+            CHECK(std::fabs(calMonoPitch.x[1]) < 1e-6f);
+
+            // Monocular 3D rich head motion with saturated 15 Hz CDSP `dirVar` (`sigmaRad == 0.075 rad`)
+            SfPassiveEyeCalibrator calMono3D{};
+            const float initCalibMargin = calMono3D.calibAndTimingMarginDeg();
+            uint32_t mSeq = 1u;
+            double mT = 40.0;
+            for (int win = 0; win < 8; ++win) {
+                for (int i = 0; i < 20; ++i) {
+                    float ph = 0.31f * static_cast<float>(i) + 1.1f * static_cast<float>(win);
+                    float yaw   = 0.22f * std::sin(ph);
+                    float pitch = 0.16f * std::cos(0.8f * ph);
+                    float roll  = 0.26f * std::sin(1.3f * ph);
+                    float cy = std::cos(yaw),   sy = std::sin(yaw);
+                    float cp = std::cos(pitch), sp = std::sin(pitch);
+                    float cr = std::cos(roll),  sr = std::sin(roll);
+                    float pose[3][4] = {
+                        {cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp, 0.18f * std::sin(0.7f * ph)},
+                        {cp * sr,                 cp * cr,               -sp,      1.50f + 0.14f * std::cos(0.9f * ph)},
+                        {-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp, 0.10f * std::sin(0.5f * ph)},
+                    };
+                    // Synthesize ray directly from Right eye world origin `T + R * oR`!
+                    float oWorld[3] = {
+                        pose[0][3] + pose[0][0] * headEyeOrig[1][0],
+                        pose[1][3] + pose[1][0] * headEyeOrig[1][0],
+                        pose[2][3] + pose[2][0] * headEyeOrig[1][0],
+                    };
+                    float vx = nearTarget[0] - oWorld[0], vy = nearTarget[1] - oWorld[1], vz = nearTarget[2] - oWorld[2];
+                    float qTrue[3] = {
+                        pose[0][0] * vx + pose[1][0] * vy + pose[2][0] * vz,
+                        pose[0][1] * vx + pose[1][1] * vy + pose[2][1] * vz,
+                        pose[0][2] * vx + pose[1][2] * vy + pose[2][2] * vz,
+                    };
+                    sfNormalize3(qTrue);
+                    const float ca = std::cos(trueAlpha), sa = std::sin(trueAlpha);
+                    const float cb = std::cos(trueBeta),  sb = std::sin(trueBeta);
+                    const float vx1 =  ca * qTrue[0] + sa * qTrue[2];
+                    const float vy1 =  qTrue[1];
+                    const float vz1 = -sa * qTrue[0] + ca * qTrue[2];
+                    const float ux  =  vx1;
+                    const float uy  =  cb * vy1 + sb * vz1;
+                    const float uz  = -sb * vy1 + cb * vz1;
+                    float rR[3] = {ux / (-uz), uy / (-uz), -1.0f};
+                    sfNormalize3(rR);
+
+                    writeSyntheticEyeMmap(mmapBuf, 0, mSeq, mT, rR, rR, rR, rR, 0.12f, 1.00f);
+                    // Inject live 15 Hz Steam Frame saturated `dirVar` (`0.0072, 0.0137, 0.0063`) at S2C+97/+109!
+                    const float satVar[3] = {0.0072f, 0.0137f, 0.0063f};
+                    std::memcpy(mmapBuf.data() + kSfEyeServerOffS2CPayload + 97u,  satVar, 12);
+                    std::memcpy(mmapBuf.data() + kSfEyeServerOffS2CPayload + 109u, satVar, 12);
+
+                    SfRawEyeServerSample sMono{};
+                    CHECK(sfReadEyeServerMmapSnapshot(mmapBuf.data(), mmapBuf.size(), static_cast<uint64_t>((mT + 0.005) * 1e9), sMono));
+                    // Raw `sigmaRad` contract preserved (`0.075f` clamp), while `calibAndTimingMarginDeg()` stays bounded!
+                    CHECK(std::fabs(sMono.sigmaRad[1] - 0.075f) < 1e-6f);
+                    // Verify `allowLearning=false` does NOT consume `lastLearnedSeq` before `allowLearning=true`!
+                    if (i == 0) {
+                        calMono3D.ingestSample(sMono, pose, 0.063f, 2.20f, 0.001f, /*allowLearning=*/false, headEyeOrig);
+                    }
+                    calMono3D.ingestSample(sMono, pose, 0.063f, 2.20f, 0.001f, /*allowLearning=*/true,  headEyeOrig);
+                    ++mSeq;
+                    mT += 0.020;
+                }
+            }
+            CHECK(calMono3D.vorWindowsSolved >= 4u);
+            CHECK(std::fabs(calMono3D.x[0] - trueAlpha) < (0.85f * kSfDeg2Rad));
+            CHECK(std::fabs(calMono3D.x[1] - trueBeta)  < (0.85f * kSfDeg2Rad));
+            CHECK(calMono3D.calibAndTimingMarginDeg() < initCalibMargin);
+            CHECK(calMono3D.calibAndTimingMarginDeg() < 2.2f);
+
+            // Physical HMD re-wear (`onFitChanged`) MUST clear residual `x` and `vorWindowsSolved`,
+            // and `fromExplicitEvent=true` MUST coalesce with the subsequent HMD-off timestamp gap!
+            const uint32_t epBefore = calMono3D.calibEpoch;
+            calMono3D.onFitChanged(/*fromExplicitEvent=*/true);
+            CHECK(calMono3D.calibEpoch == epBefore + 1u);
+            CHECK(calMono3D.vorWindowsSolved == 0u);
+            CHECK(std::fabs(calMono3D.x[0]) < 1e-6f && std::fabs(calMono3D.x[1]) < 1e-6f);
+            SfRawEyeServerSample sPostGap{};
+            synthRawForHeadPose(idPose, nearTarget, mSeq + 1u, mT + 4.0, sPostGap);
+            calMono3D.ingestSample(sPostGap, idPose, 0.063f, 2.20f, 0.001f, true, headEyeOrig);
+            CHECK(calMono3D.calibEpoch == epBefore + 1u); // Coalesced: no double-increment!
+        }
+
         // 8d. SLERP pose history ring exact constant-angular-velocity check (90 deg @ t=0.25 == 22.5 deg!) & gap rejection
         SfPoseHistoryRing ring{};
         const float p0[3][4] = {{1, 0, 0, 0.0f}, {0, 1, 0, 1.0f}, {0, 0, 1, 0.0f}};

@@ -251,8 +251,12 @@ struct TrustedGazeObservation {
     bool     valid               = false;
     bool     independentRaw      = false; // true when sourced from Usercal-inverted /dev/shm/eye-server.mmap
     bool     forceNeutral        = false; // true when authority invalidates gaze (do not fall back to Valve runtime)
+    bool     isHeld              = false; // true when returning a short blink / solve-step held observation
+    bool     eyeValid[2]         = {false, false}; // measured per-eye validity mask (`validWeight >= 0.55`)
     uint64_t sampleMonoNs        = 0ULL;  // sensor exposure CLOCK_MONOTONIC timestamp in ns (0 = stamp at publish)
+    uint32_t sensorSeq           = 0u;    // monotonic sensor sequence from `/dev/shm/eye-server.mmap`
     uint32_t calibEpoch          = 1u;
+    uint32_t baselineGen         = 0u;
     uint32_t usercalSolves       = 0u;
     uint8_t  confidencePct       = 0u;
     float    protectionMarginDeg = 1.0f;
@@ -260,6 +264,9 @@ struct TrustedGazeObservation {
     float    usercalClickRmsDeg  = 0.0f;
     float    usercalRotL[3]      = {0.0f, 0.0f, 0.0f};
     float    usercalRotR[3]      = {0.0f, 0.0f, 0.0f};
+    float    cleanRotL[3]        = {0.0f, 0.0f, 0.0f};
+    float    cleanRotR[3]        = {0.0f, 0.0f, 0.0f};
+    float    cleanGain[2]        = {1.0f, 1.0f};
     float    leftNdc[2]          = {0.0f, 0.0f};
     float    rightNdc[2]         = {0.0f, 0.0f};
     float    headDir[2][3]       = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, -1.0f}};

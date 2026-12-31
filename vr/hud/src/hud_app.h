@@ -45,6 +45,8 @@ public:
             return false;
         }
         out.valid = true;
+        out.eyeValid[0] = true;
+        out.eyeValid[1] = true;
         out.confidencePct = 90u;
         out.protectionMarginDeg = 1.0f;
         return true;

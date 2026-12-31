@@ -22,10 +22,14 @@ struct TheaterOverlaySample {
     bool layer1Visible = false;
     bool mappingValid = false;
     bool independentRaw = false;
+    bool isHeld = false;
+    bool eyeValid[2] = {false, false};
+    uint32_t sensorSeq = 0u;
     uint32_t overlayAppId = 0u;
     uint32_t overlayTexW = 0u, overlayTexH = 0u;
     uint32_t layer1TexW = 0u, layer1TexH = 0u;
     uint32_t calibEpoch = 1u;
+    uint32_t baselineGen = 0u;
     uint32_t usercalSolves = 0u;
     uint8_t confidencePct = 90u;
     uint64_t sampleMonoNs = 0ULL;
@@ -34,6 +38,9 @@ struct TheaterOverlaySample {
     float usercalClickRmsDeg = 0.0f;
     float usercalRotL[3] = {0.0f, 0.0f, 0.0f};
     float usercalRotR[3] = {0.0f, 0.0f, 0.0f};
+    float cleanRotL[3] = {0.0f, 0.0f, 0.0f};
+    float cleanRotR[3] = {0.0f, 0.0f, 0.0f};
+    float cleanGain[2] = {1.0f, 1.0f};
     std::string overlayKey;
     float rawLeftNdc[2] = {0.0f, 0.0f};
     float rawRightNdc[2] = {0.0f, 0.0f};
@@ -124,6 +131,9 @@ private:
         uint32_t cfgGen = 1u;
         uint32_t mapGen = 1u;
         uint32_t lastCalibEpoch = 0u;
+        uint32_t lastBaselineGen = 0u;
+        uint32_t lastSensorSeq = 0u;
+        uint8_t lastEyeMask = 0u;
         bool hasPrevGaze = false;
         uint64_t prevGazeNs = 0ULL;
         uint64_t lastSampleMonoNs = 0ULL;

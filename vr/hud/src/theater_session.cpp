@@ -388,17 +388,19 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
     if (vr && vr->connected()) {
         vr->sampleTheaterOverlay(active_.appid, samp);
     }
-    if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
+    const bool genuineLiveSample = samp.gazeValid && samp.poseValid && samp.overlayVisible &&
+                                   samp.mappingValid && !samp.isHeld;
+    if (genuineLiveSample) {
         active_.heldSample = samp;
         active_.lastValidHoldNs = sampleMonoNs;
         active_.hasHeldSample = true;
-    } else if (samp.overlayVisible && active_.hasHeldSample && sampleMonoNs >= active_.lastValidHoldNs &&
-               (sampleMonoNs - active_.lastValidHoldNs) <= 200000000ULL) {
-        // Hold last valid Theater sample across brief (<200 ms) blinks / eccentric pupil dropouts before
-        // transitioning to 0%-1x1 coarse no-eye shading!
+    } else if (!(samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) &&
+               samp.overlayVisible && active_.hasHeldSample && sampleMonoNs >= active_.lastValidHoldNs &&
+               (sampleMonoNs - active_.lastValidHoldNs) <= 160000000ULL) {
+        // Single bounded (<160 ms) hold from the last genuine live exposure (never stacking onto runtime holds!)
         samp = active_.heldSample;
-        samp.sampleMonoNs = sampleMonoNs;
-        samp.protectionMarginDeg = std::min(12.0f, samp.protectionMarginDeg + 1.5f);
+        samp.isHeld = true;
+        samp.protectionMarginDeg = std::min(2.75f, samp.protectionMarginDeg + 0.50f);
     } else if (!samp.overlayVisible) {
         active_.hasHeldSample = false;
     }
@@ -438,20 +440,36 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
     std::memcpy(pkt.contentRect, samp.contentRect, sizeof(pkt.contentRect));
 
     // Feed-forward gaze velocity lead (~12 ms lookahead, 18 deg/s deadzone, <= 2.5 deg cap).
-    // Uses exact 2x2 Gram-matrix plane projection (`sfSolveScreenPlaneUV`) and commits `gazeDirection`
-    // and `gazeUV` atomically together ONLY when the projected UV lies cleanly inside [0, 1].
-    if (samp.calibEpoch != active_.lastCalibEpoch) {
+    // Uses exact 2x2 Gram-matrix plane projection (`sfSolveScreenPlaneUV`), deduplicates strictly by
+    // sensor sequence (`samp.sensorSeq`), and freezes prediction during held exposures or state transitions.
+    const uint8_t curEyeMask = (samp.eyeValid[0] ? 1u : 0u) | (samp.eyeValid[1] ? 2u : 0u);
+    if (samp.calibEpoch != active_.lastCalibEpoch ||
+        samp.baselineGen != active_.lastBaselineGen ||
+        (curEyeMask != 0u && active_.lastEyeMask != 0u && curEyeMask != active_.lastEyeMask)) {
         active_.lastCalibEpoch = samp.calibEpoch;
+        active_.lastBaselineGen = samp.baselineGen;
+        active_.lastEyeMask = curEyeMask;
         active_.hasPrevGaze = false;
         active_.smoothSpeedDegS = 0.0f;
         active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
+    } else if (curEyeMask != 0u) {
+        active_.lastEyeMask = curEyeMask;
     }
 
     const uint64_t obsNs = (samp.sampleMonoNs != 0ULL) ? samp.sampleMonoNs : sampleMonoNs;
-    const bool newSensorSample = (samp.sampleMonoNs == 0ULL) || (obsNs != active_.lastSampleMonoNs);
+    const bool newSensorSample = !samp.isHeld &&
+                                 ((samp.sensorSeq != 0u)
+                                      ? (samp.sensorSeq != active_.lastSensorSeq)
+                                      : ((samp.sampleMonoNs == 0ULL) || (obsNs != active_.lastSampleMonoNs)));
 
     if (samp.gazeValid && samp.poseValid && samp.overlayVisible && samp.mappingValid) {
-        if (newSensorSample) {
+        if (samp.isHeld) {
+            // Decay velocity smoothly during brief blink/solve holds without creating synthetic velocity spikes
+            active_.smoothSpeedDegS *= 0.75f;
+            active_.velVec[0] *= 0.75f;
+            active_.velVec[1] *= 0.75f;
+            active_.velVec[2] *= 0.75f;
+        } else if (newSensorSample) {
             if (active_.hasPrevGaze && obsNs > active_.prevGazeNs) {
                 double dt = static_cast<double>(obsNs - active_.prevGazeNs) * 1e-9;
                 if (dt >= 0.0012 && dt <= 0.120) {
@@ -478,10 +496,11 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
             std::memcpy(active_.prevGazeDir, samp.gazeDir, sizeof(active_.prevGazeDir));
             active_.prevGazeNs = obsNs;
             active_.lastSampleMonoNs = obsNs;
+            active_.lastSensorSeq = samp.sensorSeq;
             active_.hasPrevGaze = true;
         }
 
-        float effSpeed = std::max(0.0f, active_.smoothSpeedDegS - 18.0f);
+        float effSpeed = samp.isHeld ? 0.0f : std::max(0.0f, active_.smoothSpeedDegS - 18.0f);
         if (effSpeed > 0.0f) {
             float vgDot = active_.velVec[0] * samp.gazeDir[0] +
                           active_.velVec[1] * samp.gazeDir[1] +
@@ -516,7 +535,7 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
         active_.velVec[0] = active_.velVec[1] = active_.velVec[2] = 0.0f;
     }
 
-    const float marginDeg = std::max(1.0f, std::min(12.0f, samp.protectionMarginDeg));
+    const float marginDeg = std::max(1.0f, std::min(3.0f, samp.protectionMarginDeg));
     pkt.cosFovea = sfCosDegClamped(active_.cfg.foveaDeg + marginDeg);
     pkt.cosMid = sfCosDegClamped(std::max(active_.cfg.foveaDeg + 9.0f, active_.cfg.midDeg) + marginDeg);
 
@@ -536,8 +555,12 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
             "  \"appid\": %u,\n"
             "  \"nonce\": \"%llx\",\n"
             "  \"sample_mono_ns\": %llu,\n"
+            "  \"sensor_seq\": %u,\n"
             "  \"independent_raw\": %s,\n"
+            "  \"is_held\": %s,\n"
+            "  \"eye_valid\": [%s, %s],\n"
             "  \"calib_epoch\": %u,\n"
+            "  \"baseline_gen\": %u,\n"
             "  \"confidence_pct\": %u,\n"
             "  \"protection_margin_deg\": %.3f,\n"
             "  \"valve_discrepancy_deg\": %.3f,\n"
@@ -545,6 +568,9 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
             "  \"usercal_click_rms_deg\": %.2f,\n"
             "  \"usercal_rot_l_deg\": [%.2f, %.2f, %.2f],\n"
             "  \"usercal_rot_r_deg\": [%.2f, %.2f, %.2f],\n"
+            "  \"clean_rot_l_deg\": [%.2f, %.2f, %.2f],\n"
+            "  \"clean_rot_r_deg\": [%.2f, %.2f, %.2f],\n"
+            "  \"clean_gain\": [%.3f, %.3f],\n"
             "  \"overlay_key\": %s,\n"
             "  \"overlay_tex\": [%u, %u],\n"
             "  \"layer1_visible\": %s,\n"
@@ -561,8 +587,13 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
             active_.appid,
             static_cast<unsigned long long>(active_.nonce),
             static_cast<unsigned long long>(obsNs),
+            samp.sensorSeq,
             samp.independentRaw ? "true" : "false",
+            samp.isHeld ? "true" : "false",
+            samp.eyeValid[0] ? "true" : "false",
+            samp.eyeValid[1] ? "true" : "false",
             samp.calibEpoch,
+            samp.baselineGen,
             static_cast<unsigned>(samp.confidencePct),
             static_cast<double>(marginDeg),
             static_cast<double>(samp.valveDiscrepancyDeg),
@@ -570,6 +601,9 @@ void FlatSessionManager::publishGazeTick(double nowMs, const HudPaths& paths, St
             static_cast<double>(samp.usercalClickRmsDeg),
             static_cast<double>(samp.usercalRotL[0]), static_cast<double>(samp.usercalRotL[1]), static_cast<double>(samp.usercalRotL[2]),
             static_cast<double>(samp.usercalRotR[0]), static_cast<double>(samp.usercalRotR[1]), static_cast<double>(samp.usercalRotR[2]),
+            static_cast<double>(samp.cleanRotL[0]), static_cast<double>(samp.cleanRotL[1]), static_cast<double>(samp.cleanRotL[2]),
+            static_cast<double>(samp.cleanRotR[0]), static_cast<double>(samp.cleanRotR[1]), static_cast<double>(samp.cleanRotR[2]),
+            static_cast<double>(samp.cleanGain[0]), static_cast<double>(samp.cleanGain[1]),
             jsonEscape(samp.overlayKey).c_str(),
             samp.overlayTexW, samp.overlayTexH,
             samp.layer1Visible ? "true" : "false",

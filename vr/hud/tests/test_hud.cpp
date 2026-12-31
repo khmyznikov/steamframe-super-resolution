@@ -310,7 +310,13 @@ static void testLaunchOptionsAndProfiles() {
                          "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_620980.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json taskset -c 2-7 %command%"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json taskset -c 2-7 %command% --customSettings"));
+    CHECK_EQ(buildLaunchOptions(p, 885000, GameRuntime::HostProton, true, false, false, SF_ENGINE_UNITY, false, true),
+             std::string("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 SF_VR_ENGINE_PROFILE=unity "
+                         "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_885000.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_885000.json taskset -c 2-7 %command%"));
     CHECK_EQ(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -3323,6 +3329,119 @@ static void testBugReportPrivacyAndRecovery() {
     unsetenv("SF_VR_HUD_SKIP_SYS_CMDS");
 }
 
+static void testBeatSaberSettingsAdapter() {
+    std::string root = makeTempDir();
+    HudPaths p = makeSteamTree(root);
+    // Stage layer artifacts so HudApp::setEnabled(true) succeeds end-to-end
+    mkdirs(p.layerBuildDir + "/host");
+    mkdirs(p.layerBuildDir + "/android");
+    put(p.layerBuildDir + "/host/" + kLayerSoName, "hostso");
+    put(p.layerBuildDir + "/android/" + kLayerSoName, "androidso");
+    put(p.layerBuildDir + "/host/" + kOpenVrShimSoName, "ovrs");
+    put(p.layerBuildDir + "/host/" + kVkCompositorSoName, "comp");
+    put(p.layerBuildDir + "/host/" + kVkMsrtssSoName, "msrtss");
+    put(p.layerBuildDir + "/host/" + kVkFlatVrsSoName, "flatvrs");
+
+    // Register Beat Saber (620980, Unity Proton OpenXR) + Proton compatdata `settings.ini`
+    put(p.steamRoot + "/steamapps/appmanifest_620980.acf", acf(620980, "Beat Saber", "Beat Saber"));
+    std::string bsInstall = p.steamRoot + "/steamapps/common/Beat Saber";
+    mkdirs(bsInstall + "/Beat Saber_Data/Plugins/x86_64");
+    put(bsInstall + "/UnityPlayer.dll", "PE");
+    put(bsInstall + "/Beat Saber_Data/Plugins/x86_64/openxr_loader.dll", "PE");
+
+    std::string iniDir = p.steamRoot +
+                         "/steamapps/compatdata/620980/pfx/drive_c/users/steamuser/AppData/LocalLow/Hyperbolic Magnetism/Beat Saber";
+    mkdirs(iniDir);
+    std::string iniPath = iniDir + "/settings.ini";
+    std::string stockIni =
+        "version=3.1.0\r\n"
+        "audio.volume=0.85\r\n"
+        "quality.anti_aliasing_level=4\r\n"
+        "quality.vr_resolution_scale=1.2\r\n"
+        "quality.menu_vr_resolution_scale_multiplier=1.2\r\n"
+        "room.center.y=0.12\r\n";
+    put(iniPath, stockIni);
+    put(iniPath + ".bak", "game_owned_bak=1\r\n");
+
+    std::string stockRep;
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+    CHECK_EQ(findBeatSaberSettingsIni(p.steamRoot, bsInstall), iniPath);
+
+    FakeBridge vr;
+    FakeLaunchOptions lo;
+    HudApp app(p, &vr, &lo, /*asyncJobs=*/false);
+    app.refreshGames();
+    app.waitJobs();
+    app.selectApp(620980);
+
+    // Enable SRL for Beat Saber -> writes 1 / 1 / 1 (MSAA OFF), adds `--customSettings`, and creates `.srl_backup`
+    app.setEnabled(true);
+    app.waitJobs();
+    CHECK(lo.opts[620980].find("--customSettings") != std::string::npos);
+    CHECK(lo.opts[620980].find("SF_VR_ENGINE_PROFILE=unity") != std::string::npos);
+    CHECK_EQ(stripSrlLaunchOptions(lo.opts[620980]), std::string(""));
+    CHECK(fileExists(iniPath + ".srl_backup"));
+    CHECK_EQ(slurp(iniPath + ".bak"), std::string("game_owned_bak=1\r\n"));
+    std::string enabledIni = slurp(iniPath);
+    CHECK(enabledIni.find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
+    CHECK(enabledIni.find("quality.vr_resolution_scale=1\r\n") != std::string::npos);
+    CHECK(enabledIni.find("quality.menu_vr_resolution_scale_multiplier=1\r\n") != std::string::npos);
+    CHECK(enabledIni.find("audio.volume=0.85\r\n") != std::string::npos);
+    CHECK(!verifyAppStockState(p, 620980, stockRep));
+    CHECK(stockRep.find("Beat Saber SRL settings backup") != std::string::npos);
+
+    // Simulate user changing audio & room calibration in-game while SRL is enabled, then re-launching:
+    // `.srl_backup` MUST NOT overwrite the original `4 / 1.2 / 1.2` stock values!
+    put(iniPath,
+        "version=3.1.0\r\n"
+        "audio.volume=0.55\r\n"
+        "quality.anti_aliasing_level=2\r\n"
+        "quality.vr_resolution_scale=1\r\n"
+        "quality.menu_vr_resolution_scale_multiplier=1\r\n"
+        "room.center.y=-0.05\r\n");
+    CHECK(applyBeatSaberSettings(p.steamRoot, bsInstall, true, nullptr));
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
+
+    // Disable SRL -> restores original `4 / 1.2 / 1.2` while preserving user's new `audio.volume=0.55` & `room.center.y=-0.05`!
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(!fileExists(iniPath + ".srl_backup"));
+    std::string restoredIni = slurp(iniPath);
+    CHECK(restoredIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
+    CHECK(restoredIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
+    CHECK(restoredIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
+    CHECK(restoredIni.find("audio.volume=0.55\r\n") != std::string::npos);
+    CHECK(restoredIni.find("room.center.y=-0.05\r\n") != std::string::npos);
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+
+    // Also verify disabling WHILE Beat Saber is actively running survives Beat Saber's `OnApplicationQuit` overwrite:
+    app.setEnabled(true);
+    app.waitJobs();
+    vr.active = 620980;
+    vr.activePid = 4242;
+    app.onSceneChanged(1000.0);
+    app.setEnabled(false);
+    app.waitJobs();
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+    // Simulate Beat Saber flushing its in-memory `(1, 1, 1)` on exit before SteamVR clears active scene
+    put(iniPath,
+        "version=3.1.0\r\n"
+        "audio.volume=0.55\r\n"
+        "quality.anti_aliasing_level=1\r\n"
+        "quality.vr_resolution_scale=1\r\n"
+        "quality.menu_vr_resolution_scale_multiplier=1\r\n"
+        "room.center.y=-0.05\r\n");
+    vr.active = 0;
+    vr.activePid = 0;
+    app.onSceneChanged(2000.0);
+    app.waitJobs();
+    std::string postExitIni = slurp(iniPath);
+    CHECK(postExitIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
+    CHECK(postExitIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
+    CHECK(postExitIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+}
+
 int main() {
     struct {
         const char* name;
@@ -3349,6 +3468,7 @@ int main() {
         {"eyetracking_log_unpoison", testEyeTrackingLogUsercalUnpoison},
         {"vr_scene_vrs_staging_ui", testVrSceneVrsStagingAndUi},
         {"bugreport_privacy_recovery", testBugReportPrivacyAndRecovery},
+        {"beatsaber_settings_adapter", testBeatSaberSettingsAdapter},
     };
     for (auto& t : tests) {
         int before = gFailures;

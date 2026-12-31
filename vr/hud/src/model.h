@@ -16,6 +16,7 @@
 #include "core/flat_config.h"
 #include "core/gaze_filter.h"
 #include "core/version.h"
+#include "beatsaber_settings.h"
 #include "json.h"
 #include "source_boost.h"
 

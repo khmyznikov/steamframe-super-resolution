@@ -276,9 +276,9 @@ void main() {
             };
 
             const uint32_t EW = 1728u, EH = 1728u, SW = 3456u;
-            VkImage colL{}, colR{}, colGb0{}, colGb1{}, dpEye{}, colSbs{}, dpSbs{}, colMv{}, dpMv{}, colSpi{}, dpSpi{}, colPost{};
-            VkDeviceMemory mColL{}, mColR{}, mColGb0{}, mColGb1{}, mDpEye{}, mColSbs{}, mDpSbs{}, mColMv{}, mDpMv{}, mColSpi{}, mDpSpi{}, mColPost{};
-            VkImageView vColL{}, vColR{}, vColGb0{}, vColGb1{}, vDpEye{}, vColSbs{}, vDpSbs{}, vColMv{}, vDpMv{}, vColSpi{}, vDpSpi{}, vColPost{};
+            VkImage colL{}, colR{}, colGb0{}, colGb1{}, dpEye{}, colSbs{}, dpSbs{}, colMv{}, dpMv{}, colSpi{}, colSpiRing{}, dpSpi{}, colPost{};
+            VkDeviceMemory mColL{}, mColR{}, mColGb0{}, mColGb1{}, mDpEye{}, mColSbs{}, mDpSbs{}, mColMv{}, mDpMv{}, mColSpi{}, mColSpiRing{}, mDpSpi{}, mColPost{};
+            VkImageView vColL{}, vColR{}, vColGb0{}, vColGb1{}, vDpEye{}, vColSbs{}, vDpSbs{}, vColMv{}, vDpMv{}, vColSpi{}, vColSpiRing{}, vDpSpi{}, vColPost{};
             if (!mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colL, mColL, vColL) ||
                 !mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colR, mColR, vColR) ||
                 !mkImg(EW, EH, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colGb0, mColGb0, vColGb0) ||
@@ -289,22 +289,29 @@ void main() {
                 !mkImg(EW, EH, 2, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colMv, mColMv, vColMv) ||
                 !mkImg(EW, EH, 2, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dpMv, mDpMv, vDpMv) ||
                 !mkImg(EW, EH, 2, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colSpi, mColSpi, vColSpi) ||
+                !mkImg(EW, EH, 2, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colSpiRing, mColSpiRing, vColSpiRing) ||
                 !mkImg(EW, EH, 2, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dpSpi, mDpSpi, vDpSpi) ||
                 !mkImg(EW, EH, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, colPost, mColPost, vColPost)) {
                 _exit(6);
             }
             shGaze.submitImg[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(colL));
             shGaze.submitImg[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(colR));
+            // Simulate a 3-image OpenXR swapchain ring where `colSpiRing` is ring slot #2 (NOT in `submitImg[0..1]`!),
+            // matching Beat Saber MSAA=OFF rendering directly into `lowImages[(k+1)%3]` before `xrEndFrame(k+1)`!
+            shGaze.submitRingImgs[0] = shGaze.submitImg[0];
+            shGaze.submitRingImgs[1] = shGaze.submitImg[1];
+            shGaze.submitRingImgs[2] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(colSpiRing));
 
-            VkBuffer rbL{}, rbR{}, rbGb1{}, rbSbs{}, rbMv{}, rbSpi{}, rbPost{};
-            VkDeviceMemory mRbL{}, mRbR{}, mRbGb1{}, mRbSbs{}, mRbMv{}, mRbSpi{}, mRbPost{};
-            void *pL = nullptr, *pR = nullptr, *pGb1 = nullptr, *pSbs = nullptr, *pMv = nullptr, *pSpi = nullptr, *pPost = nullptr;
+            VkBuffer rbL{}, rbR{}, rbGb1{}, rbSbs{}, rbMv{}, rbSpi{}, rbSpiRing{}, rbPost{};
+            VkDeviceMemory mRbL{}, mRbR{}, mRbGb1{}, mRbSbs{}, mRbMv{}, mRbSpi{}, mRbSpiRing{}, mRbPost{};
+            void *pL = nullptr, *pR = nullptr, *pGb1 = nullptr, *pSbs = nullptr, *pMv = nullptr, *pSpi = nullptr, *pSpiRing = nullptr, *pPost = nullptr;
             if (!mkRb(VkDeviceSize(EW) * EH * 4, rbL, mRbL, pL) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4, rbR, mRbR, pR) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4, rbGb1, mRbGb1, pGb1) ||
                 !mkRb(VkDeviceSize(SW) * EH * 4, rbSbs, mRbSbs, pSbs) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4 * 2, rbMv, mRbMv, pMv) ||
                 !mkRb(VkDeviceSize(EW) * EH * 4 * 2, rbSpi, mRbSpi, pSpi) ||
+                !mkRb(VkDeviceSize(EW) * EH * 4 * 2, rbSpiRing, mRbSpiRing, pSpiRing) ||
                 !mkRb(VkDeviceSize(EW) * EH * 8, rbPost, mRbPost, pPost)) {
                 _exit(7);
             }
@@ -387,6 +394,7 @@ void main() {
                 trans(colMv, 2, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 trans(dpMv, 2, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 trans(colSpi, 2, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                trans(colSpiRing, 2, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 trans(dpSpi, 2, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 trans(colPost, 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
@@ -420,6 +428,7 @@ void main() {
                 drawPass(vColSbs, vDpSbs, SW, EH, 1u, 0u, 1u, pipeEye);
                 drawPass(vColMv, vDpMv, EW, EH, 1u, 0x3u, 1u, pipeMv);
                 drawPass(vColSpi, vDpSpi, EW, EH, 2u, 0u, 2u, pipeSpi);
+                drawPass(vColSpiRing, vDpSpi, EW, EH, 2u, 0u, 2u, pipeSpi);
                 drawPass(vColPost, VK_NULL_HANDLE, EW, EH, 1u, 0u, 1u, pipePost);
 
                 auto copyOut = [&](VkImage im, uint32_t w, uint32_t h, uint32_t layers, VkBuffer rb) {
@@ -437,6 +446,7 @@ void main() {
                 copyOut(colSbs, SW, EH, 1, rbSbs);
                 copyOut(colMv, EW, EH, 2, rbMv);
                 copyOut(colSpi, EW, EH, 2, rbSpi);
+                copyOut(colSpiRing, EW, EH, 2, rbSpiRing);
                 copyOut(colPost, EW, EH, 1, rbPost);
 
                 vkEndCommandBuffer(cb);
@@ -464,6 +474,7 @@ void main() {
             const auto* pxSbs = static_cast<const uint8_t*>(pSbs);
             const auto* pxMv  = static_cast<const uint8_t*>(pMv);
             const auto* pxSpi = static_cast<const uint8_t*>(pSpi);
+            const auto* pxSpiRing = static_cast<const uint8_t*>(pSpiRing);
             const auto* pxPost = static_cast<const uint16_t*>(pPost);  // RGBA16F half-floats (`0` == `0x0000`)
 
             // (a) Independent Left/Right eyes: Left (432,864)=1x1 (0), (1296,864)=4x4 (10); Right inverted!
@@ -518,7 +529,13 @@ void main() {
             setenv("SF_VR_ENGINE_PROFILE", "unity", 1);
             recordAndRun(6u, 0u);
             if (pxL[(size_t(345) * EW + 864) * 4] != 0 || pxL[(size_t(1382) * EW + 864) * 4] != 10) _exit(25);
+            // MSAA=ON offscreen `colSpi` (`NOT in submitRingImgs`) MUST flip Y (`v = 0.80` -> row 1382 is 1x1)!
             if (pxSpi[(size_t(1382) * EW + 864) * 4] != 0 || pxSpi[(size_t(345) * EW + 864) * 4] != 10) _exit(26);
+            // MSAA=OFF direct-to-swapchain-ring `colSpiRing` (`submitRingImgs[2]`, NOT in `submitImg[0..1]`) MUST NOT flip Y (`row 345` is 1x1, `row 1382` is 4x4)!
+            for (size_t layer = 0; layer < 2; ++layer) {
+                const uint8_t* lsr = pxSpiRing + layer * size_t(EW) * EH * 4;
+                if (lsr[(size_t(345) * EW + 864) * 4] != 0 || lsr[(size_t(1382) * EW + 864) * 4] != 10) _exit(28);
+            }
 
             shGaze.srcUvY[0] = shGaze.srcUvY[1] = 0.80f;
             recordAndRun(7u, SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP);

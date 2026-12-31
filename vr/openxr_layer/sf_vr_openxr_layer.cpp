@@ -417,6 +417,7 @@ struct SessionData {
     uint32_t                 lastOutH = 0;
     uint32_t                 lastArraySize = 1;
     uint64_t                 lastSubmitImg[2] = {0ULL, 0ULL};
+    uint64_t                 submitRingImgs[kMaxScImages] = {};
     uint32_t                 lastSubmitEyeW = 0;
     uint32_t                 lastSubmitEyeH = 0;
     bool                     lastSubmitIsSbs = false;
@@ -519,9 +520,10 @@ static SwapchainData  gSwapchains[kMaxSwapchains];
 static SfVrLayerStats gStats = {};
 
 #ifndef SF_ANDROID_BIONIC
+static_assert(kMaxScImages == kSfVrSharedGazeRingSlots, "swapchain ring capacity must match shared gaze ring");
 static SfVrSharedGazeState gOxrSharedGaze = {
     kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f,
-    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}
+    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}, {}
 };
 
 __attribute__((constructor))
@@ -529,6 +531,42 @@ static void initOxrSharedGazeEnv() {
     char addrBuf[48] = {};
     sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &gOxrSharedGaze);
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+}
+
+static void publishOxrSwapchainRingOnlyLocked(const uint64_t ring[kSfVrSharedGazeRingSlots]) {
+    sfBeginVrSharedGazeWrite(gOxrSharedGaze);
+    __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
+        __atomic_store_n(&gOxrSharedGaze.submitRingImgs[i], ring[i], __ATOMIC_RELAXED);
+    }
+    sfEndVrSharedGazeWrite(gOxrSharedGaze);
+}
+
+static void rebuildSessionSwapchainRingLocked(XrSession session, SessionData* sd) {
+    if (!sd) return;
+    uint64_t ring[kSfVrSharedGazeRingSlots] = {};
+    uint32_t n = 0u;
+    // Pass 1: stereo array (`arraySize >= 2`) or SBS (`lowW >= 1280`) scene color swapchains first
+    for (int pass = 0; pass < 2 && n < kSfVrSharedGazeRingSlots; ++pass) {
+        for (uint32_t i = 0u; i < kMaxSwapchains && n < kSfVrSharedGazeRingSlots; ++i) {
+            const SwapchainData& sc = gSwapchains[i];
+            if (!sc.used || sc.session != session || sc.imgCount == 0u) continue;
+            if (sc.lowW < 640u || sc.lowH < 640u) continue;
+            const bool primaryStereo = (sc.arraySize >= 2u) || (sc.lowW >= sc.lowH * 3u / 2u);
+            if ((pass == 0) != primaryStereo) continue;
+            for (uint32_t k = 0u; k < sc.imgCount && n < kSfVrSharedGazeRingSlots; ++k) {
+                uint64_t h = reinterpret_cast<uint64_t>(sc.lowImages[k]);
+                if (h == 0ULL) continue;
+                bool dup = false;
+                for (uint32_t j = 0u; j < n; ++j) {
+                    if (ring[j] == h) { dup = true; break; }
+                }
+                if (!dup) ring[n++] = h;
+            }
+        }
+    }
+    memcpy(sd->submitRingImgs, ring, sizeof(ring));
+    publishOxrSwapchainRingOnlyLocked(ring);
 }
 
 // Updates ONLY recommended per-eye render dimensions (`eyeRenderW/H`) when changed (already holding `SpinGuard`),
@@ -554,6 +592,7 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     float radFrac = 0.28f;
     uint8_t etActive = 0u, etHw = 0u, flags = 0u;
     uint64_t subImg[2] = {0ULL, 0ULL};
+    uint64_t ringImgs[kSfVrSharedGazeRingSlots] = {};
     uint32_t rw = id.scaledRecW > 0u ? id.scaledRecW : id.origRecW;
     uint32_t rh = id.scaledRecH > 0u ? id.scaledRecH : id.origRecH;
     if (sd) {
@@ -577,6 +616,7 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
         if (sd->lastSubmitBottomUp) flags |= SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP;
         subImg[0] = sd->lastSubmitImg[0];
         subImg[1] = sd->lastSubmitImg[1];
+        memcpy(ringImgs, sd->submitRingImgs, sizeof(ringImgs));
         if (sd->lastSubmitEyeW > 0u && sd->lastSubmitEyeH > 0u) {
             rw = sd->lastSubmitEyeW;
             rh = sd->lastSubmitEyeH;
@@ -604,6 +644,9 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     __atomic_store_n(&gOxrSharedGaze.frameIndex, frameIdx, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.submitImg[0], subImg[0], __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.submitImg[1], subImg[1], __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
+        __atomic_store_n(&gOxrSharedGaze.submitRingImgs[i], ringImgs[i], __ATOMIC_RELAXED);
+    }
     sfEndVrSharedGazeWrite(gOxrSharedGaze);
 }
 
@@ -3094,6 +3137,11 @@ static void registerPassthroughSwapchain(
             break;
         }
     }
+#ifndef SF_ANDROID_BIONIC
+    if (sc.imgCount > 0u) {
+        rebuildSessionSwapchainRingLocked(session, findSession(session));
+    }
+#endif
 }
 
 static XrResult XRAPI_CALL layer_xrCreateSwapchain(
@@ -3450,6 +3498,11 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 break;
             }
         }
+#ifndef SF_ANDROID_BIONIC
+        if (sc.imgCount > 0u) {
+            rebuildSessionSwapchainRingLocked(session, sLive);
+        }
+#endif
     }
     SF_LOGI("Created dual-real upscaled swapchain (gles=%d): %ux%u (array=%u) -> %ux%u",
             sd.isGles ? 1 : 0, sc.lowW, sc.lowH, sc.arraySize, sc.outW, sc.outH);
@@ -3468,6 +3521,9 @@ static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
         *scPtr = SwapchainData{};
         SessionData* sPtr = findSession(sc.session);
         if (sPtr) {
+#ifndef SF_ANDROID_BIONIC
+            rebuildSessionSwapchainRingLocked(sc.session, sPtr);
+#endif
             sd = *sPtr;
             InstanceData* iPtr = findInstance(sd.instance);
             if (iPtr) id = *iPtr;
@@ -3812,23 +3868,42 @@ static bool syncProjectionFrameMetadata(SessionData& sd, const XrFrameEndInfo* f
 
         {
             SpinGuard lk;
+            uint64_t ring[kMaxScImages] = {};
+            uint32_t ringN = 0u;
             for (int e = 0; e < 2; ++e) {
                 SwapchainData* scPtr = findSwapchain(proj->views[e].subImage.swapchain);
                 if (scPtr && scPtr->imgCount > 0u) {
                     uint32_t idx = scPtr->lastReleasedIdx < scPtr->imgCount ? scPtr->lastReleasedIdx : 0u;
                     sd.lastSubmitImg[e] = reinterpret_cast<uint64_t>(scPtr->lowImages[idx]);
+                    for (uint32_t k = 0u; k < scPtr->imgCount && ringN < kMaxScImages; ++k) {
+                        uint64_t h = reinterpret_cast<uint64_t>(scPtr->lowImages[k]);
+                        if (h == 0ULL) continue;
+                        bool dup = false;
+                        for (uint32_t j = 0u; j < ringN; ++j) {
+                            if (ring[j] == h) { dup = true; break; }
+                        }
+                        if (!dup) ring[ringN++] = h;
+                    }
                     if ((ew <= 0 || eh <= 0) && scPtr->lowW > 0u && scPtr->lowH > 0u && e == 0) {
                         sd.lastSubmitEyeW = sd.lastSubmitIsSbs ? (scPtr->lowW / 2u) : scPtr->lowW;
                         sd.lastSubmitEyeH = scPtr->lowH;
                     }
-                    if (updatePassthruTelemetryDims && e == 0 && scPtr->lowW > 0u && scPtr->lowH > 0u) {
-                        sd.lastAppW = sd.lastSubmitIsSbs ? (scPtr->lowW / 2u) : scPtr->lowW;
-                        sd.lastAppH = scPtr->lowH;
+                    if (updatePassthruTelemetryDims && e == 0) {
+                        if (sd.lastSubmitEyeW > 0u && sd.lastSubmitEyeH > 0u) {
+                            sd.lastAppW = sd.lastSubmitEyeW;
+                            sd.lastAppH = sd.lastSubmitEyeH;
+                        } else if (scPtr->lowW > 0u && scPtr->lowH > 0u) {
+                            sd.lastAppW = sd.lastSubmitIsSbs ? (scPtr->lowW / 2u) : scPtr->lowW;
+                            sd.lastAppH = scPtr->lowH;
+                        }
                         sd.lastArraySize = scPtr->arraySize;
                     }
                 } else {
                     sd.lastSubmitImg[e] = 0ULL;
                 }
+            }
+            if (ringN > 0u) {
+                memcpy(sd.submitRingImgs, ring, sizeof(ring));
             }
         }
         return true;

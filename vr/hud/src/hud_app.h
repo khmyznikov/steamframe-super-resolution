@@ -283,6 +283,7 @@ private:
     bool discoveredOnce_ = false;
     uint32_t selected_ = 0;
     uint32_t activeAppId_ = 0;
+    std::string pendingBsExitBackup_;
     uint32_t lastAutoSelected_ = 0;
     uint32_t lastNotedFlatAppId_ = 0;
     LiveConfig live_;

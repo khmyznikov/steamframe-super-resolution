@@ -2088,9 +2088,7 @@ static bool classifyVrSceneExtentAndSlotLocked(
 
     const uint64_t colH = handleKey64(color0Img);
     const uint64_t resH = handleKey64(resolve0Img);
-    if ((subImg0 != 0ULL || subImg1 != 0ULL) &&
-        ((colH != 0ULL && (colH == subImg0 || colH == subImg1)) ||
-         (resH != 0ULL && (resH == subImg0 || resH == subImg1)))) {
+    if (sfIsImgInVrSubmitRing(shMeta, colH) || sfIsImgInVrSubmitRing(shMeta, resH)) {
         outDirectSubmit = 1u;
     }
 
@@ -6391,11 +6389,9 @@ static void maybeUploadSharedExtents(
                             haveVrMeta && (vrMeta.flags & SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP) != 0u;
                         const uint64_t colH = handleKey64(se.lastColorImg);
                         const uint64_t resH = handleKey64(se.lastResolveImg);
-                        const bool haveSub = haveVrMeta && (vrMeta.submitImg[0] != 0ULL || vrMeta.submitImg[1] != 0ULL);
                         const bool directToSubmit =
-                            haveSub &&
-                            ((colH != 0ULL && (colH == vrMeta.submitImg[0] || colH == vrMeta.submitImg[1])) ||
-                             (resH != 0ULL && (resH == vrMeta.submitImg[0] || resH == vrMeta.submitImg[1])));
+                            (se.directSubmit != 0u) ||
+                            (haveVrMeta && (sfIsImgInVrSubmitRing(vrMeta, colH) || sfIsImgInVrSubmitRing(vrMeta, resH)));
                         if (directToSubmit) {
                             extFlipY = false;
                         } else if (hasYFlippedBlitSrcLocked(d, colH, resH)) {

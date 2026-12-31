@@ -296,7 +296,8 @@ void HudApp::refreshGames() {
     HudPaths paths = paths_;
     ProfilesDb dbCopy = db_;
     LaunchOptionsClient* lo = lo_;
-    post([this, paths, dbCopy, lo] {
+    uint32_t curActive = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : activeAppId_;
+    post([this, paths, dbCopy, lo, curActive] {
         struct MigratedLo {
             uint32_t appid = 0;
             std::string prevOpts;
@@ -392,7 +393,9 @@ void HudApp::refreshGames() {
                                          g.launchOptions.find("STEAM_LAUNCH_WRAPPER_FDM=") == std::string::npos;
                     const bool needEng = isHostOxr && g.engineProfile != SF_ENGINE_GENERIC &&
                                          g.launchOptions.find("SF_VR_ENGINE_PROFILE=") == std::string::npos;
-                    if (!needRpo && !needFdm && !needEng) continue;
+                    const bool needBsCustom = (g.appid == kBeatSaberAppId) && (isHostOxr || isHostOvr) &&
+                                              g.launchOptions.find("--customSettings") == std::string::npos;
+                    if (!needRpo && !needFdm && !needEng && !needBsCustom) continue;
 
                     std::string freshCur, migErr;
                     if (!lo->get(g.appid, freshCur, migErr) || freshCur != g.launchOptions) continue;
@@ -430,6 +433,9 @@ void HudApp::refreshGames() {
                             }
                         }
                     }
+                    if (needBsCustom && migrated.find("%command%") != std::string::npos) {
+                        migrated += " --customSettings";
+                    }
                     std::string verified;
                     if (migrated != freshCur && lo->set(g.appid, migrated, verified, migErr) &&
                         (verified == migrated || verified.empty())) {
@@ -449,6 +455,16 @@ void HudApp::refreshGames() {
                 }
             }
             sortLibraryGames(found);
+            if (curActive != kBeatSaberAppId) {
+                for (const GameInfo& g : found) {
+                    if (g.appid != kBeatSaberAppId || usesFlatTheaterBroker(g.runtime)) continue;
+                    if (g.enabled) {
+                        applyBeatSaberSettings(paths.steamRoot, g.installDir, true, nullptr);
+                    } else if (g.launchOptionsKnown) {
+                        applyBeatSaberSettings(paths.steamRoot, g.installDir, false, nullptr);
+                    }
+                }
+            }
         }
         const bool hadLoClient = (lo != nullptr);
         postResult([this, found, cefErr, hadLoClient, hybridUpdates, migratedUpdates] {
@@ -1480,7 +1496,7 @@ void HudApp::setEnabled(bool enable) {
     LaunchOptionsClient* lo = lo_;
     SteamVrBridge* vr = vr_;
     post([this, paths, live, flatCfg, appid, installDir, runtime, engProf, cpuAffinity, fdm, supportsBoost, gameBoost, targetPx, hz, lo, vr, enable, isFlat, hadActiveFlat] () mutable {
-        std::string err, verified;
+        std::string err, verified, exitBsBackup;
         bool ok = false;
         bool setResOk = false;
         ProfilesDb db(paths.profilesJson());
@@ -1559,6 +1575,9 @@ void HudApp::setEnabled(bool enable) {
                         }
                     }
                     syncValveSharpeningForApp(db, appid, live);
+                    if (appid == kBeatSaberAppId) {
+                        applyBeatSaberSettings(paths.steamRoot, installDir, true, nullptr);
+                    }
                     db.save(nullptr);
                 }
                 if (!ok) writeFileAtomic(joinPath(paths.sharedHost(), strfmt("launch_options_%u.txt", appid)), newOpts + "\n", 0644);
@@ -1605,16 +1624,27 @@ void HudApp::setEnabled(bool enable) {
                         applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
                     }
                     db.setGameBoostPreset(appid, GameBoostPreset::Off);
+                    if (appid == kBeatSaberAppId) {
+                        if (vr && vr->connected() && vr->activeSceneAppId() == appid) {
+                            exitBsBackup = captureBeatSaberBackupText(paths.steamRoot, installDir);
+                        }
+                        applyBeatSaberSettings(paths.steamRoot, installDir, false, nullptr);
+                    }
                     if (runtime != GameRuntime::LeptonAndroid && vr && vr->connected() && vr->activeSceneAppId() == appid) {
                         uint32_t pid = vr->activeScenePid();
                         if (pid > 0) applyProcessThreadAffinity(pid, false);
                     }
+                } else if (appid == kBeatSaberAppId) {
+                    applyBeatSaberSettings(paths.steamRoot, installDir, false, nullptr);
                 }
                 db.save(nullptr);
             }
         }
-        postResult([this, ok, setResOk, live, flatCfg, targetPx, err, verified, appid, enable, isFlat, hadActiveFlat] {
+        postResult([this, ok, setResOk, live, flatCfg, targetPx, err, verified, exitBsBackup, appid, enable, isFlat, hadActiveFlat] {
             enableBusy_ = false;
+            if (ok && appid == kBeatSaberAppId) {
+                pendingBsExitBackup_ = enable ? std::string() : exitBsBackup;
+            }
             db_.load();
             if (!ok) {
                 setStatus(StatusLine::Error, (enable ? "Enable failed: " : "Disable failed: ") + err);
@@ -2079,6 +2109,15 @@ void HudApp::launchSelected() {
                 });
                 return;
             }
+            if (appid == kBeatSaberAppId && !applyBeatSaberSettings(paths.steamRoot, installDir, true, &err)) {
+                postResult([this, err] {
+                    launchBusy_ = false;
+                    launchLockAppId_ = 0;
+                    launchLockUntilMs_ = -1e9;
+                    setStatus(StatusLine::Error, "Beat Saber settings.ini failed: " + err);
+                });
+                return;
+            }
             db.setCpuAffinity(appid, cpuAffinity);
             if (supportsBoost) db.setGameBoostPreset(appid, boostPreset);
             syncValveSharpeningForApp(db, appid, mergedLive);
@@ -2104,6 +2143,9 @@ void HudApp::launchSelected() {
             if (supportsBoost) {
                 applyGameBoostPreset(installDir, GameBoostPreset::Off, nullptr);
                 db.setGameBoostPreset(appid, GameBoostPreset::Off);
+            }
+            if (appid == kBeatSaberAppId) {
+                applyBeatSaberSettings(paths.steamRoot, installDir, false, nullptr);
             }
             restoreStockVideoIfRecorded(db, appid);
             if (lo) {
@@ -2300,8 +2342,25 @@ void HudApp::refreshGazeBroker(double nowMs) {
 void HudApp::onSceneChanged(double nowMs) {
     nowMs_ = nowMs;
     if (!vr_ || !vr_->connected()) return;
+    uint32_t prevActive = activeAppId_;
     uint32_t active = vr_->activeSceneAppId();
     activeAppId_ = active;
+    if (prevActive == kBeatSaberAppId && active != kBeatSaberAppId) {
+        const GameInfo* bs = findGame(kBeatSaberAppId);
+        std::string bsInstall = bs ? bs->installDir : std::string();
+        bool bsEnabled = bs ? (bs->enabled && !usesFlatTheaterBroker(bs->runtime)) : false;
+        std::string exitBackup = pendingBsExitBackup_;
+        pendingBsExitBackup_.clear();
+        std::string steamRoot = paths_.steamRoot;
+        post([steamRoot, bsInstall, bsEnabled, exitBackup] {
+            usleep(600000);  // allow Beat Saber OnApplicationQuit settings.ini flush to settle
+            if (bsEnabled) {
+                applyBeatSaberSettings(steamRoot, bsInstall, true, nullptr);
+            } else if (!exitBackup.empty()) {
+                restoreBeatSaberFromBackupText(steamRoot, bsInstall, exitBackup);
+            }
+        });
+    }
     refreshCompositorLease(nowMs, true);
     if (!active) {
         affinityTrackAppId_ = 0;
@@ -4413,6 +4472,12 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
             if (hadSrcLeftovers) touched = true;
         }
         db.setGameBoostPreset(appid, GameBoostPreset::Off);
+        if (appid == kBeatSaberAppId) {
+            std::string bsInstall = g ? g->installDir : std::string();
+            bool hadBsLeftovers = !verifyBeatSaberSettingsStock(paths.steamRoot, bsInstall).empty();
+            applyBeatSaberSettings(paths.steamRoot, bsInstall, false, nullptr);
+            if (hadBsLeftovers) touched = true;
+        }
 
         // 3b. Revoke any flat theater session lease, live.ini, and Steam ResolutionOverride2 for this appid
         if (db.hasOrigFlatRes(appid)) {

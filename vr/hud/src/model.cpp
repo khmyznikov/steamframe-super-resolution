@@ -1407,6 +1407,7 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
+    const char* beatSaberSuffix = (appid == kBeatSaberAppId) ? " --customSettings" : "";
     const char* sceneVrsPart = enableSceneVrs ? " SF_VR_ENABLE_SCENE_VRS=1" : "";
     std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
                               ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
@@ -1418,16 +1419,16 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                     : "";
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
+            "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s%s",
             paths.openvrShimHost().c_str(), vkOptPart.c_str(), sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(),
             paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
-            tasksetPrefix, boostSuffix);
+            tasksetPrefix, boostSuffix, beatSaberSuffix);
     }
     return strfmt(
         "SF_VR_ENABLE_OPENXR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
-        "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
+        "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s%s",
         sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(),
-        tasksetPrefix, boostSuffix);
+        tasksetPrefix, boostSuffix, beatSaberSuffix);
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {
@@ -1496,7 +1497,8 @@ std::string stripSrlLaunchOptions(const std::string& opts) {
             t == "FEX_PROFILESTATS=0" ||
             t == "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7" ||
             t == "DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\"" ||
-            t == "-nouserclip") {
+            t == "-nouserclip" ||
+            t == "--customSettings") {
             continue;
         }
         if (startsWith(t, "LD_PRELOAD=") && t.find("libsf_vr_openvr_upscale.so") != std::string::npos) {
@@ -1750,11 +1752,17 @@ bool verifyAppStockState(const HudPaths& paths, uint32_t appid, std::string& rep
         }
     }
 
-    // Check game directory for Source boost files
+    // Check game directory / Proton prefix for Source boost or Beat Saber settings backups
+    std::string matchedInstallDir;
     for (const GameInfo& g : discoverGames(paths, db)) {
         if (g.appid != appid) continue;
+        matchedInstallDir = g.installDir;
         std::string srcLeft = verifySourceInstallDirStock(g.installDir);
         if (!srcLeft.empty()) issues.push_back(srcLeft);
+    }
+    if (appid == kBeatSaberAppId) {
+        std::string bsLeft = verifyBeatSaberSettingsStock(paths.steamRoot, matchedInstallDir);
+        if (!bsLeft.empty()) issues.push_back(bsLeft);
     }
 
     if (issues.empty()) {

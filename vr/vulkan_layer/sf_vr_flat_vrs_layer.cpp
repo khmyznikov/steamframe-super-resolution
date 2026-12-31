@@ -1763,13 +1763,20 @@ static int32_t acquireSharedExtentLocked(
                 ev.lastUsedSerial = d.submitSerial;
                 return lruIdx;
             }
-            if (d.WaitForFences) {
+            if (d.WaitForFences && d.ResetFences) {
                 for (uint32_t ui = 0u; ui < kNumUploadSlots; ++ui) {
                     if (d.uploadSlots[ui].inFlight && d.uploadSlots[ui].fence != VK_NULL_HANDLE) {
-                        d.WaitForFences(d.device, 1u, &d.uploadSlots[ui].fence, VK_TRUE, 50000000ULL);
+                        if (d.WaitForFences(d.device, 1u, &d.uploadSlots[ui].fence, VK_TRUE, 50000000ULL) != VK_SUCCESS) {
+                            d.poolExhaustions++;
+                            return -1;
+                        }
+                        d.ResetFences(d.device, 1u, &d.uploadSlots[ui].fence);
                         d.uploadSlots[ui].inFlight = false;
                     }
                 }
+            } else if (d.WaitForFences) {
+                d.poolExhaustions++;
+                return -1;
             }
             destroySharedExtentLocked(d, ev);
             freeIdx = lruIdx;
@@ -4103,17 +4110,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             modCis[i] = src;
 
             PipeMeta& pm = itemMeta[i];
+            bool hasDynRastDiscard = false;
             if (src.pDynamicState && src.pDynamicState->pDynamicStates) {
                 for (uint32_t ds = 0; ds < src.pDynamicState->dynamicStateCount; ++ds) {
                     const VkDynamicState st = src.pDynamicState->pDynamicStates[ds];
-                    if (st == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) pm.hasDynamicFsr = true;
-                    else if (st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE)    pm.dynMask |= kPipeDynDepthTest;
-                    else if (st == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE)   pm.dynMask |= kPipeDynDepthWrite;
-                    else if (st == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP)     pm.dynMask |= kPipeDynDepthCmp;
+                    if (st == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR)       pm.hasDynamicFsr = true;
+                    else if (st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE)          pm.dynMask |= kPipeDynDepthTest;
+                    else if (st == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE)         pm.dynMask |= kPipeDynDepthWrite;
+                    else if (st == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP)           pm.dynMask |= kPipeDynDepthCmp;
+                    else if (st == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE)  hasDynRastDiscard = true;
                 }
             }
-            auto extractStaticDepthFromCi = [&](bool allowFragmentSubset) {
-                if (!allowFragmentSubset || !src.pDepthStencilState) return;
+            auto extractStaticDepthFromCi = [&](bool allowDepthStencilRead) {
+                if (!allowDepthStencilRead || !src.pDepthStencilState) return;
                 if ((pm.dynMask & kPipeDynDepthTest) == 0u) {
                     pm.depthTest = src.pDepthStencilState->depthTestEnable ? 2u : 1u;
                 }
@@ -4126,16 +4135,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             };
 
             if (src.renderPass != VK_NULL_HANDLE) {
-                extractStaticDepthFromCi(true);
                 bool rpPatched = false;
+                bool rpHasDepth = false;
                 {
                     LockGuard lk(gLock);
                     DeviceSlot* d = findDeviceLocked(device);
                     if (d) {
                         const RenderPassMeta* rpm = findRenderPassLocked(*d, src.renderPass);
                         rpPatched = (rpm != nullptr && rpm->patched && src.subpass == 0u);
+                        rpHasDepth = (rpm != nullptr && rpm->hasDepth);
                     }
                 }
+                const bool staticRastDiscard = (!hasDynRastDiscard && src.pRasterizationState &&
+                                                src.pRasterizationState->rasterizerDiscardEnable == VK_TRUE);
+                extractStaticDepthFromCi(rpHasDepth && !staticRastDiscard);
                 if (!rpPatched) continue;
 
                 const VkPipelineFragmentShadingRateStateCreateInfoKHR* origRpFsr = nullptr;
@@ -4167,6 +4180,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
             const VkPipelineFragmentShadingRateStateCreateInfoKHR* origStaticFsr = nullptr;
 
             const VkPipelineLibraryCreateInfoKHR* gplLinkInfo = nullptr;
+            const VkPipelineRenderingCreateInfo* dynRenderCi = nullptr;
 
             const auto* cur = reinterpret_cast<const VkBaseInStructure*>(src.pNext);
             while (cur) {
@@ -4183,10 +4197,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(
                     }
                 } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
                     origFlags2 = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(cur);
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                    dynRenderCi = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(cur);
                 }
                 cur = cur->pNext;
             }
-            extractStaticDepthFromCi(!isGplPart || (gplFlags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0u);
+            const bool hasPreRaster = !isGplPart ||
+                                      (gplFlags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0u;
+            const bool staticRastDiscard = (hasPreRaster && !hasDynRastDiscard && src.pRasterizationState &&
+                                            src.pRasterizationState->rasterizerDiscardEnable == VK_TRUE);
+            const bool hasFragStage = !isGplPart ||
+                                      (gplFlags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0u;
+            const bool hasFragOut = !isGplPart ||
+                                    (gplFlags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0u;
+            const bool knownDepthlessDynRender =
+                hasFragOut && dynRenderCi != nullptr &&
+                dynRenderCi->depthAttachmentFormat == VK_FORMAT_UNDEFINED &&
+                dynRenderCi->stencilAttachmentFormat == VK_FORMAT_UNDEFINED;
+            extractStaticDepthFromCi(hasFragStage && !isGplLink && !staticRastDiscard && !knownDepthlessDynRender);
             if (gplLinkInfo && gplLinkInfo->pLibraries) {
                 LockGuard lk(gLock);
                 DeviceSlot* d = findDeviceLocked(device);
@@ -5999,11 +6027,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdCopyImage2(
 }
 
 static void noteYFlippedBlitSrcLocked(DeviceSlot& d, VkImage srcImage, int32_t sy0, int32_t sy1, int32_t dy0, int32_t dy1) {
-    const int64_t sSpan = static_cast<int64_t>(sy1) - static_cast<int64_t>(sy0);
-    const int64_t dSpan = static_cast<int64_t>(dy1) - static_cast<int64_t>(dy0);
-    const int64_t absS  = sSpan < 0 ? -sSpan : sSpan;
-    const int64_t absD  = dSpan < 0 ? -dSpan : dSpan;
-    if (absS < 360 || absD < 360 || (sSpan > 0) == (dSpan > 0)) return;
+    const int64_t sSpan   = static_cast<int64_t>(sy1) - static_cast<int64_t>(sy0);
+    const int64_t dSpan   = static_cast<int64_t>(dy1) - static_cast<int64_t>(dy0);
+    const int64_t absS    = sSpan < 0 ? -sSpan : sSpan;
+    const int64_t absD    = dSpan < 0 ? -dSpan : dSpan;
+    const int64_t minSpan = gGate.vrSceneMode ? 640 : 360;
+    if (absS < minSpan || absD < minSpan || (sSpan > 0) == (dSpan > 0)) return;
     const uint64_t h = handleKey64(srcImage);
     if (h == 0ULL || h == kTombstoneU64) return;
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -7433,7 +7462,10 @@ static void inspectAndPopulateSubmittedCb(
             ioActiveMask  |= cbm->sharedExtentMask;
             ioNeutralMask |= cbm->neutralExtentMask;
         } else {
-            ioNeutralMask |= cbm->neutralExtentMask;
+            // Default EVERY bound extent on this CB (`sharedExtentMask`) into `ioNeutralMask` so any pass
+            // exceeding `kMaxCbFlatUses` safely transitions out of `UNDEFINED` to `1x1` neutral (`maybeUploadSharedExtents`
+            // applies `neutralMask &= ~activeMask`, so classified scene passes still win!).
+            ioNeutralMask |= (cbm->neutralExtentMask | cbm->sharedExtentMask);
             if (flatBatch != nullptr) {
                 for (uint32_t i = 0u; i < cbm->flatUseCount && i < kMaxCbFlatUses; ++i) {
                     mergeFlatUseIntoBatch(flatBatch, ioFlatBatchCount, flatBatchCap, cbm->flatUses[i]);
@@ -8249,6 +8281,29 @@ static void cleanupProcessGate() {
     }
 }
 
+static inline bool isFlatOnlyCmdHook(const char* pName) {
+    return strcmp(pName, "vkCmdSetViewport") == 0 ||
+           strcmp(pName, "vkCmdSetViewportWithCount") == 0 ||
+           strcmp(pName, "vkCmdSetViewportWithCountEXT") == 0 ||
+           strcmp(pName, "vkCmdSetDepthTestEnable") == 0 ||
+           strcmp(pName, "vkCmdSetDepthTestEnableEXT") == 0 ||
+           strcmp(pName, "vkCmdSetDepthWriteEnable") == 0 ||
+           strcmp(pName, "vkCmdSetDepthWriteEnableEXT") == 0 ||
+           strcmp(pName, "vkCmdSetDepthCompareOp") == 0 ||
+           strcmp(pName, "vkCmdSetDepthCompareOpEXT") == 0 ||
+           strcmp(pName, "vkCmdDraw") == 0 ||
+           strcmp(pName, "vkCmdDrawIndexed") == 0 ||
+           strcmp(pName, "vkCmdDrawIndirect") == 0 ||
+           strcmp(pName, "vkCmdDrawIndexedIndirect") == 0 ||
+           strcmp(pName, "vkCmdDrawIndirectCount") == 0 ||
+           strcmp(pName, "vkCmdDrawIndirectCountKHR") == 0 ||
+           strcmp(pName, "vkCmdDrawIndexedIndirectCount") == 0 ||
+           strcmp(pName, "vkCmdDrawIndexedIndirectCountKHR") == 0 ||
+           strcmp(pName, "vkCmdDrawMultiEXT") == 0 ||
+           strcmp(pName, "vkCmdDrawMultiIndexedEXT") == 0 ||
+           strcmp(pName, "vkCmdExecuteCommands") == 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -8263,6 +8318,21 @@ __attribute__((visibility("default")))
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetDeviceProcAddr(VkDevice device, const char* pName) {
     if (!pName) return nullptr;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(&sf_flat_GetDeviceProcAddr);
+    // Bypass Flat-only per-draw/state hooks completely in Stereo VR Scene VRS and non-target processes (zero `gLock` contention!)
+    if (device != VK_NULL_HANDLE && isFlatOnlyCmdHook(pName)) {
+        PFN_vkGetDeviceProcAddr nextGdpa = nullptr;
+        bool bypass = false;
+        {
+            LockGuard lk(gLock);
+            DeviceSlot* d = findDeviceLocked(device);
+            if (!d) return nullptr;
+            if (gGate.vrSceneMode || !d->allowedProcess) {
+                bypass = true;
+                nextGdpa = d->gdpa;
+            }
+        }
+        if (bypass) return nextGdpa ? nextGdpa(device, pName) : nullptr;
+    }
     if (strcmp(pName, "vkDestroyDevice") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyDevice);
     if (strcmp(pName, "vkCreateRenderPass") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateRenderPass);
     if (strcmp(pName, "vkCreateRenderPass2") == 0 ||
@@ -8386,6 +8456,20 @@ __attribute__((visibility("default")))
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sf_flat_GetInstanceProcAddr(VkInstance instance, const char* pName) {
     if (!pName) return nullptr;
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0)                 return reinterpret_cast<PFN_vkVoidFunction>(&sf_flat_GetInstanceProcAddr);
+    if (instance != VK_NULL_HANDLE && isFlatOnlyCmdHook(pName)) {
+        PFN_vkGetInstanceProcAddr nextGipa = nullptr;
+        bool bypass = false;
+        {
+            LockGuard lk(gLock);
+            ensureProcessGateLocked();
+            if (gGate.vrSceneMode || !gGate.allowed) {
+                bypass = true;
+                InstanceSlot* s = findInstanceLocked(instance);
+                if (s) nextGipa = s->gipa;
+            }
+        }
+        if (bypass) return nextGipa ? nextGipa(instance, pName) : nullptr;
+    }
     if (strcmp(pName, "vkCreateInstance") == 0)                      return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateInstance);
     if (strcmp(pName, "vkDestroyInstance") == 0)                     return reinterpret_cast<PFN_vkVoidFunction>(&layer_DestroyInstance);
     if (strcmp(pName, "vkCreateDevice") == 0)                        return reinterpret_cast<PFN_vkVoidFunction>(&layer_CreateDevice);

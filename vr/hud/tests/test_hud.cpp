@@ -2303,6 +2303,44 @@ static void testFlatTheaterSessionAndUi() {
     if (!cleanAfterDisable) std::fprintf(stderr, "stockRep for 1544360: %s\n", stockRep.c_str());
     CHECK(cleanAfterDisable);
 
+    // Legacy pre-release Flat VRS profile migration -> idempotent refresh -> disable -> 100% stock restoration!
+    {
+        ProfilesDb migDb(p.profilesJson());
+        migDb.load();
+        std::string legacyLo =
+            "SF_VR_ENABLE_FLAT_VRS=1 SF_VR_FLAT_APPID=1544360 SF_VR_FLAT_DIR=" + p.flatAppDirHost(1544360) +
+            " DXVK_CONFIG=\"dxgi.maxFrameLatency=1;d3d11.maxFrameLatency=1;d3d9.maxFrameLatency=1\" -windowed %command% -dx11";
+        migDb.recordEnabled(1544360, "-windowed %command% -dx11", legacyLo);
+        migDb.save(nullptr);
+        lo.opts[1544360] = legacyLo;
+        SfFlatConfig legCfg{};
+        legCfg.enabled = true;
+        legCfg.mode = SF_FLAT_MODE_THEATER_VRS;
+        CHECK(writeFlatLiveConfig(p, 1544360, legCfg));
+
+        app.refreshGames();
+        app.waitJobs();
+        d.frame();
+        std::string afterFirstMig = lo.opts[1544360];
+        CHECK(afterFirstMig.find("SF_VR_ENGINE_PROFILE=unity") != std::string::npos);
+        CHECK(afterFirstMig.find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos);
+        CHECK(afterFirstMig.find("STEAM_LAUNCH_WRAPPER_FDM=0") != std::string::npos);
+
+        // Second refresh must be 100% idempotent (no duplicate tokens)
+        app.refreshGames();
+        app.waitJobs();
+        d.frame();
+        CHECK_EQ(lo.opts[1544360], afterFirstMig);
+
+        app.selectApp(1544360);
+        d.frame();
+        app.setEnabled(false);
+        app.waitJobs();
+        CHECK_EQ(lo.opts[1544360], std::string("-windowed %command% -dx11"));
+        std::string migStockRep;
+        CHECK(verifyAppStockState(p, 1544360, migStockRep));
+    }
+
     // Curated Flat / Theater preset verification on Tetris Effect: Connected (1003590, hybrid UE4 title):
     put(p.steamRoot + "/steamapps/appmanifest_1003590.acf",
         acf(1003590, "Tetris Effect: Connected", "Tetris Effect Connected"));

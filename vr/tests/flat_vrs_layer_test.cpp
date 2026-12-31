@@ -2819,6 +2819,263 @@ void main() {
         vkDestroyDevice(dev9d, nullptr);
         vkDestroyInstance(inst9d, nullptr);
         unsetenv("SF_VR_ENGINE_PROFILE");
+
+        // 9e. Review Regression Suite:
+        //     (1) Ignored invalid `pDepthStencilState` (`0xdeadbeef`) on depthless Dynamic Rendering pipeline MUST NOT crash!
+        //     (2) `15` distinct `(color, depth)` passes in ONE command buffer (`> kMaxCbFlatUses = 12`):
+        //         passes `0..11` foveate cleanly while overflowed passes `12..14` safely upload `1x1` neutral (never UNDEFINED)!
+        //     (3) Submitted `68`-slot `1920x1080` churn followed by cross-extent `1280x720` eviction + `20` submits
+        //         wrapping all `16` upload-ring fences (`WaitForFences` + `ResetFences` verification)!
+        VkInstance inst9e = VK_NULL_HANDLE;
+        CHECK(vkCreateInstance(&ici9, nullptr, &inst9e) == VK_SUCCESS, "9e inst");
+        uint32_t pdc9e = 1;
+        VkPhysicalDevice pd9e = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(inst9e, &pdc9e, &pd9e);
+        VkDevice dev9e = VK_NULL_HANDLE;
+        CHECK(vkCreateDevice(pd9e, &dci9, nullptr, &dev9e) == VK_SUCCESS, "9e dev");
+        VkQueue q9e = VK_NULL_HANDLE;
+        vkGetDeviceQueue(dev9e, 0, 0, &q9e);
+        VkPhysicalDeviceMemoryProperties mp9e{};
+        vkGetPhysicalDeviceMemoryProperties(pd9e, &mp9e);
+
+        auto mkImg9e = [&](uint32_t iw, uint32_t ih, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+                           VkImage& im, VkDeviceMemory& mm, VkImageView& iv) {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                 {iw, ih, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u,
+                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            vkCreateImage(dev9e, &ci, nullptr, &im);
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev9e, im, &mr);
+            uint32_t mt = findMemType(mp9e, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev9e, &ma, nullptr, &mm);
+            vkBindImageMemory(dev9e, im, mm, 0);
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D,
+                                      fmt, {}, {asp, 0, 1, 0, 1}};
+            vkCreateImageView(dev9e, &vci, nullptr, &iv);
+        };
+
+        VkImage sw9e{}; VkDeviceMemory swM9e{}; VkImageView swV9e{};
+        mkImg9e(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT, sw9e, swM9e, swV9e);
+
+        uint64_t nonce9e = 0ULL;
+        CHECK(findSessionNonce(testDir, nonce9e), "9e session json published");
+        char gp9e[320];
+        std::snprintf(gp9e, sizeof(gp9e), "%s/gaze_%llx.bin", testDir, static_cast<unsigned long long>(nonce9e));
+        int gfd9e = open(gp9e, O_RDWR);
+        auto* shm9e = static_cast<SfTheaterGazePacket*>(
+            mmap(nullptr, sizeof(SfTheaterGazePacket), PROT_READ | PROT_WRITE, MAP_SHARED, gfd9e, 0));
+
+        VkShaderModule vs9e{}, fs9e{};
+        vkCreateShaderModule(dev9e, &vsci9, nullptr, &vs9e);
+        vkCreateShaderModule(dev9e, &fsci9, nullptr, &fs9e);
+        VkPipelineLayout pl9e{};
+        vkCreatePipelineLayout(dev9e, &plci9, nullptr, &pl9e);
+        VkPipelineShaderStageCreateInfo stg9e[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs9e, "main"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs9e, "main"},
+        };
+
+        // (1) Pass a deliberately invalid non-null `pDepthStencilState` (`0xdeadbeef`) on a depthless pipeline!
+        //     Note: only the layer inspects `pDepthStencilState` before calling the driver, so verify on a rasterizer-discard
+        //     or driver-ignored depthless pipeline? Turnip also ignores `pDepthStencilState` when depth/stencil formats are UNDEFINED!
+        VkPipelineRenderingCreateInfo prNoDp9e{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt,
+                                               VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gpPoisonDs = gpHdr9;
+        gpPoisonDs.pNext = &prNoDp9e;
+        gpPoisonDs.pStages = stg9e;
+        gpPoisonDs.layout = pl9e;
+        gpPoisonDs.pDepthStencilState = reinterpret_cast<const VkPipelineDepthStencilStateCreateInfo*>(uintptr_t(0xdeadbeefULL));
+        VkPipeline pipePoison9e = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(dev9e, VK_NULL_HANDLE, 1, &gpPoisonDs, nullptr, &pipePoison9e) == VK_SUCCESS &&
+              pipePoison9e != VK_NULL_HANDLE, "depthless pipeline must ignore invalid non-null pDepthStencilState");
+
+        VkPipelineRenderingCreateInfo prDp9e{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt,
+                                             VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gpSc9e = gpScene9;
+        gpSc9e.pNext = &prDp9e; gpSc9e.pStages = stg9e; gpSc9e.layout = pl9e;
+        VkPipeline pipeSc9e = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(dev9e, VK_NULL_HANDLE, 1, &gpSc9e, nullptr, &pipeSc9e) == VK_SUCCESS, "pipeSc9e");
+
+        VkBuffer rb9e0{}, rb9e14{};
+        VkDeviceMemory rbM9e0{}, rbM9e14{};
+        void *rbP9e0 = nullptr, *rbP9e14 = nullptr;
+        auto mkRb9e = [&](VkDeviceSize sz, VkBuffer& b, VkDeviceMemory& m, void*& ptr) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            vkCreateBuffer(dev9e, &bci, nullptr, &b);
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev9e, b, &mr);
+            uint32_t mt = findMemType(mp9e, mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+            vkAllocateMemory(dev9e, &ma, nullptr, &m);
+            vkBindBufferMemory(dev9e, b, m, 0);
+            vkMapMemory(dev9e, m, 0, sz, 0, &ptr);
+        };
+        mkRb9e(VkDeviceSize(W) * H * 4, rb9e0, rbM9e0, rbP9e0);
+        mkRb9e(VkDeviceSize(W) * H * 4, rb9e14, rbM9e14, rbP9e14);
+
+        VkCommandPool cp9e{};
+        vkCreateCommandPool(dev9e, &cpci9, nullptr, &cp9e);
+        VkCommandBuffer cb9e{};
+        VkCommandBufferAllocateInfo cbai9e{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp9e,
+                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(dev9e, &cbai9e, &cb9e);
+
+        // (2) Record 15 distinct `(color, depth)` passes in ONE single command buffer (`> kMaxCbFlatUses = 12`)!
+        constexpr int kMany = 15;
+        VkImage mCol[kMany]{}, mDp[kMany]{};
+        VkDeviceMemory mColM[kMany]{}, mDpM[kMany]{};
+        VkImageView mColV[kMany]{}, mDpV[kMany]{};
+        for (int k = 0; k < kMany; ++k) {
+            mkImg9e(W, H, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, mCol[k], mColM[k], mColV[k]);
+            mkImg9e(W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT, mDp[k], mDpM[k], mDpV[k]);
+        }
+
+        std::memset(rbP9e0, 0xFF, VkDeviceSize(W) * H * 4);
+        std::memset(rbP9e14, 0xFF, VkDeviceSize(W) * H * 4);
+        VkCommandBufferBeginInfo bi9e{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(cb9e, &bi9e);
+        for (int k = 0; k < kMany; ++k) {
+            VkImageMemoryBarrier ib[2] = {
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, mCol[k], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, mDp[k], {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}},
+            };
+            vkCmdPipelineBarrier(cb9e, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, ib);
+            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca.imageView = mColV[k]; ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = mDpV[k]; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 1, &ca, &da, nullptr};
+            vkCmdBeginRendering(cb9e, &ri);
+            vkCmdBindPipeline(cb9e, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSc9e);
+            VkViewport vpF{0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f};
+            VkRect2D scF{{0, 0}, {W, H}};
+            vkCmdSetViewport(cb9e, 0, 1, &vpF);
+            vkCmdSetScissor(cb9e, 0, 1, &scF);
+            vkCmdDraw(cb9e, 3, 1, 0, 0);
+            vkCmdEndRendering(cb9e);
+        }
+        VkImageMemoryBarrier toRb15[2] = {
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, mCol[0], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, mCol[14], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+        };
+        vkCmdPipelineBarrier(cb9e, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, toRb15);
+        VkBufferImageCopy bic9e{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+        vkCmdCopyImageToBuffer(cb9e, mCol[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb9e0, 1, &bic9e);
+        vkCmdCopyImageToBuffer(cb9e, mCol[14], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb9e14, 1, &bic9e);
+        vkEndCommandBuffer(cb9e);
+
+        writeGaze9(shm9e, nonce9e, 0.50f, 0.15f);
+        VkSubmitInfo si9e{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb9e};
+        CHECK(vkQueueSubmit(q9e, 1, &si9e, VK_NULL_HANDLE) == VK_SUCCESS, "15-pass single-CB submit");
+        vkQueueWaitIdle(q9e);
+
+        const auto* px0  = static_cast<const uint8_t*>(rbP9e0);
+        const auto* px14 = static_cast<const uint8_t*>(rbP9e14);
+        CHECK(px0[(size_t(162) * W + 960) * 4 + 0] == 0 && px0[(size_t(950) * W + 960) * 4 + 0] > 0,
+              "15-pass CB pass #0 must foveate cleanly");
+        CHECK(px14[(size_t(32) * W + 32) * 4 + 0] == 0 && px14[(size_t(950) * W + 960) * 4 + 0] == 0,
+              "15-pass CB overflowed pass #14 (> kMaxCbFlatUses) must safely upload 1x1 neutral");
+
+        for (int k = 0; k < kMany; ++k) {
+            vkDestroyImageView(dev9e, mDpV[k], nullptr);  vkDestroyImage(dev9e, mDp[k], nullptr);  vkFreeMemory(dev9e, mDpM[k], nullptr);
+            vkDestroyImageView(dev9e, mColV[k], nullptr); vkDestroyImage(dev9e, mCol[k], nullptr); vkFreeMemory(dev9e, mColM[k], nullptr);
+        }
+
+        // (3) Fill all 64 SharedExtentRate slots WITH submitted GPU uploads at 1920x1080, then evict across
+        //     extents to 1280x720 (`rateW=160 != 240`) and run 20 submits wrapping all 16 upload-ring fences!
+        for (int s = 0; s < 70; ++s) {
+            const uint32_t ew = (s < 52) ? W : 1280u;
+            const uint32_t eh = (s < 52) ? H : 720u;
+            VkImage cIm{}, dIm{}; VkDeviceMemory cMm{}, dMm{}; VkImageView cIv{}, dIv{};
+            mkImg9e(ew, eh, colorFmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, cIm, cMm, cIv);
+            mkImg9e(ew, eh, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT, dIm, dMm, dIv);
+
+            vkResetCommandBuffer(cb9e, 0);
+            vkBeginCommandBuffer(cb9e, &bi9e);
+            VkImageMemoryBarrier ib[2] = {
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cIm, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dIm, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}},
+            };
+            vkCmdPipelineBarrier(cb9e, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, ib);
+            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca.imageView = cIv; ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = dIv; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {ew, eh}}, 1, 0, 1, &ca, &da, nullptr};
+            vkCmdBeginRendering(cb9e, &ri);
+            vkCmdBindPipeline(cb9e, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSc9e);
+            VkViewport vpE{0.0f, 0.0f, float(ew), float(eh), 0.0f, 1.0f};
+            VkRect2D scE{{0, 0}, {ew, eh}};
+            vkCmdSetViewport(cb9e, 0, 1, &vpE);
+            vkCmdSetScissor(cb9e, 0, 1, &scE);
+            vkCmdDraw(cb9e, 3, 1, 0, 0);
+            vkCmdEndRendering(cb9e);
+            if (s == 69) {
+                VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cIm,
+                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                vkCmdPipelineBarrier(cb9e, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &toSrc);
+                VkBufferImageCopy bic720{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ew, eh, 1}};
+                vkCmdCopyImageToBuffer(cb9e, cIm, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb9e0, 1, &bic720);
+            }
+            vkEndCommandBuffer(cb9e);
+
+            writeGaze9(shm9e, nonce9e, 0.50f, 0.50f);
+            CHECK(vkQueueSubmit(q9e, 1, &si9e, VK_NULL_HANDLE) == VK_SUCCESS, "cross-extent eviction submit");
+            vkQueueWaitIdle(q9e);
+
+            vkDestroyImageView(dev9e, dIv, nullptr); vkDestroyImage(dev9e, dIm, nullptr); vkFreeMemory(dev9e, dMm, nullptr);
+            vkDestroyImageView(dev9e, cIv, nullptr); vkDestroyImage(dev9e, cIm, nullptr); vkFreeMemory(dev9e, cMm, nullptr);
+        }
+        CHECK(px0[(size_t(360) * 1280u + 640u) * 4 + 0] == 0 && px0[(size_t(24) * 1280u + 24u) * 4 + 0] > 0,
+              "cross-extent evicted 1280x720 slot must foveate cleanly after fence reset & 16-slot wrap");
+
+        munmap(shm9e, sizeof(SfTheaterGazePacket));
+        close(gfd9e);
+        vkDestroyCommandPool(dev9e, cp9e, nullptr);
+        vkDestroyPipeline(dev9e, pipeSc9e, nullptr);
+        vkDestroyPipeline(dev9e, pipePoison9e, nullptr);
+        vkDestroyPipelineLayout(dev9e, pl9e, nullptr);
+        vkDestroyShaderModule(dev9e, vs9e, nullptr);
+        vkDestroyShaderModule(dev9e, fs9e, nullptr);
+        vkDestroyBuffer(dev9e, rb9e14, nullptr); vkFreeMemory(dev9e, rbM9e14, nullptr);
+        vkDestroyBuffer(dev9e, rb9e0, nullptr);  vkFreeMemory(dev9e, rbM9e0, nullptr);
+        vkDestroyImageView(dev9e, swV9e, nullptr); vkDestroyImage(dev9e, sw9e, nullptr); vkFreeMemory(dev9e, swM9e, nullptr);
+        vkDestroyDevice(dev9e, nullptr);
+        vkDestroyInstance(inst9e, nullptr);
     }
 
     char rmCmd[320];

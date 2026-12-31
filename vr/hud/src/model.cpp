@@ -57,7 +57,7 @@ static bool isKnownExtraKey(const std::string& k) {
     return k == "alphass" || k == "alphagaze" || k == "eyetrack" || k == "gaze_x" || k == "gaze_y" ||
            k == "zerocopy" || k == "compfuse" || k == "compalgo" || k == "fxaa" || k == "affinity" || k == "fdm" ||
            k == "engine" || k == "msrtss" || k == "conserv" || k == "uclamp" || k == "watervrs" ||
-           k == "scenevrs" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
+           k == "scenevrs" || k == "msaa" || k == "jitter_sx" || k == "jitter_sy" || k == "jitter_ring_off";
 }
 
 std::string formatLiveIni(const LiveConfig& c) {
@@ -138,6 +138,7 @@ LiveConfig presetLiveConfig(const Preset& p, const LiveConfig& base) {
     if (p.alphagaze >= 0) c.setExtra("alphagaze", p.alphagaze ? "1" : "0");
     if (p.affinity >= 0)  c.setExtra("affinity",  p.affinity  ? "1" : "0");
     if (p.scenevrs >= 0)  c.setExtra("scenevrs",  std::to_string(p.scenevrs));
+    if (p.msaa >= 0)      c.setExtra("msaa",      std::to_string(p.msaa));
     return c;
 }
 
@@ -1165,13 +1166,19 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
     }
 
     for (const ThreadRec& tr : threads) {
-        // Keep the game's queued RenderWorker on 3.15 GHz fastPool ({2,3,4} minus active softapCore)
-        // while letting dxvk-cs span renderPool ({2..6} minus softapCore) so dxvk-cs escapes SLAM + worker contention.
+        // Keep the game's primary RenderWorker on 3.15 GHz fastPool ({2,3,4} minus active softapCore)
+        // while letting Unity 6 Burst `Job.Worker`s, secondary `UnityGfx*`, Unreal `TaskGraph`, and DXVK/vkd3d
+        // worker threads span the full A720 renderPool ({2..6} minus softapCore) instead of starving on {5,6}!
         bool isPrimaryFastWorker = (renderTid != 0) ? (tr.tid == renderTid) : (tr.comm == "dxvk-cs");
         bool isRenderCrit = isPrimaryFastWorker ||
+                            startsWith(tr.comm, "UnityGfx") ||
+                            startsWith(tr.comm, "Job.Worker") ||
+                            startsWith(tr.comm, "TaskGraph") ||
+                            startsWith(tr.comm, "Foreground Worker") ||
                             tr.comm == "dxvk-cs" ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
+                            tr.comm == "dxvk-frame" ||
                             tr.comm == "vkd3d_queue";
         if (tr.tid == pid) {
             plan[tr.tid] = {7};
@@ -1198,7 +1205,7 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
         }
 
         // Extract SteamAppId=<id> from target scene process environ so sibling Proton/Wine helpers
-        // move off Prime CPU 7 + 3.15 GHz A720 render cores, and clear any active uclamp_min on disable.
+        // move off Prime CPU 7 + 3.15 GHz A720 render cores, and apply/clear uclamp_min cleanly.
         std::string targetAppEnv;
         std::string sceneEnv;
         if (readFile(joinPath(procRoot, strfmt("%u/environ", pid)), sceneEnv, 128u << 10)) {
@@ -1214,7 +1221,7 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             }
         }
 #if defined(__linux__) && defined(SYS_sched_setattr)
-        if (!enable) {
+        {
             struct SfSchedAttr {
                 uint32_t size;
                 uint32_t sched_policy;
@@ -1230,16 +1237,31 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             static_assert(sizeof(SfSchedAttr) == 56, "Linux sched_attr ABI");
             attr.size = sizeof(attr);
             attr.sched_flags = 0x08ull | 0x10ull | 0x20ull;  // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
-            attr.sched_util_min = 0u;
-            (void)syscall(SYS_sched_setattr, static_cast<pid_t>(pid), &attr, 0u);
+            if (enable) {
+                attr.sched_util_min = 960u;
+                (void)syscall(SYS_sched_setattr, static_cast<pid_t>(pid), &attr, 0u);
+                for (const auto& kv : plan) {
+                    if (kv.first != pid && kv.second.size() <= 3u) {
+                        // Primary RenderWorker (`fastPool` <= 3 cores): keep 3.15 GHz A720 cluster hot across frame waits
+                        (void)syscall(SYS_sched_setattr, static_cast<pid_t>(kv.first), &attr, 0u);
+                    }
+                }
+            } else {
+                attr.sched_util_min = 0u;
+                for (const auto& kv : plan) {
+                    (void)syscall(SYS_sched_setattr, static_cast<pid_t>(kv.first), &attr, 0u);
+                }
+            }
         }
 #endif
 
         cpu_set_t helperSet;
         CPU_ZERO(&helperSet);
         if (enable) {
-            CPU_SET(5, &helperSet);
-            CPU_SET(6, &helperSet);
+            // Isolate sibling Proton helpers (`wineserver`, `xalia.exe`, `steam.exe`) onto Cortex-A520 (CPU 0-1)
+            // so they never contend with Prime CPU 7 OR A720 render/Job.Worker cores (CPU 2-6)!
+            CPU_SET(0, &helperSet);
+            CPU_SET(1, &helperSet);
         } else {
             for (int c = 0; c < 8; ++c) CPU_SET(c, &helperSet);
         }
@@ -1365,11 +1387,18 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
             if (lit != lcfgLastPlayed.end()) lp = std::max(lp, lit->second);
             g.lastPlayed = lp;
             g.fdm = db.fdm(acf.appid, false);
-            g.supportsBoostCfg = !findSourceBoostCfgDir(idir).empty();
+            const bool hasSourceBoost = !findSourceBoostCfgDir(idir).empty();
+            const bool hasBeatSaberBoost = (acf.appid == kBeatSaberAppId) && (g.runtime != GameRuntime::FlatTheater);
+            g.supportsBoostCfg = hasSourceBoost || hasBeatSaberBoost;
             if (g.supportsBoostCfg) {
-                GameBoostPreset onDisk = detectGameBoostPresetOnDisk(idir);
+                GameBoostPreset onDisk = hasBeatSaberBoost
+                                             ? detectBeatSaberBoostPresetOnDisk(paths.steamRoot, idir)
+                                             : detectGameBoostPresetOnDisk(idir);
                 g.boostPreset = db.gameBoostPreset(acf.appid, onDisk);
-                // If sf_vr_boost.cfg was removed externally, keep Off unless DB explicitly chose a preset
+                if (hasBeatSaberBoost && g.boostPreset == GameBoostPreset::Quality) {
+                    g.boostPreset = GameBoostPreset::Balanced;
+                }
+                // If boost files were removed externally, keep Off unless DB explicitly chose a preset
                 if (onDisk == GameBoostPreset::Off && !db.hasGameBoost(acf.appid)) {
                     g.boostPreset = GameBoostPreset::Off;
                 }
@@ -1406,8 +1435,9 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     }
     const char* tasksetPrefix = cpuAffinity ? "taskset -c 2-7 " : "";
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
-    const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
-    const char* beatSaberSuffix = (appid == kBeatSaberAppId) ? " --customSettings" : "";
+    const char* boostSuffix = (appid == kBeatSaberAppId)
+                                  ? (gameBoost ? " --customSettings" : "")
+                                  : (gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "");
     const char* sceneVrsPart = enableSceneVrs ? " SF_VR_ENABLE_SCENE_VRS=1" : "";
     std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
                               ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
@@ -1419,16 +1449,19 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
                                     : "";
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s%s",
+            "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
             paths.openvrShimHost().c_str(), vkOptPart.c_str(), sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(),
             paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
-            tasksetPrefix, boostSuffix, beatSaberSuffix);
+            tasksetPrefix, boostSuffix);
     }
+    const char* hostOxrFexPrefix = (cpuAffinity && (engineProfile == SF_ENGINE_UNITY || engineProfile == SF_ENGINE_SOURCE_DXVK9))
+                                       ? "FEX_PROFILESTATS=0 "
+                                       : "";
     return strfmt(
         "SF_VR_ENABLE_OPENXR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
-        "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s%s",
+        "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%%command%%%s",
         sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(),
-        tasksetPrefix, boostSuffix, beatSaberSuffix);
+        hostOxrFexPrefix, tasksetPrefix, boostSuffix);
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {

@@ -23,10 +23,12 @@ static constexpr ManagedKeySpec kManagedKeys[] = {
     {"quality.vr_resolution_scale", "1"},
     {"quality.menu_vr_resolution_scale_multiplier", "1"},
     {"quality.anti_aliasing_level", "1"},
+    {"quality.mirror", "off"},
 };
 static constexpr size_t kManagedKeyCount = sizeof(kManagedKeys) / sizeof(kManagedKeys[0]);
 
 struct SavedKeyState {
+    bool recorded = false;
     bool present = false;
     std::string value;
 };
@@ -148,10 +150,12 @@ bool parseBackup(const std::string& text, SavedKeyState orig[kManagedKeyCount]) 
             std::string aKey = std::string("absent.") + kManagedKeys[k].key;
             std::string val;
             if (matchKeyLine(line, pKey.c_str(), &val)) {
+                orig[k].recorded = true;
                 orig[k].present = true;
                 orig[k].value = val;
                 anyParsed = true;
             } else if (matchKeyLine(line, aKey.c_str(), &val)) {
+                orig[k].recorded = true;
                 orig[k].present = false;
                 orig[k].value.clear();
                 anyParsed = true;
@@ -170,9 +174,28 @@ std::string findBeatSaberSettingsIni(const std::string& steamRoot, const std::st
     return "";
 }
 
-bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& installDir,
-                            bool enable, std::string* err) {
-    if (enable) {
+GameBoostPreset detectBeatSaberBoostPresetOnDisk(const std::string& steamRoot, const std::string& installDir) {
+    for (const std::string& iniCand : candidateSettingsPaths(steamRoot, installDir)) {
+        if (!isFile(iniCand + kBackupSuffix)) continue;
+        std::string cur;
+        if (readFile(iniCand, cur)) {
+            for (const std::string& rawLine : split(cur, '\n')) {
+                std::string val;
+                if (matchKeyLine(rawLine, "quality.anti_aliasing_level", &val)) {
+                    long aa = 1;
+                    if (parseInt(trim(val), aa) && aa >= 2) return GameBoostPreset::Balanced;
+                    return GameBoostPreset::Perf;
+                }
+            }
+        }
+        return GameBoostPreset::Perf;
+    }
+    return GameBoostPreset::Off;
+}
+
+bool applyBeatSaberBoostPreset(const std::string& steamRoot, const std::string& installDir,
+                               GameBoostPreset preset, std::string* err) {
+    if (preset != GameBoostPreset::Off) {
         std::string iniPath = findBeatSaberSettingsIni(steamRoot, installDir);
         if (iniPath.empty()) return true;  // First launch before Proton prefix created settings.ini
 
@@ -183,26 +206,42 @@ bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& ins
         }
 
         std::string backupPath = iniPath + kBackupSuffix;
-        if (!isFile(backupPath)) {
-            SavedKeyState orig[kManagedKeyCount]{};
-            for (const std::string& rawLine : split(cur, '\n')) {
-                for (size_t k = 0; k < kManagedKeyCount; ++k) {
-                    std::string val;
-                    if (!orig[k].present && matchKeyLine(rawLine, kManagedKeys[k].key, &val)) {
-                        orig[k].present = true;
-                        orig[k].value = val;
-                    }
-                }
-            }
-            if (!writeFileAtomic(backupPath, serializeBackup(orig), 0644, err)) {
-                return false;
+        SavedKeyState orig[kManagedKeyCount]{};
+        bool hadBackup = false;
+        if (isFile(backupPath)) {
+            std::string btxt;
+            if (readFile(backupPath, btxt)) {
+                hadBackup = parseBackup(btxt, orig);
             }
         }
+        bool needBackupWrite = !hadBackup;
+        for (size_t k = 0; k < kManagedKeyCount; ++k) {
+            if (orig[k].recorded) continue;
+            needBackupWrite = true;
+            orig[k].recorded = true;
+            for (const std::string& rawLine : split(cur, '\n')) {
+                std::string val;
+                if (matchKeyLine(rawLine, kManagedKeys[k].key, &val)) {
+                    orig[k].present = true;
+                    orig[k].value = val;
+                    break;
+                }
+            }
+        }
+        if (needBackupWrite && !writeFileAtomic(backupPath, serializeBackup(orig), 0644, err)) {
+            return false;
+        }
 
+        const int clampedAa = (preset == GameBoostPreset::Perf) ? 1 : 2;
         SavedKeyState target[kManagedKeyCount]{};
         for (size_t k = 0; k < kManagedKeyCount; ++k) {
+            target[k].recorded = true;
             target[k].present = true;
-            target[k].value = kManagedKeys[k].srlValue;
+            if (std::strcmp(kManagedKeys[k].key, "quality.anti_aliasing_level") == 0) {
+                target[k].value = std::to_string(clampedAa);
+            } else {
+                target[k].value = kManagedKeys[k].srlValue;
+            }
         }
         std::string updated = rewriteManagedKeys(cur, target);
         if (updated == cur) return true;
@@ -218,6 +257,18 @@ bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& ins
         if (readFile(backupPath, btxt) && parseBackup(btxt, orig) && isFile(iniCand)) {
             std::string cur;
             if (readFile(iniCand, cur)) {
+                for (size_t k = 0; k < kManagedKeyCount; ++k) {
+                    if (!orig[k].recorded) {
+                        for (const std::string& rawLine : split(cur, '\n')) {
+                            std::string val;
+                            if (matchKeyLine(rawLine, kManagedKeys[k].key, &val)) {
+                                orig[k].present = true;
+                                orig[k].value = val;
+                                break;
+                            }
+                        }
+                    }
+                }
                 std::string restored = rewriteManagedKeys(cur, orig);
                 if (restored != cur && !writeFileAtomic(iniCand, restored, 0644, err)) {
                     return false;
@@ -227,6 +278,13 @@ bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& ins
         unlink(backupPath.c_str());
     }
     return true;
+}
+
+bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& installDir,
+                            bool enable, std::string* err, int antiAliasingLevel) {
+    if (!enable) return applyBeatSaberBoostPreset(steamRoot, installDir, GameBoostPreset::Off, err);
+    GameBoostPreset preset = (antiAliasingLevel >= 2) ? GameBoostPreset::Balanced : GameBoostPreset::Perf;
+    return applyBeatSaberBoostPreset(steamRoot, installDir, preset, err);
 }
 
 std::string verifyBeatSaberSettingsStock(const std::string& steamRoot, const std::string& installDir) {
@@ -258,6 +316,18 @@ bool restoreBeatSaberFromBackupText(const std::string& steamRoot, const std::str
     if (iniPath.empty()) return true;
     std::string cur;
     if (!readFile(iniPath, cur)) return false;
+    for (size_t k = 0; k < kManagedKeyCount; ++k) {
+        if (!orig[k].recorded) {
+            for (const std::string& rawLine : split(cur, '\n')) {
+                std::string val;
+                if (matchKeyLine(rawLine, kManagedKeys[k].key, &val)) {
+                    orig[k].present = true;
+                    orig[k].value = val;
+                    break;
+                }
+            }
+        }
+    }
     std::string restored = rewriteManagedKeys(cur, orig);
     if (restored == cur) return true;
     return writeFileAtomic(iniPath, restored, 0644, nullptr);

@@ -31,7 +31,7 @@ inline constexpr const char* kModes[] = {"sgsr1", "crisp", "sgsr2", "fgpu", "pas
 inline constexpr const char* kCompares[] = {"fgpu", "bilinear", "catmull", "nearest"};
 inline constexpr int kRenderPxOptions[] = {1440, 1536, 1600, 1728, 1920, 2160, 2496, 2880};
 inline constexpr int kTargetPxOptions[] = {2160, 2496, 2880, 3024, 3408};
-inline constexpr int kHzOptions[] = {72, 80, 90, 120};
+inline constexpr int kHzOptions[] = {72, 80, 90, 120, 144};
 inline constexpr uint32_t kSkipRuntimeAppIds[] = {228980, 250820, 1070560, 1391110, 1628350, 3029110, 4185400, 4427310, 4628740};
 inline constexpr const char* kLayerSoName = "libXrApiLayer_SF_vr_upscale.so";
 inline constexpr const char* kOpenVrShimSoName = "libsf_vr_openvr_upscale.so";
@@ -118,6 +118,7 @@ struct Preset {
     int alphagaze;        // -1 = leave untouched, 0 = off, 1 = on
     int affinity;         // -1 = leave untouched, 0 = off, 1 = on
     int scenevrs;         // -1 = leave untouched, 0 = Off, 1 = 2x2 Bal, 2 = 4x4 Perf
+    int msaa;             // -1 = leave untouched, 1 = Off, 2 = 2x MSAA, 4 = 4x MSAA (managed game settings)
     bool hasBoostPreset;
     GameBoostPreset boostPreset;
 };
@@ -127,31 +128,42 @@ inline constexpr Preset kCuratedPresets[] = {
     // Half-Life 2: VR Mod (658920)
     {658920u, "hl2vr_perf", "HL2VR 90 Hz Performance", "90 Hz \xC2\xB7 PERF", "Performance",
      "1536 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + Cfg Perf", "sgsr1", "fgpu", 448, 0.55, 0, 1536, 2880, 90,
-     1, 1, 0, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Perf},
+     1, 1, 0, "calm", -1, 1, 1, 1, 1, -1, -1, true, GameBoostPreset::Perf},
     {658920u, "hl2vr_bal", "HL2VR 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
      "1600 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Bal", "sgsr2", "fgpu", 400, 1.50, 0, 1600, 2880, 80,
-     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Balanced},
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, -1, true, GameBoostPreset::Balanced},
     {658920u, "hl2vr_qual", "HL2VR 72 Hz Quality", "72 Hz \xC2\xB7 QUAL", "Quality",
      "1728 \xE2\x86\x92 2880 \xC2\xB7 SGSR 2 + Cfg Qual", "sgsr2", "fgpu", 448, 1.50, 0, 1728, 2880, 72,
-     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, true, GameBoostPreset::Quality},
+     1, 1, 1, "calm", -1, 1, 1, 1, 1, -1, -1, true, GameBoostPreset::Quality},
 
     // Pistol Whip (1079800)
     {1079800u, "pw_perf", "Pistol Whip 120 Hz Performance", "120 Hz \xC2\xB7 PERF", "Performance",
      "1728 \xC2\xB7 1-Pass Crisp + FDM", "passthru", "catmull", 512, 1.00, 0, 1728, 2880, 120,
-     1, 0, 1, "crisp", 1, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 1, "crisp", 1, -1, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
     {1079800u, "pw_bal", "Pistol Whip 90 Hz Balanced", "90 Hz \xC2\xB7 BAL", "Balanced",
      "1728 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "catmull", 512, 1.00, 0, 1728, 3024, 90,
-     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
 
     // Synth Riders (885000)
     {885000u, "sr_bal", "Synth Riders 120 Hz Balanced", "120 Hz \xC2\xB7 BAL", "Balanced",
      "1920 \xE2\x86\x92 3024 \xC2\xB7 In-Layer Crisp", "crisp", "bilinear", 384, 0.45, 0, 1920, 3024, 120,
-     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
+     1, 0, 0, "crisp", 0, -1, -1, -1, -1, -1, -1, false, GameBoostPreset::Off},
 
     // Tetris Effect: Connected (1003590) — 3D VR mode
     {1003590u, "tetris_vr_bal", "Tetris Effect 80 Hz Balanced", "80 Hz \xC2\xB7 BAL", "Balanced",
      "1440 \xE2\x86\x92 2880 \xC2\xB7 SGSR 1 + 4x4 VRS", "sgsr1", "fgpu", 384, 0.45, 0, 1440, 2880, 80,
-     1, 1, 0, "calm", -1, 1, -1, -1, 1, 2, false, GameBoostPreset::Off},
+     1, 1, 0, "calm", -1, 1, -1, -1, 1, 2, -1, false, GameBoostPreset::Off},
+
+    // Beat Saber (620980)
+    {620980u, "bs_perf", "Beat Saber 144 Hz Performance", "144 Hz \xC2\xB7 PERF", "Performance",
+     "1728 \xC2\xB7 1-Pass Crisp + 4x4 VRS", "passthru", "fgpu", 600, 0.45, 0, 1728, 3024, 144,
+     1, 1, 1, "crisp", -1, 1, -1, -1, 1, 2, 1, true, GameBoostPreset::Perf},
+    {620980u, "bs_bal", "Beat Saber 120 Hz Balanced", "120 Hz \xC2\xB7 BAL", "Balanced",
+     "1920 \xC2\xB7 1-Pass Crisp + 2x MSAA", "passthru", "fgpu", 600, 0.45, 0, 1920, 3024, 120,
+     1, 1, 1, "crisp", -1, 1, -1, -1, 1, 2, 2, true, GameBoostPreset::Balanced},
+    {620980u, "bs_qual", "Beat Saber 90 Hz Quality", "90 Hz \xC2\xB7 QUAL", "Quality",
+     "2160 \xE2\x86\x92 3024 \xC2\xB7 Crisp + 2x MSAA", "crisp", "fgpu", 600, 0.45, 0, 2160, 3024, 90,
+     1, 1, 0, "crisp", -1, 1, -1, -1, 1, 2, 2, true, GameBoostPreset::Balanced},
 };
 inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
 std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);

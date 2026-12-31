@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <string>
 
+#include "source_boost.h"
+
 namespace sfhud {
 
 inline constexpr uint32_t kBeatSaberAppId = 620980u;
@@ -14,13 +16,21 @@ inline constexpr uint32_t kBeatSaberAppId = 620980u;
 // Locates Beat Saber's `settings.ini` inside the Proton compatdata prefix (`steamRoot` or sibling of `installDir`).
 std::string findBeatSaberSettingsIni(const std::string& steamRoot, const std::string& installDir);
 
-// When `enable == true`, backs up the user's pre-SRL stock values once into `settings.ini.srl_backup`
-// and sets `quality.vr_resolution_scale=1`, `quality.menu_vr_resolution_scale_multiplier=1`, and
-// `quality.anti_aliasing_level=1` (MSAA OFF, unlocking 1:1 menu/gameplay scale + 4x4 peripheral VRS).
-// When `enable == false`, restores the exact backed-up values for those 3 keys (leaving user audio/room
-// changes untouched) and removes `settings.ini.srl_backup`.
+// Detects whether Beat Saber's SRL settings boost is currently active on disk (`Off`, `Perf`, or `Balanced`).
+GameBoostPreset detectBeatSaberBoostPresetOnDisk(const std::string& steamRoot, const std::string& installDir);
+
+// Togglable Beat Saber config boost (`Off`, `Perf`, `Balanced`):
+//   - `Perf` / `Balanced`: backs up pre-SRL stock values once into `settings.ini.srl_backup` (appending any newly
+//     managed keys incrementally if an older backup exists) and writes `quality.vr_resolution_scale=1`,
+//     `quality.menu_vr_resolution_scale_multiplier=1`, `quality.mirror=off`, and `quality.anti_aliasing_level=1`
+//     (`Perf`, MSAA OFF for 4x4 VRS) or `2` (`Balanced`, 2x MSAA).
+//   - `Off`: restores the exact backed-up values for those 4 keys (preserving user audio/room/controller edits)
+//     and removes `settings.ini.srl_backup`.
+bool applyBeatSaberBoostPreset(const std::string& steamRoot, const std::string& installDir,
+                               GameBoostPreset preset, std::string* err = nullptr);
+
 bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& installDir,
-                            bool enable, std::string* err = nullptr);
+                            bool enable, std::string* err = nullptr, int antiAliasingLevel = 1);
 
 // Returns empty string when 100% stock (no active `settings.ini.srl_backup`), or diagnostic detail otherwise.
 std::string verifyBeatSaberSettingsStock(const std::string& steamRoot, const std::string& installDir);

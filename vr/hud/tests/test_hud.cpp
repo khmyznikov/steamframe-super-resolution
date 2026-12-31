@@ -187,7 +187,7 @@ static void testLiveConfig() {
     CHECK_EQ(reloaded.extra.size(), 6u);
     CHECK(formatLiveIni(reloaded).find("alphass=1\nfxaa=1\neyetrack=1\nzerocopy=1\nuclamp=960\nwatervrs=1\n") != std::string::npos);
 
-    CHECK_EQ(kCuratedPresetCount, 7);
+    CHECK_EQ(kCuratedPresetCount, 10);
     for (const Preset& pr : kCuratedPresets) CHECK(!modeIsSplit(pr.mode));
     CHECK(curatedPresetsForApp(0).empty());
     CHECK(curatedPresetsForApp(438100).empty());
@@ -195,6 +195,31 @@ static void testLiveConfig() {
     CHECK_EQ(curatedPresetsForApp(1079800).size(), size_t(2));
     CHECK_EQ(curatedPresetsForApp(885000).size(), size_t(1));
     CHECK_EQ(curatedPresetsForApp(1003590).size(), size_t(1));
+    CHECK_EQ(curatedPresetsForApp(620980).size(), size_t(3));
+    CHECK_EQ(std::string(curatedPresetsForApp(620980)[0]->id), std::string("bs_perf"));
+    CHECK_EQ(curatedPresetsForApp(620980)[0]->hz, 144);
+    CHECK_EQ(curatedPresetsForApp(620980)[0]->msaa, 1);
+    CHECK_EQ(curatedPresetsForApp(620980)[0]->renderPx, 1728);
+    CHECK_EQ(curatedPresetsForApp(620980)[0]->roi, 600);
+    CHECK_EQ(curatedPresetsForApp(620980)[0]->scenevrs, 2);
+    CHECK(curatedPresetsForApp(620980)[0]->boostPreset == GameBoostPreset::Perf);
+    CHECK_EQ(std::string(curatedPresetsForApp(620980)[1]->id), std::string("bs_bal"));
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->hz, 120);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->msaa, 2);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->renderPx, 1920);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->roi, 600);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->scenevrs, 2);
+    CHECK(curatedPresetsForApp(620980)[1]->boostPreset == GameBoostPreset::Balanced);
+    CHECK_EQ(std::string(curatedPresetsForApp(620980)[2]->id), std::string("bs_qual"));
+    CHECK_EQ(std::string(curatedPresetsForApp(620980)[2]->mode), std::string("crisp"));
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->compfuse, 0);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->hz, 90);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->msaa, 2);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->renderPx, 2160);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->targetPx, 3024);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->roi, 600);
+    CHECK_EQ(curatedPresetsForApp(620980)[2]->scenevrs, 2);
+    CHECK(curatedPresetsForApp(620980)[2]->boostPreset == GameBoostPreset::Balanced);
     CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->id), std::string("tetris_vr_bal"));
     CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->mode), std::string("sgsr1"));
     CHECK_EQ(curatedPresetsForApp(1003590)[0]->renderPx, 1440);
@@ -305,18 +330,27 @@ static void testLaunchOptionsAndProfiles() {
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
+    CHECK_EQ(buildLaunchOptions(p, 620980, GameRuntime::HostProton, true, true, false, SF_ENGINE_UNITY, false, true),
+             std::string("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 SF_VR_ENGINE_PROFILE=unity "
+                         "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_620980.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json "
+                         "FEX_PROFILESTATS=0 taskset -c 2-7 %command% --customSettings"));
     CHECK_EQ(buildLaunchOptions(p, 620980, GameRuntime::HostProton, true, false, false, SF_ENGINE_UNITY, false, true),
              std::string("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 SF_VR_ENGINE_PROFILE=unity "
                          "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_620980.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json taskset -c 2-7 %command% --customSettings"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json "
+                         "FEX_PROFILESTATS=0 taskset -c 2-7 %command%"));
     CHECK_EQ(buildLaunchOptions(p, 885000, GameRuntime::HostProton, true, false, false, SF_ENGINE_UNITY, false, true),
              std::string("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 SF_VR_ENGINE_PROFILE=unity "
                          "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_885000.ini "
-                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_885000.json taskset -c 2-7 %command%"));
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_885000.json "
+                         "FEX_PROFILESTATS=0 taskset -c 2-7 %command%"));
     CHECK_EQ(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
@@ -1041,6 +1075,8 @@ static void testHudApp() {
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 72);
     CHECK(d.click("next.hz.1"));
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 80);
+    CHECK(d.click("next.hz.4"));
+    CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 144);
     CHECK(d.click("next.hz.3"));
     CHECK_EQ(vr.settings["steam.app.885000/preferredRefreshRate"], 120);
 
@@ -1415,12 +1451,16 @@ static void testHudApp() {
         put(fproc + "/5000/task/5003/stat", mkStat(5003, "dxvk-cs", 2400, 100, 5));
         put(fproc + "/5000/task/5004/stat", mkStat(5004, "dxvk-submit", 400, 50, 5));
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
+        put(fproc + "/5000/task/5006/stat", mkStat(5006, "Job.Worker 0", 1800, 100, 5));
+        put(fproc + "/5000/task/5007/stat", mkStat(5007, "UnityGfxDeviceW", 900, 50, 6));
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
         CHECK(planOn[5002] == std::vector<int>({2, 3}));        // RenderWorker on 3.15 GHz fastPool minus active softapCore(4)
         CHECK(planOn[5003] == std::vector<int>({2, 3, 5, 6}));  // dxvk-cs spans renderPool so it escapes SLAM + RenderWorker contention
         CHECK(planOn[5004] == std::vector<int>({2, 3, 5, 6}));  // dxvk-submit across A720 renderPool minus softapCore(4)
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
+        CHECK(planOn[5006] == std::vector<int>({2, 3, 5, 6}));  // Unity Burst Job.Worker spans A720 renderPool!
+        CHECK(planOn[5007] == std::vector<int>({2, 3, 5, 6}));  // Secondary UnityGfxDeviceW spans A720 renderPool!
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));
 
@@ -3359,6 +3399,7 @@ static void testBeatSaberSettingsAdapter() {
         "quality.anti_aliasing_level=4\r\n"
         "quality.vr_resolution_scale=1.2\r\n"
         "quality.menu_vr_resolution_scale_multiplier=1.2\r\n"
+        "quality.mirror=low\r\n"
         "room.center.y=0.12\r\n";
     put(iniPath, stockIni);
     put(iniPath + ".bak", "game_owned_bak=1\r\n");
@@ -3369,15 +3410,30 @@ static void testBeatSaberSettingsAdapter() {
 
     FakeBridge vr;
     FakeLaunchOptions lo;
+    FontAtlas font;
+    font.loadBuiltin();
+    Ui ui(font);
     HudApp app(p, &vr, &lo, /*asyncJobs=*/false);
+    UiDriver d{ui, app};
     app.refreshGames();
     app.waitJobs();
     app.selectApp(620980);
+    bool foundBsBoost = false;
+    for (const GameInfo& gi : app.games()) {
+        if (gi.appid == 620980) foundBsBoost = gi.supportsBoostCfg;
+    }
+    CHECK(foundBsBoost);
+    d.frame();
+    CHECK(findWidget(ui, "game.boost.0").w > 0);
+    CHECK(findWidget(ui, "game.boost.1").w > 0);
+    CHECK(findWidget(ui, "game.boost.2").w > 0);
+    CHECK(findWidget(ui, "game.boost.3").w <= 0);  // Beat Saber shows Off/Perf/Bal (no Source-only Qual)
 
-    // Enable SRL for Beat Saber -> writes 1 / 1 / 1 (MSAA OFF), adds `--customSettings`, and creates `.srl_backup`
+    // Enable SRL for Beat Saber -> enables Boost Perf (`mirror=off`, `MSAA=OFF`), `--customSettings`, `FEX_PROFILESTATS=0`
     app.setEnabled(true);
     app.waitJobs();
     CHECK(lo.opts[620980].find("--customSettings") != std::string::npos);
+    CHECK(lo.opts[620980].find("FEX_PROFILESTATS=0") != std::string::npos);
     CHECK(lo.opts[620980].find("SF_VR_ENGINE_PROFILE=unity") != std::string::npos);
     CHECK_EQ(stripSrlLaunchOptions(lo.opts[620980]), std::string(""));
     CHECK(fileExists(iniPath + ".srl_backup"));
@@ -3386,23 +3442,77 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(enabledIni.find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
     CHECK(enabledIni.find("quality.vr_resolution_scale=1\r\n") != std::string::npos);
     CHECK(enabledIni.find("quality.menu_vr_resolution_scale_multiplier=1\r\n") != std::string::npos);
+    CHECK(enabledIni.find("quality.mirror=off\r\n") != std::string::npos);
     CHECK(enabledIni.find("audio.volume=0.85\r\n") != std::string::npos);
     CHECK(!verifyAppStockState(p, 620980, stockRep));
     CHECK(stockRep.find("Beat Saber SRL settings backup") != std::string::npos);
 
-    // Simulate user changing audio & room calibration in-game while SRL is enabled, then re-launching:
-    // `.srl_backup` MUST NOT overwrite the original `4 / 1.2 / 1.2` stock values!
+    // Switch across Balanced (`1920 + 120 Hz + 2x MSAA`), Quality (`2160->3024 2-Pass + 90 Hz + 2x MSAA`),
+    // and Performance (`1728 + 144 Hz + MSAA OFF`):
+    app.applyPreset(1);  // Beat Saber 120 Hz Balanced (`render_px=1920`, `msaa=2`, `Boost=Bal`)
+    app.waitJobs();
+    CHECK_EQ(app.matchingPreset(), 1);
+    CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 120);
+    CHECK_EQ(vr.settings["steam.app.620980/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.620980/sharpeningOverride"], 1);
+    CHECK_EQ(readLiveConfig(p, 620980).renderPx, 1920);
+    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 2);
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=2\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
+
+    app.applyPreset(2);  // Beat Saber 90 Hz Quality (`2160->3024` 2-Pass Crisp, `msaa=2`, reuses `Boost=Bal`)
+    app.waitJobs();
+    CHECK_EQ(app.matchingPreset(), 2);
+    CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 90);
+    CHECK_EQ(vr.settings["steam.app.620980/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.620980/sharpeningOverride"], 2);
+    CHECK_EQ(readLiveConfig(p, 620980).mode, std::string("crisp"));
+    CHECK_EQ(readLiveConfig(p, 620980).renderPx, 2160);
+    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("compfuse", 1), 0);
+    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 2);
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=2\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
+
+    // Toggling `Boost -> Off` while SRL upscale stays enabled must restore Beat Saber's stock `settings.ini`
+    // AND drop `--customSettings` from LaunchOptions while keeping `SF_VR_ENABLE_OPENXR=1`!
+    app.setGameBoostPreset(GameBoostPreset::Off);
+    app.waitJobs();
+    CHECK_EQ(app.matchingPreset(), -1);
+    CHECK(!fileExists(iniPath + ".srl_backup"));
+    CHECK(lo.opts[620980].find("SF_VR_ENABLE_OPENXR=1") != std::string::npos);
+    CHECK(lo.opts[620980].find("--customSettings") == std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=low\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
+
+    // Clicking Performance (`144 Hz`) re-enables `Boost = Perf` (`msaa=1`, `mirror=off`, `--customSettings`)!
+    app.applyPreset(0);
+    app.waitJobs();
+    CHECK_EQ(app.matchingPreset(), 0);
+    CHECK(lo.opts[620980].find("--customSettings") != std::string::npos);
+    CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 144);
+    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 1);
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
+
+    // Simulate user changing audio & room calibration in-game while SRL is enabled, plus incremental backup upgrade:
+    put(iniPath + ".srl_backup",
+        "# Managed by sf_vr_hud (Beat Saber stock backup)\n"
+        "present.quality.vr_resolution_scale=1.2\n"
+        "present.quality.menu_vr_resolution_scale_multiplier=1.2\n"
+        "present.quality.anti_aliasing_level=4\n");
     put(iniPath,
         "version=3.1.0\r\n"
         "audio.volume=0.55\r\n"
         "quality.anti_aliasing_level=2\r\n"
         "quality.vr_resolution_scale=1\r\n"
         "quality.menu_vr_resolution_scale_multiplier=1\r\n"
+        "quality.mirror=low\r\n"
         "room.center.y=-0.05\r\n");
-    CHECK(applyBeatSaberSettings(p.steamRoot, bsInstall, true, nullptr));
+    CHECK(applyBeatSaberBoostPreset(p.steamRoot, bsInstall, GameBoostPreset::Perf, nullptr));
     CHECK(slurp(iniPath).find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
 
-    // Disable SRL -> restores original `4 / 1.2 / 1.2` while preserving user's new `audio.volume=0.55` & `room.center.y=-0.05`!
+    // Disable SRL -> restores original `4 / 1.2 / 1.2 / low` while preserving user's new `audio.volume=0.55` & `room.center.y=-0.05`!
     app.setEnabled(false);
     app.waitJobs();
     CHECK(!fileExists(iniPath + ".srl_backup"));
@@ -3410,6 +3520,7 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(restoredIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
     CHECK(restoredIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
     CHECK(restoredIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
+    CHECK(restoredIni.find("quality.mirror=low\r\n") != std::string::npos);
     CHECK(restoredIni.find("audio.volume=0.55\r\n") != std::string::npos);
     CHECK(restoredIni.find("room.center.y=-0.05\r\n") != std::string::npos);
     CHECK(verifyAppStockState(p, 620980, stockRep));
@@ -3423,13 +3534,14 @@ static void testBeatSaberSettingsAdapter() {
     app.setEnabled(false);
     app.waitJobs();
     CHECK(verifyAppStockState(p, 620980, stockRep));
-    // Simulate Beat Saber flushing its in-memory `(1, 1, 1)` on exit before SteamVR clears active scene
+    // Simulate Beat Saber flushing its in-memory `(1, 1, 1, off)` on exit before SteamVR clears active scene
     put(iniPath,
         "version=3.1.0\r\n"
         "audio.volume=0.55\r\n"
         "quality.anti_aliasing_level=1\r\n"
         "quality.vr_resolution_scale=1\r\n"
         "quality.menu_vr_resolution_scale_multiplier=1\r\n"
+        "quality.mirror=off\r\n"
         "room.center.y=-0.05\r\n");
     vr.active = 0;
     vr.activePid = 0;
@@ -3439,6 +3551,7 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(postExitIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
     CHECK(postExitIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
     CHECK(postExitIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
+    CHECK(postExitIni.find("quality.mirror=low\r\n") != std::string::npos);
     CHECK(verifyAppStockState(p, 620980, stockRep));
 }
 

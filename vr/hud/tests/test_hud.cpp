@@ -301,14 +301,20 @@ static void testLaunchOptionsAndProfiles() {
                          "LEPTON_ENV_SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_1079800.ini "
                          "LEPTON_ENV_SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_1079800.json %command%"));
     CHECK_EQ(buildLaunchOptions(p, 438100, GameRuntime::HostProton),
-             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0 "
+             std::string("SF_VR_ENABLE_OPENXR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
                          "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_438100.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_438100.json taskset -c 2-7 %command%"));
+    CHECK_EQ(buildLaunchOptions(p, 620980, GameRuntime::HostProton, true, false, false, SF_ENGINE_UNITY, false, true),
+             std::string("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1 SF_VR_ENGINE_PROFILE=unity "
+                         "DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
+                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_620980.ini "
+                         "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_620980.json taskset -c 2-7 %command%"));
     CHECK_EQ(buildLaunchOptions(p, 658920, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 SF_VR_ENABLE_VK_OPT=1 SF_VR_ENGINE_PROFILE=source_dxvk9 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_658920.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_658920.json "
                          "FEX_PROFILESTATS=0 PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
@@ -316,7 +322,7 @@ static void testLaunchOptionsAndProfiles() {
     CHECK_EQ(buildLaunchOptions(p, 450390, GameRuntime::OpenVrLegacy),
              std::string("LD_PRELOAD=\"/home/steamos/.local/share/Steam/logs/sf-vr-openxr/libsf_vr_openvr_upscale.so${LD_PRELOAD:+:$LD_PRELOAD}\" "
                          "SF_VR_ENABLE_OPENVR=1 DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-                         "SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
+                         "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/cdsp.sock "
                          "SF_VR_LIVE_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/live_450390.ini "
                          "SF_VR_TELEMETRY_FILE=/home/steamos/.local/share/Steam/logs/sf-vr-openxr/telemetry_450390.json PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 taskset -c 2-7 %command%"));
     CHECK(launchOptionsEnabled(buildLaunchOptions(p, 1, GameRuntime::LeptonAndroid)));
@@ -2993,23 +2999,29 @@ static void testVrSceneVrsStagingAndUi() {
     std::string stockRep;
     CHECK(verifyAppStockState(p, 629730, stockRep));
 
-    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` + `STEAM_LAUNCH_WRAPPER_RPO=0` and restores stock cleanly
+    // 2. Host OpenXR (1592190): `setSceneVrs(2)` injects `SF_VR_ENABLE_SCENE_VRS=1` + `STEAM_LAUNCH_WRAPPER_FDM=0` + `STEAM_LAUNCH_WRAPPER_RPO=0` and restores stock cleanly
     app.selectApp(1592190);
     app.setEnabled(true);
     app.waitJobs();
     app.setSceneVrs(2);
     app.waitJobs();
     CHECK(lo.opts[1592190].find("SF_VR_ENABLE_OPENXR=1 SF_VR_ENABLE_SCENE_VRS=1") != std::string::npos);
+    CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_FDM=0") != std::string::npos);
     CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
     app.setEnabled(false);
     app.waitJobs();
     CHECK_EQ(lo.opts[1592190], std::string("%command%"));
     CHECK(verifyAppStockState(p, 1592190, stockRep));
 
-    // 3. User-provided stock `STEAM_LAUNCH_WRAPPER_RPO=0` and `STEAM_LAUNCH_WRAPPER_RPO=1` MUST NOT be
+    // 3. User-provided stock `STEAM_LAUNCH_WRAPPER_RPO=0/1` and `STEAM_LAUNCH_WRAPPER_FDM=0/1` MUST NOT be
     //    misclassified as SRL markers: verifyAppStockState passes, disabled launches leave them untouched,
     //    and enabling + disabling SRL restores them 100% verbatim!
-    for (const char* userRpo : {"STEAM_LAUNCH_WRAPPER_RPO=0 %command% -u0", "STEAM_LAUNCH_WRAPPER_RPO=1 %command% -u1"}) {
+    for (const char* userRpo : {
+             "STEAM_LAUNCH_WRAPPER_RPO=0 %command% -u0",
+             "STEAM_LAUNCH_WRAPPER_RPO=1 %command% -u1",
+             "STEAM_LAUNCH_WRAPPER_FDM=0 %command% -f0",
+             "STEAM_LAUNCH_WRAPPER_FDM=1 %command% -f1",
+         }) {
         CHECK(!hasAnySrlLaunchMarker(userRpo));
         lo.opts[1592190] = userRpo;
         mkdirs(p.steamRoot + "/userdata/12345/config");
@@ -3069,7 +3081,8 @@ static void testVrSceneVrsStagingAndUi() {
         migApp.onShown(2500.0);
         migApp.waitJobs();
         CHECK(migApp.perfOverlayEnabled());
-        CHECK(lo.opts[1592190].find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
+        CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_FDM=0") != std::string::npos);
+        CHECK(lo.opts[1592190].find("STEAM_LAUNCH_WRAPPER_RPO=0") != std::string::npos);
         CHECK(lo.opts[1592190].find("%command% -fpfc") != std::string::npos);
 
         ProfilesDb afterMig(p.profilesJson());

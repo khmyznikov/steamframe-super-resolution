@@ -2109,6 +2109,7 @@ static void publishSharedGazeLocked() {
     uint8_t gazeFlags = 0u;
     if (gSt.gazeForceNeutral) gazeFlags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
     if (gSt.lastSubmitIsSbs)  gazeFlags |= SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS;
+    if (gSt.lastEyeVFlip[0] || gSt.lastEyeVFlip[1]) gazeFlags |= SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP;
     uint32_t recW = (gSt.inW > 0u) ? gSt.inW : gSt.scaledRecW;
     uint32_t recH = (gSt.inH > 0u) ? gSt.inH : gSt.scaledRecH;
     uint16_t ew16 = (recW > 65535u) ? 65535u : static_cast<uint16_t>(recW);

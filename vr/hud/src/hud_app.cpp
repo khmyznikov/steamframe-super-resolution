@@ -374,26 +374,60 @@ void HudApp::refreshGames() {
                     }
                 }
             }
-            // Automatically migrate CEF-confirmed already-enabled HostProton OpenXR profiles that
-            // predate `STEAM_LAUNCH_WRAPPER_RPO=0` so launching directly from Steam Library never
-            // loads Valve's `VK_LAYER_VALVE_rpo` (`eliminate_dxvk_attachment_barriers` NULL crash).
+            // Automatically migrate CEF-confirmed already-enabled HostProton / OpenVrLegacy profiles that
+            // predate `STEAM_LAUNCH_WRAPPER_RPO=0` / `STEAM_LAUNCH_WRAPPER_FDM=0` / `SF_VR_ENGINE_PROFILE=`
+            // so launching directly from Steam Library never loads Valve's `VK_LAYER_VALVE_rpo` crash or
+            // static `VK_LAYER_VALVE_fdm_injection` on Host titles.
             if (cefBatchOk) {
                 for (GameInfo& g : found) {
-                    if (!g.launchOptionsKnown || !g.enabled || g.runtime != GameRuntime::HostProton) continue;
-                    if (g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") == std::string::npos) continue;
-                    if (g.launchOptions.find("STEAM_LAUNCH_WRAPPER_RPO=") != std::string::npos) continue;
+                    if (!g.launchOptionsKnown || !g.enabled) continue;
+                    const bool isHostOxr = (g.runtime == GameRuntime::HostProton &&
+                                            g.launchOptions.find("SF_VR_ENABLE_OPENXR=1") != std::string::npos);
+                    const bool isHostOvr = (g.runtime == GameRuntime::OpenVrLegacy &&
+                                            g.launchOptions.find("SF_VR_ENABLE_OPENVR=1") != std::string::npos);
+                    if (!isHostOxr && !isHostOvr) continue;
+
+                    const bool needRpo = isHostOxr && g.launchOptions.find("STEAM_LAUNCH_WRAPPER_RPO=") == std::string::npos;
+                    const bool needFdm = g.launchOptions.find("DISABLE_VULKAN_FDM_INJECTION_LAYER=1") != std::string::npos &&
+                                         g.launchOptions.find("STEAM_LAUNCH_WRAPPER_FDM=") == std::string::npos;
+                    const bool needEng = isHostOxr && g.engineProfile != SF_ENGINE_GENERIC &&
+                                         g.launchOptions.find("SF_VR_ENGINE_PROFILE=") == std::string::npos;
+                    if (!needRpo && !needFdm && !needEng) continue;
+
                     std::string freshCur, migErr;
                     if (!lo->get(g.appid, freshCur, migErr) || freshCur != g.launchOptions) continue;
                     std::string migrated = freshCur;
                     const std::string anchor = "DISABLE_VULKAN_FDM_INJECTION_LAYER=1";
-                    size_t pos = migrated.find(anchor);
-                    if (pos != std::string::npos) {
-                        migrated.insert(pos + anchor.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
-                    } else {
-                        const std::string oxrTok = "SF_VR_ENABLE_OPENXR=1";
-                        pos = migrated.find(oxrTok);
+                    if (needRpo) {
+                        size_t pos = migrated.find(anchor);
                         if (pos != std::string::npos) {
-                            migrated.insert(pos + oxrTok.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
+                            migrated.insert(pos + anchor.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
+                        } else {
+                            const std::string oxrTok = "SF_VR_ENABLE_OPENXR=1";
+                            pos = migrated.find(oxrTok);
+                            if (pos != std::string::npos) {
+                                migrated.insert(pos + oxrTok.size(), " STEAM_LAUNCH_WRAPPER_RPO=0");
+                            }
+                        }
+                    }
+                    if (needFdm) {
+                        size_t pos = migrated.find(anchor);
+                        if (pos != std::string::npos) {
+                            migrated.insert(pos + anchor.size(), " STEAM_LAUNCH_WRAPPER_FDM=0");
+                        }
+                    }
+                    if (needEng) {
+                        const std::string engTok = strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(g.engineProfile));
+                        const std::string vrsTok = "SF_VR_ENABLE_SCENE_VRS=1";
+                        size_t pos = migrated.find(vrsTok);
+                        if (pos != std::string::npos) {
+                            migrated.insert(pos + vrsTok.size(), engTok);
+                        } else {
+                            const std::string oxrTok = "SF_VR_ENABLE_OPENXR=1";
+                            pos = migrated.find(oxrTok);
+                            if (pos != std::string::npos) {
+                                migrated.insert(pos + oxrTok.size(), engTok);
+                            }
                         }
                     }
                     std::string verified;

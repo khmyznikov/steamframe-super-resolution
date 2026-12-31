@@ -896,12 +896,41 @@ int main(int argc, char** argv) {
             CONF_CHECK(gRt.lastSubmittedX[0] == 0 && gRt.lastSubmittedW[0] == gRt.recEyeW);
             CONF_CHECK(gRt.lastSubmittedX[1] == static_cast<int32_t>(gRt.recEyeW) && gRt.lastSubmittedW[1] == gRt.recEyeW);
 
-            // E. Verify PID-prefixed `SF_VR_GAZE_ADDR` & that mid-session `xrEnumerateViewConfigurationViews`
-            //    NEVER clobbers `eyeTrackActive == 1`!
+            // E. Verify PID-prefixed `SF_VR_GAZE_ADDR`, `submitImg[0..1]` publication, & that mid-session
+            //    `xrEnumerateViewConfigurationViews` NEVER clobbers `eyeTrackActive == 1`!
             const SfVrSharedGazeState* oxrSh = sfParseVrSharedGazeEnv(getenv("SF_VR_GAZE_ADDR"), static_cast<int>(getpid()));
             CONF_CHECK(oxrSh != nullptr && oxrSh->eyeTrackActive == 1u);
+            CONF_CHECK(oxrSh->submitImg[0] != 0ULL && oxrSh->submitImg[1] != 0ULL);
+            CONF_CHECK((oxrSh->flags & SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS) != 0u);
             pfnEnumViews(xrInst, 1, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &vCount, views);
             CONF_CHECK(oxrSh->eyeTrackActive == 1u);
+
+            // F. Verify non-multiple-of-4 swapchain dimensions (e.g. Beat Saber 1.2x menu `2074x2074`, `% 4 == 2`)
+            //    virtualize and upscale cleanly via Vulkan graphics render pass!
+            XrSwapchain oddSc = nullptr;
+            XrSwapchainCreateInfo oddSci = {
+                XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                VK_FORMAT_R8G8B8A8_SRGB, 1, 2074u, 2074u, 1, 2, 1
+            };
+            CONF_CHECK(pfnCreateSc(xrSess, &oddSci, &oddSc) == XR_SUCCESS && oddSc != nullptr);
+            uint32_t oddCnt = 0;
+            CONF_CHECK(pfnEnumScImgs(oddSc, 0, &oddCnt, nullptr) == XR_SUCCESS && oddCnt > 0);
+            XrSwapchainImageVulkanKHR oddImgs[8] = {};
+            for (uint32_t i = 0; i < oddCnt; ++i) oddImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE};
+            CONF_CHECK(pfnEnumScImgs(oddSc, oddCnt, &oddCnt, reinterpret_cast<XrSwapchainImageBaseHeader*>(oddImgs)) == XR_SUCCESS);
+            uint32_t oddIdx = 0;
+            CONF_CHECK(pfnAcqSc(oddSc, &acq, &oddIdx) == XR_SUCCESS);
+            CONF_CHECK(pfnWaitSc(oddSc, &wt) == XR_SUCCESS);
+            uploadTestPattern(vkPhys, vkDev, vkQ, 0, oddImgs[oddIdx].image, 2074u, 2074u, 0, 2);
+            CONF_CHECK(pfnRelSc(oddSc, &rel) == XR_SUCCESS);
+            pv[0].subImage = {oddSc, {{0, 0}, {2074, 2074}}, 0};
+            pv[1].subImage = {oddSc, {{0, 0}, {2074, 2074}}, 1};
+            XrFrameEndInfo feiOdd = {XR_TYPE_FRAME_END_INFO, nullptr, 950000000LL, 1, 1, bothLayers};
+            CONF_CHECK(pfnEndFrame(xrSess, &feiOdd) == XR_SUCCESS);
+            CONF_CHECK(oxrSh->eyeRenderW == 2074u && oxrSh->eyeRenderH == 2074u);
+            CONF_CHECK(oxrSh->submitImg[0] == reinterpret_cast<uint64_t>(oddImgs[oddIdx].image));
+            pfnDestroySc(oddSc);
 
             pfnDestroySc(atlasSc);
             pfnDestroySc(quadSc);

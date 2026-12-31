@@ -501,8 +501,32 @@ void main() {
                 pxR[(size_t(864) * EW + 1296) * 4] != 0 || pxR[(size_t(32) * EW + 32) * 4] != 10) _exit(21);
             shGaze.eyeTrackActive = 1u;
 
+            // (e1) Unity offscreen `RenderTexture` Y-flip (`colSpi != submitImg`, e.g. Beat Saber 620980):
+            //      - Under `unreal`/`generic`: `srcUvY = 0.20` (top) keeps `(864, 345)` 1x1 (0) and `(864, 1382)` 4x4 (10) on BOTH `colL` and `colSpi`.
+            //      - Under `SF_VR_ENGINE_PROFILE=unity` with top-down OpenXR swapchain (`SUBMIT_BOTTOM_UP == 0`):
+            //        * Direct-to-swapchain `colL` (`== submitImg[0]`) stays unflipped (`(864, 345) == 0`, `(864, 1382) == 10`),
+            //        * Offscreen `colSpi` (`!= submitImg`) flips `v -> 1 - v = 0.80` (`(864, 1382) == 0`, `(864, 345) == 10`)!
+            //      - Under `SF_VR_ENGINE_PROFILE=unity` with bottom-up OpenVR submission (`SUBMIT_BOTTOM_UP != 0`, `srcUvY = 0.80`):
+            //        * Offscreen `colSpi` MUST NOT double-flip (`(864, 1382) == 0`, `(864, 345) == 10`)!
+            shGaze.srcUvX[0] = shGaze.srcUvX[1] = 0.50f;
+            shGaze.srcUvY[0] = shGaze.srcUvY[1] = 0.20f;
+            setenv("SF_VR_ENGINE_PROFILE", "unreal", 1);
+            recordAndRun(5u, 0u);
+            if (pxL[(size_t(345) * EW + 864) * 4] != 0 || pxL[(size_t(1382) * EW + 864) * 4] != 10) _exit(23);
+            if (pxSpi[(size_t(345) * EW + 864) * 4] != 0 || pxSpi[(size_t(1382) * EW + 864) * 4] != 10) _exit(24);
+
+            setenv("SF_VR_ENGINE_PROFILE", "unity", 1);
+            recordAndRun(6u, 0u);
+            if (pxL[(size_t(345) * EW + 864) * 4] != 0 || pxL[(size_t(1382) * EW + 864) * 4] != 10) _exit(25);
+            if (pxSpi[(size_t(1382) * EW + 864) * 4] != 0 || pxSpi[(size_t(345) * EW + 864) * 4] != 10) _exit(26);
+
+            shGaze.srcUvY[0] = shGaze.srcUvY[1] = 0.80f;
+            recordAndRun(7u, SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP);
+            if (pxSpi[(size_t(1382) * EW + 864) * 4] != 0 || pxSpi[(size_t(345) * EW + 864) * 4] != 10) _exit(27);
+            unsetenv("SF_VR_ENGINE_PROFILE");
+
             // (e) Explicit session teardown `FORCE_NEUTRAL` must immediately restore 100% 1x1!
-            recordAndRun(5u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
+            recordAndRun(8u, SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL);
             if (pxL[(size_t(32) * EW + 32) * 4] != 0 || pxR[(size_t(32) * EW + 32) * 4] != 0) _exit(17);
 
             vkDestroyDevice(dev, nullptr);

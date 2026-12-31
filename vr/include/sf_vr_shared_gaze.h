@@ -10,8 +10,9 @@ static constexpr uint32_t kSfVrSharedGazeVersion    = 3u;
 static constexpr uint64_t kSfVrSharedGazeMaxStaleNs = 250000000ULL; // 250 ms
 
 enum SfVrSharedGazeFlags : uint8_t {
-    SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL = 1u << 0, // Calibration uncertain -> force 1x1 neutral VRS
-    SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS     = 1u << 1, // Game submits a single Side-by-Side 2*W x H stereo texture
+    SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL    = 1u << 0, // Calibration uncertain -> force 1x1 neutral VRS
+    SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS        = 1u << 1, // Game submits a single Side-by-Side 2*W x H stereo texture
+    SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP = 1u << 2, // Submitted swapchain VkImage has row 0 at bottom (vFlipped)
 };
 
 struct SfVrSharedGazeState {
@@ -117,16 +118,18 @@ struct SfVrSharedGazeMetaSnapshot {
     uint16_t eyeRenderW   = 0u;
     uint16_t eyeRenderH   = 0u;
     uint32_t frameIndex   = 0u;
+    uint8_t  flags        = 0u;
     uint64_t submitImg[2] = {0ULL, 0ULL};
 };
 
-// Reads a coherent v3 `(eyeRenderW, eyeRenderH, frameIndex, submitImg[0..1])` snapshot under the seqlock.
+// Reads a coherent v3 `(eyeRenderW, eyeRenderH, frameIndex, flags, submitImg[0..1])` snapshot under the seqlock.
 static inline bool sfReadVrSharedGazeMeta(const SfVrSharedGazeState* sh, SfVrSharedGazeMetaSnapshot& out) {
     if (!sh) return false;
     for (int spin = 0; spin < 4; ++spin) {
         uint32_t s0 = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
         if ((s0 & 1u) != 0u) continue;
         uint8_t  ver = __atomic_load_n(&sh->version, __ATOMIC_RELAXED);
+        uint8_t  flg = __atomic_load_n(&sh->flags, __ATOMIC_RELAXED);
         uint16_t ew  = 0u, eh = 0u;
         uint32_t fi  = 0u;
         uint64_t im0 = 0ULL, im1 = 0ULL;
@@ -144,6 +147,7 @@ static inline bool sfReadVrSharedGazeMeta(const SfVrSharedGazeState* sh, SfVrSha
             out.eyeRenderW   = ew;
             out.eyeRenderH   = eh;
             out.frameIndex   = fi;
+            out.flags        = flg;
             out.submitImg[0] = im0;
             out.submitImg[1] = im1;
             return true;

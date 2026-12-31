@@ -1408,26 +1408,26 @@ std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntim
     const char* protonTopoPrefix = cpuAffinity ? "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7 " : "";
     const char* boostSuffix = gameBoost ? " -nouserclip +exec sf_vr_boost.cfg" : "";
     const char* sceneVrsPart = enableSceneVrs ? " SF_VR_ENABLE_SCENE_VRS=1" : "";
+    std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
+                              ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
+                              : std::string();
     if (runtime == GameRuntime::OpenVrLegacy) {
         std::string vkOptPart = enableVkOpt ? " SF_VR_ENABLE_VK_OPT=1" : "";
-        std::string engPart = (engineProfile != SF_ENGINE_GENERIC)
-                                  ? strfmt(" SF_VR_ENGINE_PROFILE=%s", sfEngineProfileLabel(engineProfile))
-                                  : std::string();
         const char* fexPrefix = (engineProfile == SF_ENGINE_SOURCE_DXVK9)
                                     ? "FEX_PROFILESTATS=0 "
                                     : "";
         return strfmt(
             "LD_PRELOAD=\"%s${LD_PRELOAD:+:$LD_PRELOAD}\" SF_VR_ENABLE_OPENVR=1%s%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 "
-            "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
+            "STEAM_LAUNCH_WRAPPER_FDM=0 SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%s%s%%command%%%s",
             paths.openvrShimHost().c_str(), vkOptPart.c_str(), sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(),
             paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), fexPrefix, protonTopoPrefix,
             tasksetPrefix, boostSuffix);
     }
     return strfmt(
-        "SF_VR_ENABLE_OPENXR=1%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_RPO=0 SF_VR_DAEMON_SOCK=%s "
-        "SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
-        sceneVrsPart, paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(), tasksetPrefix,
-        boostSuffix);
+        "SF_VR_ENABLE_OPENXR=1%s%s DISABLE_VULKAN_FDM_INJECTION_LAYER=1 STEAM_LAUNCH_WRAPPER_FDM=0 STEAM_LAUNCH_WRAPPER_RPO=0 "
+        "SF_VR_DAEMON_SOCK=%s SF_VR_LIVE_FILE=%s SF_VR_TELEMETRY_FILE=%s %s%%command%%%s",
+        sceneVrsPart, engPart.c_str(), paths.sockHost().c_str(), paths.liveHost(appid).c_str(), paths.telemetryHost(appid).c_str(),
+        tasksetPrefix, boostSuffix);
 }
 
 std::string buildLaunchOptions(const HudPaths& paths, uint32_t appid, GameRuntime runtime, bool cpuAffinity, bool gameBoost) {
@@ -1491,6 +1491,7 @@ std::string stripSrlLaunchOptions(const std::string& opts) {
             startsWith(t, "LEPTON_ENV_DISABLE_VULKAN_FDM_INJECTION_LAYER=") ||
             startsWith(t, "LEPTON_ENV_FDM_DEBUG=") ||
             startsWith(t, "LEPTON_ENV_FOVE_LEVEL=") ||
+            t == "STEAM_LAUNCH_WRAPPER_FDM=0" ||
             t == "STEAM_LAUNCH_WRAPPER_RPO=0" ||
             t == "FEX_PROFILESTATS=0" ||
             t == "PROTON_CPU_TOPOLOGY=6:2,3,4,5,6,7" ||

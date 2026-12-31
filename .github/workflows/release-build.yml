@@ -53,8 +53,8 @@ jobs:
           sudo apt-get update -qq
           if [ "$(uname -m)" = "aarch64" ]; then
             sudo apt-get install -y --no-install-recommends \
-              gcc \
-              g++ \
+              gcc-14 \
+              g++-14 \
               binutils \
               clang \
               lld \
@@ -63,8 +63,8 @@ jobs:
               python3
           else
             sudo apt-get install -y --no-install-recommends \
-              gcc-aarch64-linux-gnu \
-              g++-aarch64-linux-gnu \
+              gcc-14-aarch64-linux-gnu \
+              g++-14-aarch64-linux-gnu \
               binutils-aarch64-linux-gnu \
               clang \
               lld \
@@ -84,6 +84,11 @@ jobs:
             export SF_VR_VERSION="v${INPUT_VERSION}"
           fi
           export SF_VR_RELEASE_BUILD=1
+          if [ "$(uname -m)" = "aarch64" ]; then
+            export CC=gcc-14 CXX=g++-14
+          else
+            export CC=aarch64-linux-gnu-gcc-14 CXX=aarch64-linux-gnu-g++-14
+          fi
           HUD_LDFLAGS="-static-libstdc++ -static-libgcc" bash vr/build_vr.sh ./build
 
       - name: Run C++ HUD & Stock-Restoration Suite + Python Unit Tests

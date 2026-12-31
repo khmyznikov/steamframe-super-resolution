@@ -264,9 +264,9 @@ struct FsharpPipeEntry {
     VkPipeline orig = VK_NULL_HANDLE;
     uint8_t    family = FAMILY_NONE;
     // Calm variants: [fxaa: 0..1][hud: 0..1][sharpTier: 0..2] (12 pipelines)
-    VkPipeline variants[2][2][3] = {};
+    VkPipeline variants[2][2][3];
     // Crisp variants: [hud: 0..1][sharpTier: 0..2] (6 pipelines, FXAA always off)
-    VkPipeline crispVariants[2][3] = {};
+    VkPipeline crispVariants[2][3];
 };
 
 struct DeviceSlot {
@@ -283,22 +283,29 @@ struct DeviceSlot {
     PFN_vkDestroyPipeline            DestroyPipeline = nullptr;
     PFN_vkCmdBindPipeline            CmdBindPipeline = nullptr;
 
-    OrigModEntry                     fsharpOrigMods[kMaxOrigMods] = {};
-    ShaderByteCache                  recentVertSpv[128] = {};
+    OrigModEntry                     fsharpOrigMods[kMaxOrigMods];
+    ShaderByteCache                  recentVertSpv[128];
     uint32_t                         recentVertNext = 0;
     VkShaderModule                   calmMod = VK_NULL_HANDLE;
     VkShaderModule                   crispMod = VK_NULL_HANDLE;
     VkShaderModule                   calm2dMod = VK_NULL_HANDLE;
     VkShaderModule                   crisp2dMod = VK_NULL_HANDLE;
-    FsharpPipeEntry                  pipes[kMaxPipes] = {};
+    FsharpPipeEntry                  pipes[kMaxPipes];
 };
 
 static constexpr uint32_t kMaxInstances = 8u;
 static constexpr uint32_t kMaxDevices   = 8u;
 
 static SpinLock     gLock;
-static InstanceSlot gInstances[kMaxInstances] = {};
-static DeviceSlot   gDevices[kMaxDevices] = {};
+static InstanceSlot gInstances[kMaxInstances];
+alignas(DeviceSlot) static unsigned char gDevicesStorage[kMaxDevices * sizeof(DeviceSlot)];
+static DeviceSlot* const gDevices = reinterpret_cast<DeviceSlot*>(gDevicesStorage);
+
+// Resets a DeviceSlot in-place via memset instead of materializing a temporary `DeviceSlot{}` rvalue
+// (which triggers GCC 13 `in gimple_add_tmp_var, at gimplify.cc:774` ICE on Ubuntu 24.04).
+static void resetDeviceSlot(DeviceSlot& d) {
+    memset(&d, 0, sizeof(d));
+}
 
 struct RuntimeState {
     volatile uint32_t packedLease          = 0u; // Lock-free 3D VR lease consumed by hook_CmdBindPipeline
@@ -1251,7 +1258,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyInstance(VkInstance instance, cons
         InstanceSlot* is = findInstance(instance);
         if (is) {
             nextFn = is->DestroyInstance;
-            *is = InstanceSlot{};
+            memset(is, 0, sizeof(*is));
         }
     }
     if (nextFn) nextFn(instance, pAllocator);
@@ -1302,7 +1309,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
     for (uint32_t i = 0; i < kMaxDevices; ++i) {
         if (gDevices[i].key == nullptr || gDevices[i].key == k) {
             DeviceSlot& ds = gDevices[i];
-            ds = DeviceSlot{};
+            resetDeviceSlot(ds);
             ds.key = k;
             ds.device = *pDevice;
             ds.active = active;
@@ -1400,7 +1407,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAl
             if (ds->crisp2dMod != VK_NULL_HANDLE && ds->DestroyShaderModule) {
                 ds->DestroyShaderModule(device, ds->crisp2dMod, nullptr);
             }
-            *ds = DeviceSlot{};
+            resetDeviceSlot(*ds);
         }
     }
     if (nextFn) nextFn(device, pAllocator);

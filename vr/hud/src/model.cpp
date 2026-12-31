@@ -1384,8 +1384,8 @@ std::vector<GameInfo> discoverGames(const HudPaths& paths, const ProfilesDb& db)
                                              ? detectBeatSaberBoostPresetOnDisk(paths.steamRoot, idir)
                                              : detectGameBoostPresetOnDisk(idir);
                 g.boostPreset = db.gameBoostPreset(acf.appid, onDisk);
-                if (hasBeatSaberBoost && g.boostPreset == GameBoostPreset::Quality) {
-                    g.boostPreset = GameBoostPreset::Balanced;
+                if (hasBeatSaberBoost && g.boostPreset == GameBoostPreset::Balanced) {
+                    g.boostPreset = GameBoostPreset::Quality;
                 }
                 // If boost files were removed externally, keep Off unless DB explicitly chose a preset
                 if (onDisk == GameBoostPreset::Off && !db.hasGameBoost(acf.appid)) {

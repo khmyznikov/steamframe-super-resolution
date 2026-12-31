@@ -159,11 +159,11 @@ inline constexpr Preset kCuratedPresets[] = {
      "1728 \xC2\xB7 1-Pass Crisp + 4x4 VRS", "passthru", "fgpu", 600, 0.45, 0, 1728, 3024, 144,
      1, 1, 1, "crisp", -1, 1, -1, -1, 1, 2, 1, true, GameBoostPreset::Perf},
     {620980u, "bs_bal", "Beat Saber 120 Hz Balanced", "120 Hz \xC2\xB7 BAL", "Balanced",
-     "1920 \xC2\xB7 1-Pass Crisp + 2x MSAA", "passthru", "fgpu", 600, 0.45, 0, 1920, 3024, 120,
-     1, 1, 1, "crisp", -1, 1, -1, -1, 1, 2, 2, true, GameBoostPreset::Balanced},
+     "2160 \xC2\xB7 1-Pass Crisp + 4x4 VRS", "passthru", "fgpu", 600, 0.45, 0, 2160, 3024, 120,
+     1, 1, 1, "crisp", -1, 1, -1, -1, 1, 2, 1, true, GameBoostPreset::Perf},
     {620980u, "bs_qual", "Beat Saber 90 Hz Quality", "90 Hz \xC2\xB7 QUAL", "Quality",
      "2160 \xE2\x86\x92 3024 \xC2\xB7 Crisp + 2x MSAA", "crisp", "fgpu", 600, 0.45, 0, 2160, 3024, 90,
-     1, 1, 0, "crisp", -1, 1, -1, -1, 1, 2, 2, true, GameBoostPreset::Balanced},
+     1, 1, 0, "crisp", -1, 1, -1, -1, 1, 2, 2, true, GameBoostPreset::Quality},
 };
 inline constexpr int kCuratedPresetCount = static_cast<int>(sizeof(kCuratedPresets) / sizeof(kCuratedPresets[0]));
 std::vector<const Preset*> curatedPresetsForApp(uint32_t appid);

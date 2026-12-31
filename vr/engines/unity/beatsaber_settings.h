@@ -16,14 +16,14 @@ inline constexpr uint32_t kBeatSaberAppId = 620980u;
 // Locates Beat Saber's `settings.ini` inside the Proton compatdata prefix (`steamRoot` or sibling of `installDir`).
 std::string findBeatSaberSettingsIni(const std::string& steamRoot, const std::string& installDir);
 
-// Detects whether Beat Saber's SRL settings boost is currently active on disk (`Off`, `Perf`, or `Balanced`).
+// Detects whether Beat Saber's SRL settings boost is currently active on disk (`Off`, `Perf`, or `Quality`).
 GameBoostPreset detectBeatSaberBoostPresetOnDisk(const std::string& steamRoot, const std::string& installDir);
 
-// Togglable Beat Saber config boost (`Off`, `Perf`, `Balanced`):
-//   - `Perf` / `Balanced`: backs up pre-SRL stock values once into `settings.ini.srl_backup` (appending any newly
+// Togglable Beat Saber config boost (`Off`, `Perf`, `Quality`):
+//   - `Perf` / `Quality`: backs up pre-SRL stock values once into `settings.ini.srl_backup` (appending any newly
 //     managed keys incrementally if an older backup exists) and writes `quality.vr_resolution_scale=1`,
 //     `quality.menu_vr_resolution_scale_multiplier=1`, `quality.mirror=off`, and `quality.anti_aliasing_level=1`
-//     (`Perf`, MSAA OFF for 4x4 VRS) or `2` (`Balanced`, 2x MSAA).
+//     (`Perf`, MSAA OFF for 4x4 VRS — shared by Performance & Balanced presets) or `2` (`Quality`, 2x MSAA).
 //   - `Off`: restores the exact backed-up values for those 4 keys (preserving user audio/room/controller edits)
 //     and removes `settings.ini.srl_backup`.
 bool applyBeatSaberBoostPreset(const std::string& steamRoot, const std::string& installDir,

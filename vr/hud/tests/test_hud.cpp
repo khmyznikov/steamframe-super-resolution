@@ -205,11 +205,11 @@ static void testLiveConfig() {
     CHECK(curatedPresetsForApp(620980)[0]->boostPreset == GameBoostPreset::Perf);
     CHECK_EQ(std::string(curatedPresetsForApp(620980)[1]->id), std::string("bs_bal"));
     CHECK_EQ(curatedPresetsForApp(620980)[1]->hz, 120);
-    CHECK_EQ(curatedPresetsForApp(620980)[1]->msaa, 2);
-    CHECK_EQ(curatedPresetsForApp(620980)[1]->renderPx, 1920);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->msaa, 1);
+    CHECK_EQ(curatedPresetsForApp(620980)[1]->renderPx, 2160);
     CHECK_EQ(curatedPresetsForApp(620980)[1]->roi, 600);
     CHECK_EQ(curatedPresetsForApp(620980)[1]->scenevrs, 2);
-    CHECK(curatedPresetsForApp(620980)[1]->boostPreset == GameBoostPreset::Balanced);
+    CHECK(curatedPresetsForApp(620980)[1]->boostPreset == GameBoostPreset::Perf);
     CHECK_EQ(std::string(curatedPresetsForApp(620980)[2]->id), std::string("bs_qual"));
     CHECK_EQ(std::string(curatedPresetsForApp(620980)[2]->mode), std::string("crisp"));
     CHECK_EQ(curatedPresetsForApp(620980)[2]->compfuse, 0);
@@ -219,7 +219,7 @@ static void testLiveConfig() {
     CHECK_EQ(curatedPresetsForApp(620980)[2]->targetPx, 3024);
     CHECK_EQ(curatedPresetsForApp(620980)[2]->roi, 600);
     CHECK_EQ(curatedPresetsForApp(620980)[2]->scenevrs, 2);
-    CHECK(curatedPresetsForApp(620980)[2]->boostPreset == GameBoostPreset::Balanced);
+    CHECK(curatedPresetsForApp(620980)[2]->boostPreset == GameBoostPreset::Quality);
     CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->id), std::string("tetris_vr_bal"));
     CHECK_EQ(std::string(curatedPresetsForApp(1003590)[0]->mode), std::string("sgsr1"));
     CHECK_EQ(curatedPresetsForApp(1003590)[0]->renderPx, 1440);
@@ -3449,20 +3449,9 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(!verifyAppStockState(p, 620980, stockRep));
     CHECK(stockRep.find("Beat Saber SRL settings backup") != std::string::npos);
 
-    // Switch across Balanced (`1920 + 120 Hz + 2x MSAA`), Quality (`2160->3024 2-Pass + 90 Hz + 2x MSAA`),
+    // Switch across Quality (`2160->3024 2-Pass + 90 Hz + 2x MSAA`), Balanced (`2160 + 120 Hz + MSAA OFF`),
     // and Performance (`1728 + 144 Hz + MSAA OFF`):
-    app.applyPreset(1);  // Beat Saber 120 Hz Balanced (`render_px=1920`, `msaa=2`, `Boost=Bal`)
-    app.waitJobs();
-    CHECK_EQ(app.matchingPreset(), 1);
-    CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 120);
-    CHECK_EQ(vr.settings["steam.app.620980/resolutionOverride"], 3024);
-    CHECK_EQ(vr.settings["steam.app.620980/sharpeningOverride"], 1);
-    CHECK_EQ(readLiveConfig(p, 620980).renderPx, 1920);
-    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 2);
-    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=2\r\n") != std::string::npos);
-    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
-
-    app.applyPreset(2);  // Beat Saber 90 Hz Quality (`2160->3024` 2-Pass Crisp, `msaa=2`, reuses `Boost=Bal`)
+    app.applyPreset(2);  // Beat Saber 90 Hz Quality (`2160->3024` 2-Pass Crisp, `msaa=2`, `Boost=Qual`)
     app.waitJobs();
     CHECK_EQ(app.matchingPreset(), 2);
     CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 90);
@@ -3473,6 +3462,17 @@ static void testBeatSaberSettingsAdapter() {
     CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("compfuse", 1), 0);
     CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 2);
     CHECK(slurp(iniPath).find("quality.anti_aliasing_level=2\r\n") != std::string::npos);
+    CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
+
+    app.applyPreset(1);  // Beat Saber 120 Hz Balanced (`render_px=2160`, `msaa=1`, reuses `Boost=Perf`)
+    app.waitJobs();
+    CHECK_EQ(app.matchingPreset(), 1);
+    CHECK_EQ(vr.settings["steam.app.620980/preferredRefreshRate"], 120);
+    CHECK_EQ(vr.settings["steam.app.620980/resolutionOverride"], 3024);
+    CHECK_EQ(vr.settings["steam.app.620980/sharpeningOverride"], 1);
+    CHECK_EQ(readLiveConfig(p, 620980).renderPx, 2160);
+    CHECK_EQ(readLiveConfig(p, 620980).getExtraInt("msaa", 0), 1);
+    CHECK(slurp(iniPath).find("quality.anti_aliasing_level=1\r\n") != std::string::npos);
     CHECK(slurp(iniPath).find("quality.mirror=off\r\n") != std::string::npos);
 
     // Toggling `Boost -> Off` while SRL upscale stays enabled must restore Beat Saber's stock `settings.ini`

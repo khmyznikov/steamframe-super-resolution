@@ -183,7 +183,7 @@ GameBoostPreset detectBeatSaberBoostPresetOnDisk(const std::string& steamRoot, c
                 std::string val;
                 if (matchKeyLine(rawLine, "quality.anti_aliasing_level", &val)) {
                     long aa = 1;
-                    if (parseInt(trim(val), aa) && aa >= 2) return GameBoostPreset::Balanced;
+                    if (parseInt(trim(val), aa) && aa >= 2) return GameBoostPreset::Quality;
                     return GameBoostPreset::Perf;
                 }
             }
@@ -283,7 +283,7 @@ bool applyBeatSaberBoostPreset(const std::string& steamRoot, const std::string& 
 bool applyBeatSaberSettings(const std::string& steamRoot, const std::string& installDir,
                             bool enable, std::string* err, int antiAliasingLevel) {
     if (!enable) return applyBeatSaberBoostPreset(steamRoot, installDir, GameBoostPreset::Off, err);
-    GameBoostPreset preset = (antiAliasingLevel >= 2) ? GameBoostPreset::Balanced : GameBoostPreset::Perf;
+    GameBoostPreset preset = (antiAliasingLevel >= 2) ? GameBoostPreset::Quality : GameBoostPreset::Perf;
     return applyBeatSaberBoostPreset(steamRoot, installDir, preset, err);
 }
 

@@ -1578,7 +1578,7 @@ void HudApp::setEnabled(bool enable) {
         bool effFdm = fdm || db.fdm(appid, false) || readLiveConfig(paths, appid).getExtraInt("fdm", 0) != 0;
         if (enable) {
             if (!isFlat && appid == kBeatSaberAppId && supportsBoost && boostPreset == GameBoostPreset::Off) {
-                boostPreset = (beatSaberMsaaFromLive(live) >= 2) ? GameBoostPreset::Balanced : GameBoostPreset::Perf;
+                boostPreset = (beatSaberMsaaFromLive(live) >= 2) ? GameBoostPreset::Quality : GameBoostPreset::Perf;
                 gameBoost = true;
             }
             if (isFlat) {
@@ -2049,8 +2049,8 @@ void HudApp::setGameBoostPreset(GameBoostPreset preset) {
     GameInfo* g = findGame(selected_);
     if (!g || !g->supportsBoostCfg || enableBusy_) return;
     if (!requireUpscalerEnabled()) return;
-    if (g->appid == kBeatSaberAppId && preset == GameBoostPreset::Quality) {
-        preset = GameBoostPreset::Balanced;
+    if (g->appid == kBeatSaberAppId && preset == GameBoostPreset::Balanced) {
+        preset = GameBoostPreset::Quality;
     }
     enableBusy_ = true;
     if (g->appid == kBeatSaberAppId && preset != GameBoostPreset::Off) {
@@ -3905,7 +3905,7 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
                  isBeatSaberBoost ? "Beat Saber Config Boost" : "Source Engine Graphics Boost",
                  isBeatSaberBoost
                      ? "Optional Beat Saber config boost that locks 1.0x in-game scale, turns off heavy floor mirror "
-                       "reflections, and sets MSAA (Off for Perf, 2x for Bal).\n---\n"
+                       "reflections, and sets MSAA (Off for Perf/Balanced, 2x for Qual).\n---\n"
                        "Updates Beat Saber's settings.ini with a reversible backup and adds --customSettings on launch. "
                        "Turning Boost Off restores your original Beat Saber settings."
                      : "Optional graphics presets for Source VR mods that trim heavy water reflections and distant clutter "
@@ -3913,16 +3913,21 @@ void HudApp::drawNextLaunch(Ui& ui, const Rect& r) {
                        "Writes reversible cvars via sf_vr_boost.cfg (Off leaves game files untouched; Perf/Bal/Qual scale "
                        "water reflections and detail distance). Automatically restored when turned off.");
     float bstTw = ui.font.measure("Boost", kBody);
-    int bstSel = static_cast<int>(g->boostPreset);
-    if (isBeatSaberBoost && bstSel > 2) bstSel = 2;
+    int bstSel = isBeatSaberBoost
+                     ? (g->boostPreset == GameBoostPreset::Off ? 0 : (g->boostPreset == GameBoostPreset::Perf ? 1 : 2))
+                     : static_cast<int>(g->boostPreset);
     float segX = bx + bstTw + 42.0f;
     Rect bstSeg{segX, y + 3, (bx + rightW) - segX, optH - 6};
     std::vector<std::string> boostOpts = isBeatSaberBoost
-                                             ? std::vector<std::string>{"Off", "Perf", "Bal"}
+                                             ? std::vector<std::string>{"Off", "Perf", "Qual"}
                                              : std::vector<std::string>{"Off", "Perf", "Bal", "Qual"};
     int bi = segmented(ui, "game.boost", bstSeg, boostOpts, bstSel, !enableBusy_ && !launchBusy_);
     if (bi >= 0) {
-        setGameBoostPreset(static_cast<GameBoostPreset>(bi));
+        GameBoostPreset targetPreset = isBeatSaberBoost
+                                           ? (bi == 0 ? GameBoostPreset::Off
+                                                      : (bi == 1 ? GameBoostPreset::Perf : GameBoostPreset::Quality))
+                                           : static_cast<GameBoostPreset>(bi);
+        setGameBoostPreset(targetPreset);
     }
 
     y += optH + 5.0f;

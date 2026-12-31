@@ -75,7 +75,7 @@ if ! echo 'int main(){return 0;}' | "$CC" -x c - -lvulkan -o /dev/null 2>/dev/nu
 #define S(n) void n(void) {}
 S(vkAllocateCommandBuffers) S(vkAllocateDescriptorSets) S(vkAllocateMemory) S(vkBeginCommandBuffer)
 S(vkBindBufferMemory) S(vkBindImageMemory) S(vkCmdBeginRendering) S(vkCmdBeginRenderPass) S(vkCmdBindDescriptorSets)
-S(vkCmdBindPipeline) S(vkCmdClearColorImage) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
+S(vkCmdBindPipeline) S(vkCmdBlitImage) S(vkCmdClearColorImage) S(vkCmdClearDepthStencilImage) S(vkCmdCopyBufferToImage) S(vkCmdCopyImage)
 S(vkCmdCopyImageToBuffer) S(vkCmdDispatch) S(vkCmdDraw) S(vkCmdEndRendering) S(vkCmdEndRenderPass)
 S(vkCmdExecuteCommands) S(vkCmdPipelineBarrier) S(vkCmdPipelineBarrier2)
 S(vkCmdPushConstants) S(vkCmdResetQueryPool) S(vkCmdSetScissor) S(vkCmdSetViewport) S(vkCmdWriteTimestamp)

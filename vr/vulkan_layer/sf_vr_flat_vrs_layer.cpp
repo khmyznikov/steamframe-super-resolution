@@ -6463,13 +6463,17 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(
                         const uint64_t outHk = handleKey64(effOutImg);
                         const uint64_t colHk = color0Meta ? handleKey64(color0Meta->image) : 0ULL;
                         const uint64_t depHk = depthMeta ? handleKey64(depthMeta->image) : 0ULL;
+                        // Ubuntu 24.04 libvulkan-dev (1.3.275) predates VK_ATTACHMENT_LOAD_OP_NONE_KHR (1.3.279);
+                        // VK_ATTACHMENT_LOAD_OP_NONE_EXT / _KHR / _NONE all share enum value 1000400000.
+                        static constexpr VkAttachmentLoadOp kSfAttachmentLoadOpNone =
+                            static_cast<VkAttachmentLoadOp>(1000400000);
                         const VkRenderingAttachmentInfo& da = *pRenderingInfo->pDepthAttachment;
                         const bool depNoOp =
-                            (da.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_KHR &&
+                            (da.loadOp == kSfAttachmentLoadOpNone &&
                              da.storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
                              (pRenderingInfo->pStencilAttachment == nullptr ||
                               pRenderingInfo->pStencilAttachment->imageView == VK_NULL_HANDLE ||
-                              (pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_NONE_KHR &&
+                              (pRenderingInfo->pStencilAttachment->loadOp == kSfAttachmentLoadOpNone &&
                                pRenderingInfo->pStencilAttachment->storeOp == VK_ATTACHMENT_STORE_OP_NONE)));
 
                         if (activeInject) {

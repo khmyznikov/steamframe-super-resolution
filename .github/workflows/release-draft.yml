@@ -115,7 +115,7 @@ jobs:
           if [ "$FINAL_VER" != "$META_VER" ]; then
             STAGE="$(mktemp -d)"
             tar -xzf "dist/${TARBALL}" -C "$STAGE"
-            OLD_DIR="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            OLD_DIR="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d -print -quit)"
             NEW_NAME="steamframe-super-resolution-${FINAL_VER}-linux-arm64"
             NEW_DIR="${STAGE}/${NEW_NAME}"
             mv "$OLD_DIR" "$NEW_DIR"
@@ -143,9 +143,9 @@ jobs:
           BUILD_RUN_ID: ${{ steps.resolve.outputs.run_id }}
         run: |
           set -euo pipefail
-          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$VERSION" | head -n 1 || true)"
+          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$VERSION" | sed -n '1p' || true)"
           if [ -n "$PREV_TAG" ]; then
-            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..${FULL_SHA}" | head -n 40)"
+            CHANGELOG="$(git log --no-merges -n 100 --pretty=format:'- %s (`%h`)' "${PREV_TAG}..${FULL_SHA}")"
           else
             CHANGELOG="$(git log --no-merges -n 20 --pretty=format:'- %s (`%h`)' "${FULL_SHA}")"
           fi
@@ -205,18 +205,18 @@ jobs:
           fi
 
           # Check if a draft release for this tag already exists
-          EXISTING_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .tag_name" | head -n 1 || true)"
-          EXISTING_PUB="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == false) | .tag_name" | head -n 1 || true)"
+          EXISTING_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq "[.[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .tag_name][0] // empty")"
+          EXISTING_PUB="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq "[.[] | select(.tag_name == \"${VERSION}\" and .draft == false) | .tag_name][0] // empty")"
           if [ -n "$EXISTING_PUB" ]; then
             echo "::error::A published (non-draft) release for '${VERSION}' already exists; choose a new version tag."
             exit 1
           fi
 
           if [ -n "$EXISTING_TAG" ]; then
-            gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" "${EXTRA_FLAGS[@]}"
+            gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --target "$FULL_SHA" "${EXTRA_FLAGS[@]}"
             gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" --clobber \
               "dist/${TARBALL}" dist/install.sh dist/Install-SRL.desktop dist/SHA256SUMS
-            REL_URL="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .html_url" | head -n 1)"
+            REL_URL="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq "[.[] | select(.tag_name == \"${VERSION}\" and .draft == true) | .html_url][0] // empty")"
           else
             REL_URL="$(gh release create "$VERSION" -R "$GITHUB_REPOSITORY" \
               --target "$FULL_SHA" \

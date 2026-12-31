@@ -11,7 +11,7 @@ All measurements below were captured directly on physical **Valve Steam Frame** 
 | `1079800` | ***Pistol Whip*** | Lepton Android (`arm64`) / Unity | `XR_KHR_vulkan_enable2` (`RGBA8_SRGB` multiview) | **`120.0 FPS / 0.1% reproj`** (`1728²` `1-Pass Fuse Crisp` + Hardware FDM, `5.80 ms` GPU, `3.27 W` GPU) & **`90.0 FPS / 0.0% reproj`** (`1728² → 3024²` In-Layer `Crisp`, `8.62 ms` GPU) |
 | `658920` | ***Half-Life 2: VR Mod*** | Proton 11.0 (`ARM64` + FEX) / Source `i386` | D3D9 $\to$ `dxvk_d3d9` $\to$ `IVRCompositor_029` Vulkan | **`90.0 FPS / 0.0% reproj`** (`1536² → 2880²/3024²` Zero-Copy `SGSR 1` + Boost `Perf`, `5.94 ms` GPU), **`80 Hz` Balanced** (`1600² → 2880²` `SGSR 2` + `2×2` VRS shoreline refraction + `350u` grass), & **`72 Hz` Quality** (`1728² → 2880²`, full `1200u` grass + planar water) |
 | `885000` | ***Synth Riders*** | Lepton Android (`arm64`) / Unity | `XR_KHR_opengl_es_enable` (`Zink`, `SRGB8_ALPHA8`) | **`120.1 FPS / 0 drops`** (`1920² → 3024²` Direct GLES `SGSR 1`) & **`90.1 FPS`** (`-2.54 W` / `-14%` headset power vs stock) |
-| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`120 FPS / 0 drops`** (`1920² → 3024² @ 120 Hz`, `0.46 ms` `xrEndFrame`; `2160²` `1-Pass Fuse` + `Scene VRS 2×2` **`0.0% reproj`**, `-18.6%` GPU W) |
+| `620980` | ***Beat Saber*** | Proton 11.0 (`ARM64` + FEX) / Unity 6 `x86_64` | D3D11 $\to$ DXVK $\to$ Host `XR_KHR_vulkan_enable2` | **`144.0 FPS` Perf** (`1728²` `1-Pass Crisp` + `4×4` VRS + `Boost Perf`, `1.95 ms` GPU busy / `2.18 W`), **`120 Hz` Balanced** (`1920²` `1-Pass Crisp` + `2× MSAA` + `Boost Bal`), & **`90 Hz` Quality** (`2160² → 3024²` 2-Pass `Crisp` + `2× MSAA` + `Boost Bal`, `1.44 ms` layer GPU) |
 | `846470` | ***Moss*** | Lepton Android (`arm64`) / Unreal Engine 4 | `VulkanRHI` + `XR_KHR_vulkan_enable` | **`90 FPS / 0 drops`** (`1920²/2160² → 3024² @ 90 Hz` vs `2160²` stock) |
 | `1003590` | ***Tetris Effect: Connected*** | Proton 11.0 (`ARM64` + FEX) / Unreal Engine 4.26 | Hybrid D3D11 $\to$ DXVK (`IVRCompositor_029` VR & SteamVR Theater) | **Theater `Balanced`:** `720p` + `SGSR 1` + `2×2` VRS @ **`90.0 FPS`** (`6.9–10.4 ms` GPU) · **VR `Balanced`:** `1440² → 2880² @ 80 Hz` Zero-Copy `SGSR 1` + `Scene VRS 4×4` |
 
@@ -75,16 +75,17 @@ Stock *Pistol Whip* on Steam Frame caps at `90 Hz`. Clearing `preferredRefreshRa
 
 On Proton/Host OpenVR and Host OpenXR titles—where Valve's Lepton-only `Hardware FDM` layer is inert—**`Scene VRS`** (`Off` / `2×2 Bal` / `4×4 Perf`) injects Adreno 750 `8×8` `VK_KHR_fragment_shading_rate` maps directly into depth-backed 3D stereo eye passes (supporting separate per-eye passes, `2×W × H` Unreal Side-by-Side atlases with `r.ScreenPercentage` scaling, `VK_KHR_multiview` `0x3`, and Unity/DXVK D3D11 Single-Pass Instanced `layerCount=2` stereo arrays, with automatic `2×2` capping on `2×`/`4×` MSAA and fail-closed `app_owned_vrs` passthrough on titles like *Half-Life 2: VR Mod* whose `mobile.cfg` already enables native `hlvr_enable_foveated_rendering 1`).
 
-#### 1. High-Res `120 Hz` Ultra Clarity — *Beat Saber* (`620980`, Host OpenXR Unity `4× MSAA`)
+#### 1. *Beat Saber* (`620980`, Host OpenXR Unity 6 — `144 Hz` Perf, `120 Hz` Bal, & `90 Hz` Qual)
 
-Stepping `render_px` up to **`2160²`** (`2592²` internal `4× MSAA` per eye = `13.44 MP` stereo at `120 Hz`, `+56%` pixel density over `1728²`) exceeds the `120 Hz` VSync deadline without Scene VRS (`32.47%` reprojection), while **`Scene VRS 2×2 Bal`** locks **`0.00%` reprojection** and cuts GPU power by **`-18.6%`**:
+With full 3-image OpenXR swapchain-ring tracking (`submitRingImgs[8]`, keeping `vrs_y_flip=false` and `4×4` VRS on `1×` direct-to-swapchain passes while flipping `Y` and capping to `2×2` on offscreen `2×/4× MSAA` Unity `RenderTexture`s), Beat Saber `Boost` (`settings.ini` `mirror=off` + `1.0×` menu/VR scale + `--customSettings`), and Unity 6 Burst `Job.Worker 0..3` `CPU 2–6` + `CPU 0–1` Proton helper isolation (cutting `Job.Worker` runqueue wait **`7×–30×`**):
 
-| Configuration | Internal Stereo Target | Refresh | Real App FPS | Reprojection | `app_gpu` / True Busy | P95 Frame | GPU Power | Total `VPH` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `2160²` `1-Pass Fuse Crisp`, `Scene VRS Off` | `2 × 2592²` (`4× MSAA`) | `120 Hz` | `120.8 FPS` | `32.47%` | `5.99 ms` / `3.91 ms` | `8.49 ms` | `3.11 W` | `18.28 W` |
-| **`2160²` `1-Pass Fuse Crisp` + `Scene VRS 2×2 Bal`** | **`2 × 2592²` (`4× MSAA`)** | **`120 Hz`** | **`120.8 FPS`** | **`0.00%`** | **`4.33 ms` / `3.22 ms`** | **`5.34 ms`** | **`2.53 W` (`-18.6%`)** | **`16.86 W` (`-1.42 W`)** |
-| `2496²` `1-Pass Fuse Crisp`, `Scene VRS Off` | `2 × 2996²` (`4× MSAA`) | `120 Hz` | `120.9 FPS` | `100.0%` | `8.05 ms` / `4.96 ms` | `8.86 ms` | `3.74 W` | `19.02 W` |
-| `2496²` `1-Pass Fuse Crisp` + `Scene VRS 2×2` | `2 × 2996²` (`4× MSAA`) | `120 Hz` | `120.9 FPS` | `90.13%` | `7.89 ms` / `4.12 ms` | `8.74 ms` | `3.01 W` (`-19.5%`) | `17.95 W` (`-1.07 W`) |
+| Curated / Test Profile | Internal Stereo Target | Refresh | Real App FPS | Reprojection | `app_gpu` / True Busy | GPU Power | Total `VPH` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Performance (`bs_perf`: `1728²` `1-Pass Crisp` + `4×4` VRS + `Boost Perf` `MSAA Off`)** | **`2 × 1728²` (`1×`)** | **`144 Hz`** | **`143.95–144.25 FPS`** | **`0.0%` *(menu)* / locked w/ `Job.Worker` `CPU 2–6`** | **`4.55 ms` / `1.95 ms`** | **`2.18 W`** | **`16.52 W`** |
+| **Balanced (`bs_bal`: `1920²` `1-Pass Crisp` + `2× MSAA` + `Boost Bal`)** | **`2 × 1920²` (`2× MSAA`, `2×2` VRS)** | **`120 Hz`** | **`119.97 FPS`** | **`0.00%`** | **`~3.1 ms` busy** | **`~2.4 W`** | **`~16.6 W`** |
+| **Quality (`bs_qual`: `2160² → 3024²` 2-Pass `Crisp` + `2× MSAA` + `Boost Bal`)** | **`2 × 2160² → 3024²` (`2× MSAA`, `2×2` VRS)** | **`90 Hz`** | **`89.0–90.0 FPS`** | **`0.00%`** | **`1.44 ms` layer GPU** | **`~2.6 W`** | **`~16.4 W`** |
+| `2160²` `1-Pass Fuse Crisp`, `Scene VRS Off` *(4× MSAA stress)* | `2 × 2592²` (`4× MSAA`) | `120 Hz` | `120.8 FPS` | `32.47%` | `5.99 ms` / `3.91 ms` | `3.11 W` | `18.28 W` |
+| **`2160²` `1-Pass Fuse Crisp` + `Scene VRS 2×2 Bal`** *(4× MSAA stress)* | **`2 × 2592²` (`4× MSAA`)** | **`120 Hz`** | **`120.8 FPS`** | **`0.00%`** | **`4.33 ms` / `3.22 ms`** | **`2.53 W` (`-18.6%`)** | **`16.86 W` (`-1.42 W`)** |
 
 #### 2. Fragment-Heavy Unreal Engine SBS & Unity URP — *Kayak VR: Mirage* (`1683340`) & *BONELAB* (`1592190`)
 

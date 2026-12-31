@@ -4,13 +4,13 @@
 
 # Steam Frame Super Resolution Layer (SRL)
 
-Make **standalone / local VR games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
+Make **standalone VR and flat (SteamVR Theater) games** running directly on your **Valve Steam Frame** look noticeably sharper while hitting higher frame rates, cooler temperatures, and lower battery draw—all controlled from a native **Upscaler** button right inside your SteamVR dashboard.
 
 [**Video Demos**](https://www.youtube.com/playlist?list=PLaakXdEoGB7k) (*capture eats a bit of performance*)
 
 > **🚧 Work in Progress — First POC Milestone:** This project is under active early development and has just reached its **very first proof-of-concept (POC) milestone**. Expect rapid iteration and breaking changes as we expand game support and polish the stack. **Contributions, game presets, bug reports, and ideas are very welcome!** Check out [**CONTRIBUTING.md**](./CONTRIBUTING.md) to get started (manual or AI-agent assisted).
 
-> **Standalone / On-Headset Games Only (Not PCVR Streaming):** SRL accelerates games executing **locally on the Steam Frame's onboard Snapdragon 8 Gen 3 / Adreno 750 hardware** (**Android / Lepton OpenXR**, **Proton / Linux OpenXR**, and **Proton OpenVR**). It does **not** hook into or modify PCVR / Steam Link video streaming from a desktop PC.
+> **Standalone / On-Headset Games Only (Not PCVR Streaming):** SRL accelerates both **VR and flat (SteamVR Theater) games** executing **locally on the Steam Frame's onboard Snapdragon 8 Gen 3 / Adreno 750 hardware** (**Android / Lepton OpenXR**, **Proton / Linux OpenXR**, **Proton OpenVR**, and **Proton / Linux Vulkan Theater**). It does **not** hook into or modify PCVR / Steam Link video streaming from a desktop PC.
 
 Every setting is isolated per game, with **100% safe, one-click restoration** back to stock settings whenever you toggle SRL off.
 
@@ -18,7 +18,7 @@ Every setting is isolated per game, with **100% safe, one-click restoration** ba
 
 ## Why Try SRL? (Real-World Tested Gains)
 
-Steam Frame's pancake lenses magnify the center of your view, stretching standard standalone game resolutions across the `2160×2160` per-eye panels. Instead of wasting onboard GPU power rendering millions of peripheral pixels you aren't looking at, **SRL** pairs **real-time `100 Hz` eye-tracked foveation** with **purpose-built VR upscalers** so your headset spends its budget right where your eyes focus.
+Steam Frame's pancake lenses magnify the center of your view, stretching standard standalone game resolutions across the `2160×2160` per-eye panels. Instead of wasting onboard GPU power rendering millions of peripheral pixels you aren't looking at, **SRL** pairs **real-time `100 Hz` eye-tracked foveation** with **purpose-built VR and Theater upscalers** so your headset spends its budget right where your eyes focus.
 
 ### Highlights from Tested Games
 
@@ -33,6 +33,8 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 * ***Synth Riders* & *Moss***
   * **Curated Preset (*Synth Riders* `120 Hz` Balanced):** Upscales `1920² → 3024²` with eye-tracked **Crisp** vector reconstruction (`ROI 384 px`) at a locked **`120 FPS`**.
   * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity across *Moss* at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
+* ***Flat Games in SteamVR Theater* (*Portal 2*, *Tetris Effect: Connected*, *LEGO Builder's Journey*, and more)**
+  * **Eye-Tracked Theater VRS + `1-Pass` Screen Upscaling:** Maps your live gaze onto the virtual Theater screen so 3D scene passes render crisp `1×1` pixels where you look and `2×2`/`4×4` in the periphery (preserving `1×1` 2D HUD & menus across DXVK D3D11, vkd3d-proton D3D12, and native Vulkan), while reconstructing `720p`–`1080p` windows inside SteamVR's `120 Hz` Theater pass (**`SGSR 1`** or **`Crisp`**) with per-game Window Resolution, FPS Limiter, and hybrid VR/Theater switching.
 
 *Want full frame-time, reprojection, and wattage tables? See [**Benchmarks & Tested Games**](./docs/BENCHMARKS.md).*
 
@@ -86,7 +88,7 @@ SF_VR_HUD_ARGS="--layer-build-dir $HOME/steamframe-super-resolution/build" \
 ### Using SRL in VR
 1. Put on your headset and open the **SteamVR Dashboard**.
 2. Select the **Upscaler** icon in the bottom bar.
-3. Pick an installed standalone game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
+3. Pick an installed VR or flat game on the left, toggle **Upscaler ON**, choose a **Curated Preset** (or adjust settings), and press **Launch**!
 4. Click **Settings** in the top bar to toggle **Start on boot**, **Unload App** (stops the background daemon without reverting game profiles), **Collect bug report data** (records up to 5 minutes of privacy-scrubbed logs & telemetry into `~/Downloads/srl-bugreport-*.zip`, auto-recovering across crashes and always resetting Off on boot), or check/install **GitHub Release Updates** (with optional **Auto-update** on startup).
 
 ### Clean Uninstall
@@ -94,20 +96,20 @@ Click **Uninstall SRL** in the Desktop Application Launcher, or run:
 ```sh
 ~/.local/share/sf-vr-hud/uninstall.sh
 ```
-The uninstaller automatically runs `sf_vr_hud --restore-all-stock` across every game—reverting Steam Launch Options, SteamVR overrides (`steamvr.vrsettings`), and any Source `.cfg` tweaks back to original stock before removing SRL.
+The uninstaller automatically runs `sf_vr_hud --restore-all-stock` across every game—reverting Steam Launch Options, SteamVR and Theater resolution overrides (`steamvr.vrsettings` / `localconfig.vdf`), and any Source `.cfg` tweaks back to original stock before removing SRL.
 
 ---
 
 ## Roadmap
 
-* **User-Savable Presets (3 Slots per Game):** Save, load, and clear up to 3 custom presets (`Slot 1`–`Slot 3`) on any VR game directly from the dashboard.
-* **Expanded Curated Game Library:** Hardware-tested curated presets for *SUPERHOT VR*, *Moss*, and more.
+* **User-Savable Presets (3 Slots per Game):** Save, load, and clear up to 3 custom presets (`Slot 1`–`Slot 3`) on any VR or flat game directly from the dashboard.
+* **Expanded Curated Game Library:** Hardware-tested curated presets for *SUPERHOT VR*, *Moss*, and more VR & Theater titles.
 
 ---
 
 ## Further Documentation
 
-* [**Contributing & Optimizing New Games (Human + AI Agent Guide)**](./CONTRIBUTING.md) — Helper scripts, repository Agent Skills, and PR workflow for adding new VR titles.
+* [**Contributing & Optimizing New Games (Human + AI Agent Guide)**](./CONTRIBUTING.md) — Helper scripts, repository Agent Skills, and PR workflow for adding new VR and Theater titles.
 * [**Benchmarks & Tested Game Matrix**](./docs/BENCHMARKS.md) — Detailed FPS, GPU frame times, reprojection rates, and hardware power-rail measurements.
 * [**Architecture & Developer Guide**](./docs/ARCHITECTURE.md) — OpenXR/OpenVR/Vulkan layer design, shader math, eye-tracking plumbing, CLI flags, and test suites.
 * [**Archived Prototypes & NPU Experiments**](./drafts/prototypes/README.md) — Early Snapdragon Hexagon v75 CDSP / QuickSRNet / `VRS2` NPU research and retired shader experiments.

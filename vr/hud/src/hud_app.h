@@ -281,8 +281,10 @@ private:
     std::vector<GameInfo> games_;
     bool discovering_ = false;
     bool discoveredOnce_ = false;
+    void observeBeatSaberSceneTransition(uint32_t active);
     uint32_t selected_ = 0;
     uint32_t activeAppId_ = 0;
+    bool beatSaberSceneActive_ = false;
     std::string pendingBsExitBackup_;
     uint32_t lastAutoSelected_ = 0;
     uint32_t lastNotedFlatAppId_ = 0;

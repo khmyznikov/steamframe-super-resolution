@@ -533,9 +533,13 @@ static void initOxrSharedGazeEnv() {
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
 }
 
-static void publishOxrSwapchainRingOnlyLocked(const uint64_t ring[kSfVrSharedGazeRingSlots]) {
+static void publishOxrSwapchainRingOnlyLocked(const SessionData* sd, const uint64_t ring[kSfVrSharedGazeRingSlots]) {
     sfBeginVrSharedGazeWrite(gOxrSharedGaze);
     __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    if (sd) {
+        __atomic_store_n(&gOxrSharedGaze.submitImg[0], sd->lastSubmitImg[0], __ATOMIC_RELAXED);
+        __atomic_store_n(&gOxrSharedGaze.submitImg[1], sd->lastSubmitImg[1], __ATOMIC_RELAXED);
+    }
     for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
         __atomic_store_n(&gOxrSharedGaze.submitRingImgs[i], ring[i], __ATOMIC_RELAXED);
     }
@@ -566,7 +570,7 @@ static void rebuildSessionSwapchainRingLocked(XrSession session, SessionData* sd
         }
     }
     memcpy(sd->submitRingImgs, ring, sizeof(ring));
-    publishOxrSwapchainRingOnlyLocked(ring);
+    publishOxrSwapchainRingOnlyLocked(sd, ring);
 }
 
 // Updates ONLY recommended per-eye render dimensions (`eyeRenderW/H`) when changed (already holding `SpinGuard`),
@@ -3521,6 +3525,12 @@ static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
         *scPtr = SwapchainData{};
         SessionData* sPtr = findSession(sc.session);
         if (sPtr) {
+            for (uint32_t k = 0u; k < sc.imgCount; ++k) {
+                uint64_t dh = reinterpret_cast<uint64_t>(sc.lowImages[k]);
+                if (dh == 0ULL) continue;
+                if (sPtr->lastSubmitImg[0] == dh) sPtr->lastSubmitImg[0] = 0ULL;
+                if (sPtr->lastSubmitImg[1] == dh) sPtr->lastSubmitImg[1] = 0ULL;
+            }
 #ifndef SF_ANDROID_BIONIC
             rebuildSessionSwapchainRingLocked(sc.session, sPtr);
 #endif

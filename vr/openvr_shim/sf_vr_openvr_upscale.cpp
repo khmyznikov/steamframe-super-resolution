@@ -3068,6 +3068,13 @@ static int hook_CompositorSubmit(
                            (gSt.lastAppSubmitImg[eEye] != vd->m_nImage) ||
                            (gSt.lastSubmitIsSbs != isSbsThisSubmit) ||
                            (gSt.inW != eyeInW) || (gSt.inH != eyeInH);
+        if ((gSt.inW != 0u && gSt.inW != eyeInW) || (gSt.inH != 0u && gSt.inH != eyeInH)) {
+            for (uint32_t ri = 0u; ri < kSfVrSharedGazeRingSlots; ++ri) gSt.submitRingImgs[ri] = 0ULL;
+            gSt.submitRingCursor = 0u;
+            gSt.lastAppSubmitImg[0] = 0ULL;
+            gSt.lastAppSubmitImg[1] = 0ULL;
+            metaChanged = true;
+        }
         gSt.lastEyeUFlip[eEye] = uFlipped;
         gSt.lastEyeVFlip[eEye] = vFlipped;
         gSt.lastAppSubmitImg[eEye] = vd->m_nImage;

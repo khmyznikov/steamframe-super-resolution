@@ -133,6 +133,10 @@ int beatSaberMsaaFromLive(const LiveConfig& live) {
     return (m == 2 || m == 4 || m == 8) ? m : 1;
 }
 
+std::string bsPendingExitRestorePath(const HudPaths& paths) {
+    return joinPath(paths.sharedHost(), "bs_exit_restore_620980.ini");
+}
+
 bool applyTitleBoostPreset(const HudPaths& paths, uint32_t appid, const std::string& installDir,
                            GameBoostPreset preset, std::string* err) {
     if (appid == kBeatSaberAppId) {
@@ -304,19 +308,21 @@ bool HudApp::requireUpscalerEnabled() {
 }
 
 void HudApp::refreshGames() {
-    if (discovering_) return;
+    if (discovering_ || enableBusy_) return;
     discovering_ = true;
     HudPaths paths = paths_;
-    ProfilesDb dbCopy = db_;
     LaunchOptionsClient* lo = lo_;
     uint32_t curActive = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : activeAppId_;
-    post([this, paths, dbCopy, lo, curActive] {
+    observeBeatSaberSceneTransition(curActive);
+    post([this, paths, lo, curActive] {
         struct MigratedLo {
             uint32_t appid = 0;
             std::string prevOpts;
             std::string newOpts;
         };
-        std::vector<GameInfo> found = discoverGames(paths, dbCopy);
+        ProfilesDb freshDb(paths.profilesJson());
+        freshDb.load();
+        std::vector<GameInfo> found = discoverGames(paths, freshDb);
         std::vector<std::pair<uint32_t, bool>> hybridUpdates;
         std::vector<MigratedLo> migratedUpdates;
         std::string cefErr;
@@ -358,7 +364,7 @@ void HudApp::refreshGames() {
                             g.runtime = GameRuntime::FlatTheater;
                             g.nativeVrRuntime = GameRuntime::FlatTheater;
                             g.supportsHybridFlat = false;
-                            g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
+                            g.cpuAffinity = freshDb.cpuAffinity(g.appid, false);
                         } else {
                             if (g.dualXrAndOvr) {
                                 if (vrType == 16) g.nativeVrRuntime = GameRuntime::HostProton;
@@ -367,7 +373,7 @@ void HudApp::refreshGames() {
                             if (g.nativeVrRuntime != GameRuntime::FlatTheater &&
                                 g.nativeVrRuntime != GameRuntime::LeptonAndroid) {
                                 g.supportsHybridFlat = hasFlatOpt;
-                                if (dbCopy.supportsHybrid(g.appid) != hasFlatOpt) {
+                                if (freshDb.supportsHybrid(g.appid) != hasFlatOpt) {
                                     hybridUpdates.emplace_back(g.appid, hasFlatOpt);
                                 }
                                 bool activeFlat = g.launchOptions.find("SF_VR_ENABLE_FLAT_VRS=1") != std::string::npos;
@@ -377,9 +383,9 @@ void HudApp::refreshGames() {
                                     g.runtime = GameRuntime::FlatTheater;
                                 } else if (activeVr || !hasFlatOpt) {
                                     g.runtime = g.nativeVrRuntime;
-                                } else if (dbCopy.preferredTargetMode(g.appid) == "flat") {
+                                } else if (freshDb.preferredTargetMode(g.appid) == "flat") {
                                     g.runtime = GameRuntime::FlatTheater;
-                                    g.cpuAffinity = dbCopy.cpuAffinity(g.appid, false);
+                                    g.cpuAffinity = freshDb.cpuAffinity(g.appid, false);
                                 } else {
                                     g.runtime = g.nativeVrRuntime;
                                 }
@@ -396,6 +402,7 @@ void HudApp::refreshGames() {
                 for (GameInfo& g : found) {
                     if (!g.launchOptionsKnown || !g.enabled) continue;
                     if (g.appid == kBeatSaberAppId && !usesFlatTheaterBroker(g.runtime) &&
+                        !freshDb.hasGameBoost(kBeatSaberAppId) &&
                         g.boostPreset == GameBoostPreset::Off &&
                         g.launchOptions.find("--customSettings") != std::string::npos) {
                         GameBoostPreset onDisk = detectBeatSaberBoostPresetOnDisk(paths.steamRoot, g.installDir);
@@ -418,7 +425,10 @@ void HudApp::refreshGames() {
                                          g.launchOptions.find("FEX_PROFILESTATS=") == std::string::npos;
                     const bool needBsCustom = (g.appid == kBeatSaberAppId) && g.gameBoost && (isHostOxr || isHostOvr) &&
                                               g.launchOptions.find("--customSettings") == std::string::npos;
-                    if (!needRpo && !needFdm && !needEng && !needFex && !needBsCustom) continue;
+                    const bool needDropBsCustom = (g.appid == kBeatSaberAppId) && !g.gameBoost &&
+                                                  freshDb.hasGameBoost(kBeatSaberAppId) &&
+                                                  g.launchOptions.find("--customSettings") != std::string::npos;
+                    if (!needRpo && !needFdm && !needEng && !needFex && !needBsCustom && !needDropBsCustom) continue;
 
                     std::string freshCur, migErr;
                     if (!lo->get(g.appid, freshCur, migErr) || freshCur != g.launchOptions) continue;
@@ -468,6 +478,10 @@ void HudApp::refreshGames() {
                     if (needBsCustom && migrated.find("%command%") != std::string::npos) {
                         migrated += " --customSettings";
                     }
+                    if (needDropBsCustom) {
+                        size_t pos = migrated.find(" --customSettings");
+                        if (pos != std::string::npos) migrated.erase(pos, 17);
+                    }
                     std::string verified;
                     if (migrated != freshCur && lo->set(g.appid, migrated, verified, migErr) &&
                         (verified == migrated || verified.empty())) {
@@ -488,11 +502,18 @@ void HudApp::refreshGames() {
             }
             sortLibraryGames(found);
             if (curActive != kBeatSaberAppId) {
+                std::string pendPath = bsPendingExitRestorePath(paths);
+                std::string pendText;
+                const bool havePend = isFile(pendPath) && readFile(pendPath, pendText) && !pendText.empty();
                 for (const GameInfo& g : found) {
                     if (g.appid != kBeatSaberAppId || usesFlatTheaterBroker(g.runtime)) continue;
-                    if (g.enabled) {
+                    if (g.enabled && g.gameBoost) {
+                        if (havePend) unlink(pendPath.c_str());
                         applyBeatSaberBoostPreset(paths.steamRoot, g.installDir, g.boostPreset, nullptr);
-                    } else if (g.launchOptionsKnown) {
+                    } else if (havePend) {
+                        restoreBeatSaberFromBackupText(paths.steamRoot, g.installDir, pendText);
+                        unlink(pendPath.c_str());
+                    } else if (g.launchOptionsKnown && !g.enabled) {
                         applyBeatSaberBoostPreset(paths.steamRoot, g.installDir, GameBoostPreset::Off, nullptr);
                     }
                 }
@@ -500,10 +521,14 @@ void HudApp::refreshGames() {
         }
         const bool hadLoClient = (lo != nullptr);
         postResult([this, found, cefErr, hadLoClient, hybridUpdates, migratedUpdates] {
+            if (enableBusy_) {
+                discovering_ = false;
+                return;
+            }
+            db_.load();
             bool dbMutated = false;
             for (const GameInfo& g : found) {
-                if (g.appid == kBeatSaberAppId && g.gameBoost &&
-                    db_.gameBoostPreset(kBeatSaberAppId, GameBoostPreset::Off) != g.boostPreset) {
+                if (g.appid == kBeatSaberAppId && g.gameBoost && !db_.hasGameBoost(kBeatSaberAppId)) {
                     db_.setGameBoostPreset(kBeatSaberAppId, g.boostPreset);
                     dbMutated = true;
                 }
@@ -1629,6 +1654,9 @@ void HudApp::setEnabled(bool enable) {
                     }
                     syncValveSharpeningForApp(db, appid, live);
                     if (supportsBoost) {
+                        if (appid == kBeatSaberAppId && boostPreset != GameBoostPreset::Off) {
+                            unlink(bsPendingExitRestorePath(paths).c_str());
+                        }
                         applyTitleBoostPreset(paths, appid, installDir, boostPreset, nullptr);
                         db.setGameBoostPreset(appid, boostPreset);
                     }
@@ -1676,6 +1704,9 @@ void HudApp::setEnabled(bool enable) {
                 if (!isFlat) {
                     if (appid == kBeatSaberAppId && vr && vr->connected() && vr->activeSceneAppId() == appid) {
                         exitBsBackup = captureBeatSaberBackupText(paths.steamRoot, installDir);
+                        if (!exitBsBackup.empty()) {
+                            writeFileAtomic(bsPendingExitRestorePath(paths), exitBsBackup, 0644, nullptr);
+                        }
                     }
                     if (supportsBoost || appid == kBeatSaberAppId || !findSourceBoostCfgDir(installDir).empty()) {
                         applyTitleBoostPreset(paths, appid, installDir, GameBoostPreset::Off, nullptr);
@@ -1694,7 +1725,11 @@ void HudApp::setEnabled(bool enable) {
         postResult([this, ok, setResOk, live, flatCfg, targetPx, err, verified, exitBsBackup, boostPreset, gameBoost, appid, enable, isFlat, hadActiveFlat] {
             enableBusy_ = false;
             if (ok && appid == kBeatSaberAppId) {
-                pendingBsExitBackup_ = enable ? std::string() : exitBsBackup;
+                if (enable && gameBoost) {
+                    pendingBsExitBackup_.clear();
+                } else if (!exitBsBackup.empty()) {
+                    pendingBsExitBackup_ = exitBsBackup;
+                }
             }
             db_.load();
             if (!ok) {
@@ -1953,6 +1988,7 @@ bool HudApp::tickPerfOverlay(double nowMs, bool force) {
 
     hw_ = readHwTelemetry(paths_.sysfsRoot);
     uint32_t active = (vr_ && vr_->connected()) ? vr_->activeSceneAppId() : 0u;
+    observeBeatSaberSceneTransition(active);
     activeAppId_ = active;
     layerTelem_ = readLayerTelemetry(paths_, active ? active : selected_);
 
@@ -2036,8 +2072,15 @@ void HudApp::setGameBoostPreset(GameBoostPreset preset) {
     SteamVrBridge* vr = vr_;
     post([this, paths, appid, installDir, runtime, engProf, layerEnabled, cpuAffinity, fdm, liveSnap, preset, enable, lo, vr] {
         std::string err, verified, exitBsBackup;
-        if (!enable && appid == kBeatSaberAppId && vr && vr->connected() && vr->activeSceneAppId() == appid) {
-            exitBsBackup = captureBeatSaberBackupText(paths.steamRoot, installDir);
+        if (appid == kBeatSaberAppId) {
+            if (enable) {
+                unlink(bsPendingExitRestorePath(paths).c_str());
+            } else if (vr && vr->connected() && vr->activeSceneAppId() == appid) {
+                exitBsBackup = captureBeatSaberBackupText(paths.steamRoot, installDir);
+                if (!exitBsBackup.empty()) {
+                    writeFileAtomic(bsPendingExitRestorePath(paths), exitBsBackup, 0644, nullptr);
+                }
+            }
         }
         bool ok = applyTitleBoostPreset(paths, appid, installDir, preset, &err);
         bool updatedLo = false;
@@ -2062,7 +2105,11 @@ void HudApp::setGameBoostPreset(GameBoostPreset preset) {
         postResult([this, appid, preset, enable, ok, err, updatedLo, verified, exitBsBackup] {
             enableBusy_ = false;
             if (ok && appid == kBeatSaberAppId) {
-                pendingBsExitBackup_ = enable ? std::string() : exitBsBackup;
+                if (enable) {
+                    pendingBsExitBackup_.clear();
+                } else if (!exitBsBackup.empty()) {
+                    pendingBsExitBackup_ = exitBsBackup;
+                }
             }
             db_.load();
             if (!ok) {
@@ -2404,29 +2451,45 @@ void HudApp::refreshGazeBroker(double nowMs) {
     writeTrustedGazeBrokerPacket(paths_, gazeBrokerSeq_, obs);
 }
 
+void HudApp::observeBeatSaberSceneTransition(uint32_t active) {
+    const bool nowBs = (active == kBeatSaberAppId);
+    if (nowBs) {
+        beatSaberSceneActive_ = true;
+        return;
+    }
+    if (!beatSaberSceneActive_) return;
+    beatSaberSceneActive_ = false;
+
+    const GameInfo* bs = findGame(kBeatSaberAppId);
+    std::string bsInstall = bs ? bs->installDir : std::string();
+    bool bsEnabled = bs ? (bs->enabled && !usesFlatTheaterBroker(bs->runtime)) : false;
+    GameBoostPreset bsBoost = (bs && bsEnabled) ? bs->boostPreset : GameBoostPreset::Off;
+    std::string exitBackup = pendingBsExitBackup_;
+    pendingBsExitBackup_.clear();
+    HudPaths paths = paths_;
+    post([paths, bsInstall, bsEnabled, bsBoost, exitBackup] {
+        usleep(600000);  // allow Beat Saber OnApplicationQuit settings.ini flush to settle
+        std::string pendPath = bsPendingExitRestorePath(paths);
+        std::string effBackup = exitBackup;
+        if (effBackup.empty() && isFile(pendPath)) {
+            readFile(pendPath, effBackup);
+        }
+        if (bsEnabled && bsBoost != GameBoostPreset::Off) {
+            unlink(pendPath.c_str());
+            applyBeatSaberBoostPreset(paths.steamRoot, bsInstall, bsBoost, nullptr);
+        } else if (!effBackup.empty()) {
+            restoreBeatSaberFromBackupText(paths.steamRoot, bsInstall, effBackup);
+            unlink(pendPath.c_str());
+        }
+    });
+}
+
 void HudApp::onSceneChanged(double nowMs) {
     nowMs_ = nowMs;
     if (!vr_ || !vr_->connected()) return;
-    uint32_t prevActive = activeAppId_;
     uint32_t active = vr_->activeSceneAppId();
+    observeBeatSaberSceneTransition(active);
     activeAppId_ = active;
-    if (prevActive == kBeatSaberAppId && active != kBeatSaberAppId) {
-        const GameInfo* bs = findGame(kBeatSaberAppId);
-        std::string bsInstall = bs ? bs->installDir : std::string();
-        bool bsEnabled = bs ? (bs->enabled && !usesFlatTheaterBroker(bs->runtime)) : false;
-        GameBoostPreset bsBoost = (bs && bsEnabled) ? bs->boostPreset : GameBoostPreset::Off;
-        std::string exitBackup = pendingBsExitBackup_;
-        pendingBsExitBackup_.clear();
-        HudPaths paths = paths_;
-        post([paths, bsInstall, bsEnabled, bsBoost, exitBackup] {
-            usleep(600000);  // allow Beat Saber OnApplicationQuit settings.ini flush to settle
-            if (bsEnabled && bsBoost != GameBoostPreset::Off) {
-                applyBeatSaberBoostPreset(paths.steamRoot, bsInstall, bsBoost, nullptr);
-            } else if (!exitBackup.empty()) {
-                restoreBeatSaberFromBackupText(paths.steamRoot, bsInstall, exitBackup);
-            }
-        });
-    }
     refreshCompositorLease(nowMs, true);
     if (!active) {
         affinityTrackAppId_ = 0;
@@ -4555,6 +4618,13 @@ bool restoreAllAppsToStock(const HudPaths& paths, SteamVrBridge* vr, LaunchOptio
         if (appid == kBeatSaberAppId) {
             std::string bsInstall = g ? g->installDir : std::string();
             bool hadBsLeftovers = !verifyBeatSaberSettingsStock(paths.steamRoot, bsInstall).empty();
+            std::string activeExitBackup;
+            if (vr && vr->connected() && vr->activeSceneAppId() == kBeatSaberAppId) {
+                activeExitBackup = captureBeatSaberBackupText(paths.steamRoot, bsInstall);
+                if (!activeExitBackup.empty()) {
+                    writeFileAtomic(bsPendingExitRestorePath(paths), activeExitBackup, 0644, nullptr);
+                }
+            }
             applyBeatSaberSettings(paths.steamRoot, bsInstall, false, nullptr);
             if (hadBsLeftovers) touched = true;
         }

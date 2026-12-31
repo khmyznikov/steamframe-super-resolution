@@ -1044,6 +1044,15 @@ static void upsertImageLocked(DeviceSlot& d, const ImageMeta& val) {
 static void eraseImageLocked(DeviceSlot& d, VkImage img) {
     uint64_t hk = handleKey64(img);
     if (hk == 0ULL || hk == kTombstoneU64) return;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (d.yFlippedBlitSrcImgs[i] == hk) d.yFlippedBlitSrcImgs[i] = 0ULL;
+    }
+    for (uint32_t e = 0u; e < kMaxSharedExtents; ++e) {
+        SharedExtentRate& se = d.sharedExtents[e];
+        if (!se.allocated) continue;
+        if (se.lastColorImg == img)   se.lastColorImg = VK_NULL_HANDLE;
+        if (se.lastResolveImg == img) se.lastResolveImg = VK_NULL_HANDLE;
+    }
     const uint32_t mask = kMaxImages - 1u;
     uint32_t idx = hashHandle64(hk, mask);
     for (uint32_t step = 0u; step < kMaxImages; ++step) {

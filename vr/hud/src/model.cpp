@@ -1174,7 +1174,7 @@ std::map<uint32_t, std::vector<int>> computeThreadAffinityPlan(uint32_t pid, boo
                             startsWith(tr.comm, "UnityGfx") ||
                             startsWith(tr.comm, "Job.Worker") ||
                             startsWith(tr.comm, "TaskGraph") ||
-                            startsWith(tr.comm, "Foreground Worker") ||
+                            startsWith(tr.comm, "Foreground Work") ||
                             tr.comm == "dxvk-cs" ||
                             tr.comm == "dxvk-submit" ||
                             tr.comm == "dxvk-queue" ||
@@ -1221,7 +1221,7 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             }
         }
 #if defined(__linux__) && defined(SYS_sched_setattr)
-        {
+        if (!enable) {
             struct SfSchedAttr {
                 uint32_t size;
                 uint32_t sched_policy;
@@ -1237,20 +1237,9 @@ bool applyProcessThreadAffinity(uint32_t pid, bool enable, const std::string& pr
             static_assert(sizeof(SfSchedAttr) == 56, "Linux sched_attr ABI");
             attr.size = sizeof(attr);
             attr.sched_flags = 0x08ull | 0x10ull | 0x20ull;  // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
-            if (enable) {
-                attr.sched_util_min = 960u;
-                (void)syscall(SYS_sched_setattr, static_cast<pid_t>(pid), &attr, 0u);
-                for (const auto& kv : plan) {
-                    if (kv.first != pid && kv.second.size() <= 3u) {
-                        // Primary RenderWorker (`fastPool` <= 3 cores): keep 3.15 GHz A720 cluster hot across frame waits
-                        (void)syscall(SYS_sched_setattr, static_cast<pid_t>(kv.first), &attr, 0u);
-                    }
-                }
-            } else {
-                attr.sched_util_min = 0u;
-                for (const auto& kv : plan) {
-                    (void)syscall(SYS_sched_setattr, static_cast<pid_t>(kv.first), &attr, 0u);
-                }
+            attr.sched_util_min = 0u;
+            for (const auto& kv : plan) {
+                (void)syscall(SYS_sched_setattr, static_cast<pid_t>(kv.first), &attr, 0u);
             }
         }
 #endif

@@ -1453,6 +1453,7 @@ static void testHudApp() {
         put(fproc + "/5000/task/5005/stat", mkStat(5005, "wine_dsound", 120, 20, 5));
         put(fproc + "/5000/task/5006/stat", mkStat(5006, "Job.Worker 0", 1800, 100, 5));
         put(fproc + "/5000/task/5007/stat", mkStat(5007, "UnityGfxDeviceW", 900, 50, 6));
+        put(fproc + "/5000/task/5008/stat", mkStat(5008, "Foreground Work", 700, 40, 5));  // 15-char Linux TASK_COMM_LEN truncation
         auto planOn = computeThreadAffinityPlan(5000, true, fproc);
         CHECK(planOn[5000] == std::vector<int>({7}));
         CHECK(planOn[5002] == std::vector<int>({2, 3}));        // RenderWorker on 3.15 GHz fastPool minus active softapCore(4)
@@ -1461,6 +1462,7 @@ static void testHudApp() {
         CHECK(planOn[5005] == std::vector<int>({5, 6}));
         CHECK(planOn[5006] == std::vector<int>({2, 3, 5, 6}));  // Unity Burst Job.Worker spans A720 renderPool!
         CHECK(planOn[5007] == std::vector<int>({2, 3, 5, 6}));  // Secondary UnityGfxDeviceW spans A720 renderPool!
+        CHECK(planOn[5008] == std::vector<int>({2, 3, 5, 6}));  // UE5 Foreground Work (15-char comm) spans A720 renderPool!
         auto planOff = computeThreadAffinityPlan(5000, false, fproc);
         CHECK_EQ(planOff[5000].size(), size_t(8));
 
@@ -3525,16 +3527,20 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(restoredIni.find("room.center.y=-0.05\r\n") != std::string::npos);
     CHECK(verifyAppStockState(p, 620980, stockRep));
 
-    // Also verify disabling WHILE Beat Saber is actively running survives Beat Saber's `OnApplicationQuit` overwrite:
+    // Verify disabling via TWO-step `Boost Off -> Enable upscale Off` WHILE Beat Saber is actively running,
+    // AND `tickPerfOverlay` polling `vr.active = 0` BEFORE `onSceneChanged`, still preserves the pending
+    // stock backup (`bs_exit_restore_620980.ini`) and restores `4 / 1.2 / 1.2 / low` after `OnApplicationQuit`:
     app.setEnabled(true);
     app.waitJobs();
     vr.active = 620980;
     vr.activePid = 4242;
     app.onSceneChanged(1000.0);
-    app.setEnabled(false);
+    app.setGameBoostPreset(GameBoostPreset::Off);  // Step 1: Boost Off unlinks `.srl_backup` & saves pending exit backup
+    app.waitJobs();
+    app.setEnabled(false);                         // Step 2: Enable upscale Off MUST NOT clobber pending exit backup with ""!
     app.waitJobs();
     CHECK(verifyAppStockState(p, 620980, stockRep));
-    // Simulate Beat Saber flushing its in-memory `(1, 1, 1, off)` on exit before SteamVR clears active scene
+    // Simulate Beat Saber flushing its in-memory `(1, 1, 1, off)` on exit, observed first by Perf HUD (`tickPerfOverlay`):
     put(iniPath,
         "version=3.1.0\r\n"
         "audio.volume=0.55\r\n"
@@ -3545,13 +3551,30 @@ static void testBeatSaberSettingsAdapter() {
         "room.center.y=-0.05\r\n");
     vr.active = 0;
     vr.activePid = 0;
-    app.onSceneChanged(2000.0);
+    app.tickPerfOverlay(2000.0, true);
+    app.onSceneChanged(2100.0);
     app.waitJobs();
     std::string postExitIni = slurp(iniPath);
     CHECK(postExitIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
     CHECK(postExitIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
     CHECK(postExitIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
     CHECK(postExitIni.find("quality.mirror=low\r\n") != std::string::npos);
+    CHECK(!fileExists(p.sharedHost() + "/bs_exit_restore_620980.ini"));
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+
+    // Verify `refreshGames()` NEVER silently turns Boost back ON if the user explicitly chose `Boost Off`
+    // and Steam CEF still had a leftover `--customSettings` from an earlier failed update:
+    app.setEnabled(true);
+    app.waitJobs();
+    app.setGameBoostPreset(GameBoostPreset::Off);
+    app.waitJobs();
+    lo.opts[620980] += " --customSettings";  // simulate stale CEF flag
+    app.refreshGames();
+    app.waitJobs();
+    CHECK(lo.opts[620980].find("--customSettings") == std::string::npos);
+    CHECK(!fileExists(iniPath + ".srl_backup"));
+    app.setEnabled(false);
+    app.waitJobs();
     CHECK(verifyAppStockState(p, 620980, stockRep));
 }
 

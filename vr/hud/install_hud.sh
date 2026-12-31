@@ -99,7 +99,47 @@ if [ "${1:-}" = "--uninstall" ]; then
     "$STEAM_ROOT/androidarm64/libXrApiLayer_SF_vr_upscale.so" \
     "$APP_DIR/start-srl.desktop" \
     "$APP_DIR/uninstall-srl.desktop"
+  BS_PEND_FILE="$STEAM_ROOT/logs/sf-vr-openxr/bs_exit_restore_620980.ini"
+  BS_PEND_TEXT=""
+  if [ -f "$BS_PEND_FILE" ]; then
+    BS_PEND_TEXT="$(cat "$BS_PEND_FILE" 2> /dev/null || true)"
+  fi
   rm -rf "$STEAM_ROOT/logs/sf-vr-openxr" "$PREFIX"
+  if [ -n "$BS_PEND_TEXT" ] && command -v python3 > /dev/null 2>&1; then
+    nohup python3 -c '
+import os, subprocess, sys, time
+steam_root, btxt = sys.argv[1], sys.argv[2]
+for _ in range(1800):
+    if subprocess.call(["pgrep", "-f", "Beat Saber.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+        break
+    time.sleep(1.0)
+time.sleep(1.0)
+ini = os.path.join(steam_root, "steamapps/compatdata/620980/pfx/drive_c/users/steamuser/AppData/LocalLow/Hyperbolic Magnetism/Beat Saber/settings.ini")
+if not os.path.isfile(ini): raise SystemExit(0)
+orig = {}
+for ln in btxt.splitlines():
+    if ln.startswith("present.") and "=" in ln:
+        k, v = ln[len("present."):].split("=", 1); orig[k] = (True, v)
+    elif ln.startswith("absent.") and "=" in ln:
+        k, _ = ln[len("absent."):].split("=", 1); orig[k] = (False, "")
+raw = open(ini, "rb").read().decode("utf-8", "surrogateescape")
+nl = "\r\n" if "\r\n" in raw else "\n"
+out, seen = [], set()
+for ln in raw.splitlines():
+    k = ln.split("=", 1)[0].strip() if "=" in ln else ""
+    if k in orig:
+        if k not in seen:
+            seen.add(k)
+            if orig[k][0]: out.append(f"{k}={orig[k][1]}")
+    else:
+        out.append(ln)
+for k, (pres, v) in orig.items():
+    if pres and k not in seen: out.append(f"{k}={v}")
+tmp = ini + ".srl_restore_tmp"
+open(tmp, "wb").write((nl.join(out) + nl).encode("utf-8", "surrogateescape"))
+os.replace(tmp, ini)
+' "$STEAM_ROOT" "$BS_PEND_TEXT" > /dev/null 2>&1 &
+  fi
   if have_systemd; then host_systemctl daemon-reload || true; fi
   refresh_desktop_menu
   echo "Uninstalled sf_vr_hud"

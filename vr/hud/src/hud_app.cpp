@@ -2462,21 +2462,31 @@ void HudApp::observeBeatSaberSceneTransition(uint32_t active) {
 
     const GameInfo* bs = findGame(kBeatSaberAppId);
     std::string bsInstall = bs ? bs->installDir : std::string();
-    bool bsEnabled = bs ? (bs->enabled && !usesFlatTheaterBroker(bs->runtime)) : false;
-    GameBoostPreset bsBoost = (bs && bsEnabled) ? bs->boostPreset : GameBoostPreset::Off;
     std::string exitBackup = pendingBsExitBackup_;
     pendingBsExitBackup_.clear();
     HudPaths paths = paths_;
-    post([paths, bsInstall, bsEnabled, bsBoost, exitBackup] {
+    post([paths, bsInstall, exitBackup] {
         usleep(600000);  // allow Beat Saber OnApplicationQuit settings.ini flush to settle
+        ProfilesDb exitDb(paths.profilesJson());
+        exitDb.load();
+        const bool diskEnabled = launchOptionsEnabled(exitDb.lastKnownLaunchOptions(kBeatSaberAppId));
+        const GameBoostPreset diskBoost = diskEnabled
+                                              ? exitDb.gameBoostPreset(kBeatSaberAppId, GameBoostPreset::Off)
+                                              : GameBoostPreset::Off;
         std::string pendPath = bsPendingExitRestorePath(paths);
         std::string effBackup = exitBackup;
         if (effBackup.empty() && isFile(pendPath)) {
             readFile(pendPath, effBackup);
         }
-        if (bsEnabled && bsBoost != GameBoostPreset::Off) {
+        if (diskEnabled && diskBoost != GameBoostPreset::Off) {
+            if (!effBackup.empty()) {
+                std::string iniPath = findBeatSaberSettingsIni(paths.steamRoot, bsInstall);
+                if (!iniPath.empty() && !isFile(iniPath + ".srl_backup")) {
+                    writeFileAtomic(iniPath + ".srl_backup", effBackup, 0644, nullptr);
+                }
+            }
             unlink(pendPath.c_str());
-            applyBeatSaberBoostPreset(paths.steamRoot, bsInstall, bsBoost, nullptr);
+            applyBeatSaberBoostPreset(paths.steamRoot, bsInstall, diskBoost, nullptr);
         } else if (!effBackup.empty()) {
             restoreBeatSaberFromBackupText(paths.steamRoot, bsInstall, effBackup);
             unlink(pendPath.c_str());

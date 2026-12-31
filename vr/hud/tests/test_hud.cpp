@@ -3562,8 +3562,42 @@ static void testBeatSaberSettingsAdapter() {
     CHECK(!fileExists(p.sharedHost() + "/bs_exit_restore_620980.ini"));
     CHECK(verifyAppStockState(p, 620980, stockRep));
 
+    // Verify external CLI `restoreAllAppsToStock` while `HudApp` STILL has Beat Saber cached as enabled
+    // and `vr.active == 620980` NEVER overwrites stock backup when Beat Saber subsequently exits:
+    app.setEnabled(true);
+    app.waitJobs();
+    vr.active = 620980;
+    vr.activePid = 4242;
+    app.onSceneChanged(3000.0);
+    std::string extRestoreRep;
+    CHECK(restoreAllAppsToStock(p, &vr, &lo, extRestoreRep));
+    CHECK(fileExists(p.sharedHost() + "/bs_exit_restore_620980.ini"));
+    // Simulate Beat Saber flushing SRL values on exit while `app`'s in-memory `games_` cache is still stale (`enabled=true`)!
+    put(iniPath,
+        "version=3.1.0\r\n"
+        "audio.volume=0.55\r\n"
+        "quality.anti_aliasing_level=1\r\n"
+        "quality.vr_resolution_scale=1\r\n"
+        "quality.menu_vr_resolution_scale_multiplier=1\r\n"
+        "quality.mirror=off\r\n"
+        "room.center.y=-0.05\r\n");
+    vr.active = 0;
+    vr.activePid = 0;
+    app.onSceneChanged(3500.0);
+    app.waitJobs();
+    std::string extPostExitIni = slurp(iniPath);
+    CHECK(extPostExitIni.find("quality.anti_aliasing_level=4\r\n") != std::string::npos);
+    CHECK(extPostExitIni.find("quality.vr_resolution_scale=1.2\r\n") != std::string::npos);
+    CHECK(extPostExitIni.find("quality.menu_vr_resolution_scale_multiplier=1.2\r\n") != std::string::npos);
+    CHECK(extPostExitIni.find("quality.mirror=low\r\n") != std::string::npos);
+    CHECK(!fileExists(iniPath + ".srl_backup"));
+    CHECK(!fileExists(p.sharedHost() + "/bs_exit_restore_620980.ini"));
+    CHECK(verifyAppStockState(p, 620980, stockRep));
+
     // Verify `refreshGames()` NEVER silently turns Boost back ON if the user explicitly chose `Boost Off`
     // and Steam CEF still had a leftover `--customSettings` from an earlier failed update:
+    app.refreshGames();
+    app.waitJobs();
     app.setEnabled(true);
     app.waitJobs();
     app.setGameBoostPreset(GameBoostPreset::Off);

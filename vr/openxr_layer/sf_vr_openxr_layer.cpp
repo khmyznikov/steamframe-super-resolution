@@ -416,6 +416,12 @@ struct SessionData {
     uint32_t                 lastOutW = 0;
     uint32_t                 lastOutH = 0;
     uint32_t                 lastArraySize = 1;
+    uint64_t                 lastSubmitImg[2] = {0ULL, 0ULL};
+    uint64_t                 submitRingImgs[kMaxScImages] = {};
+    uint32_t                 lastSubmitEyeW = 0;
+    uint32_t                 lastSubmitEyeH = 0;
+    bool                     lastSubmitIsSbs = false;
+    bool                     lastSubmitBottomUp = false;
 
     VkDeviceMemory           importedMem = VK_NULL_HANDLE;
     VkBuffer                 bufIn = VK_NULL_HANDLE;
@@ -514,9 +520,10 @@ static SwapchainData  gSwapchains[kMaxSwapchains];
 static SfVrLayerStats gStats = {};
 
 #ifndef SF_ANDROID_BIONIC
+static_assert(kMaxScImages == kSfVrSharedGazeRingSlots, "swapchain ring capacity must match shared gaze ring");
 static SfVrSharedGazeState gOxrSharedGaze = {
     kSfVrSharedGazeMagic, 0u, {0.5f, 0.5f}, {0.5f, 0.5f}, 0.30f,
-    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}
+    0u, 0u, kSfVrSharedGazeVersion, 0u, 0ull, 0u, 0u, 0u, {0ull, 0ull}, {}
 };
 
 __attribute__((constructor))
@@ -524,6 +531,46 @@ static void initOxrSharedGazeEnv() {
     char addrBuf[48] = {};
     sfFormatVrSharedGazeEnv(addrBuf, static_cast<int>(getpid()), &gOxrSharedGaze);
     setenv("SF_VR_GAZE_ADDR", addrBuf, 1);
+}
+
+static void publishOxrSwapchainRingOnlyLocked(const SessionData* sd, const uint64_t ring[kSfVrSharedGazeRingSlots]) {
+    sfBeginVrSharedGazeWrite(gOxrSharedGaze);
+    __atomic_store_n(&gOxrSharedGaze.version, kSfVrSharedGazeVersion, __ATOMIC_RELAXED);
+    if (sd) {
+        __atomic_store_n(&gOxrSharedGaze.submitImg[0], sd->lastSubmitImg[0], __ATOMIC_RELAXED);
+        __atomic_store_n(&gOxrSharedGaze.submitImg[1], sd->lastSubmitImg[1], __ATOMIC_RELAXED);
+    }
+    for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
+        __atomic_store_n(&gOxrSharedGaze.submitRingImgs[i], ring[i], __ATOMIC_RELAXED);
+    }
+    sfEndVrSharedGazeWrite(gOxrSharedGaze);
+}
+
+static void rebuildSessionSwapchainRingLocked(XrSession session, SessionData* sd) {
+    if (!sd) return;
+    uint64_t ring[kSfVrSharedGazeRingSlots] = {};
+    uint32_t n = 0u;
+    // Pass 1: stereo array (`arraySize >= 2`) or SBS (`lowW >= 1280`) scene color swapchains first
+    for (int pass = 0; pass < 2 && n < kSfVrSharedGazeRingSlots; ++pass) {
+        for (uint32_t i = 0u; i < kMaxSwapchains && n < kSfVrSharedGazeRingSlots; ++i) {
+            const SwapchainData& sc = gSwapchains[i];
+            if (!sc.used || sc.session != session || sc.imgCount == 0u) continue;
+            if (sc.lowW < 640u || sc.lowH < 640u) continue;
+            const bool primaryStereo = (sc.arraySize >= 2u) || (sc.lowW >= sc.lowH * 3u / 2u);
+            if ((pass == 0) != primaryStereo) continue;
+            for (uint32_t k = 0u; k < sc.imgCount && n < kSfVrSharedGazeRingSlots; ++k) {
+                uint64_t h = reinterpret_cast<uint64_t>(sc.lowImages[k]);
+                if (h == 0ULL) continue;
+                bool dup = false;
+                for (uint32_t j = 0u; j < n; ++j) {
+                    if (ring[j] == h) { dup = true; break; }
+                }
+                if (!dup) ring[n++] = h;
+            }
+        }
+    }
+    memcpy(sd->submitRingImgs, ring, sizeof(ring));
+    publishOxrSwapchainRingOnlyLocked(sd, ring);
 }
 
 // Updates ONLY recommended per-eye render dimensions (`eyeRenderW/H`) when changed (already holding `SpinGuard`),
@@ -548,14 +595,19 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     float uvY[2] = {0.5f, 0.5f};
     float radFrac = 0.28f;
     uint8_t etActive = 0u, etHw = 0u, flags = 0u;
+    uint64_t subImg[2] = {0ULL, 0ULL};
+    uint64_t ringImgs[kSfVrSharedGazeRingSlots] = {};
+    uint32_t rw = id.scaledRecW > 0u ? id.scaledRecW : id.origRecW;
+    uint32_t rh = id.scaledRecH > 0u ? id.scaledRecH : id.origRecH;
     if (sd) {
+        const bool bottomUp = sd->lastSubmitBottomUp;
         for (int e = 0; e < 2; ++e) {
             float nx = sd->gaze.gazeNdc[e][0];
             float ny = sd->gaze.gazeNdc[e][1];
             if (nx < -1.0f) nx = -1.0f; else if (nx > 1.0f) nx = 1.0f;
             if (ny < -1.0f) ny = -1.0f; else if (ny > 1.0f) ny = 1.0f;
             uvX[e] = 0.5f + 0.5f * nx;
-            uvY[e] = 0.5f - 0.5f * ny;
+            uvY[e] = bottomUp ? (0.5f + 0.5f * ny) : (0.5f - 0.5f * ny);
         }
         radFrac = (0.5f * static_cast<float>((sd->foveatedRoiLowPx / 4) * 4) * 1.25f) / 1536.0f
                   + ((sd->eyeTrackMode == 1) ? (0.5f * sd->gazeProtectTanBonus) : 0.0f);
@@ -563,12 +615,19 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
         if (radFrac > 0.75f) radFrac = 0.75f;
         etActive = sd->gaze.active ? 1u : 0u;
         etHw = sd->gaze.hwValid ? 1u : 0u;
-        if (sd->gazeForceNeutral) flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
+        if (sd->gazeForceNeutral)   flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
+        if (sd->lastSubmitIsSbs)    flags |= SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS;
+        if (sd->lastSubmitBottomUp) flags |= SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP;
+        subImg[0] = sd->lastSubmitImg[0];
+        subImg[1] = sd->lastSubmitImg[1];
+        memcpy(ringImgs, sd->submitRingImgs, sizeof(ringImgs));
+        if (sd->lastSubmitEyeW > 0u && sd->lastSubmitEyeH > 0u) {
+            rw = sd->lastSubmitEyeW;
+            rh = sd->lastSubmitEyeH;
+        }
     } else {
         flags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
     }
-    uint32_t rw = id.scaledRecW > 0u ? id.scaledRecW : id.origRecW;
-    uint32_t rh = id.scaledRecH > 0u ? id.scaledRecH : id.origRecH;
     uint16_t ew16 = (rw > 65535u) ? 65535u : static_cast<uint16_t>(rw);
     uint16_t eh16 = (rh > 65535u) ? 65535u : static_cast<uint16_t>(rh);
     uint64_t tsNs = nowMonoNs();
@@ -587,6 +646,11 @@ static void publishOxrSharedGazeLocked(const InstanceData& id, const SessionData
     __atomic_store_n(&gOxrSharedGaze.eyeRenderW, ew16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.eyeRenderH, eh16, __ATOMIC_RELAXED);
     __atomic_store_n(&gOxrSharedGaze.frameIndex, frameIdx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.submitImg[0], subImg[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&gOxrSharedGaze.submitImg[1], subImg[1], __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
+        __atomic_store_n(&gOxrSharedGaze.submitRingImgs[i], ringImgs[i], __ATOMIC_RELAXED);
+    }
     sfEndVrSharedGazeWrite(gOxrSharedGaze);
 }
 
@@ -2159,6 +2223,8 @@ static void recordOneEyeVulkanDirect(
                     (hasSubrect ? kSfGfxFlagSubrect : 0) |
                     (sd.fxaaOn ? kSfGfxFlagFxaa : 0) |
                     (eyeTrackActive ? kSfGfxFlagEyeTracked : 0);
+    const float tanY0 = sd.lastSubmitBottomUp ? tD : tU;
+    const float tanY1 = sd.lastSubmitBottomUp ? tU : tD;
     PushUpscaleGfx pc = {
         static_cast<int32_t>(sc.lowW), static_cast<int32_t>(sc.lowH),
         dstRect.extent.width, dstRect.extent.height,
@@ -2167,7 +2233,7 @@ static void recordOneEyeVulkanDirect(
         hasSubrect ? eyeInW           : dstRect.extent.width,
         hasSubrect ? eyeInH           : dstRect.extent.height,
         gazeTanX, gazeTanY, dstOffPacked, flags,
-        tL, tR, tU, tD,
+        tL, tR, tanY0, tanY1,
         R_eye_to_head[0], R_eye_to_head[1], R_eye_to_head[2],
         R_eye_to_head[3], R_eye_to_head[4], R_eye_to_head[5],
         R_eye_to_head[6], R_eye_to_head[7], R_eye_to_head[8],
@@ -2186,7 +2252,7 @@ static void recordOneEyeVulkanDirect(
         //  2) Specialized foveal shader (Crisp / SGSR1 / Catmull) strictly inside 32x32-aligned scFovea!
         SfScissorRect2D fovSc = sfComputeFovealScissorRect(
             dstRect.offset.x, dstRect.offset.y, dstRect.extent.width, dstRect.extent.height,
-            gazeTanX, gazeTanY, roiHalfTan, tL, tR, tU, tD, R_eye_to_head);
+            gazeTanX, gazeTanY, roiHalfTan, tL, tR, tanY0, tanY1, R_eye_to_head);
 
         const int32_t dX0 = dstRect.offset.x;
         const int32_t dY0 = dstRect.offset.y;
@@ -3031,6 +3097,57 @@ static bool classifyColorFormat(
     }
 }
 
+static void registerPassthroughSwapchain(
+    XrSession session, XrSwapchain appSc, const XrSwapchainCreateInfo* ci,
+    const InstanceData& id, bool isGles, const VkImage* knownVkImgs = nullptr, uint32_t knownCount = 0u
+) {
+    SwapchainData sc = {};
+    sc.used = true;
+    sc.session = session;
+    sc.appHandle = appSc;
+    sc.compSwapchain = appSc;
+    sc.upscaled = false;
+    if (ci) {
+        sc.lowW = ci->width;
+        sc.lowH = ci->height;
+        sc.outW = ci->width;
+        sc.outH = ci->height;
+        sc.arraySize = ci->arraySize;
+    }
+    if (!isGles && ci && (ci->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0) {
+        if (knownVkImgs && knownCount > 0u && knownCount <= kMaxScImages) {
+            sc.imgCount = knownCount;
+            for (uint32_t i = 0; i < knownCount; ++i) sc.lowImages[i] = knownVkImgs[i];
+        } else if (id.nextEnumSwapchainImages) {
+            uint32_t cnt = 0u;
+            if (id.nextEnumSwapchainImages(appSc, 0, &cnt, nullptr) == XR_SUCCESS &&
+                cnt > 0u && cnt <= kMaxScImages) {
+                XrSwapchainImageVulkanKHR vkImgs[kMaxScImages] = {};
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    vkImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE};
+                }
+                if (id.nextEnumSwapchainImages(appSc, cnt, &cnt,
+                                               reinterpret_cast<XrSwapchainImageBaseHeader*>(vkImgs)) == XR_SUCCESS) {
+                    sc.imgCount = cnt;
+                    for (uint32_t i = 0; i < cnt; ++i) sc.lowImages[i] = vkImgs[i].image;
+                }
+            }
+        }
+    }
+    SpinGuard lk;
+    for (uint32_t i = 0; i < kMaxSwapchains; ++i) {
+        if (!gSwapchains[i].used) {
+            gSwapchains[i] = sc;
+            break;
+        }
+    }
+#ifndef SF_ANDROID_BIONIC
+    if (sc.imgCount > 0u) {
+        rebuildSessionSwapchainRingLocked(session, findSession(session));
+    }
+#endif
+}
+
 static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     XrSession session, const XrSwapchainCreateInfo* createInfo, XrSwapchain* swapchain
 ) {
@@ -3053,6 +3170,8 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     bool swapRB = false, isSrgb = false, supportsComputePack = false;
     bool fmtOk = classifyColorFormat(sd.isGles, createInfo->format, appFmt, sampleUnormFmt,
                                      glInternalFmt, swapRB, isSrgb, supportsComputePack);
+    supportsComputePack = supportsComputePack &&
+                          (createInfo->width % 4 == 0) && (createInfo->height % 4 == 0);
 
     uint32_t maxLowDim = sd.fullEyeMode ? 1024u : 5760u;
     bool eligible = (sd.vkDevice != VK_NULL_HANDLE) &&
@@ -3061,7 +3180,6 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                     (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
                     (createInfo->arraySize >= 1 && createInfo->arraySize <= kMaxArrayLayers) &&
                     createInfo->sampleCount == 1 && createInfo->faceCount == 1 &&
-                    (createInfo->width % 4 == 0) && (createInfo->height % 4 == 0) &&
                     (createInfo->width >= 64u) && (createInfo->height >= 64u) &&
                     (createInfo->width <= maxLowDim) && (createInfo->height <= maxLowDim);
 
@@ -3071,18 +3189,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 createInfo->sampleCount, createInfo->arraySize);
         XrResult r = id.nextCreateSwapchain(session, createInfo, swapchain);
         if (r == XR_SUCCESS) {
-            SpinGuard lk;
-            for (uint32_t i = 0; i < kMaxSwapchains; i++) {
-                if (!gSwapchains[i].used) {
-                    gSwapchains[i] = SwapchainData{};
-                    gSwapchains[i].used = true;
-                    gSwapchains[i].appHandle = *swapchain;
-                    gSwapchains[i].compSwapchain = *swapchain;
-                    gSwapchains[i].session = session;
-                    gSwapchains[i].upscaled = false;
-                    break;
-                }
-            }
+            registerPassthroughSwapchain(session, *swapchain, createInfo, id, sd.isGles);
         }
         return r;
     }
@@ -3101,18 +3208,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
         // Runtime rejected SAMPLED_BIT on this swapchain -> fall back to pure passthrough cleanly!
         r = id.nextCreateSwapchain(session, createInfo, swapchain);
         if (r == XR_SUCCESS) {
-            SpinGuard lk;
-            for (uint32_t i = 0; i < kMaxSwapchains; i++) {
-                if (!gSwapchains[i].used) {
-                    gSwapchains[i] = SwapchainData{};
-                    gSwapchains[i].used = true;
-                    gSwapchains[i].appHandle = *swapchain;
-                    gSwapchains[i].compSwapchain = *swapchain;
-                    gSwapchains[i].session = session;
-                    gSwapchains[i].upscaled = false;
-                    break;
-                }
-            }
+            registerPassthroughSwapchain(session, *swapchain, createInfo, id, sd.isGles);
         }
         return r;
     }
@@ -3127,6 +3223,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
 
     XrSwapchainImageVulkanKHR appVkImgs[kMaxScImages] = {};
     XrSwapchainImageOpenGLESKHR appGlImgs[kMaxScImages] = {};
+    VkImage rawAppVkImgs[kMaxScImages] = {};
     if (sd.isGles) {
         for (uint32_t i = 0; i < appImgCount; i++) {
             appGlImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR, nullptr, 0};
@@ -3137,6 +3234,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
             appVkImgs[i] = {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE};
         }
         id.nextEnumSwapchainImages(appSc, appImgCount, &appImgCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(appVkImgs));
+        for (uint32_t i = 0; i < appImgCount; i++) rawAppVkImgs[i] = appVkImgs[i].image;
     }
 
     // 2. Create REAL runtime high-res compositor XrSwapchain (`compSc`)
@@ -3149,18 +3247,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
         // Swapchain is already at or above the compositor's target eye resolution (e.g. UE5 splash/UI
         // or vr.PixelDensity >= 1.0): pass appSc through directly with zero oversized compSc allocation!
         *swapchain = appSc;
-        SpinGuard lk;
-        for (uint32_t i = 0; i < kMaxSwapchains; i++) {
-            if (!gSwapchains[i].used) {
-                gSwapchains[i] = SwapchainData{};
-                gSwapchains[i].used = true;
-                gSwapchains[i].appHandle = appSc;
-                gSwapchains[i].compSwapchain = appSc;
-                gSwapchains[i].session = session;
-                gSwapchains[i].upscaled = false;
-                break;
-            }
-        }
+        registerPassthroughSwapchain(session, appSc, createInfo, id, sd.isGles, rawAppVkImgs, appImgCount);
         return XR_SUCCESS;
     }
 
@@ -3191,18 +3278,7 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
     if (r != XR_SUCCESS) {
         // Keep appSc alive as passthrough if high-res allocation fails
         *swapchain = appSc;
-        SpinGuard lk;
-        for (uint32_t i = 0; i < kMaxSwapchains; i++) {
-            if (!gSwapchains[i].used) {
-                gSwapchains[i] = SwapchainData{};
-                gSwapchains[i].used = true;
-                gSwapchains[i].appHandle = appSc;
-                gSwapchains[i].compSwapchain = appSc;
-                gSwapchains[i].session = session;
-                gSwapchains[i].upscaled = false;
-                break;
-            }
-        }
+        registerPassthroughSwapchain(session, appSc, createInfo, id, sd.isGles, rawAppVkImgs, appImgCount);
         return XR_SUCCESS;
     }
 
@@ -3426,6 +3502,11 @@ static XrResult XRAPI_CALL layer_xrCreateSwapchain(
                 break;
             }
         }
+#ifndef SF_ANDROID_BIONIC
+        if (sc.imgCount > 0u) {
+            rebuildSessionSwapchainRingLocked(session, sLive);
+        }
+#endif
     }
     SF_LOGI("Created dual-real upscaled swapchain (gles=%d): %ux%u (array=%u) -> %ux%u",
             sd.isGles ? 1 : 0, sc.lowW, sc.lowH, sc.arraySize, sc.outW, sc.outH);
@@ -3444,6 +3525,15 @@ static XrResult XRAPI_CALL layer_xrDestroySwapchain(XrSwapchain swapchain) {
         *scPtr = SwapchainData{};
         SessionData* sPtr = findSession(sc.session);
         if (sPtr) {
+            for (uint32_t k = 0u; k < sc.imgCount; ++k) {
+                uint64_t dh = reinterpret_cast<uint64_t>(sc.lowImages[k]);
+                if (dh == 0ULL) continue;
+                if (sPtr->lastSubmitImg[0] == dh) sPtr->lastSubmitImg[0] = 0ULL;
+                if (sPtr->lastSubmitImg[1] == dh) sPtr->lastSubmitImg[1] = 0ULL;
+            }
+#ifndef SF_ANDROID_BIONIC
+            rebuildSessionSwapchainRingLocked(sc.session, sPtr);
+#endif
             sd = *sPtr;
             InstanceData* iPtr = findInstance(sd.instance);
             if (iPtr) id = *iPtr;
@@ -3528,7 +3618,7 @@ static XrResult XRAPI_CALL layer_xrAcquireSwapchainImage(
         SpinGuard lk;
         SwapchainData* scPtr = findSwapchain(swapchain);
         if (!scPtr) return XR_ERROR_HANDLE_INVALID;
-        trackIdx = scPtr->upscaled;
+        trackIdx = scPtr->upscaled || scPtr->imgCount > 0u;
         SessionData* sPtr = findSession(scPtr->session);
         InstanceData* iPtr = sPtr ? findInstance(sPtr->instance) : nullptr;
         if (iPtr) nextFn = iPtr->nextAcquireSwapchainImage;
@@ -3571,7 +3661,7 @@ static XrResult XRAPI_CALL layer_xrReleaseSwapchainImage(
         SpinGuard lk;
         SwapchainData* scPtr = findSwapchain(swapchain);
         if (!scPtr) return XR_ERROR_HANDLE_INVALID;
-        trackIdx = scPtr->upscaled;
+        trackIdx = scPtr->upscaled || scPtr->imgCount > 0u;
         SessionData* sPtr = findSession(scPtr->session);
         InstanceData* iPtr = sPtr ? findInstance(sPtr->instance) : nullptr;
         if (iPtr) nextFn = iPtr->nextReleaseSwapchainImage;
@@ -3728,6 +3818,109 @@ static void updateSessionEyeGaze(const InstanceData& id, XrSession session, Sess
 #endif
 }
 
+// XR_FB_composition_layer_image_layout (XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB = 1000040000, VERTICAL_FLIP_BIT_FB = 0x1)
+static bool hasProjectionVerticalFlipFB(const void* nextChain) {
+    static constexpr XrStructureType kXrTypeImageLayoutFB = static_cast<XrStructureType>(1000040000);
+    struct ImageLayoutFB {
+        XrStructureType type;
+        const void*     next;
+        uint64_t        flags;
+    };
+    for (const auto* cur = reinterpret_cast<const XrBaseInStructure*>(nextChain); cur != nullptr; cur = cur->next) {
+        if (cur->type == kXrTypeImageLayoutFB) {
+            const auto* il = reinterpret_cast<const ImageLayoutFB*>(cur);
+            return (il->flags & 1ULL) != 0ULL;
+        }
+    }
+    return false;
+}
+
+// Synchronizes `eyeGeom[0..1]`, `lastSubmitImg[0..1]`, `lastSubmitEyeW/H`, `lastSubmitIsSbs`, and
+// `lastSubmitBottomUp` from the primary stereo projection layer (used on BOTH `passthru` and 2-Pass paths).
+static bool syncProjectionFrameMetadata(SessionData& sd, const XrFrameEndInfo* frameEndInfo, bool updatePassthruTelemetryDims) {
+    if (!frameEndInfo || frameEndInfo->layerCount == 0 || !frameEndInfo->layers) return false;
+    uint32_t layerCount = minI32(static_cast<int32_t>(frameEndInfo->layerCount), kMaxEndLayers);
+    for (uint32_t li = 0; li < layerCount; ++li) {
+        const XrCompositionLayerBaseHeader* hdr = frameEndInfo->layers[li];
+        if (!hdr || hdr->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(hdr);
+        uint32_t vCount = static_cast<uint32_t>(minI32(static_cast<int32_t>(proj->viewCount), kMaxProjViews));
+        if (vCount < 2u || !proj->views) continue;
+
+        XrQuaternionf qHead = computeCyclopeanQuat(proj->views[0].pose.orientation, proj->views[1].pose.orientation);
+        for (int e = 0; e < 2; ++e) {
+            float viewR[9] = {};
+            computeEyeToHeadMat(qHead, proj->views[e].pose.orientation, viewR);
+            SfEyeGeometry& eg = sd.eyeGeom[e];
+            eg.tanL = tanRad(proj->views[e].fov.angleLeft);
+            eg.tanR = tanRad(proj->views[e].fov.angleRight);
+            eg.tanD = tanRad(proj->views[e].fov.angleDown);
+            eg.tanU = tanRad(proj->views[e].fov.angleUp);
+            if (eg.tanR - eg.tanL < 1e-3f) { eg.tanL = -1.0f; eg.tanR = 1.0f; }
+            if (eg.tanU - eg.tanD < 1e-3f) { eg.tanD = -1.0f; eg.tanU = 1.0f; }
+            memcpy(eg.R, viewR, sizeof(eg.R));
+            eg.valid = true;
+        }
+
+        sd.lastSubmitBottomUp = hasProjectionVerticalFlipFB(proj->next) ||
+                                hasProjectionVerticalFlipFB(proj->views[0].next) ||
+                                hasProjectionVerticalFlipFB(proj->views[1].next);
+        sd.lastSubmitIsSbs = (proj->views[0].subImage.swapchain == proj->views[1].subImage.swapchain &&
+                              proj->views[0].subImage.imageArrayIndex == proj->views[1].subImage.imageArrayIndex &&
+                              proj->views[0].subImage.imageRect.offset.x != proj->views[1].subImage.imageRect.offset.x);
+
+        int32_t ew = proj->views[0].subImage.imageRect.extent.width;
+        int32_t eh = proj->views[0].subImage.imageRect.extent.height;
+        if (ew > 0 && eh > 0) {
+            sd.lastSubmitEyeW = static_cast<uint32_t>(ew);
+            sd.lastSubmitEyeH = static_cast<uint32_t>(eh);
+        }
+
+        {
+            SpinGuard lk;
+            uint64_t ring[kMaxScImages] = {};
+            uint32_t ringN = 0u;
+            for (int e = 0; e < 2; ++e) {
+                SwapchainData* scPtr = findSwapchain(proj->views[e].subImage.swapchain);
+                if (scPtr && scPtr->imgCount > 0u) {
+                    uint32_t idx = scPtr->lastReleasedIdx < scPtr->imgCount ? scPtr->lastReleasedIdx : 0u;
+                    sd.lastSubmitImg[e] = reinterpret_cast<uint64_t>(scPtr->lowImages[idx]);
+                    for (uint32_t k = 0u; k < scPtr->imgCount && ringN < kMaxScImages; ++k) {
+                        uint64_t h = reinterpret_cast<uint64_t>(scPtr->lowImages[k]);
+                        if (h == 0ULL) continue;
+                        bool dup = false;
+                        for (uint32_t j = 0u; j < ringN; ++j) {
+                            if (ring[j] == h) { dup = true; break; }
+                        }
+                        if (!dup) ring[ringN++] = h;
+                    }
+                    if ((ew <= 0 || eh <= 0) && scPtr->lowW > 0u && scPtr->lowH > 0u && e == 0) {
+                        sd.lastSubmitEyeW = sd.lastSubmitIsSbs ? (scPtr->lowW / 2u) : scPtr->lowW;
+                        sd.lastSubmitEyeH = scPtr->lowH;
+                    }
+                    if (updatePassthruTelemetryDims && e == 0) {
+                        if (sd.lastSubmitEyeW > 0u && sd.lastSubmitEyeH > 0u) {
+                            sd.lastAppW = sd.lastSubmitEyeW;
+                            sd.lastAppH = sd.lastSubmitEyeH;
+                        } else if (scPtr->lowW > 0u && scPtr->lowH > 0u) {
+                            sd.lastAppW = sd.lastSubmitIsSbs ? (scPtr->lowW / 2u) : scPtr->lowW;
+                            sd.lastAppH = scPtr->lowH;
+                        }
+                        sd.lastArraySize = scPtr->arraySize;
+                    }
+                } else {
+                    sd.lastSubmitImg[e] = 0ULL;
+                }
+            }
+            if (ringN > 0u) {
+                memcpy(sd.submitRingImgs, ring, sizeof(ring));
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
     double tFrame0 = nowMs();
     InstanceData id = {};
@@ -3748,6 +3941,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
         sdPtr->lastUsedGlDirect = false;
         sdPtr->lastUsedVkDirect = false;
         sdPtr->lastGpuUpscaleMs = 0.0;
+        syncProjectionFrameMetadata(*sdPtr, frameEndInfo, true);
         if (sdPtr->dispMode == DISP_PASSTHRU) {
             updateSessionEyeGaze(id, session, *sdPtr);
         }
@@ -3830,18 +4024,7 @@ static XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndI
 
             if (!updatedGazeThisFrame && vCount >= 2) {
                 updatedGazeThisFrame = true;
-                for (int e = 0; e < 2; e++) {
-                    SfEyeGeometry& eg = sdPtr->eyeGeom[e];
-                    eg.tanL = tanRad(proj->views[e].fov.angleLeft);
-                    eg.tanR = tanRad(proj->views[e].fov.angleRight);
-                    eg.tanD = tanRad(proj->views[e].fov.angleDown);
-                    eg.tanU = tanRad(proj->views[e].fov.angleUp);
-                    if (eg.tanR - eg.tanL < 1e-3f) { eg.tanL = -1.0f; eg.tanR = 1.0f; }
-                    if (eg.tanU - eg.tanD < 1e-3f) { eg.tanD = -1.0f; eg.tanU = 1.0f; }
-                    memcpy(eg.R, viewR[e], sizeof(eg.R));
-                    eg.valid = true;
-                }
-
+                syncProjectionFrameMetadata(*sdPtr, frameEndInfo, false);
                 updateSessionEyeGaze(id, session, *sdPtr);
             } else if (!updatedGazeThisFrame) {
                 sdPtr->gaze.resetToCenter();
@@ -4099,9 +4282,13 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
     if (active) {
         const char* keepRpo = getenv("SF_VR_KEEP_VALVE_RPO");
         const char* wrapRpo = getenv("STEAM_LAUNCH_WRAPPER_RPO");
-        const bool explicitKeep = (keepRpo && strcmp(keepRpo, "1") == 0) ||
-                                  (wrapRpo && strcmp(wrapRpo, "1") == 0);
-        if (!explicitKeep) {
+        const bool stripRpo = !((keepRpo && strcmp(keepRpo, "1") == 0) ||
+                                (wrapRpo && strcmp(wrapRpo, "1") == 0));
+        const char* disFdm  = getenv("DISABLE_VULKAN_FDM_INJECTION_LAYER");
+        const char* wrapFdm = getenv("STEAM_LAUNCH_WRAPPER_FDM");
+        const bool stripFdm = (disFdm && strcmp(disFdm, "1") == 0) &&
+                              !(wrapFdm && strcmp(wrapFdm, "1") == 0);
+        if (stripRpo || stripFdm) {
             const char* vkLayers = getenv("VK_INSTANCE_LAYERS");
             if (vkLayers && vkLayers[0] != '\0') {
                 char cleaned[2048] = {};
@@ -4117,7 +4304,8 @@ static XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(
                     size_t tokLen = static_cast<size_t>(p - start);
                     while (tokLen > 0 && (start[tokLen - 1] == ' ' || start[tokLen - 1] == '\t')) --tokLen;
                     if (tokLen == 0) continue;
-                    if (tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0) {
+                    if ((stripRpo && tokLen == 18u && strncmp(start, "VK_LAYER_VALVE_rpo", 18u) == 0) ||
+                        (stripFdm && tokLen == 28u && strncmp(start, "VK_LAYER_VALVE_fdm_injection", 28u) == 0)) {
                         removedAny = true;
                     } else {
                         size_t need = (outLen > 0 ? 1u : 0u) + tokLen;

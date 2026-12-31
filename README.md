@@ -28,9 +28,11 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 * ***Half-Life 2: VR Mod* — Flicker-Free Clarity at `80–90 Hz`**
   * Stock *HL2VR* struggles above `72 Hz` and suffers from shimmering chain-link fences, flickering distant foliage, and right-eye shoreline water clipping.
   * **Curated Presets:** Choose **Performance (`90 Hz`)**, **Balanced (`80 Hz` temporal `SGSR 2` + shoreline refraction & 3D cubemap water + CPU-safe grass)**, or **Quality (`72 Hz` temporal `SGSR 2` + full grass & planar/refractive water)**—eliminating fence/tree shimmer while holding locked frame rates at `~13.3–14.5 W` total headset draw.
-* ***Synth Riders*, *Beat Saber*, & *Moss***
+* ***Beat Saber* — Unlocked `144 Hz` Performance + Optical `1:1` Quality**
+  * **Curated Presets:** Choose **Performance (`144 Hz` · `1728²` `1-Pass Crisp` + `4×4` Eye-Tracked Scene VRS + `Boost Perf` `MSAA Off`)**, **Balanced (`120 Hz` · `1920²` `1-Pass Crisp` + `2× MSAA` + `Boost Bal`)**, or **Quality (`90 Hz` · `2160² → 3024²` 2-Pass `Crisp` + `2× MSAA` + `Boost Bal`)**—with Unity 6 Burst `Job.Worker` `CPU 2–6` scheduling and `CPU 0–1` Proton helper isolation cutting worker runqueue stalls by **`7×–30×`**.
+* ***Synth Riders* & *Moss***
   * **Curated Preset (*Synth Riders* `120 Hz` Balanced):** Upscales `1920² → 3024²` with eye-tracked **Crisp** vector reconstruction (`ROI 384 px`) at a locked **`120 FPS`**.
-  * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity across *Beat Saber* & *Moss* at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
+  * Delivers crisp optical `1:1` (`3024²`–`3408²`) clarity across *Moss* at **`90–120 FPS` with `0` dropped frames**, cutting total headset battery draw by up to **`14%` (`-2.5 W`)** in `90 Hz` battery-saver configurations.
 
 *Want full frame-time, reprojection, and wattage tables? See [**Benchmarks & Tested Games**](./docs/BENCHMARKS.md).*
 
@@ -41,7 +43,7 @@ Steam Frame's pancake lenses magnify the center of your view, stretching standar
 
 Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of your SteamVR dashboard (`0%` CPU usage when closed; no browser or Decky required):
 
-* **Curated 1-Click Presets:** Real hardware-tested presets for validated VR and Theater titles (*Pistol Whip*, *Synth Riders*, *Half-Life 2: VR Mod*, and *Tetris Effect: Connected* in both VR and Theater modes).
+* **Curated 1-Click Presets:** Real hardware-tested presets for validated VR and Theater titles (*Beat Saber*, *Pistol Whip*, *Synth Riders*, *Half-Life 2: VR Mod*, and *Tetris Effect: Connected* in both VR and Theater modes).
 * **Live Tuning (Applies Instantly in VR):**
   * **Sharpness & Focus size** sliders with an optional live **`Eye-track debug`** circle.
   * **4 Upscaling Modes:**
@@ -49,8 +51,8 @@ Installing **SRL** adds a lightweight **Upscaler** icon to the bottom bar of you
     * **`Crisp`** — Vector-sharp RGB edge reconstruction built for stylized/geometric games and crisp text (*Pistol Whip*, *SUPERHOT VR*, *Beat Saber*).
     * **`bRCAS`** — 5-tap bicubic interpolation + AMD FidelityFX contrast-adaptive sharpening.
     * **`SGSR 2`** — Temporal super-resolution using depth & motion (*OpenVR titles such as Half-Life 2: VR Mod*).
-  * **`1-Pass Fuse`:** Runs upscaling directly inside SteamVR's final lens pass—skipping the extra render target completely to save `~2–3 ms` of GPU time and `~30%` GPU power for `120 Hz` play.
-* **Smart Per-Game Settings & `(i)` Tooltips:** Only shows options your selected game actually supports (**Hardware FDM** on Lepton Android games, **CPU Affinity** + **Stereo Eye-Tracked Scene VRS** (`Off` / `2x2 Bal` / `4x4 Perf`) on Proton/Linux VR games, **Theater VRS + 1-Pass Foveated Upscaler (`SGSR 1` / `Crisp`) + FPS Limiter** on flat desktop games, and optional **Source `.cfg` Boost** on Source VR mods—`Off` by default for pure upscaling), with hover `(i)` explanations on every control.
+  * **`1-Pass Fuse`:** Runs upscaling directly inside SteamVR's final lens pass—skipping the extra render target completely to save `~2–3 ms` of GPU time and `~30%` GPU power for `120–144 Hz` play.
+* **Smart Per-Game Settings & `(i)` Tooltips:** Only shows options your selected game actually supports (**`72–144 Hz` VR Refresh Rate**, **Hardware FDM** on Lepton Android games, **CPU Affinity** + **Stereo Eye-Tracked Scene VRS** (`Off` / `2x2 Bal` / `4x4 Perf`) on Proton/Linux VR games, **Theater VRS + 1-Pass Foveated Upscaler (`SGSR 1` / `Crisp`) + FPS Limiter** on flat desktop games, and optional **Game Config Boost** on *Half-Life 2: VR Mod* and *Beat Saber*), with hover `(i)` explanations on every control.
 * **In-Game `Perf HUD` Bar + Frame-Time Graph:** Flip **Perf HUD** on in the top bar to float a compact translucent strip low in your view during gameplay—showing live **FPS**, **Reprojection %**, **GPU ms**, **Wattage**, and a color-coded **48-second GPU frame-time graph** without opening the dashboard.
 * **100% Reversible & Zero Side Effects When OFF:** While **Upscaler** is **OFF**, games remain 100% untouched (clicking settings prompts you to turn **Upscaler ON** first). Flipping **Upscaler OFF**—or running **Uninstall**—automatically reverts Steam Launch Options, SteamVR resolution/refresh/sharpening overrides, and any optional Source `.cfg` files back to stock.
 
@@ -99,7 +101,7 @@ The uninstaller automatically runs `sf_vr_hud --restore-all-stock` across every 
 ## Roadmap
 
 * **User-Savable Presets (3 Slots per Game):** Save, load, and clear up to 3 custom presets (`Slot 1`–`Slot 3`) on any VR game directly from the dashboard.
-* **Expanded Curated Game Library:** Hardware-tested curated presets for *Beat Saber*, *SUPERHOT VR*, *Moss*, and more.
+* **Expanded Curated Game Library:** Hardware-tested curated presets for *SUPERHOT VR*, *Moss*, and more.
 
 ---
 

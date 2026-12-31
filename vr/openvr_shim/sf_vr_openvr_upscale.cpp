@@ -630,6 +630,8 @@ struct OpenVrState {
     uint32_t              zcCacheNext = 0;
     uint64_t              lastEyeZcImg[2] = {0, 0};
     uint64_t              lastAppSubmitImg[2] = {0, 0};
+    uint64_t              submitRingImgs[kSfVrSharedGazeRingSlots] = {};
+    uint32_t              submitRingCursor = 0u;
     bool                  lastSubmitIsSbs = false;
     bool                  zcIsStereoArray = false;
     uint32_t              zcWarmupFrames = 4;
@@ -2109,6 +2111,7 @@ static void publishSharedGazeLocked() {
     uint8_t gazeFlags = 0u;
     if (gSt.gazeForceNeutral) gazeFlags |= SF_VR_SHARED_GAZE_FLAG_FORCE_NEUTRAL;
     if (gSt.lastSubmitIsSbs)  gazeFlags |= SF_VR_SHARED_GAZE_FLAG_SBS_ATLAS;
+    if (gSt.lastEyeVFlip[0] || gSt.lastEyeVFlip[1]) gazeFlags |= SF_VR_SHARED_GAZE_FLAG_SUBMIT_BOTTOM_UP;
     uint32_t recW = (gSt.inW > 0u) ? gSt.inW : gSt.scaledRecW;
     uint32_t recH = (gSt.inH > 0u) ? gSt.inH : gSt.scaledRecH;
     uint16_t ew16 = (recW > 65535u) ? 65535u : static_cast<uint16_t>(recW);
@@ -2132,6 +2135,9 @@ static void publishSharedGazeLocked() {
     __atomic_store_n(&gSharedGaze.frameIndex, fIdx, __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.submitImg[0], gSt.lastAppSubmitImg[0], __ATOMIC_RELAXED);
     __atomic_store_n(&gSharedGaze.submitImg[1], gSt.lastAppSubmitImg[1], __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kSfVrSharedGazeRingSlots; ++i) {
+        __atomic_store_n(&gSharedGaze.submitRingImgs[i], gSt.submitRingImgs[i], __ATOMIC_RELAXED);
+    }
     sfEndVrSharedGazeWrite(gSharedGaze);
 }
 
@@ -3062,9 +3068,26 @@ static int hook_CompositorSubmit(
                            (gSt.lastAppSubmitImg[eEye] != vd->m_nImage) ||
                            (gSt.lastSubmitIsSbs != isSbsThisSubmit) ||
                            (gSt.inW != eyeInW) || (gSt.inH != eyeInH);
+        if ((gSt.inW != 0u && gSt.inW != eyeInW) || (gSt.inH != 0u && gSt.inH != eyeInH)) {
+            for (uint32_t ri = 0u; ri < kSfVrSharedGazeRingSlots; ++ri) gSt.submitRingImgs[ri] = 0ULL;
+            gSt.submitRingCursor = 0u;
+            gSt.lastAppSubmitImg[0] = 0ULL;
+            gSt.lastAppSubmitImg[1] = 0ULL;
+            metaChanged = true;
+        }
         gSt.lastEyeUFlip[eEye] = uFlipped;
         gSt.lastEyeVFlip[eEye] = vFlipped;
         gSt.lastAppSubmitImg[eEye] = vd->m_nImage;
+        if (vd->m_nImage != 0ULL) {
+            bool inRing = false;
+            for (uint32_t ri = 0u; ri < kSfVrSharedGazeRingSlots; ++ri) {
+                if (gSt.submitRingImgs[ri] == vd->m_nImage) { inRing = true; break; }
+            }
+            if (!inRing) {
+                gSt.submitRingImgs[gSt.submitRingCursor++ & (kSfVrSharedGazeRingSlots - 1u)] = vd->m_nImage;
+                metaChanged = true;
+            }
+        }
         gSt.lastSubmitIsSbs = isSbsThisSubmit;
         gSt.inW = eyeInW;
         gSt.inH = eyeInH;

@@ -85,7 +85,7 @@ spv_header "$GEN/hud_ui_vert.spv" kHudUiVertSpv "$GEN/hud_ui_vert_spv.h"
 spv_header "$GEN/hud_ui_frag.spv" kHudUiFragSpv "$GEN/hud_ui_frag_spv.h"
 
 # 2. Compile the HUD core once, then link the binary and the tests
-INCLUDES=(-I"$GEN" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" -I"$REPO_ROOT/vr/engines/source" -I"$HUD_DIR/src")
+INCLUDES=(-I"$GEN" -I"$REPO_ROOT/vr/include" -I"$REPO_ROOT/vr" -I"$REPO_ROOT/vr/engines/source" -I"$REPO_ROOT/vr/engines/unity" -I"$HUD_DIR/src")
 if [ -n "${VULKAN_INCLUDE:-}" ]; then INCLUDES+=(-I"$VULKAN_INCLUDE"); fi
 FLAGS=(-std=c++17 $CXXFLAGS -Wall -Wextra -Wno-missing-field-initializers -fno-strict-aliasing -pthread "${INCLUDES[@]}")
 CORE=(json util model bugreport steam_cdp vk_loader font draw renderer ui theater_session updater hud_app vr_runtime)
@@ -96,10 +96,12 @@ for src in "${CORE[@]}" main; do
 done
 "$CXX" "${FLAGS[@]}" -c "$REPO_ROOT/vr/engines/source/source_boost.cpp" -o "$OBJ/source_boost.o" &
 pids+=($!)
+"$CXX" "${FLAGS[@]}" -c "$REPO_ROOT/vr/engines/unity/beatsaber_settings.cpp" -o "$OBJ/beatsaber_settings.o" &
+pids+=($!)
 "$CXX" "${FLAGS[@]}" -c "$HUD_DIR/tests/test_hud.cpp" -o "$OBJ/test_hud.o" &
 pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
-CORE_OBJS=("$OBJ/source_boost.o")
+CORE_OBJS=("$OBJ/source_boost.o" "$OBJ/beatsaber_settings.o")
 for src in "${CORE[@]}"; do CORE_OBJS+=("$OBJ/$src.o"); done
 
 "$CXX" "${FLAGS[@]}" "$OBJ/main.o" "${CORE_OBJS[@]}" ${LDFLAGS:-} -ldl -o "$OUT_DIR/sf_vr_hud"

@@ -705,6 +705,8 @@ bool parseLiveSpec(const std::string& spec, LiveConfig& c) {
         else if (k == "eyetrack" && parseInt(v, iv) && iv >= 0 && iv <= 2) c.setExtra(k, std::to_string(iv));
         else if ((k == "scenevrs" || k == "msrtss") && parseInt(v, iv) && iv >= 0 && iv <= 3) {
             c.setExtra(k, std::to_string(iv));
+        } else if (k == "msaa" && parseInt(v, iv) && (iv == 1 || iv == 2 || iv == 4 || iv == 8)) {
+            c.setExtra(k, std::to_string(iv));
         } else if ((k == "compfuse" || k == "zerocopy" || k == "affinity" || k == "fdm" ||
                     k == "fxaa" || k == "alphass") &&
                    parseInt(v, iv) && (iv == 0 || iv == 1)) {

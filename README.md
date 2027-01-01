@@ -14,6 +14,10 @@ Make **standalone VR and flat (SteamVR Theater) games** running directly on your
 
 Every setting is isolated per game, with **100% safe, one-click restoration** back to stock settings whenever you toggle SRL off.
 
+Reddit posts:<br>
+https://www.reddit.com/r/SteamFrame/s/KvJNJuuadr <br>
+https://www.reddit.com/r/SteamFrame/s/nFu8x6pnUu
+
 ---
 
 ## Why Try SRL? (Real-World Tested Gains)
